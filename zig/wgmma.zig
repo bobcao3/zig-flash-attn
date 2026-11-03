@@ -15,9 +15,9 @@ pub fn descriptor(
     swizzle: Swizzle,
 ) u64 {
     return encode(start) |
-        encode(leading_byte_offset) << 16 |
-        encode(stride_byte_offset) << 32 |
-        @as(u64, @backingInt(swizzle)) << 62;
+        (encode(leading_byte_offset) << 16) |
+        (encode(stride_byte_offset) << 32) |
+        (@as(u64, @backingInt(swizzle)) << 62);
 }
 
 pub fn address(pointer: anytype) u32 {
@@ -34,7 +34,7 @@ pub fn Operands(comptime swizzle_bytes: u32) type {
     const steps_per_box = swizzle_bytes / 32;
     return struct {
         pub fn kStepOffset(comptime rows: u32, comptime k_step: u32) u32 {
-            return k_step / steps_per_box * rows * swizzle_bytes + k_step % steps_per_box * 32;
+            return k_step / steps_per_box * rows * swizzle_bytes + (k_step % steps_per_box) * 32;
         }
 
         pub fn kMajor(base: u32) u64 {

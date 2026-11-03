@@ -64,7 +64,7 @@ pub fn FlashAttnBwdSm100Dkdv(comptime tiling: configurations.Sm100BwdTiling) typ
         pub const max_registers = configurations.maxRegistersPerThread(thread_count);
         pub const init_scope: mbarrier.Scope = .cluster;
         pub const initializer_warp: u32 = other_warp + 1;
-        pub const tmem_warps: u32 = (1 << compute_warps) - 1 | 1 << other_warp;
+        pub const tmem_warps: u32 = ((1 << compute_warps) - 1) | (1 << other_warp);
         pub const tmem_allocator_warp: u32 = other_warp;
         pub const tmem_barrier: nvptx.NamedBarrier = @fromBackingInt(1);
         pub const roles = .{
@@ -497,7 +497,7 @@ pub fn FlashAttnBwdSm100Dkdv(comptime tiling: configurations.Sm100BwdTiling) typ
             inline for (0..queries_per_compute_group / 8) |part_index| {
                 const part: u32 = part_index;
                 const chunk = columnGroup() * queries_per_compute_group / 8 + part;
-                tile[base + (chunk ^ row % 8)] = .{
+                tile[base + (chunk ^ (row % 8))] = .{
                     words[part * 4],     words[part * 4 + 1],
                     words[part * 4 + 2], words[part * 4 + 3],
                 };

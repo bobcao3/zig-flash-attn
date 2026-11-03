@@ -64,7 +64,7 @@ pub fn FlashAttnBwdSm100Dq(comptime tiling: configurations.Sm100BwdTiling) type 
         pub const max_registers = configurations.maxRegistersPerThread(thread_count);
         pub const init_scope: mbarrier.Scope = .cluster;
         pub const initializer_warp: u32 = other_warp + 1;
-        pub const tmem_warps: u32 = (1 << compute_warps) - 1 | 1 << other_warp;
+        pub const tmem_warps: u32 = ((1 << compute_warps) - 1) | (1 << other_warp);
         pub const tmem_allocator_warp: u32 = other_warp;
         pub const tmem_barrier: nvptx.NamedBarrier = @fromBackingInt(1);
         pub const roles = .{
@@ -329,7 +329,7 @@ pub fn FlashAttnBwdSm100Dq(comptime tiling: configurations.Sm100BwdTiling) type 
         fn operandOffsets() [key_rows / 16]u32 {
             var offsets: [key_rows / 16]u32 = undefined;
             for (&offsets, 0..) |*offset, step| offset.* =
-                step / group_steps * keys_per_compute_group + step % group_steps * 8;
+                step / group_steps * keys_per_compute_group + (step % group_steps) * 8;
             return offsets;
         }
 
@@ -420,7 +420,7 @@ pub fn FlashAttnBwdSm100Dq(comptime tiling: configurations.Sm100BwdTiling) type 
         }
 
         fn shareRowPivot(partial: RowPivot) RowPivot {
-            const row = thread.warp() % 4 * 32 + thread.lane();
+            const row = (thread.warp() % 4) * 32 + thread.lane();
             tiles.pivot_sums[columnGroup()][row] = partial.sum;
             tiles.pivot_keys[columnGroup()][row] = partial.key;
             nvptx.barrierSyncAligned(NamedBarrier.pivot_exchange, compute_warps * 32);
@@ -528,7 +528,7 @@ pub fn FlashAttnBwdSm100Dq(comptime tiling: configurations.Sm100BwdTiling) type 
 
         fn computeWorkTile(params: BackwardParams, args: Args, work: Work) void {
             const query = work.first_row +
-                cluster.rankIn2Cta() * query_rows + thread.warp() % 4 * 32 + thread.lane();
+                cluster.rankIn2Cta() * query_rows + (thread.warp() % 4) * 32 + thread.lane();
             const valid = query < work.sequence.seqlen_q;
             const vector = work.batch * params.lse_batch_stride +
                 work.head * params.lse_head_stride + work.sequence.offset_q + query;

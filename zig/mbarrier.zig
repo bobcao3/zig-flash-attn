@@ -141,7 +141,7 @@ test "the pipeline state gives the slot and the phase parity of a ring" {
         for (0..64) |count| {
             const state: PipelineState(stages) = .{ .count = @intCast(count) };
             try std.testing.expectEqual(count % stages, state.index());
-            try std.testing.expectEqual(count / stages & 1, state.phase() & 1);
+            try std.testing.expectEqual((count / stages) & 1, state.phase() & 1);
             if (count >= stages) try std.testing.expectEqual(
                 (count / stages - 1) & 1,
                 (state.phase() ^ 1) & 1,

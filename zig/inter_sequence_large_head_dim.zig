@@ -162,8 +162,8 @@ pub fn Kernel(comptime head_dim: u32, comptime packs: bool) type {
                 const lane = thread.lane();
                 const first_column = hdim_half * half_chunks;
                 return .{
-                    .k = .init(lane % 8 + lane / 16 * 8, first_column + lane / 8 % 2),
-                    .v = .init(lane % 8 + lane / 8 % 2 * 8, first_column + lane / 16),
+                    .k = .init(lane % 8 + lane / 16 * 8, first_column + (lane / 8) % 2),
+                    .v = .init(lane % 8 + ((lane / 8) % 2) * 8, first_column + lane / 16),
                 };
             }
         };
@@ -171,7 +171,7 @@ pub fn Kernel(comptime head_dim: u32, comptime packs: bool) type {
         fn loadQuery(params: Params, rows: QueryRows, warp_pair: u32, hdim_half: u32) Query {
             const lane = thread.lane();
             const q: [*]addrspace(.global) const u32 = @ptrFromInt(params.q);
-            const column = hdim_half * (head_dim / 2) + lane % 4 * 2;
+            const column = hdim_half * (head_dim / 2) + (lane % 4) * 2;
             var valid: [2]bool = undefined;
             var bases: [2]u64 = undefined;
             inline for (.{ 0, 1 }) |row_half| {

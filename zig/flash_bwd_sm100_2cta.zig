@@ -480,7 +480,7 @@ pub fn FlashAttnBwdSm100TwoCta(
                     fragments.gather(params.lse_log2, vector, step.block_info.row_count);
                 const dpsum_negated =
                     fragments.gather(params.dpsum, vector, step.block_info.row_count);
-                mbarrier.wait(.cta, &vectors_empty[slot], index / 2 ^ 1);
+                mbarrier.wait(.cta, &vectors_empty[slot], (index / 2) ^ 1);
                 tiles.lse_negated[slot][thread.lane()] = lse_negated;
                 tiles.dpsum_negated[slot][thread.lane()] = dpsum_negated;
                 if (inter_sequence and thread.lane() == 0) {
@@ -497,7 +497,7 @@ pub fn FlashAttnBwdSm100TwoCta(
         fn groupOffsets(group_stride: u32) [query_rows / 16]u32 {
             var offsets: [query_rows / 16]u32 = undefined;
             for (&offsets, 0..) |*offset, step| offset.* =
-                step / group_steps * group_stride + step % group_steps * 8;
+                step / group_steps * group_stride + (step % group_steps) * 8;
             return offsets;
         }
 
@@ -673,7 +673,7 @@ pub fn FlashAttnBwdSm100TwoCta(
                 ]) else &tiles.exchange;
             inline for (0..pieces) |piece| {
                 inline for (0..4) |part| {
-                    const chunk = row * ds_row_chunks + ((piece * 4 + part) ^ row % 8);
+                    const chunk = row * ds_row_chunks + ((piece * 4 + part) ^ (row % 8));
                     ds_tile[chunk] = f32x2.quadAt(words[piece], part);
                 }
             }
@@ -684,11 +684,11 @@ pub fn FlashAttnBwdSm100TwoCta(
             if (elect.oneSync()) {
                 const bytes = 32 * ds_row_bytes;
                 const first =
-                    (cluster.rankIn2Cta() * key_rows + thread.warp() % 4 * 32) * ds_row_chunks;
+                    (cluster.rankIn2Cta() * key_rows + (thread.warp() % 4) * 32) * ds_row_chunks;
                 const barrier = cluster.peerAddress(&exchange_full);
                 cluster.arriveExpectTx(barrier, bytes);
                 tma.copyPeer(cluster.peerAddress(&tiles.ds[first]), &tiles.exchange[
-                    thread.warp() % 4 * 32 * ds_row_chunks
+                    (thread.warp() % 4) * 32 * ds_row_chunks
                 ], bytes, barrier);
             }
             elect.reconverge();
@@ -738,7 +738,7 @@ pub fn FlashAttnBwdSm100TwoCta(
             nvptx.barWarpSync(.all);
             if (elect.oneSync()) {
                 const batch = if (params.cu_seqlens_q == 0) work.batch else 0;
-                const row = work.sequence.offset_k + ownKey(work) + thread.warp() % 4 * box_rows;
+                const row = work.sequence.offset_k + ownKey(work) + (thread.warp() % 4) * box_rows;
                 tma.storeBox(
                     if (columnGroup() == 0) args.dv else args.dk,
                     &dkvStagingRegion()[0],
@@ -766,7 +766,7 @@ pub fn FlashAttnBwdSm100TwoCta(
             const element = gradientElement(params, work);
             const accumulate = accumulatesDkv(params, work);
             const boxed = tiling.use_tma_store and
-                !accumulate and thread.warp() % 4 * box_rows + box_rows <= ownKeys(work);
+                !accumulate and (thread.warp() % 4) * box_rows + box_rows <= ownKeys(work);
             inline for (0..padded / tcgen05.piece_columns) |chunk_index| {
                 const chunk: u32 = chunk_index;
                 const piece = tcgen05.load(tcgen05.piece_columns, tcgen05.warpAddress(
@@ -776,7 +776,7 @@ pub fn FlashAttnBwdSm100TwoCta(
                 tcgen05.waitLoad();
                 if (boxed) {
                     const box = chunk_index * tcgen05.piece_columns / box_columns;
-                    const first_chunk = chunk_index * tcgen05.piece_columns % box_columns / 8;
+                    const first_chunk = ((chunk_index * tcgen05.piece_columns) % box_columns) / 8;
                     if (first_chunk == 0 and box > 0) waitStoreReads();
                     inline for (0..4) |piece_part| {
                         dkvStagingRegion()[
@@ -910,7 +910,7 @@ pub fn FlashAttnBwdSm100TwoCta(
         }
 
         fn sumChunk() u32 {
-            return thread.warp() % 2 * 4 + thread.lane() % 4;
+            return (thread.warp() % 2) * 4 + thread.lane() % 4;
         }
 
         fn addPivotSum(params: BackwardParams, work: Work, step: Work.Step) void {
@@ -937,7 +937,7 @@ pub fn FlashAttnBwdSm100TwoCta(
             if (steps == 0) return;
             const batch_rows = if (params.cu_seqlens_q == 0) work.batch * params.seqlen_q else 0;
             const dq_address = tmem_base + tcgen05.address(thread.warp() * 32, dq_column);
-            const own_rows = batch_rows + cluster.rankIn2Cta() * half_queries + thread.warp() % 2 * 32;
+            const own_rows = batch_rows + cluster.rankIn2Cta() * half_queries + (thread.warp() % 2) * 32;
             const half = thread.warp() / 2;
             const staging = &tiles.staging[thread.warp()];
             if (tiling.pdl) nvptx.griddepcontrol(.wait);

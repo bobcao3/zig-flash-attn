@@ -307,11 +307,11 @@ pub fn FlashAttnBwdSm100(
         ) void {
             const row = offset_q + step.block_info.first_row;
             const q_slot = block_index % q_stage;
-            if (waits) mbarrier.wait(.cta, &q_empty[q_slot], block_index / q_stage ^ 1);
+            if (waits) mbarrier.wait(.cta, &q_empty[q_slot], (block_index / q_stage) ^ 1);
             _ = q_full[q_slot].arriveExpectTx(block_m * padded * 2);
             Layout.copyTile(&tiles.q[q_slot], args.q, &q_full[q_slot], step.head, row, batch);
             const do_slot = block_index % do_stage;
-            if (waits) mbarrier.wait(.cta, &do_empty[do_slot], block_index / do_stage ^ 1);
+            if (waits) mbarrier.wait(.cta, &do_empty[do_slot], (block_index / do_stage) ^ 1);
             _ = do_full[do_slot].arriveExpectTx(block_m * padded * 2);
             Layout.copyTile(&tiles.do[do_slot], args.do, &do_full[do_slot], step.head, row, batch);
         }
@@ -379,7 +379,7 @@ pub fn FlashAttnBwdSm100(
                         fragments.gather(params.lse_log2, vector, step.block_info.row_count);
                     const dpsum_negated =
                         fragments.gather(params.dpsum, vector, step.block_info.row_count);
-                    mbarrier.wait(.cta, &q_empty[slot], block_index / q_stage ^ 1);
+                    mbarrier.wait(.cta, &q_empty[slot], (block_index / q_stage) ^ 1);
                     if (thread.lane() < vector_chunks) {
                         tiles.lse_negated[slot][thread.lane()] = lse_negated;
                         tiles.dpsum_negated[slot][thread.lane()] = dpsum_negated;
@@ -411,7 +411,7 @@ pub fn FlashAttnBwdSm100(
         fn operandOffsets() [block_m / 16]u32 {
             var offsets: [block_m / 16]u32 = undefined;
             for (&offsets, 0..) |*offset, step| offset.* =
-                step / group_steps * queries_per_compute_group + step % group_steps * 8;
+                step / group_steps * queries_per_compute_group + (step % group_steps) * 8;
             return offsets;
         }
 
@@ -646,12 +646,12 @@ pub fn FlashAttnBwdSm100(
 
         fn dkvStagingRows() *addrspace(.shared) [32 * row_chunks]Chunk {
             const tile = if (columnGroup() == 0) &tiles.do[0] else &tiles.q[0];
-            return tile[thread.warp() % 4 * 32 * row_chunks ..][0 .. 32 * row_chunks];
+            return tile[(thread.warp() % 4) * 32 * row_chunks ..][0 .. 32 * row_chunks];
         }
 
         fn storeStagedDkv(params: BackwardParams, work: Work, pointer: u64) void {
             const out: [*]addrspace(.global) Chunk = @ptrFromInt(pointer);
-            const first_row = thread.warp() % 4 * 32;
+            const first_row = (thread.warp() % 4) * 32;
             const element = gradientElement(params, work, first_row);
             const row_stride: u64 =
                 if (columnGroup() == 0) params.dv_row_stride else params.dk_row_stride;
@@ -700,7 +700,7 @@ pub fn FlashAttnBwdSm100(
 
         fn dkvStagingRegion(comptime slot: u32) [*]addrspace(.shared) Chunk {
             const base: [*]addrspace(.shared) Chunk = @ptrCast(&tiles.ds[columnGroup()]);
-            return base + thread.warp() % group_warps * box_rows * ds_row_chunks +
+            return base + (thread.warp() % group_warps) * box_rows * ds_row_chunks +
                 slot * box_rows * box_chunks;
         }
 
@@ -721,7 +721,7 @@ pub fn FlashAttnBwdSm100(
             if (elect.oneSync()) {
                 const batch = if (params.cu_seqlens_q == 0) work.batch else 0;
                 const row = work.sequence.offset_k +
-                    work.first_key + thread.warp() % group_warps * box_rows;
+                    work.first_key + (thread.warp() % group_warps) * box_rows;
                 tma.storeBox(
                     if (columnGroup() == 0) args.dv else args.dk,
                     &dkvStagingRegion(slot)[0],
@@ -763,7 +763,7 @@ pub fn FlashAttnBwdSm100(
             const remote = if (exchange) cluster.peerAddress(dkvPartialBuffer()) else 0;
             const staged = staged_epilogue and !exchange;
             const boxed = use_tma_store and !sending and
-                thread.warp() % group_warps * box_rows + box_rows <= work.key_count;
+                (thread.warp() % group_warps) * box_rows + box_rows <= work.key_count;
             inline for (0..part_columns / tcgen05.piece_columns) |chunk_index| {
                 const chunk: u32 = chunk_index;
                 var piece = tcgen05.load(tcgen05.piece_columns, tcgen05.warpAddress(
@@ -789,7 +789,7 @@ pub fn FlashAttnBwdSm100(
                     } else if (boxed) {
                         const box = chunk_index * tcgen05.piece_columns / box_columns;
                         const slot = box % store_slots;
-                        const first_chunk = chunk_index * tcgen05.piece_columns % box_columns / 8;
+                        const first_chunk = ((chunk_index * tcgen05.piece_columns) % box_columns) / 8;
                         if (first_chunk == 0 and box >= store_slots) waitStoreReads(
                             store_slots - 1,
                         );
@@ -973,7 +973,7 @@ pub fn FlashAttnBwdSm100(
         }
 
         fn sumChunk() u32 {
-            return thread.warp() % 2 * 4 + thread.lane() % 4;
+            return (thread.warp() % 2) * 4 + thread.lane() % 4;
         }
 
         fn sumQuery() u32 {

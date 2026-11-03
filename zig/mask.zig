@@ -34,8 +34,8 @@ pub fn maskR2p(
         );
         const keep = below & above;
         inline for (s * mask_r2p_chunk_size..@min(count, (s + 1) * mask_r2p_chunk_size)) |column| {
-            values[column] = if (keep & (@as(u32, 1) << column %
-                mask_r2p_chunk_size) != 0) values[column] else fill;
+            values[column] = if (keep & (@as(u32, 1) << (column %
+                mask_r2p_chunk_size)) != 0) values[column] else fill;
         }
     }
 }
@@ -57,7 +57,7 @@ pub fn applyMaskTiles(
     const flat = @typeInfo(@TypeOf(acc_s.*)) == .vector;
     const tiles = end_tile - first_tile;
     const tile_column = if (first_tile == 0) first_column else first_column + first_tile * 8;
-    const thr_col_offset: i32 = @intCast(tile_column + thread.lane() % 4 * 2);
+    const thr_col_offset: i32 = @intCast(tile_column + (thread.lane() % 4) * 2);
     inline for (0..2) |half| {
         var row: @Vector(2 * tiles, f32) = undefined;
         inline for (0..tiles) |index| {

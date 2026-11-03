@@ -22,8 +22,8 @@ pub fn WarpSpecializedKernel(comptime Params: type, comptime Roles: type) type {
             std.debug.assert(Roles.initializer_warp < next_warp);
             if (@hasDecl(Roles, "tmem_warps")) {
                 std.debug.assert(Roles.tmem_warps >> (Roles.thread_count / 32) == 0);
-                std.debug.assert(Roles.tmem_warps >> Roles.tmem_allocator_warp & 1 == 1);
-                std.debug.assert(Roles.tmem_warps >> Roles.initializer_warp & 1 == 0);
+                std.debug.assert((Roles.tmem_warps >> Roles.tmem_allocator_warp) & 1 == 1);
+                std.debug.assert((Roles.tmem_warps >> Roles.initializer_warp) & 1 == 0);
             }
         }
 
@@ -46,7 +46,7 @@ pub fn WarpSpecializedKernel(comptime Params: type, comptime Roles: type) type {
                 if (initializes) .initializer else .other,
             );
             const tmem = @hasDecl(Roles, "tmem_warps");
-            if (tmem and Roles.tmem_warps >> @intCast(thread.warp()) & 1 != 0) {
+            if (tmem and (Roles.tmem_warps >> @intCast(thread.warp())) & 1 != 0) {
                 const clustered = Roles.init_scope == .launch and cluster.count() > 1;
                 if (Roles.init_scope == .cluster or clustered) {
                     const tmem_threads = comptime @as(u32, @popCount(Roles.tmem_warps)) * 32;

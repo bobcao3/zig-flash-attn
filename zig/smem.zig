@@ -7,9 +7,9 @@ pub const alignment = 1024;
 
 pub fn swizzledColumn(comptime swizzle_bytes: u32, column: u32, row: u32) u32 {
     return switch (swizzle_bytes) {
-        128 => column ^ row % 8,
-        64 => column ^ (row >> 1 & 3),
-        32 => column ^ (row >> 2 & 1),
+        128 => column ^ (row % 8),
+        64 => column ^ ((row >> 1) & 3),
+        32 => column ^ ((row >> 2) & 1),
         else => column,
     };
 }

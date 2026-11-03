@@ -62,7 +62,7 @@ const NamedBarrier = enum(u4) {
 };
 
 fn stagingRow(row: u32) u32 {
-    return row / 8 * 8 + row % 4 * 2 + row % 8 / 4;
+    return row / 8 * 8 + (row % 4) * 2 + (row % 8) / 4;
 }
 
 fn splitOwner(tensor: u32, unit: u32) u32 {
@@ -455,7 +455,7 @@ pub fn FlashAttnBwdSm90(
 
         fn rowPair(vectors: *addrspace(.shared) const [block_m]f32, comptime tile: u32) [2]f32 {
             const pairs: *addrspace(.shared) const [block_m / 8][8]f32 =
-                @ptrFromInt(wgmma.address(vectors) + thread.lane() % 4 * 8);
+                @ptrFromInt(wgmma.address(vectors) + (thread.lane() % 4) * 8);
             return pairs[tile][0..2].*;
         }
 
@@ -527,7 +527,7 @@ pub fn FlashAttnBwdSm90(
             vectors: u64,
             first_key_row: u32,
         ) void {
-            const thread_pivot_keys = pivot_keys + vectors + thread.lane() % 4 * 2;
+            const thread_pivot_keys = pivot_keys + vectors + (thread.lane() % 4) * 2;
             const key = first_key_row + consumerWarp() * 16 + thread.lane() / 4;
             inline for (0..block_m / 8) |tile| {
                 inline for (0..4) |element| {
@@ -589,7 +589,7 @@ pub fn FlashAttnBwdSm90(
                 wgmma.storeMatrices(
                     false,
                     ds_base + @as(u32, chunk / ds_box_chunks * (block_n * ds_swizzle_bytes)) +
-                        (matrix_base ^ @as(u32, chunk % ds_box_chunks * 16)),
+                        (matrix_base ^ @as(u32, (chunk % ds_box_chunks) * 16)),
                     ds_registers[query_step],
                 );
             }
@@ -600,7 +600,7 @@ pub fn FlashAttnBwdSm90(
             const lane = thread.lane();
             const group = consumerGroup();
             const row = stagingRow(
-                (if (dq_split == .by_rows) group * 64 else 0) + consumerWarp() % 4 * 16 + lane / 4,
+                (if (dq_split == .by_rows) group * 64 else 0) + (consumerWarp() % 4) * 16 + lane / 4,
             );
             const first_box = if (dq_split == .by_columns) group * dq_columns / box_columns else 0;
             return ReduceStaging.chunks(wgmma.address(&tiles.staging[0]) +
@@ -713,7 +713,7 @@ pub fn FlashAttnBwdSm90(
         fn segmentPlacement(work: Work, block_info: BlockInfo, placement: Placement) Placement {
             var segment = work;
             segment.block_info = block_info;
-            const key_row = work.first_key + consumerGroup() * 64 + consumerWarp() % 4 * 16 +
+            const key_row = work.first_key + consumerGroup() * 64 + (consumerWarp() % 4) * 16 +
                 thread.lane() / 4;
             var result = placement;
             result.unmasked = segment.unmaskedRowLimits();
@@ -950,7 +950,7 @@ pub fn FlashAttnBwdSm90(
             // The columns of `row_sums` are equal, so lanes 0 and 1 of a quad hold the same rows.
             const lane = thread.lane();
             const half = lane % 4;
-            const row = query_box * dq_rows + consumerWarp() % 4 * 16 + lane / 4 + half * 8;
+            const row = query_box * dq_rows + (consumerWarp() % 4) * 16 + lane / 4 + half * 8;
             if (half < 2 and row < row_count) {
                 const pivot_sums: [*]addrspace(.global) f32 = @ptrFromInt(params.pivot_sum);
                 const sum = if (half == 0) row_sums[0] else row_sums[2];
@@ -1254,7 +1254,7 @@ pub fn FlashAttnBwdSm90SinglePdsStage(
             stage: u32,
             softmax_scale_log2: f32,
         ) wgmma.Accumulator(keys_per_compute_group) {
-            const row = consumerWarp() % 4 * 16 + thread.lane() / 4;
+            const row = (consumerWarp() % 4) * 16 + thread.lane() / 4;
             const lse_negated = [2]f32{ tiles.lse[stage][row], tiles.lse[stage][row + 8] };
             var result: wgmma.Accumulator(keys_per_compute_group) = undefined;
             inline for (0..keys_per_compute_group / 8) |tile| {
@@ -1274,7 +1274,7 @@ pub fn FlashAttnBwdSm90SinglePdsStage(
             probabilities: wgmma.Accumulator(keys_per_compute_group),
             dp: wgmma.Accumulator(keys_per_compute_group),
         ) wgmma.Accumulator(keys_per_compute_group) {
-            const row = consumerWarp() % 4 * 16 + thread.lane() / 4;
+            const row = (consumerWarp() % 4) * 16 + thread.lane() / 4;
             const dpsum_negated = [2]f32{ tiles.dpsum[row], tiles.dpsum[row + 8] };
             var result: wgmma.Accumulator(keys_per_compute_group) = undefined;
             inline for (0..keys_per_compute_group / 8) |tile| {
@@ -1294,7 +1294,7 @@ pub fn FlashAttnBwdSm90SinglePdsStage(
             pivot_keys: [*]addrspace(.global) i32,
             key: u32,
         ) void {
-            const row_pivot_keys = pivot_keys + consumerWarp() % 4 * 16 + thread.lane() / 4;
+            const row_pivot_keys = pivot_keys + (consumerWarp() % 4) * 16 + thread.lane() / 4;
             inline for (0..keys_per_compute_group / 8) |tile| {
                 inline for (0..4) |element| {
                     const index = tile * 4 + element;
@@ -1330,7 +1330,7 @@ pub fn FlashAttnBwdSm90SinglePdsStage(
             const totals = fragments.quadAllreduce(.sum, sums);
             const lane = thread.lane();
             if (lane % 4 == 0) {
-                const row = consumerWarp() % 4 * 16 + lane / 4;
+                const row = (consumerWarp() % 4) * 16 + lane / 4;
                 row_partials[consumerGroup()][row] = totals[0];
                 row_partials[consumerGroup()][row + 8] = totals[1];
             }
@@ -1351,8 +1351,8 @@ pub fn FlashAttnBwdSm90SinglePdsStage(
             words: PdSWords,
         ) void {
             const lane = thread.lane();
-            const row = consumerWarp() % 4 * 16 + lane / 4;
-            const base = wgmma.address(destination) + lane % 4 * 4;
+            const row = (consumerWarp() % 4) * 16 + lane / 4;
+            const base = wgmma.address(destination) + (lane % 4) * 4;
             inline for (0..keys_per_compute_group / 8) |tile| {
                 const chunk = consumerGroup() * (keys_per_compute_group / 8) + @as(u32, tile);
                 inline for (0..2) |half| {
@@ -1367,7 +1367,7 @@ pub fn FlashAttnBwdSm90SinglePdsStage(
 
         fn storeDq(accumulator: wgmma.Accumulator(group_columns)) void {
             const lane = thread.lane();
-            const row = stagingRow(consumerWarp() % 4 * 16 + lane / 4);
+            const row = stagingRow((consumerWarp() % 4) * 16 + lane / 4);
             ReduceStaging.store(group_columns, ReduceStaging.chunks(
                 wgmma.address(&tiles.staging),
                 row,
@@ -1395,7 +1395,7 @@ pub fn FlashAttnBwdSm90SinglePdsStage(
                 }
                 const unmasked = work.unmaskedRowLimits();
                 const first_column = work.first_key + group * keys_per_compute_group;
-                const pivot_key = work.sequence.offset_k + first_column + thread.lane() % 4 * 2;
+                const pivot_key = work.sequence.offset_k + first_column + (thread.lane() % 4) * 2;
                 const pivot_keys: [*]addrspace(.global) i32 = @ptrFromInt(params.pivot_key);
                 const key_base =
                     wgmma.address(&tiles.k) + group * keys_per_compute_group * swizzle_bytes;
@@ -1464,7 +1464,7 @@ pub fn FlashAttnBwdSm90SinglePdsStage(
                     var probabilities = exponentiate(scores, stage, params.softmax_scale_log2);
                     if (masked) {
                         const row = step.block_info.first_row +
-                            consumerWarp() % 4 * 16 + thread.lane() / 4;
+                            (consumerWarp() % 4) * 16 + thread.lane() / 4;
                         var limits = ColLimits.init(step.block_info, row);
                         if (row >= step.block_info.seqlen_q) limits.col_limit_right[0] = 0;
                         if (row + 8 >= step.block_info.seqlen_q) limits.col_limit_right[1] = 0;
@@ -1629,7 +1629,7 @@ pub fn FlashAttnBwdSm90SinglePdsStage(
             const lane = thread.lane();
             const matrix = lane / 8;
             const column = (consumerGroup() * group_columns +
-                half * 64 + consumerWarp() % 4 * 16) / 8 + matrix % 2;
+                half * 64 + (consumerWarp() % 4) * 16) / 8 + matrix % 2;
             const pairs = wgmma.packPairs(block_n, wgmma.scaledBy(block_n, gradient, scale));
             inline for (pairs, 0..) |fragment, step| {
                 const key = (@as(u32, step) * 2 + matrix / 2) * 8 + lane % 8;
@@ -1650,7 +1650,7 @@ pub fn FlashAttnBwdSm90SinglePdsStage(
             key_count: u32,
 
             pub fn copy(copier: GradientCopier, row: u32, column: u32) void {
-                const unit = column * 8 / group_columns * 4 + column * 8 % 64 / 16;
+                const unit = column * 8 / group_columns * 4 + ((column * 8) % 64) / 16;
                 if (row < copier.key_count and splitOwner(copier.tensor, unit) == cluster.rank()) {
                     copier.output[(copier.origin + row * copier.row_stride) / 8 + column] =
                         Layout.chunk(copier.tile, row, column, 0).*;

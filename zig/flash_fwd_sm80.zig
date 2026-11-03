@@ -205,7 +205,7 @@ pub fn SharedStorage(
             const warp_row = thread.warp() * 16;
             const lane = thread.lane();
             const bytes: [*]addrspace(.shared) u8 = @ptrCast(queryTile());
-            const own = Rows.slot(warp_row + lane / 4, 0) * @sizeOf(Chunk) + lane % 4 * 4;
+            const own = Rows.slot(warp_row + lane / 4, 0) * @sizeOf(Chunk) + (lane % 4) * 4;
             inline for (output, 0..) |fragment, n_tile| {
                 inline for (.{ 0, 1 }) |half| {
                     const key = n_tile % Rows.swizzle_columns;
@@ -793,7 +793,7 @@ pub fn FlashAttnFwdSm80(
                     inline for (&rows.wide, 0..) |*fragment, k_step| {
                         var registers: [4]u32 = undefined;
                         inline for (&registers, 0..) |*register, index| {
-                            const query_row = row + index % 2 * 8;
+                            const query_row = row + (index % 2) * 8;
                             const column = k_step * 8 + lane % 4 + index / 2 * 4;
                             register.* = if (query_row < load.seqlen_q)
                                 words[query_row * row_words + column]
@@ -835,7 +835,7 @@ pub fn FlashAttnFwdSm80(
             const lane = thread.lane();
             const query_addresses = if (@TypeOf(lanes) == void) queryAddresses() else lanes.query;
             const keys = if (@TypeOf(lanes) == void)
-                PairAddresses(block_n).init(lane % 8 + lane / 16 * 8, lane / 8 % 2)
+                PairAddresses(block_n).init(lane % 8 + lane / 16 * 8, (lane / 8) % 2)
             else
                 lanes.keys;
             const tile = Storage.kTile(stage);
@@ -952,7 +952,7 @@ pub fn FlashAttnFwdSm80(
             @setEvalBranchQuota(100_000);
             const lane = thread.lane();
             const pairs = if (@TypeOf(lanes) == void)
-                PairAddresses(block_n).init(lane % 8 + lane / 8 % 2 * 8, lane / 16)
+                PairAddresses(block_n).init(lane % 8 + ((lane / 8) % 2) * 8, lane / 16)
             else
                 lanes.values;
             inline for (output, step) |*rows, rows_step| {
@@ -1199,8 +1199,8 @@ pub fn FlashAttnFwdSm80(
                 const lane = thread.lane();
                 break :lanes .{
                     .query = queryAddresses(),
-                    .keys = PairAddresses(block_n).init(lane % 8 + lane / 16 * 8, lane / 8 % 2),
-                    .values = PairAddresses(block_n).init(lane % 8 + lane / 8 % 2 * 8, lane / 16),
+                    .keys = PairAddresses(block_n).init(lane % 8 + lane / 16 * 8, (lane / 8) % 2),
+                    .values = PairAddresses(block_n).init(lane % 8 + ((lane / 8) % 2) * 8, lane / 16),
                 };
             };
             const tile_count = work.tile.n_block_max - work.tile.n_block_min;

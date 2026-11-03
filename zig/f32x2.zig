@@ -193,7 +193,7 @@ pub fn swizzledColumnSum(tile: anytype, chunk: u32) f32 {
     const slice = thread.lane() / 4;
     // Quarter warp q reads rows q and q + 4 of each group of 8 rows, so that the 16-byte loads of
     // its 8 lanes touch 8 different groups of 4 banks.
-    const row = slice % 2 * 4 + slice / 2;
+    const row = (slice % 2) * 4 + slice / 2;
     var sums: [4]Pair = @splat(splat(0));
     inline for (0..rows / 8) |pass| {
         const words: Chunk = tile[(pass * 8 + row) * 8 + (chunk ^ row)];

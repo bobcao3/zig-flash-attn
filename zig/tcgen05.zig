@@ -33,10 +33,10 @@ pub fn sharedDescriptor(
     swizzle: Swizzle,
 ) u64 {
     return encode(start) |
-        encode(leading_byte_offset) << 16 |
-        encode(stride_byte_offset) << 32 |
-        1 << 46 |
-        @as(u64, @backingInt(swizzle)) << 61;
+        (encode(leading_byte_offset) << 16) |
+        (encode(stride_byte_offset) << 32) |
+        (1 << 46) |
+        (@as(u64, @backingInt(swizzle)) << 61);
 }
 
 fn encode(bytes: u32) u64 {
@@ -60,14 +60,14 @@ pub fn kMajorOffsets(
     const steps_per_box = swizzle_bytes / 32;
     var offsets: [steps]u32 = undefined;
     for (&offsets, 0..) |*offset, step| {
-        offset.* = (step / steps_per_box * rows * swizzle_bytes + step % steps_per_box * 32) >> 4;
+        offset.* = (step / steps_per_box * rows * swizzle_bytes + (step % steps_per_box) * 32) >> 4;
     }
     return offsets;
 }
 
 pub fn rowOffsets(comptime steps: u32, comptime row_bytes: u32) [steps]u32 {
     var offsets: [steps]u32 = undefined;
-    for (&offsets, 0..) |*offset, step| offset.* = step * 16 * row_bytes >> 4;
+    for (&offsets, 0..) |*offset, step| offset.* = (step * 16 * row_bytes) >> 4;
     return offsets;
 }
 
@@ -81,22 +81,22 @@ pub fn instructionDescriptor(
     const bf16_a = 1 << 7;
     const bf16_b = 1 << 10;
     return f32_accumulator | bf16_a | bf16_b |
-        @as(u32, @backingInt(a_major)) << 15 |
-        @as(u32, @backingInt(b_major)) << 16 |
-        (n >> 3) << 17 |
-        (m >> 4) << 24;
+        (@as(u32, @backingInt(a_major)) << 15) |
+        (@as(u32, @backingInt(b_major)) << 16) |
+        ((n >> 3) << 17) |
+        ((m >> 4) << 24);
 }
 
 pub fn address(lane: u32, column: u32) u32 {
-    return lane << 16 | column;
+    return (lane << 16) | column;
 }
 
 pub fn datapathRow() u32 {
-    return thread.warp() % 4 * 32 + thread.lane();
+    return (thread.warp() % 4) * 32 + thread.lane();
 }
 
 pub fn warpAddress(base: u32, column: u32) u32 {
-    return base + address(thread.warp() % 4 * 32, column);
+    return base + address((thread.warp() % 4) * 32, column);
 }
 
 pub fn allocate(slot: *addrspace(.shared) u32, comptime columns: u32) void {

@@ -299,8 +299,8 @@ pub fn Kernel(comptime head_dim: u32, comptime packs: bool, comptime scheduling:
             fn init() Lanes {
                 const lane = thread.lane();
                 return .{
-                    .k = .init(lane % 8 + lane / 16 * 8, lane / 8 % 2),
-                    .v = .init(lane % 8 + lane / 8 % 2 * 8, lane / 16),
+                    .k = .init(lane % 8 + lane / 16 * 8, (lane / 8) % 2),
+                    .v = .init(lane % 8 + ((lane / 8) % 2) * 8, lane / 16),
                 };
             }
         };
@@ -326,7 +326,7 @@ pub fn Kernel(comptime head_dim: u32, comptime packs: bool, comptime scheduling:
                 const offset = comptime Rows.chunkIndex(slot_rows, row, column - key) *
                     @sizeOf(Chunk);
                 const bytes: [*]addrspace(.shared) u8 = @ptrCast(tile);
-                return @ptrCast(@alignCast(bytes + (addresses.base ^ key * @sizeOf(Chunk)) +
+                return @ptrCast(@alignCast(bytes + (addresses.base ^ (key * @sizeOf(Chunk))) +
                     offset));
             }
         };
@@ -471,7 +471,7 @@ pub fn Kernel(comptime head_dim: u32, comptime packs: bool, comptime scheduling:
             }
             const query: Query = if (has_rows and cursor.valid()) loadQuery(
                 slot(query_slots[warp / (consumer_warps / 2)].index),
-                warp % (consumer_warps / 2) * 16,
+                (warp % (consumer_warps / 2)) * 16,
             ) else undefined;
             nvptx.barWarpSync(.all);
             for (query_slots) |query_slot| release(query_slot);

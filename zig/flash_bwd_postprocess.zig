@@ -385,7 +385,7 @@ pub fn FlashAttnBwdFixDk(comptime options: flash_bwd_preprocess.Options) type {
                         column,
                     );
                     const destination = (row / batch_rows * dk_batch_stride +
-                        row % batch_rows * dk_row_stride + head * dk_head_stride) /
+                        (row % batch_rows) * dk_row_stride + head * dk_head_stride) /
                         chunk_elements + column;
                     var values = unpackBf16Row(output[destination]);
                     inline for (&values, corrections) |*value, correction| value.* += correction;

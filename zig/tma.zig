@@ -90,7 +90,7 @@ pub fn stageReduceRow(
     inline for (0..chunks) |quad| {
         const column = first_column + quad * 4;
         const staged_row: u32 = if (@typeInfo(@TypeOf(row)) == .@"fn") row() else row;
-        staging[staged_row * chunks + (quad ^ staged_row % 8)] = @bitCast(@Vector(4, f32){
+        staging[staged_row * chunks + (quad ^ (staged_row % 8))] = @bitCast(@Vector(4, f32){
             values.*[column],
             values.*[column + 1],
             values.*[column + 2],
@@ -233,8 +233,8 @@ pub fn InterleavedReduceStaging(comptime rows: u32, comptime box_columns: u32) t
         const box_bytes = rows * box_columns * 4;
 
         pub fn chunks(base: u32, row: u32, lane: u32) [4]u32 {
-            const row_address = base + row * box_columns * 4 + lane % 2 * 8;
-            const swizzle_offset = (lane % 4 / 2 ^ row % 8) * 16;
+            const row_address = base + row * box_columns * 4 + (lane % 2) * 8;
+            const swizzle_offset = (((lane % 4) / 2) ^ (row % 8)) * 16;
             var addresses: [4]u32 = undefined;
             inline for (0..4) |chunk| addresses[chunk] =
                 row_address + (@as(u32, chunk * 32) ^ swizzle_offset);
@@ -621,7 +621,7 @@ pub fn BackwardStorage(comptime tiling: configurations.Sm80BwdTiling) type {
 
             pub fn store(row: u32, column: u32, pair: @Vector(2, f32)) void {
                 const chunk = smem.swizzledColumn(box_columns * 4, column / 4, row);
-                const index = row * box_columns + chunk % (box_columns / 4) * 4 + column % 4;
+                const index = row * box_columns + (chunk % (box_columns / 4)) * 4 + column % 4;
                 const words: *align(8) addrspace(.shared) @Vector(2, f32) =
                     @ptrCast(@alignCast(&box().values[index]));
                 words.* = pair;

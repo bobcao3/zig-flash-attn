@@ -214,7 +214,7 @@ test Record {
 
 test Origin {
     const word: u32 = @bitCast(Origin{ .sm = 2, .warp = 4, .count = 32, .shift = 3 });
-    try std.testing.expectEqual(2 | 4 << 8 | 32 << 13 | 3 << 19, word);
+    try std.testing.expectEqual(2 | (4 << 8) | (32 << 13) | (3 << 19), word);
 }
 
 test recordsOffset {

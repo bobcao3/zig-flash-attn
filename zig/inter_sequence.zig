@@ -241,7 +241,7 @@ pub fn transposeVisibility(
     const word = if (row < count) source[row * words + block_column] else 0;
     var transposed: u32 = 0;
     inline for (0..32) |bit| {
-        const column_bits = nvptx.voteBallotSync(word >> bit & 1 != 0, .all);
+        const column_bits = nvptx.voteBallotSync((word >> bit) & 1 != 0, .all);
         if (lane == bit) transposed = column_bits;
     }
     const column = block_column * 32 + lane;

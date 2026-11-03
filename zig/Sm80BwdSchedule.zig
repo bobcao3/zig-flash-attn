@@ -131,7 +131,7 @@ pub fn Steps(
             a: DsFragments,
         ) void {
             const split_tiles = tiles_dq / schedule.dq_column_splits;
-            const warp_row = thread.warp() % warps_dq_m * 16 * row_tiles;
+            const warp_row = (thread.warp() % warps_dq_m) * 16 * row_tiles;
             if (tiling.skips_padding_rows and step.block_info.row_count <= warp_row) return;
             inline for (0..schedule.dq_column_splits) |split| {
                 const dq = queryGradientGemm(operands, a, split_tiles, split * split_tiles);
@@ -287,7 +287,7 @@ pub fn Steps(
                         .dq = dq,
                         .address = base + step.head * params.dq_accum_head_stride +
                             @as(u64, group_row - group_row % 8) * head_dim +
-                            (group_row % 8 * 4 + lane % 4 + first_column * 8),
+                            ((group_row % 8) * 4 + lane % 4 + first_column * 8),
                         .first_column = first_column,
                     };
                 }
@@ -302,8 +302,8 @@ pub fn Steps(
                 ) void {
                     inline for (first..@min(reductions, first + count)) |index| {
                         const row_tile = index / (2 * tile_count * 2);
-                        const half = index / (tile_count * 2) % 2;
-                        const tile = index / 2 % tile_count;
+                        const half = (index / (tile_count * 2)) % 2;
+                        const tile = (index / 2) % tile_count;
                         const parity = index % 2;
                         const offset = row_tile * 16 + half * 8;
                         if (!padded or gradient.first_column + tile * 8 < head_dim) nvptx.red(

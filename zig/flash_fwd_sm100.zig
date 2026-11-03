@@ -134,7 +134,7 @@ pub fn FlashAttnFwdSm100(
             std.debug.assert(@sizeOf(Tiles) == shared_bytes);
             std.debug.assert(!two_cta or q_stage == 1);
             std.debug.assert(!two_cta or !prologue_loads);
-            std.debug.assert(p_split_pairs == 0 or q_stage == 2 and p_split_pairs * 2 % 16 == 0);
+            std.debug.assert(p_split_pairs == 0 or (q_stage == 2 and (p_split_pairs * 2) % 16 == 0));
             std.debug.assert(q_stage == 1 or split_steps > 0);
             std.debug.assert(!tiling.fragment_stores or p_split_pairs > 0);
             std.debug.assert(tiling.ex2_emulation_placement != .inner_fragments or block_n == 128);
@@ -342,7 +342,7 @@ pub fn FlashAttnFwdSm100(
             n_block: u32,
         ) void {
             const slot = kv_index % kv_stage;
-            mbarrier.waitBackoff(&kv_empty[slot], kv_index / kv_stage ^ 1, tiling.load_backoff_ns);
+            mbarrier.waitBackoff(&kv_empty[slot], (kv_index / kv_stage) ^ 1, tiling.load_backoff_ns);
             issueKv(args, operand, work, batch, slot, n_block);
         }
 
@@ -499,7 +499,7 @@ pub fn FlashAttnFwdSm100(
         ) void {
             const mma = if (two_cta) tcgen05.mmaTsSteps2Sm else tcgen05.mmaTsSteps;
             const a_offsets = comptime valueOffsets(8);
-            const b_offsets = comptime valueOffsets(16 * swizzle_bytes >> 4);
+            const b_offsets = comptime valueOffsets((16 * swizzle_bytes) >> 4);
             const output = tmem + output_column + stage * mma_head_dim;
             const probabilities = tmem + buffer * block_n + probability_offset;
             const descriptor = tcgen05.sharedDescriptor(
@@ -563,7 +563,7 @@ pub fn FlashAttnFwdSm100(
             const k_offsets =
                 comptime tcgen05.kMajorOffsets(mma_head_dim / 16, slot_rows, swizzle_bytes);
             const p_offsets = comptime valueOffsets(8);
-            const v_offsets = comptime valueOffsets(16 * swizzle_bytes >> 4);
+            const v_offsets = comptime valueOffsets((16 * swizzle_bytes) >> 4);
             const q =
                 tcgen05.kMajorDescriptor(tcgen05.sharedAddress(&tiles.q[stage]), swizzle_bytes);
             const k = tcgen05.kMajorDescriptor(
@@ -591,7 +591,7 @@ pub fn FlashAttnFwdSm100(
 
         fn mmaValuesHead(tmem: u32, stage: u32, slot: u32, accumulate: bool) void {
             const p_offsets = comptime valueOffsets(8);
-            const v_offsets = comptime valueOffsets(16 * swizzle_bytes >> 4);
+            const v_offsets = comptime valueOffsets((16 * swizzle_bytes) >> 4);
             const descriptor = tcgen05.sharedDescriptor(
                 tcgen05.sharedAddress(&tiles.kv[slot]),
                 block_n * swizzle_bytes,

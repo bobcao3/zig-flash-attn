@@ -325,7 +325,7 @@ pub const TileScheduler = struct {
             const last_wave = cta_tiles % ctas;
             if (last_wave > 0 and 2 * last_wave <= ctas) {
                 const section_tiles = range.end * section_heads;
-                const block = (cta_tiles - last_wave) % section_tiles / section_heads;
+                const block = ((cta_tiles - last_wave) % section_tiles) / section_heads;
                 const rows = BlockTable.summaries(cta_table, params.table_capacity)[block].rows;
                 if (2 * rows * packing > block_m) scheduler.halved_tiles = last_wave;
             }
@@ -363,7 +363,7 @@ pub const TileScheduler = struct {
         if (num_split_blocks == 0) return;
         const remaining = scheduler.ctaWorkBefore(params, range.tileCount()) -
             scheduler.ctaWorkBefore(params, first);
-        const summary = summaries[first % section_tiles / section_heads];
+        const summary = summaries[(first % section_tiles) / section_heads];
         if (2 * summary.rows * scheduler.packing.divisor < scheduler.block_m) return;
         if (remaining >= @as(u64, ctas) * summary.block_work) return;
         var num_splits: u32 = 1;
@@ -672,7 +672,7 @@ pub fn storeHalfRows(
         if (row < rows.count) {
             const offset = rows.offset(row, params.o_row_stride, params.o_head_stride);
             inline for (output, 0..) |fragment, n_tile| {
-                const column = hdim_half * (head_dim / 2) + n_tile * 8 + lane % 4 * 2;
+                const column = hdim_half * (head_dim / 2) + n_tile * 8 + (lane % 4) * 2;
                 o[(offset + column) / 2] = @backingInt(nvptx.Bf16x2.fromF32(
                     fragment[row_half * 2] * finalized.row_scale[row_half],
                     fragment[row_half * 2 + 1] * finalized.row_scale[row_half],
@@ -980,8 +980,8 @@ fn TileWorker(comptime head_dim: u32, comptime worker_warps: u32, comptime packs
             fn init() Lanes {
                 const lane = thread.lane();
                 return .{
-                    .k = .init(lane % 8 + lane / 16 * 8, lane / 8 % 2),
-                    .v = .init(lane % 8 + lane / 8 % 2 * 8, lane / 16),
+                    .k = .init(lane % 8 + lane / 16 * 8, (lane / 8) % 2),
+                    .v = .init(lane % 8 + ((lane / 8) % 2) * 8, lane / 16),
                 };
             }
         };
@@ -1104,9 +1104,9 @@ fn TileWorker(comptime head_dim: u32, comptime worker_warps: u32, comptime packs
             const key_slice = worker.warp() % 4;
             const hdim_half = worker.warp() / 4;
             const key_row = key_slice * 16 + lane % 8;
-            const k_addresses: KvAddresses = .init(key_row + lane / 16 * 8, lane / 8 % 2);
+            const k_addresses: KvAddresses = .init(key_row + lane / 16 * 8, (lane / 8) % 2);
             const v_addresses: KvAddresses =
-                .init(key_row + lane / 8 % 2 * 8, hdim_half * (row_chunks / 2) + lane / 16);
+                .init(key_row + ((lane / 8) % 2) * 8, hdim_half * (row_chunks / 2) + lane / 16);
             var softmax = SliceOnline.init();
             var output: SliceOutput = @splat(@splat(0));
             while (cursor.valid()) {

@@ -19,8 +19,8 @@ pub fn lengthClass(length: u32) u32 {
     if (length == 0) return 0;
     const exponent: u5 = @intCast(31 - @clz(length));
     const mantissa: u32 =
-        @intCast(@as(u64, length) << mantissa_bits >> exponent & ((1 << mantissa_bits) - 1));
-    return @as(u32, exponent) << mantissa_bits | mantissa;
+        @intCast(((@as(u64, length) << mantissa_bits) >> exponent) & ((1 << mantissa_bits) - 1));
+    return (@as(u32, exponent) << mantissa_bits) | mantissa;
 }
 
 fn warpInclusiveSum(value: u32) u32 {

@@ -39,7 +39,7 @@ pub fn fragmentOrderedChunk(head_offset: u64, row_offset: u64, chunk: u64) u64 {
     const row = linear / dq_accum_row_chunks;
     const column = linear % dq_accum_row_chunks;
     return head_offset / accumulator_elements + (row - row % 8) * dq_accum_row_chunks +
-        column / 2 * 16 + column % 2 * 8 + row % 8;
+        column / 2 * 16 + (column % 2) * 8 + row % 8;
 }
 
 pub fn rowTile(

@@ -417,7 +417,7 @@ pub fn FlashAttnBwdSm80(
                 fn init(first_tile: u32) @This() {
                     const lane = thread.lane();
                     return .{
-                        .pairs = .init(lane % 8 + lane / 8 % 2 * 8, first_tile + lane / 16),
+                        .pairs = .init(lane % 8 + ((lane / 8) % 2) * 8, first_tile + lane / 16),
                         .tail = if (tile_count % 2 == 1) .init(lane % 16, first_tile) else {},
                     };
                 }
@@ -447,10 +447,10 @@ pub fn FlashAttnBwdSm80(
                 const warp_dq_m = thread.warp() % warps_dq_m;
                 const warp_dq_d = thread.warp() / warps_dq_m;
                 const key_row = warp_n * columns_per_warp + lane % 8 + lane / 16 * 8;
-                const ds_column = warp_kv_n * 2 * row_tiles + lane / 8 % 2;
+                const ds_column = warp_kv_n * 2 * row_tiles + (lane / 8) % 2;
                 return .{
                     .query = .init(warp_m * 16 * score_rows + lane % 16, lane / 16),
-                    .key = .init(key_row, lane / 8 % 2),
+                    .key = .init(key_row, (lane / 8) % 2),
                     .gradient = .init(warp_kv_d * tiles_kv),
                     .query_gradient = .init(warp_dq_d * tiles_dq),
                     .pds_columns = .init(lane % 8 + lane / 16 * 8, ds_column),
@@ -815,7 +815,7 @@ pub fn FlashAttnBwdSm80(
                 work.sequence.offset_q;
             if (nvptx.voteSync(.any, sums.has_pivot, .all)) {
                 const first_column = work.sequence.offset_k + work.first_key +
-                    thread.warp() / warps_m * columns_per_warp + lane % 4 * 2;
+                    thread.warp() / warps_m * columns_per_warp + (lane % 4) * 2;
                 const keys: [*]addrspace(.global) i32 = @ptrFromInt(params.pivot_key);
                 inline for (0..score_rows * 2) |half_tile| {
                     const local_row = half_tile * 8;
@@ -940,7 +940,7 @@ pub fn FlashAttnBwdSm80(
                     }
                     gradient.waitFree();
                     inline for (dq[0], 0..) |fragment, tile| {
-                        const column = @as(u32, tile) * 8 + lane % 4 * 2;
+                        const column = @as(u32, tile) * 8 + (lane % 4) * 2;
                         gradient.store(lane / 4, column, .{ fragment[0], fragment[1] });
                         gradient.store(lane / 4 + 8, column, .{ fragment[2], fragment[3] });
                     }
@@ -992,7 +992,7 @@ pub fn FlashAttnBwdSm80(
             }
             const r = row + if (odd) @as(u32, 8) else 0;
             if (r < seqlen_q) {
-                const dq_row = dq_rows + @as(u64, r) * stride + first_column + (lane % 4 & 2) * 2;
+                const dq_row = dq_rows + @as(u64, r) * stride + first_column + ((lane % 4) & 2) * 2;
                 inline for (values, 0..) |value, tile| {
                     if (!padded or first_column + tile * 8 < head_dim) {
                         fragments.reduceAdd(&dq_row[tile * 8], value);
@@ -1030,7 +1030,7 @@ pub fn FlashAttnBwdSm80(
                     warp_n * row_tiles * 16 + lane / 4 +
                     if (params.cu_seqlens_k == 0) final_work.batch * params.seqlen_k else 0;
                 const lane_offset = @as(u64, group_row - group_row % 8) * head_dim +
-                    (group_row % 8 * 4 + lane % 4 + warp_d * tiles_kv * 64);
+                    ((group_row % 8) * 4 + lane % 4 + warp_d * tiles_kv * 64);
                 const dk_row = dk + final_work.kv_head * params.dk_head_stride + lane_offset;
                 const dv_row = dv + final_work.kv_head * params.dv_head_stride + lane_offset;
                 inline for (0..row_tiles * tiles_kv) |index| {
@@ -1063,7 +1063,7 @@ pub fn FlashAttnBwdSm80(
             inline for (0..row_tiles * tiles_kv) |index| {
                 const row_tile: u32 = index / tiles_kv;
                 const tile_index = index % tiles_kv;
-                const column = (warp_d * tiles_kv + @as(u32, tile_index)) * 8 + lane % 4 * 2;
+                const column = (warp_d * tiles_kv + @as(u32, tile_index)) * 8 + (lane % 4) * 2;
                 const dk_scaled = accumulators.dk[row_tile][tile_index] * scale;
                 const dv_values = accumulators.dv[row_tile][tile_index];
                 inline for (.{ 0, 1 }) |half| {
