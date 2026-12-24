@@ -1,0 +1,2207 @@
+//! Native Zig GPU correctness verifier, test summary aggregator, and Speed-of-Light
+//! benchmark runner (`verify`, `report-tests`, `bench`).
+//!
+//! Links against `libzigfa.so`, drives kernels via `__tvm_ffi_<op>` + CUDA Driver API,
+//! compares outputs directly against content-addressed PyTorch reference caches, and
+//! renders Platinum terminal reports via `tui_report.zig`.
+
+const std = @import("std");
+const host = @import("host");
+const tl = host.tensor_layout;
+const bind = host.bind;
+const ops_table = host.ops_table;
+const kc = @import("kernel_case.zig");
+const hash_keys = @import("hash_keys.zig");
+const ref_compare = @import("ref_compare.zig");
+const sol_bench = @import("sol_bench.zig");
+const tui_report = @import("tui_report.zig");
+const cases = @import("cases/root.zig");
+const dump_json = @import("dump_json.zig");
+
+extern "c" fn dlopen(filename: ?[*:0]const u8, flags: c_int) ?*anyopaque;
+extern "c" fn dlsym(handle: ?*anyopaque, symbol: [*:0]const u8) ?*anyopaque;
+extern "c" fn dlclose(handle: ?*anyopaque) c_int;
+extern "c" fn flock(fd: c_int, operation: c_int) c_int;
+
+extern "c" fn zig_set_cubin_dir(path: [*:0]const u8) c_int;
+extern "c" fn zig_randn_cpu(
+    out_data: ?*anyopaque,
+    dtype_code: u8,
+    dtype_bits: u8,
+    ndim: u32,
+    shape: ?[*]const i64,
+    key: u64,
+    mean: f32,
+    std_dev: f32,
+) c_int;
+extern "c" fn zig_last_error() [*:0]const u8;
+extern "c" fn zig_device_props(
+    device_id: i32,
+    out_sm_arch: *u32,
+    out_sm_count: *u32,
+    out_l2_bytes: *u32,
+    out_max_smem_per_sm: *u32,
+) c_int;
+
+const RTLD_DEFAULT: ?*anyopaque = null;
+const RTLD_LAZY: c_int = 1;
+const LOCK_EX: c_int = 2;
+const LOCK_UN: c_int = 8;
+
+const FnTvmFfi = *const fn (?*anyopaque, [*]const bind.TVMFFIAny, i32, *bind.TVMFFIAny) callconv(.c) c_int;
+
+// ============================================================================
+// Exclusive GPU file lock (no std.posix; uses std.Io + libc flock)
+// ============================================================================
+
+const GpuLock = struct {
+    file: ?std.Io.File = null,
+
+    fn acquire(io: std.Io, lock_path: ?[]const u8) !GpuLock {
+        const path = lock_path orelse return .{};
+        if (std.fs.path.dirname(path)) |parent| {
+            if (parent.len > 0) try std.Io.Dir.cwd().createDirPath(io, parent);
+        }
+        const f = try std.Io.Dir.cwd().createFile(io, path, .{ .truncate = false });
+        errdefer f.close(io);
+        while (true) {
+            if (flock(@intCast(f.handle), LOCK_EX) == 0) break;
+            if (std.c._errno().* == @backingInt(std.c.E.INTR)) continue;
+            return error.LockFailed;
+        }
+        return .{ .file = f };
+    }
+
+    fn release(self: *GpuLock, io: std.Io) void {
+        if (self.file) |f| {
+            _ = flock(@intCast(f.handle), LOCK_UN);
+            f.close(io);
+            self.file = null;
+        }
+    }
+};
+
+// ============================================================================
+// Dynamic CUDA Driver API wrapper (`libcuda.so.1`)
+// ============================================================================
+
+const CUresult = i32;
+const CUdevice = i32;
+const CUcontext = ?*anyopaque;
+const CUmodule = ?*anyopaque;
+const CUfunction = ?*anyopaque;
+const CUstream = ?*anyopaque;
+const CUevent = ?*anyopaque;
+const CUdeviceptr = u64;
+
+const CUDA_SUCCESS: CUresult = 0;
+const CU_EVENT_DEFAULT: u32 = 0;
+
+const FnCuInit = *const fn (u32) callconv(.c) CUresult;
+const FnCuDeviceGet = *const fn (*CUdevice, i32) callconv(.c) CUresult;
+const FnCuDevicePrimaryCtxRetain = *const fn (*CUcontext, CUdevice) callconv(.c) CUresult;
+const FnCuCtxPushCurrent = *const fn (CUcontext) callconv(.c) CUresult;
+const FnCuCtxPopCurrent = *const fn (*CUcontext) callconv(.c) CUresult;
+const FnCuCtxSynchronize = *const fn () callconv(.c) CUresult;
+const FnCuMemAlloc = *const fn (*CUdeviceptr, usize) callconv(.c) CUresult;
+const FnCuMemFree = *const fn (CUdeviceptr) callconv(.c) CUresult;
+const FnCuMemcpyHtoD = *const fn (CUdeviceptr, *const anyopaque, usize) callconv(.c) CUresult;
+const FnCuMemcpyDtoH = *const fn (*anyopaque, CUdeviceptr, usize) callconv(.c) CUresult;
+const FnCuMemsetD8 = *const fn (CUdeviceptr, u8, usize) callconv(.c) CUresult;
+const FnCuEventCreate = *const fn (*CUevent, u32) callconv(.c) CUresult;
+const FnCuEventRecord = *const fn (CUevent, CUstream) callconv(.c) CUresult;
+const FnCuEventSynchronize = *const fn (CUevent) callconv(.c) CUresult;
+const FnCuEventElapsedTime = *const fn (*f32, CUevent, CUevent) callconv(.c) CUresult;
+const FnCuEventDestroy = *const fn (CUevent) callconv(.c) CUresult;
+const FnCuModuleLoad = *const fn (*CUmodule, [*:0]const u8) callconv(.c) CUresult;
+const FnCuModuleUnload = *const fn (CUmodule) callconv(.c) CUresult;
+const FnCuModuleGetFunction = *const fn (*CUfunction, CUmodule, [*:0]const u8) callconv(.c) CUresult;
+const FnCuLaunchKernel = *const fn (
+    CUfunction,
+    u32,
+    u32,
+    u32,
+    u32,
+    u32,
+    u32,
+    u32,
+    CUstream,
+    ?[*]?*anyopaque,
+    ?[*]?*anyopaque,
+) callconv(.c) CUresult;
+
+fn loadSym(comptime T: type, lib: ?*anyopaque, name: [*:0]const u8) ?T {
+    const ptr = dlsym(lib, name) orelse return null;
+    return @ptrCast(@alignCast(ptr));
+}
+
+const CudaRuntime = struct {
+    lib: *anyopaque,
+    ctx: CUcontext,
+    cuInit: FnCuInit,
+    cuDeviceGet: FnCuDeviceGet,
+    cuDevicePrimaryCtxRetain: FnCuDevicePrimaryCtxRetain,
+    cuCtxPushCurrent: FnCuCtxPushCurrent,
+    cuCtxPopCurrent: FnCuCtxPopCurrent,
+    cuCtxSynchronize: FnCuCtxSynchronize,
+    cuMemAlloc: FnCuMemAlloc,
+    cuMemFree: FnCuMemFree,
+    cuMemcpyHtoD: FnCuMemcpyHtoD,
+    cuMemcpyDtoH: FnCuMemcpyDtoH,
+    cuMemsetD8: FnCuMemsetD8,
+    cuEventCreate: FnCuEventCreate,
+    cuEventRecord: FnCuEventRecord,
+    cuEventSynchronize: FnCuEventSynchronize,
+    cuEventElapsedTime: FnCuEventElapsedTime,
+    cuEventDestroy: FnCuEventDestroy,
+    cuModuleLoad: FnCuModuleLoad,
+    cuModuleUnload: FnCuModuleUnload,
+    cuModuleGetFunction: FnCuModuleGetFunction,
+    cuLaunchKernel: FnCuLaunchKernel,
+
+    fn init(device_id: i32) !CudaRuntime {
+        const lib = dlopen("libcuda.so.1", RTLD_LAZY) orelse
+            dlopen("libcuda.so", RTLD_LAZY) orelse
+            return error.CudaDriverUnavailable;
+        errdefer _ = dlclose(lib);
+
+        var rt: CudaRuntime = .{
+            .lib = lib,
+            .ctx = null,
+            .cuInit = loadSym(FnCuInit, lib, "cuInit") orelse return error.CudaDriverSymbolMissing,
+            .cuDeviceGet = loadSym(FnCuDeviceGet, lib, "cuDeviceGet") orelse return error.CudaDriverSymbolMissing,
+            .cuDevicePrimaryCtxRetain = loadSym(FnCuDevicePrimaryCtxRetain, lib, "cuDevicePrimaryCtxRetain") orelse return error.CudaDriverSymbolMissing,
+            .cuCtxPushCurrent = loadSym(FnCuCtxPushCurrent, lib, "cuCtxPushCurrent_v2") orelse
+                loadSym(FnCuCtxPushCurrent, lib, "cuCtxPushCurrent") orelse return error.CudaDriverSymbolMissing,
+            .cuCtxPopCurrent = loadSym(FnCuCtxPopCurrent, lib, "cuCtxPopCurrent_v2") orelse
+                loadSym(FnCuCtxPopCurrent, lib, "cuCtxPopCurrent") orelse return error.CudaDriverSymbolMissing,
+            .cuCtxSynchronize = loadSym(FnCuCtxSynchronize, lib, "cuCtxSynchronize") orelse return error.CudaDriverSymbolMissing,
+            .cuMemAlloc = loadSym(FnCuMemAlloc, lib, "cuMemAlloc_v2") orelse
+                loadSym(FnCuMemAlloc, lib, "cuMemAlloc") orelse return error.CudaDriverSymbolMissing,
+            .cuMemFree = loadSym(FnCuMemFree, lib, "cuMemFree_v2") orelse
+                loadSym(FnCuMemFree, lib, "cuMemFree") orelse return error.CudaDriverSymbolMissing,
+            .cuMemcpyHtoD = loadSym(FnCuMemcpyHtoD, lib, "cuMemcpyHtoD_v2") orelse
+                loadSym(FnCuMemcpyHtoD, lib, "cuMemcpyHtoD") orelse return error.CudaDriverSymbolMissing,
+            .cuMemcpyDtoH = loadSym(FnCuMemcpyDtoH, lib, "cuMemcpyDtoH_v2") orelse
+                loadSym(FnCuMemcpyDtoH, lib, "cuMemcpyDtoH") orelse return error.CudaDriverSymbolMissing,
+            .cuMemsetD8 = loadSym(FnCuMemsetD8, lib, "cuMemsetD8_v2") orelse
+                loadSym(FnCuMemsetD8, lib, "cuMemsetD8") orelse return error.CudaDriverSymbolMissing,
+            .cuEventCreate = loadSym(FnCuEventCreate, lib, "cuEventCreate") orelse return error.CudaDriverSymbolMissing,
+            .cuEventRecord = loadSym(FnCuEventRecord, lib, "cuEventRecord") orelse return error.CudaDriverSymbolMissing,
+            .cuEventSynchronize = loadSym(FnCuEventSynchronize, lib, "cuEventSynchronize") orelse return error.CudaDriverSymbolMissing,
+            .cuEventElapsedTime = loadSym(FnCuEventElapsedTime, lib, "cuEventElapsedTime_v2") orelse
+                loadSym(FnCuEventElapsedTime, lib, "cuEventElapsedTime") orelse return error.CudaDriverSymbolMissing,
+            .cuEventDestroy = loadSym(FnCuEventDestroy, lib, "cuEventDestroy_v2") orelse
+                loadSym(FnCuEventDestroy, lib, "cuEventDestroy") orelse return error.CudaDriverSymbolMissing,
+            .cuModuleLoad = loadSym(FnCuModuleLoad, lib, "cuModuleLoad") orelse return error.CudaDriverSymbolMissing,
+            .cuModuleUnload = loadSym(FnCuModuleUnload, lib, "cuModuleUnload") orelse return error.CudaDriverSymbolMissing,
+            .cuModuleGetFunction = loadSym(FnCuModuleGetFunction, lib, "cuModuleGetFunction") orelse return error.CudaDriverSymbolMissing,
+            .cuLaunchKernel = loadSym(FnCuLaunchKernel, lib, "cuLaunchKernel") orelse return error.CudaDriverSymbolMissing,
+        };
+
+        if (rt.cuInit(0) != CUDA_SUCCESS) return error.CudaInitFailed;
+        var dev: CUdevice = 0;
+        if (rt.cuDeviceGet(&dev, device_id) != CUDA_SUCCESS) return error.CudaDeviceNotFound;
+        if (rt.cuDevicePrimaryCtxRetain(&rt.ctx, dev) != CUDA_SUCCESS) return error.CudaContextFailed;
+        if (rt.cuCtxPushCurrent(rt.ctx) != CUDA_SUCCESS) return error.CudaContextFailed;
+        return rt;
+    }
+
+    fn deinit(self: *CudaRuntime) void {
+        var popped: CUcontext = null;
+        _ = self.cuCtxPopCurrent(&popped);
+    }
+
+    fn allocDevice(self: *const CudaRuntime, bytes: usize) !CUdeviceptr {
+        const actual: usize = @max(bytes, 16);
+        var ptr: CUdeviceptr = 0;
+        if (self.cuMemAlloc(&ptr, actual) != CUDA_SUCCESS) return error.CudaAllocFailed;
+        return ptr;
+    }
+
+    fn freeDevice(self: *const CudaRuntime, ptr: CUdeviceptr) void {
+        if (ptr != 0) _ = self.cuMemFree(ptr);
+    }
+
+    fn sync(self: *const CudaRuntime) !void {
+        if (self.cuCtxSynchronize() != CUDA_SUCCESS) return error.CudaSyncFailed;
+    }
+};
+
+fn resolveTvmOp(comptime op_name: [:0]const u8) !FnTvmFfi {
+    const sym_name: [:0]const u8 = "__tvm_ffi_" ++ op_name;
+    return loadSym(FnTvmFfi, RTLD_DEFAULT, sym_name.ptr) orelse error.TvmFfiSymbolNotFound;
+}
+
+// ============================================================================
+// Deterministic RNG & exact IEEE-754 RNE scalar encoders
+// ============================================================================
+
+fn splitmix64(x: u64) u64 {
+    var z = x +% 0x9E37_79B9_7F4A_7C15;
+    z = (z ^ (z >> 30)) *% 0xBF58_476D_1CE4_E5B9;
+    z = (z ^ (z >> 27)) *% 0x94D0_49BB_1331_11EB;
+    return z ^ (z >> 31);
+}
+
+inline fn f32ToBf16(x: f32) u16 {
+    const bits: u32 = @bitCast(x);
+    if ((bits & 0x7FFF_FFFF) > 0x7F80_0000) return 0x7FC0;
+    const rounding_bias: u32 = 0x7FFF + ((bits >> 16) & 1);
+    return @intCast((bits +% rounding_bias) >> 16);
+}
+
+inline fn f32ToF16(x: f32) u16 {
+    const bits: u32 = @bitCast(x);
+    const sign: u16 = @intCast((bits >> 16) & 0x8000);
+    const exp: i32 = @intCast((bits >> 23) & 0xFF);
+    const mant: u32 = bits & 0x007F_FFFF;
+
+    if (exp == 255) {
+        return if (mant != 0) sign | 0x7E00 else sign | 0x7C00;
+    }
+    const new_exp: i32 = exp - 112;
+    if (new_exp >= 31) return sign | 0x7C00;
+    if (new_exp >= 1) {
+        const out_exp_mant: u32 = (@as(u32, @intCast(new_exp)) << 10) | (mant >> 13);
+        const rem: u32 = mant & 0x1FFF;
+        const inc: u32 = @intFromBool(rem > 0x1000 or (rem == 0x1000 and (out_exp_mant & 1) != 0));
+        return sign | @as(u16, @intCast(out_exp_mant + inc));
+    }
+    if (new_exp < -10) return sign;
+    const shift: u5 = @intCast(14 - new_exp);
+    const sig: u32 = mant | 0x0080_0000;
+    const sub: u32 = sig >> shift;
+    const rem_mask: u32 = (@as(u32, 1) << shift) - 1;
+    const half: u32 = @as(u32, 1) << (shift - 1);
+    const rem: u32 = sig & rem_mask;
+    const inc: u32 = @intFromBool(rem > half or (rem == half and (sub & 1) != 0));
+    return sign | @as(u16, @intCast(sub + inc));
+}
+
+inline fn f32ToFp8E4m3(x: f32) u8 {
+    const bits: u32 = @bitCast(x);
+    const sign: u8 = @intCast((bits >> 24) & 0x80);
+    const exp: i32 = @intCast((bits >> 23) & 0xFF);
+    const mant: u32 = bits & 0x007F_FFFF;
+
+    if (exp == 255) {
+        return if (mant != 0) sign | 0x7F else sign | 0x7E;
+    }
+    const new_exp: i32 = exp - 120;
+    if (new_exp > 15) return sign | 0x7E;
+    if (new_exp >= 1) {
+        const out_exp_mant: u32 = (@as(u32, @intCast(new_exp)) << 3) | (mant >> 20);
+        const rem: u32 = mant & 0x000F_FFFF;
+        const inc: u32 = @intFromBool(rem > 0x0008_0000 or (rem == 0x0008_0000 and (out_exp_mant & 1) != 0));
+        return sign | @as(u8, @intCast(@min(out_exp_mant + inc, 0x7E)));
+    }
+    if (new_exp < -3) return sign;
+    const shift: u5 = @intCast(21 - new_exp);
+    const sig: u32 = mant | 0x0080_0000;
+    const sub: u32 = sig >> shift;
+    const rem_mask: u32 = (@as(u32, 1) << shift) - 1;
+    const half: u32 = @as(u32, 1) << (shift - 1);
+    const rem: u32 = sig & rem_mask;
+    const inc: u32 = @intFromBool(rem > half or (rem == half and (sub & 1) != 0));
+    return sign | @as(u8, @intCast(sub + inc));
+}
+
+inline fn f32ToFp8E5m2(x: f32) u8 {
+    const bits: u32 = @bitCast(x);
+    const sign: u8 = @intCast((bits >> 24) & 0x80);
+    const exp: i32 = @intCast((bits >> 23) & 0xFF);
+    const mant: u32 = bits & 0x007F_FFFF;
+
+    if (exp == 255) {
+        return if (mant != 0) sign | 0x7F else sign | 0x7B;
+    }
+    const new_exp: i32 = exp - 112;
+    if (new_exp >= 31) return sign | 0x7B;
+    if (new_exp >= 1) {
+        const out_exp_mant: u32 = (@as(u32, @intCast(new_exp)) << 2) | (mant >> 21);
+        const rem: u32 = mant & 0x001F_FFFF;
+        const inc: u32 = @intFromBool(rem > 0x0010_0000 or (rem == 0x0010_0000 and (out_exp_mant & 1) != 0));
+        return sign | @as(u8, @intCast(@min(out_exp_mant + inc, 0x7B)));
+    }
+    if (new_exp < -2) return sign;
+    const shift: u5 = @intCast(22 - new_exp);
+    const sig: u32 = mant | 0x0080_0000;
+    const sub: u32 = sig >> shift;
+    const rem_mask: u32 = (@as(u32, 1) << shift) - 1;
+    const half: u32 = @as(u32, 1) << (shift - 1);
+    const rem: u32 = sig & rem_mask;
+    const inc: u32 = @intFromBool(rem > half or (rem == half and (sub & 1) != 0));
+    return sign | @as(u8, @intCast(sub + inc));
+}
+
+fn writeFloatElem(et: tl.ElementType, buf: []u8, idx: usize, v: f32) void {
+    switch (et) {
+        .f32 => std.mem.writeInt(u32, buf[idx * 4 ..][0..4], @bitCast(v), .little),
+        .bf16 => std.mem.writeInt(u16, buf[idx * 2 ..][0..2], f32ToBf16(v), .little),
+        .f16 => std.mem.writeInt(u16, buf[idx * 2 ..][0..2], f32ToF16(v), .little),
+        .fp8_e4m3 => buf[idx] = f32ToFp8E4m3(v),
+        .fp8_e5m2 => buf[idx] = f32ToFp8E5m2(v),
+        .e8m0, .u8 => buf[idx] = @intFromFloat(std.math.clamp(v, 0.0, 255.0)),
+        .i32 => std.mem.writeInt(i32, buf[idx * 4 ..][0..4], @intFromFloat(v), .little),
+        .i64 => std.mem.writeInt(i64, buf[idx * 8 ..][0..8], @intFromFloat(v), .little),
+        .bool => buf[idx] = if (v != 0.0) 1 else 0,
+    }
+}
+
+fn writeIntElem(et: tl.ElementType, buf: []u8, idx: usize, v: i32) void {
+    switch (et) {
+        .i32 => std.mem.writeInt(i32, buf[idx * 4 ..][0..4], v, .little),
+        .i64 => std.mem.writeInt(i64, buf[idx * 8 ..][0..8], v, .little),
+        .u8, .e8m0 => buf[idx] = @truncate(@as(u32, @bitCast(v))),
+        .bool => buf[idx] = if (v != 0) 1 else 0,
+        else => writeFloatElem(et, buf, idx, @floatFromInt(v)),
+    }
+}
+
+// ============================================================================
+// Tensor allocation, strided scatter/compact, and input construction
+// ============================================================================
+
+const ManagedTensor = struct {
+    dl: tl.DLTensor,
+    shape: [tl.max_ndim]i64 = @splat(0),
+    strides: [tl.max_ndim]i64 = @splat(0),
+    has_custom_strides: bool = false,
+    dev_ptr: CUdeviceptr = 0,
+    host_buf: ?[]u8 = null,
+    alloc_bytes: usize = 0,
+    element_type: tl.ElementType,
+
+    fn dimsU64(self: *const ManagedTensor) [tl.max_ndim]u64 {
+        var out: [tl.max_ndim]u64 = @splat(0);
+        const nd: usize = @intCast(self.dl.ndim);
+        for (0..nd) |i| out[i] = @intCast(self.shape[i]);
+        return out;
+    }
+
+    fn numel(self: *const ManagedTensor) u64 {
+        var n: u64 = 1;
+        const nd: usize = @intCast(self.dl.ndim);
+        for (0..nd) |i| n *= @intCast(self.shape[i]);
+        return n;
+    }
+
+    fn nbytes(self: *const ManagedTensor) usize {
+        return @intCast(self.numel() * self.element_type.byteSize());
+    }
+
+    fn toDescriptor(self: *const ManagedTensor) tl.HostLayoutEvaluator.TensorDescriptor {
+        var desc: tl.HostLayoutEvaluator.TensorDescriptor = .{
+            .element_type = self.element_type,
+            .ndim = @intCast(self.dl.ndim),
+            .device = self.dl.device,
+        };
+        for (0..desc.ndim) |i| desc.shape[i] = @intCast(self.shape[i]);
+        return desc;
+    }
+};
+
+const CaseMem = struct {
+    arena: std.heap.ArenaAllocator,
+    gpa: std.mem.Allocator,
+    cuda: *const CudaRuntime,
+    gpu_ptrs: std.ArrayList(CUdeviceptr) = .empty,
+
+    fn init(gpa: std.mem.Allocator, cuda: *const CudaRuntime) CaseMem {
+        return .{
+            .arena = std.heap.ArenaAllocator.init(gpa),
+            .gpa = gpa,
+            .cuda = cuda,
+        };
+    }
+
+    fn deinit(self: *CaseMem) void {
+        for (self.gpu_ptrs.items) |ptr| {
+            self.cuda.freeDevice(ptr);
+        }
+        self.gpu_ptrs.deinit(self.gpa);
+        self.arena.deinit();
+    }
+
+    fn allocGpu(self: *CaseMem, bytes: usize) !CUdeviceptr {
+        const ptr = try self.cuda.allocDevice(bytes);
+        errdefer self.cuda.freeDevice(ptr);
+        try self.gpu_ptrs.append(self.gpa, ptr);
+        return ptr;
+    }
+
+    fn createTensor(
+        self: *CaseMem,
+        dims: []const u64,
+        strides_opt: ?[]const u64,
+        et: tl.ElementType,
+        is_cpu: bool,
+    ) !*ManagedTensor {
+        const t = try self.arena.allocator().create(ManagedTensor);
+        t.* = .{
+            .dl = undefined,
+            .has_custom_strides = strides_opt != null,
+            .element_type = et,
+        };
+        const nd = dims.len;
+        var total_elems: u64 = 1;
+        for (dims, 0..) |d, i| {
+            t.shape[i] = @intCast(d);
+            total_elems *= d;
+        }
+
+        if (strides_opt) |st| {
+            for (st, 0..) |s, i| t.strides[i] = @intCast(s);
+        } else if (nd > 0) {
+            t.strides[nd - 1] = 1;
+            var i: usize = nd - 1;
+            while (i > 0) {
+                i -= 1;
+                t.strides[i] = t.strides[i + 1] * t.shape[i + 1];
+            }
+        }
+
+        const alloc_bytes: usize = blk: {
+            if (total_elems == 0) break :blk 0;
+            if (strides_opt) |st| {
+                var max_off: u64 = 0;
+                for (0..nd) |i| {
+                    if (dims[i] > 1) max_off += (dims[i] - 1) * st[i];
+                }
+                break :blk @intCast((max_off + 1) * et.byteSize());
+            }
+            break :blk @intCast(total_elems * et.byteSize());
+        };
+        t.alloc_bytes = alloc_bytes;
+
+        var data_ptr: ?*anyopaque = null;
+        if (is_cpu) {
+            const hbuf = try self.arena.allocator().alloc(u8, @max(alloc_bytes, 16));
+            @memset(hbuf, 0);
+            t.host_buf = hbuf;
+            data_ptr = hbuf.ptr;
+        } else {
+            const dptr = try self.allocGpu(alloc_bytes);
+            t.dev_ptr = dptr;
+            data_ptr = @ptrFromInt(dptr);
+        }
+
+        t.dl = .{
+            .data = data_ptr,
+            .device = .{
+                .device_type = if (is_cpu) tl.kDLCPU else tl.kDLCUDA,
+                .device_id = 0,
+            },
+            .ndim = @intCast(nd),
+            .dtype = et.toDL(),
+            .shape = &t.shape,
+            .strides = if (t.has_custom_strides) &t.strides else null,
+            .byte_offset = 0,
+        };
+        return t;
+    }
+
+    fn createFromOutputBuffer(self: *CaseMem, ob: tl.HostLayoutEvaluator.OutputBuffer) !*ManagedTensor {
+        const strides_opt: ?[]const u64 = if (ob.has_custom_strides) ob.strideSlice() else null;
+        const is_cpu = ob.device.device_type == tl.kDLCPU;
+        return self.createTensor(ob.dims(), strides_opt, ob.element_type, is_cpu);
+    }
+};
+
+fn scatterRowMajorToStrided(
+    alloc: std.mem.Allocator,
+    et: tl.ElementType,
+    dims: []const u64,
+    strides: []const u64,
+    alloc_bytes: usize,
+    src_contig: []const u8,
+) ![]u8 {
+    const dst = try alloc.alloc(u8, @max(alloc_bytes, 16));
+    @memset(dst, 0);
+    const elem_size: usize = @intCast(et.byteSize());
+    if (dims.len == 0 or src_contig.len == 0) return dst;
+
+    var total: u64 = 1;
+    for (dims) |d| total *= d;
+    if (total == 0) return dst;
+
+    var coords: [tl.max_ndim]u64 = @splat(0);
+    for (0..@intCast(total)) |flat| {
+        var off: u64 = 0;
+        for (0..dims.len) |d| off += coords[d] * strides[d];
+        const dst_off: usize = @intCast(off * elem_size);
+        @memcpy(dst[dst_off .. dst_off + elem_size], src_contig[flat * elem_size ..][0..elem_size]);
+
+        var d: usize = dims.len;
+        while (d > 0) {
+            d -= 1;
+            coords[d] += 1;
+            if (coords[d] < dims[d]) break;
+            coords[d] = 0;
+        }
+    }
+    return dst;
+}
+
+fn compactStridedToRowMajor(
+    gpa: std.mem.Allocator,
+    et: tl.ElementType,
+    dims: []const u64,
+    strides: []const i64,
+    has_custom_strides: bool,
+    raw_bytes: []const u8,
+) ![]u8 {
+    const elem_size: usize = @intCast(et.byteSize());
+    var total: u64 = 1;
+    for (dims) |d| total *= d;
+    const out_bytes: usize = @intCast(total * elem_size);
+
+    const dst = try gpa.alloc(u8, out_bytes);
+    if (out_bytes == 0) return dst;
+    if (!has_custom_strides or dims.len == 0) {
+        @memcpy(dst, raw_bytes[0..out_bytes]);
+        return dst;
+    }
+
+    var coords: [tl.max_ndim]u64 = @splat(0);
+    for (0..@intCast(total)) |flat| {
+        var off: u64 = 0;
+        for (0..dims.len) |d| off += coords[d] * @as(u64, @intCast(strides[d]));
+        const src_off: usize = @intCast(off * elem_size);
+        @memcpy(dst[flat * elem_size ..][0..elem_size], raw_bytes[src_off .. src_off + elem_size]);
+
+        var d: usize = dims.len;
+        while (d > 0) {
+            d -= 1;
+            coords[d] += 1;
+            if (coords[d] < dims[d]) break;
+            coords[d] = 0;
+        }
+    }
+    return dst;
+}
+
+fn callTvmRandn(
+    out_dl: *const tl.DLTensor,
+    key: u64,
+    mean: f32,
+    std_dev: f32,
+) !void {
+    const fn_randn = try resolveTvmOp("randn");
+    var args = [_]bind.TVMFFIAny{
+        .{ .type_index = bind.kTVMFFIDLTensorPtr, .zero_padding = 0, .payload = .{ .v_ptr = @constCast(out_dl) } },
+        .{ .type_index = bind.kTVMFFIInt, .zero_padding = 0, .payload = .{ .v_int64 = @bitCast(key) } },
+        .{ .type_index = bind.kTVMFFIFloat, .zero_padding = 0, .payload = .{ .v_float64 = @floatCast(mean) } },
+        .{ .type_index = bind.kTVMFFIFloat, .zero_padding = 0, .payload = .{ .v_float64 = @floatCast(std_dev) } },
+        .{ .type_index = bind.kTVMFFIOpaquePtr, .zero_padding = 0, .payload = .{ .v_ptr = null } },
+    };
+    var res = bind.TVMFFIAny{ .type_index = bind.kTVMFFINone, .zero_padding = 0, .payload = .{ .v_uint64 = 0 } };
+    if (fn_randn(null, &args, @intCast(args.len), &res) != 0) return error.RandnLaunchFailed;
+}
+
+fn fillHostRule(
+    buf: []u8,
+    et: tl.ElementType,
+    dims: []const u64,
+    key: u64,
+    init: kc.InitRule,
+) !void {
+    var total: u64 = 1;
+    for (dims) |d| total *= d;
+    const n: usize = @intCast(total);
+    if (n == 0) return;
+
+    switch (init) {
+        .gaussian => |g| {
+            var shape_i64: [tl.max_ndim]i64 = @splat(0);
+            for (dims, 0..) |d, i| shape_i64[i] = @intCast(d);
+            const dl_dt = et.toDL();
+            const rc = zig_randn_cpu(
+                buf.ptr,
+                dl_dt.code,
+                dl_dt.bits,
+                @intCast(dims.len),
+                if (dims.len > 0) &shape_i64 else null,
+                key,
+                g.mean,
+                g.std_dev,
+            );
+            if (rc != 0) return error.RandnCpuFailed;
+        },
+        .positive_scale => |p| {
+            const lo: f64 = @floatCast(p.min);
+            const span: f64 = @as(f64, @floatCast(p.max)) - lo;
+            for (0..n) |i| {
+                const r = splitmix64(key +% @as(u64, i));
+                const u: f64 = @as(f64, @floatFromInt(r >> 40)) / 16777216.0;
+                writeFloatElem(et, buf, i, @floatCast(lo + u * span));
+            }
+        },
+        .e8m0_exponents => |e| {
+            const min_e: i32 = e.min_exp;
+            const max_e: i32 = e.max_exp;
+            const span: u64 = @intCast(@max(max_e - min_e + 1, 1));
+            for (0..n) |i| {
+                const r = splitmix64(key +% @as(u64, i));
+                const exp_val: i32 = min_e + @as(i32, @intCast(r % span));
+                const byte: u8 = @intCast(std.math.clamp(127 + exp_val, 0, 254));
+                buf[i] = byte;
+            }
+        },
+        .constant_f32 => |v| {
+            for (0..n) |i| writeFloatElem(et, buf, i, v);
+        },
+        .constant_i32 => |v| {
+            for (0..n) |i| writeIntElem(et, buf, i, v);
+        },
+        .rope_freqs => |r| {
+            if (dims.len < 2) return error.InvalidRopeShape;
+            const width: usize = @intCast(dims[dims.len - 1]);
+            const rows: usize = n / width;
+            const half: usize = width / 2;
+            const base_f64: f64 = @floatCast(r.base);
+            const hd_f64: f64 = @floatFromInt(r.head_dim);
+            for (0..rows) |pos| {
+                const pos_f64: f64 = @floatFromInt(pos);
+                for (0..half) |j| {
+                    const exponent = (2.0 * @as(f64, @floatFromInt(j))) / hd_f64;
+                    const inv_freq = 1.0 / std.math.pow(f64, base_f64, exponent);
+                    const angle = pos_f64 * inv_freq;
+                    const c: f32 = @floatCast(@cos(angle));
+                    const s: f32 = @floatCast(@sin(angle));
+                    writeFloatElem(et, buf, pos * width + 2 * j, c);
+                    writeFloatElem(et, buf, pos * width + 2 * j + 1, s);
+                }
+            }
+        },
+        .varlen_seqlens => |v| {
+            var acc: i32 = 0;
+            writeIntElem(et, buf, 0, 0);
+            for (v.lengths, 0..) |len, i| {
+                acc += @intCast(len);
+                if (i + 1 < n) writeIntElem(et, buf, i + 1, acc);
+            }
+        },
+        .visibility_bits => |v| {
+            if (dims.len != 2) return error.InvalidVisibilityShape;
+            const num_seq: usize = @intCast(dims[0]);
+            const num_words: usize = @intCast(dims[1]);
+            for (0..num_seq) |q| {
+                for (0..num_words) |w| {
+                    var word: u32 = 0;
+                    for (0..32) |bit| {
+                        const k = w * 32 + bit;
+                        if (k >= num_seq) break;
+                        const vis = switch (v.pattern) {
+                            .all_visible => true,
+                            .causal_block => k <= q,
+                            .diagonal => k == q,
+                            .checkerboard => ((q + k) % 2) == 0,
+                        };
+                        if (vis) word |= (@as(u32, 1) << @intCast(bit));
+                    }
+                    writeIntElem(et, buf, q * num_words + w, @bitCast(word));
+                }
+            }
+        },
+        .window_sizes => |ws| {
+            var i: usize = 0;
+            while (i + 1 < n) : (i += 2) {
+                writeIntElem(et, buf, i, ws.left);
+                writeIntElem(et, buf, i + 1, ws.right);
+            }
+            if (i < n) writeIntElem(et, buf, i, ws.left);
+        },
+        .adversarial => |pat| {
+            switch (pat) {
+                .all_zeros => @memset(buf, 0),
+                .subnormals => {
+                    const val: f32 = switch (et) {
+                        .bf16 => @floatCast(std.math.ldexp(@as(f64, 1.0), -130)),
+                        .f16 => @floatCast(std.math.ldexp(@as(f64, 1.0), -18)),
+                        .fp8_e4m3 => @floatCast(std.math.ldexp(@as(f64, 1.0), -9)),
+                        .fp8_e5m2 => @floatCast(std.math.ldexp(@as(f64, 1.0), -16)),
+                        else => @floatCast(std.math.ldexp(@as(f64, 1.0), -130)),
+                    };
+                    for (0..n) |i| writeFloatElem(et, buf, i, val);
+                },
+                .large_finite => {
+                    const val: f32 = switch (et) {
+                        .f16 => 65000.0,
+                        .fp8_e4m3 => 400.0,
+                        .fp8_e5m2 => 50000.0,
+                        else => 10000.0,
+                    };
+                    for (0..n) |i| writeFloatElem(et, buf, i, val);
+                },
+                .near_fp8_max => {
+                    for (0..n) |i| writeFloatElem(et, buf, i, if ((i & 1) == 0) 448.0 else -448.0);
+                },
+                .alternating_sign => {
+                    for (0..n) |i| writeFloatElem(et, buf, i, if ((i & 1) == 0) 1.0 else -1.0);
+                },
+            }
+        },
+        .fp8_quantized_data, .fp8_quantized_scale, .mxfp8_quantized_data, .mxfp8_quantized_scale => {
+            return error.UnexpectedQuantizedInit;
+        },
+    }
+}
+
+const QuantizedBuiltPair = struct {
+    parent_id: []const u8,
+    data: *ManagedTensor,
+    scale: *ManagedTensor,
+};
+
+fn buildFp8QuantizedPair(
+    mem: *CaseMem,
+    dev: tl.DeviceInfo,
+    op_name: []const u8,
+    case_id: []const u8,
+    case_epoch: u64,
+    data_input: kc.TensorInput,
+) !QuantizedBuiltPair {
+    const q = data_input.init.fp8_quantized_data;
+    const eff_epoch = dump_json.effectiveEpoch(case_epoch, data_input.seed_epoch);
+    const parent_key = hash_keys.randnKey(op_name, case_id, q.parent_id, eff_epoch);
+
+    var dims: [tl.max_ndim]u64 = @splat(0);
+    for (data_input.axes, 0..) |ax, i| dims[i] = ax.extent;
+    const shape_slice = dims[0..data_input.axes.len];
+
+    const x_parent = try mem.createTensor(shape_slice, null, q.parent_element, false);
+    try callTvmRandn(&x_parent.dl, parent_key, 0.0, q.std_dev);
+
+    const QOp = host.launch.quant.quantize_fp8;
+    const q_args: tl.OpOutputLayoutArgs(tl.HostLayoutEvaluator, QOp) = .{
+        .x = x_parent.toDescriptor(),
+        .granularity = q.granularity,
+        .scale_layout = q.scale_layout,
+        .static_scale = null,
+        .q_out = .{},
+        .scale_out = tl.HostLayoutEvaluator.CallerOutput.withElementType(q.scale_element),
+        .amax_scratch = .{},
+    };
+    const layouts = try bind.resolveHostOutputLayouts(QOp, dev, q_args);
+    const q_out = try mem.createFromOutputBuffer(layouts.q_out);
+    const scale_out = try mem.createFromOutputBuffer(layouts.scale_out orelse return error.MissingQuantizedScale);
+    const amax_opt: ?*ManagedTensor = if (layouts.amax_scratch) |ab| try mem.createFromOutputBuffer(ab) else null;
+
+    const fn_q = try resolveTvmOp("quantize_fp8");
+    var ffi_args = [_]bind.TVMFFIAny{
+        .{ .type_index = bind.kTVMFFIDLTensorPtr, .zero_padding = 0, .payload = .{ .v_ptr = &x_parent.dl } },
+        .{ .type_index = bind.kTVMFFIInt, .zero_padding = 0, .payload = .{ .v_int64 = @backingInt(q.granularity) } },
+        .{ .type_index = bind.kTVMFFIInt, .zero_padding = 0, .payload = .{ .v_int64 = @backingInt(q.scale_layout) } },
+        .{ .type_index = bind.kTVMFFINone, .zero_padding = 0, .payload = .{ .v_uint64 = 0 } },
+        .{ .type_index = bind.kTVMFFIDLTensorPtr, .zero_padding = 0, .payload = .{ .v_ptr = &q_out.dl } },
+        .{ .type_index = bind.kTVMFFIDLTensorPtr, .zero_padding = 0, .payload = .{ .v_ptr = &scale_out.dl } },
+        if (amax_opt) |am|
+            .{ .type_index = bind.kTVMFFIDLTensorPtr, .zero_padding = 0, .payload = .{ .v_ptr = &am.dl } }
+        else
+            .{ .type_index = bind.kTVMFFINone, .zero_padding = 0, .payload = .{ .v_uint64 = 0 } },
+        .{ .type_index = bind.kTVMFFIOpaquePtr, .zero_padding = 0, .payload = .{ .v_ptr = null } },
+    };
+    var res = bind.TVMFFIAny{ .type_index = bind.kTVMFFINone, .zero_padding = 0, .payload = .{ .v_uint64 = 0 } };
+    if (fn_q(null, &ffi_args, @intCast(ffi_args.len), &res) != 0) return error.QuantizeFp8InputFailed;
+
+    return .{
+        .parent_id = q.parent_id,
+        .data = q_out,
+        .scale = scale_out,
+    };
+}
+
+fn buildMxfp8QuantizedPair(
+    mem: *CaseMem,
+    dev: tl.DeviceInfo,
+    op_name: []const u8,
+    case_id: []const u8,
+    case_epoch: u64,
+    data_input: kc.TensorInput,
+) !QuantizedBuiltPair {
+    const q = data_input.init.mxfp8_quantized_data;
+    const eff_epoch = dump_json.effectiveEpoch(case_epoch, data_input.seed_epoch);
+    const parent_key = hash_keys.randnKey(op_name, case_id, q.parent_id, eff_epoch);
+
+    var dims: [tl.max_ndim]u64 = @splat(0);
+    for (data_input.axes, 0..) |ax, i| dims[i] = ax.extent;
+    const shape_slice = dims[0..data_input.axes.len];
+
+    const x_parent = try mem.createTensor(shape_slice, null, q.parent_element, false);
+    try callTvmRandn(&x_parent.dl, parent_key, 0.0, q.std_dev);
+
+    const QOp = host.launch.quant.quantize_mxfp8;
+    const q_args: tl.OpOutputLayoutArgs(tl.HostLayoutEvaluator, QOp) = .{
+        .x = x_parent.toDescriptor(),
+        .axis_mode = q.axis_mode,
+        .q_out = .{},
+        .scale_out = .{},
+        .col_q_out = .{},
+        .col_scale_out = .{},
+    };
+    const layouts = try bind.resolveHostOutputLayouts(QOp, dev, q_args);
+    const q_out = try mem.createFromOutputBuffer(layouts.q_out);
+    const scale_out = try mem.createFromOutputBuffer(layouts.scale_out);
+    const col_q_opt: ?*ManagedTensor = if (layouts.col_q_out) |b| try mem.createFromOutputBuffer(b) else null;
+    const col_s_opt: ?*ManagedTensor = if (layouts.col_scale_out) |b| try mem.createFromOutputBuffer(b) else null;
+
+    const fn_q = try resolveTvmOp("quantize_mxfp8");
+    var ffi_args = [_]bind.TVMFFIAny{
+        .{ .type_index = bind.kTVMFFIDLTensorPtr, .zero_padding = 0, .payload = .{ .v_ptr = &x_parent.dl } },
+        .{ .type_index = bind.kTVMFFIInt, .zero_padding = 0, .payload = .{ .v_int64 = @backingInt(q.axis_mode) } },
+        .{ .type_index = bind.kTVMFFIDLTensorPtr, .zero_padding = 0, .payload = .{ .v_ptr = &q_out.dl } },
+        .{ .type_index = bind.kTVMFFIDLTensorPtr, .zero_padding = 0, .payload = .{ .v_ptr = &scale_out.dl } },
+        if (col_q_opt) |cq|
+            .{ .type_index = bind.kTVMFFIDLTensorPtr, .zero_padding = 0, .payload = .{ .v_ptr = &cq.dl } }
+        else
+            .{ .type_index = bind.kTVMFFINone, .zero_padding = 0, .payload = .{ .v_uint64 = 0 } },
+        if (col_s_opt) |cs|
+            .{ .type_index = bind.kTVMFFIDLTensorPtr, .zero_padding = 0, .payload = .{ .v_ptr = &cs.dl } }
+        else
+            .{ .type_index = bind.kTVMFFINone, .zero_padding = 0, .payload = .{ .v_uint64 = 0 } },
+        .{ .type_index = bind.kTVMFFIOpaquePtr, .zero_padding = 0, .payload = .{ .v_ptr = null } },
+    };
+    var res = bind.TVMFFIAny{ .type_index = bind.kTVMFFINone, .zero_padding = 0, .payload = .{ .v_uint64 = 0 } };
+    if (fn_q(null, &ffi_args, @intCast(ffi_args.len), &res) != 0) return error.QuantizeMxfp8InputFailed;
+
+    return .{
+        .parent_id = q.parent_id,
+        .data = q_out,
+        .scale = scale_out,
+    };
+}
+
+fn buildDirectInputTensor(
+    mem: *CaseMem,
+    op_name: []const u8,
+    case_id: []const u8,
+    field_name: []const u8,
+    case_epoch: u64,
+    input: kc.TensorInput,
+) !*ManagedTensor {
+    var dims: [tl.max_ndim]u64 = @splat(0);
+    for (input.axes, 0..) |ax, i| dims[i] = ax.extent;
+    const shape_slice = dims[0..input.axes.len];
+
+    const eff_epoch = dump_json.effectiveEpoch(case_epoch, input.seed_epoch);
+    const key = hash_keys.randnKey(op_name, case_id, field_name, eff_epoch);
+
+    const t = try mem.createTensor(shape_slice, input.stride_override, input.element_type, input.is_cpu);
+    const nbytes = t.nbytes();
+    if (nbytes == 0) return t;
+
+    if (!input.is_cpu and input.stride_override == null and input.init == .gaussian) {
+        const g = input.init.gaussian;
+        try callTvmRandn(&t.dl, key, g.mean, g.std_dev);
+        return t;
+    }
+
+    const contig_buf = try mem.gpa.alloc(u8, nbytes);
+    defer mem.gpa.free(contig_buf);
+    try fillHostRule(contig_buf, input.element_type, shape_slice, key, input.init);
+
+    if (input.stride_override) |st| {
+        const strided = try scatterRowMajorToStrided(mem.gpa, input.element_type, shape_slice, st, t.alloc_bytes, contig_buf);
+        defer mem.gpa.free(strided);
+        if (input.is_cpu) {
+            @memcpy(t.host_buf.?[0..t.alloc_bytes], strided[0..t.alloc_bytes]);
+        } else {
+            if (mem.cuda.cuMemcpyHtoD(t.dev_ptr, strided.ptr, t.alloc_bytes) != CUDA_SUCCESS) {
+                return error.CudaMemcpyFailed;
+            }
+        }
+    } else if (input.is_cpu) {
+        @memcpy(t.host_buf.?[0..nbytes], contig_buf);
+    } else {
+        if (mem.cuda.cuMemcpyHtoD(t.dev_ptr, contig_buf.ptr, nbytes) != CUDA_SUCCESS) {
+            return error.CudaMemcpyFailed;
+        }
+    }
+    return t;
+}
+
+fn callerOutputFromSpec(spec: kc.CallerOutputSpec) tl.HostLayoutEvaluator.CallerOutput {
+    var co: tl.HostLayoutEvaluator.CallerOutput = .{
+        .presence = spec.presence,
+        .element_type = spec.element_type,
+        .last_extent = spec.last_extent,
+        .device = .{ .device_type = if (spec.is_cpu) tl.kDLCPU else tl.kDLCUDA, .device_id = 0 },
+    };
+    if (spec.axes) |axes| {
+        co.ndim = @intCast(axes.len);
+        for (axes, 0..) |ax, i| co.shape[i] = ax.extent;
+        if (co.last_extent == null and axes.len > 0) {
+            co.last_extent = axes[axes.len - 1].extent;
+        }
+    }
+    return co;
+}
+
+fn PreparedCall(comptime Op: type) type {
+    const N = @typeInfo(Op.Params).@"struct".field_names.len;
+    return struct {
+        params: Op.Params,
+        ffi_args: [N + 1]bind.TVMFFIAny,
+        outputs: tl.OutputLayouts(tl.HostLayoutEvaluator, Op.Params),
+        out_tensors: [N]?*ManagedTensor,
+    };
+}
+
+fn prepareOpCase(
+    comptime Op: type,
+    comptime op_name: [:0]const u8,
+    case: kc.KernelCase(Op.Params),
+    dev: tl.DeviceInfo,
+    mem: *CaseMem,
+) !PreparedCall(Op) {
+    const Params = Op.Params;
+    const s_info = @typeInfo(Params).@"struct";
+    const N = s_info.field_names.len;
+    const extent_fields = comptime tl.opExtentScalarFields(Op);
+
+    var quant_pairs: [tl.max_params]QuantizedBuiltPair = undefined;
+    var num_pairs: usize = 0;
+
+    // Pass 1: Build each FP8/MXFP8 quantized (data, scale) pair once per `parent_id`.
+    inline for (s_info.field_names, s_info.field_types) |fname, ft| {
+        const k = comptime tl.ParamKind.fromZigType(ft);
+        if (k == .tensor or k == .opt_tensor) {
+            const opt_ti: ?kc.TensorInput = if (k == .tensor) @field(case.inputs, fname) else @field(case.inputs, fname);
+            if (opt_ti) |ti| {
+                switch (ti.init) {
+                    .fp8_quantized_data => {
+                        quant_pairs[num_pairs] = try buildFp8QuantizedPair(mem, dev, op_name, case.id, case.seed_epoch, ti);
+                        num_pairs += 1;
+                    },
+                    .mxfp8_quantized_data => {
+                        quant_pairs[num_pairs] = try buildMxfp8QuantizedPair(mem, dev, op_name, case.id, case.seed_epoch, ti);
+                        num_pairs += 1;
+                    },
+                    else => {},
+                }
+            }
+        }
+    }
+
+    // Pass 2: Materialize all input tensors and populate `HostLayoutEvaluator` args.
+    var field_tensors: [N]?*ManagedTensor = @splat(null);
+    var layout_args: tl.OpOutputLayoutArgs(tl.HostLayoutEvaluator, Op) = undefined;
+
+    inline for (s_info.field_names, s_info.field_types, 0..) |fname, ft, idx| {
+        const k = comptime tl.ParamKind.fromZigType(ft);
+        switch (k) {
+            .tensor => {
+                const ti = @field(case.inputs, fname);
+                const t = try resolveOrBuildInput(mem, op_name, case.id, fname, case.seed_epoch, ti, quant_pairs[0..num_pairs]);
+                field_tensors[idx] = t;
+                @field(layout_args, fname) = t.toDescriptor();
+            },
+            .opt_tensor => {
+                if (@field(case.inputs, fname)) |ti| {
+                    const t = try resolveOrBuildInput(mem, op_name, case.id, fname, case.seed_epoch, ti, quant_pairs[0..num_pairs]);
+                    field_tensors[idx] = t;
+                    @field(layout_args, fname) = t.toDescriptor();
+                } else {
+                    @field(layout_args, fname) = null;
+                }
+            },
+            .mut_tensor, .opt_mut_tensor => {
+                @field(layout_args, fname) = callerOutputFromSpec(@field(case.outputs, fname));
+            },
+            .int => {
+                const v = @field(case.inputs, fname);
+                if (comptime tl.isExtentScalarField(extent_fields, fname)) {
+                    @field(layout_args, fname) = @intCast(v);
+                } else {
+                    @field(layout_args, fname) = v;
+                }
+            },
+            .int_enum, .float, .bool => {
+                @field(layout_args, fname) = @field(case.inputs, fname);
+            },
+        }
+    }
+
+    // Pass 3: Resolve output & workspace layouts and allocate device buffers.
+    const layouts = try bind.resolveHostOutputLayouts(Op, dev, layout_args);
+
+    var params: Params = undefined;
+    var ffi_args: [N + 1]bind.TVMFFIAny = undefined;
+    var out_tensors: [N]?*ManagedTensor = @splat(null);
+
+    inline for (s_info.field_names, s_info.field_types, 0..) |fname, ft, idx| {
+        const k = comptime tl.ParamKind.fromZigType(ft);
+        switch (k) {
+            .tensor => {
+                const t = field_tensors[idx].?;
+                @field(params, fname) = .{ .dl = &t.dl };
+                ffi_args[idx] = .{ .type_index = bind.kTVMFFIDLTensorPtr, .zero_padding = 0, .payload = .{ .v_ptr = &t.dl } };
+            },
+            .opt_tensor => {
+                if (field_tensors[idx]) |t| {
+                    @field(params, fname) = .{ .dl = &t.dl };
+                    ffi_args[idx] = .{ .type_index = bind.kTVMFFIDLTensorPtr, .zero_padding = 0, .payload = .{ .v_ptr = &t.dl } };
+                } else {
+                    @field(params, fname) = null;
+                    ffi_args[idx] = .{ .type_index = bind.kTVMFFINone, .zero_padding = 0, .payload = .{ .v_uint64 = 0 } };
+                }
+            },
+            .mut_tensor => {
+                const ob = @field(layouts, fname);
+                const t = try mem.createFromOutputBuffer(ob);
+                out_tensors[idx] = t;
+                @field(params, fname) = .{ .dl = &t.dl };
+                ffi_args[idx] = .{ .type_index = bind.kTVMFFIDLTensorPtr, .zero_padding = 0, .payload = .{ .v_ptr = &t.dl } };
+            },
+            .opt_mut_tensor => {
+                if (@field(layouts, fname)) |ob| {
+                    const t = try mem.createFromOutputBuffer(ob);
+                    out_tensors[idx] = t;
+                    @field(params, fname) = .{ .dl = &t.dl };
+                    ffi_args[idx] = .{ .type_index = bind.kTVMFFIDLTensorPtr, .zero_padding = 0, .payload = .{ .v_ptr = &t.dl } };
+                } else {
+                    @field(params, fname) = null;
+                    ffi_args[idx] = .{ .type_index = bind.kTVMFFINone, .zero_padding = 0, .payload = .{ .v_uint64 = 0 } };
+                }
+            },
+            .int => {
+                const v = @field(case.inputs, fname);
+                @field(params, fname) = v;
+                ffi_args[idx] = .{ .type_index = bind.kTVMFFIInt, .zero_padding = 0, .payload = .{ .v_int64 = v } };
+            },
+            .int_enum => {
+                const v = @field(case.inputs, fname);
+                @field(params, fname) = v;
+                ffi_args[idx] = .{ .type_index = bind.kTVMFFIInt, .zero_padding = 0, .payload = .{ .v_int64 = @backingInt(v) } };
+            },
+            .float => {
+                const v = @field(case.inputs, fname);
+                @field(params, fname) = v;
+                ffi_args[idx] = .{ .type_index = bind.kTVMFFIFloat, .zero_padding = 0, .payload = .{ .v_float64 = v } };
+            },
+            .bool => {
+                const v = @field(case.inputs, fname);
+                @field(params, fname) = v;
+                ffi_args[idx] = .{ .type_index = bind.kTVMFFIBool, .zero_padding = 0, .payload = .{ .v_int64 = @intFromBool(v) } };
+            },
+        }
+    }
+
+    // Trailing CUDA stream argument (`null` = default stream).
+    ffi_args[N] = .{ .type_index = bind.kTVMFFIOpaquePtr, .zero_padding = 0, .payload = .{ .v_ptr = null } };
+
+    return .{
+        .params = params,
+        .ffi_args = ffi_args,
+        .outputs = layouts,
+        .out_tensors = out_tensors,
+    };
+}
+
+fn resolveOrBuildInput(
+    mem: *CaseMem,
+    op_name: []const u8,
+    case_id: []const u8,
+    field_name: []const u8,
+    case_epoch: u64,
+    input: kc.TensorInput,
+    pairs: []const QuantizedBuiltPair,
+) !*ManagedTensor {
+    switch (input.init) {
+        .fp8_quantized_data => |q| {
+            for (pairs) |p| {
+                if (std.mem.eql(u8, p.parent_id, q.parent_id)) return p.data;
+            }
+            return error.MissingQuantizedPair;
+        },
+        .fp8_quantized_scale => |q| {
+            for (pairs) |p| {
+                if (std.mem.eql(u8, p.parent_id, q.parent_id)) return p.scale;
+            }
+            return error.MissingQuantizedPair;
+        },
+        .mxfp8_quantized_data => |q| {
+            for (pairs) |p| {
+                if (std.mem.eql(u8, p.parent_id, q.parent_id)) return p.data;
+            }
+            return error.MissingQuantizedPair;
+        },
+        .mxfp8_quantized_scale => |q| {
+            for (pairs) |p| {
+                if (std.mem.eql(u8, p.parent_id, q.parent_id)) return p.scale;
+            }
+            return error.MissingQuantizedPair;
+        },
+        else => return buildDirectInputTensor(mem, op_name, case_id, field_name, case_epoch, input),
+    }
+}
+
+// ============================================================================
+// Formatting helpers for shape strings, dynamic extents, and diagnostics
+// ============================================================================
+
+fn formatAxesDims(arena: std.mem.Allocator, axes: []const kc.Axis) ![]const u8 {
+    var aw: std.Io.Writer.Allocating = .init(arena);
+    for (axes, 0..) |ax, i| {
+        if (i > 0) try aw.writer.writeByte('x');
+        try aw.writer.print("{d}", .{ax.extent});
+    }
+    return aw.written();
+}
+
+fn formatCaseShape(comptime Op: type, arena: std.mem.Allocator, case: kc.KernelCase(Op.Params)) ![]const u8 {
+    const Params = Op.Params;
+    const s_info = @typeInfo(Params).@"struct";
+
+    const InputsT = kc.CaseInputs(Params);
+
+    // GEMM convenience: show MxNxK when `a` and (`b` or `w1`) are TensorInputs.
+    if (comptime @hasField(InputsT, "a") and @FieldType(InputsT, "a") == kc.TensorInput) {
+        const a_ti: kc.TensorInput = @field(case.inputs, "a");
+        if (a_ti.axes.len >= 2) {
+            var m: u64 = 1;
+            for (a_ti.axes[0 .. a_ti.axes.len - 1]) |ax| m *= ax.extent;
+            const k = a_ti.axes[a_ti.axes.len - 1].extent;
+            if (comptime @hasField(InputsT, "b") and @FieldType(InputsT, "b") == kc.TensorInput) {
+                const b_ti: kc.TensorInput = @field(case.inputs, "b");
+                if (b_ti.axes.len == 2) {
+                    const n = b_ti.axes[0].extent;
+                    return std.fmt.allocPrint(arena, "{d}x{d}x{d}", .{ m, n, k });
+                }
+            }
+            if (comptime @hasField(InputsT, "w1") and @FieldType(InputsT, "w1") == kc.TensorInput) {
+                const w1_ti: kc.TensorInput = @field(case.inputs, "w1");
+                if (w1_ti.axes.len == 2) {
+                    const n = w1_ti.axes[0].extent;
+                    return std.fmt.allocPrint(arena, "{d}x{d}x{d}", .{ m, n, k });
+                }
+            }
+        }
+    }
+
+    inline for (s_info.field_names, s_info.field_types) |fname, ft| {
+        const k = comptime tl.ParamKind.fromZigType(ft);
+        if (k == .tensor) {
+            return formatAxesDims(arena, @field(case.inputs, fname).axes);
+        }
+    }
+    inline for (s_info.field_names, s_info.field_types) |fname, ft| {
+        const k = comptime tl.ParamKind.fromZigType(ft);
+        if (k == .mut_tensor or k == .opt_mut_tensor) {
+            if (@field(case.outputs, fname).axes) |axes| {
+                return formatAxesDims(arena, axes);
+            }
+        }
+    }
+    return "-";
+}
+
+fn firstDynamicExtent(comptime Op: type, case: kc.KernelCase(Op.Params)) u64 {
+    const Params = Op.Params;
+    const s_info = @typeInfo(Params).@"struct";
+    inline for (s_info.field_names, s_info.field_types) |fname, ft| {
+        const k = comptime tl.ParamKind.fromZigType(ft);
+        if (k == .tensor) {
+            for (@field(case.inputs, fname).axes) |ax| {
+                if (ax.dynamic_name != null) return ax.extent;
+            }
+        } else if (k == .opt_tensor) {
+            if (@field(case.inputs, fname)) |ti| {
+                for (ti.axes) |ax| {
+                    if (ax.dynamic_name != null) return ax.extent;
+                }
+            }
+        }
+    }
+    inline for (s_info.field_names, s_info.field_types) |fname, ft| {
+        const k = comptime tl.ParamKind.fromZigType(ft);
+        if (k == .mut_tensor or k == .opt_mut_tensor) {
+            if (@field(case.outputs, fname).axes) |axes| {
+                for (axes) |ax| {
+                    if (ax.dynamic_name != null) return ax.extent;
+                }
+            }
+        }
+    }
+    return 0;
+}
+
+fn formatToleranceShort(arena: std.mem.Allocator, tol: kc.Tolerance) ![]const u8 {
+    return switch (tol) {
+        .bitwise => "bitwise",
+        .ulp => |u| std.fmt.allocPrint(arena, "ulp<={d}", .{u.max_ulp}),
+        .ulp_split => |us| std.fmt.allocPrint(arena, "ulp<={d}/{d}", .{ us.normal_ulp, us.subnormal_ulp }),
+        .atol_rtol => |ar| std.fmt.allocPrint(arena, "a={e:.1},r={e:.1}", .{ ar.atol, ar.rtol }),
+    };
+}
+
+fn formatCoords(arena: std.mem.Allocator, coords: [tl.max_ndim]u64, ndim: u8) ![]const u8 {
+    var aw: std.Io.Writer.Allocating = .init(arena);
+    try aw.writer.writeByte('[');
+    for (0..ndim) |i| {
+        if (i > 0) try aw.writer.writeByte(',');
+        try aw.writer.print("{d}", .{coords[i]});
+    }
+    try aw.writer.writeByte(']');
+    return aw.written();
+}
+
+fn matchesFilter(filter: ?[]const u8, op_name: []const u8, family: []const u8, case_id: []const u8) bool {
+    const f = filter orelse return true;
+    if (f.len == 0) return true;
+    return std.mem.indexOf(u8, case_id, f) != null or
+        std.mem.indexOf(u8, op_name, f) != null or
+        std.mem.indexOf(u8, family, f) != null;
+}
+
+// ============================================================================
+// Subcommand 1: `verify`
+// ============================================================================
+
+fn verifyOneCase(
+    comptime Op: type,
+    comptime op_name: [:0]const u8,
+    comptime family_name: []const u8,
+    case: kc.KernelCase(Op.Params),
+    cuda: *const CudaRuntime,
+    dev: tl.DeviceInfo,
+    refs_dir: []const u8,
+    io: std.Io,
+    gpa: std.mem.Allocator,
+    report_arena: std.mem.Allocator,
+) !tui_report.TestCaseReport {
+    const shape_str = try formatCaseShape(Op, report_arena, case);
+    const rerun_cmd = try std.fmt.allocPrint(report_arena, "zig build test -Dfilter={s}", .{case.id});
+
+    if (dev.sm_arch < case.min_sm_arch or dev.sm_arch > case.max_sm_arch) {
+        return .{
+            .op_name = op_name,
+            .family = family_name,
+            .case_id = case.id,
+            .shape_str = shape_str,
+            .tolerance = "-",
+            .max_diff_str = try std.fmt.allocPrint(report_arena, "sm_{d}..{d}", .{ case.min_sm_arch, case.max_sm_arch }),
+            .passed = true,
+            .skipped = true,
+            .cached = false,
+            .rerun_cmd = rerun_cmd,
+        };
+    }
+
+    const ref_key = try dump_json.computeCaseRefCacheKey(Op, op_name, case, gpa);
+    const case_ref_dir = try std.fs.path.join(gpa, &.{ refs_dir, &ref_key });
+    defer gpa.free(case_ref_dir);
+
+    var mem = CaseMem.init(gpa, cuda);
+    defer mem.deinit();
+
+    var prepared = prepareOpCase(Op, op_name, case, dev, &mem) catch |err| {
+        const err_msg = std.mem.span(zig_last_error());
+        return .{
+            .op_name = op_name,
+            .family = family_name,
+            .case_id = case.id,
+            .shape_str = shape_str,
+            .tolerance = "-",
+            .max_diff_str = "prep_err",
+            .passed = false,
+            .skipped = false,
+            .cached = false,
+            .error_detail = try std.fmt.allocPrint(report_arena, "prepare failed: {s} (zig_last_error: {s})", .{ @errorName(err), err_msg }),
+            .rerun_cmd = rerun_cmd,
+        };
+    };
+
+    const fn_op = resolveTvmOp(op_name) catch |err| {
+        return .{
+            .op_name = op_name,
+            .family = family_name,
+            .case_id = case.id,
+            .shape_str = shape_str,
+            .tolerance = "-",
+            .max_diff_str = "sym_err",
+            .passed = false,
+            .skipped = false,
+            .cached = false,
+            .error_detail = try std.fmt.allocPrint(report_arena, "symbol lookup failed for __tvm_ffi_{s}: {s}", .{ op_name, @errorName(err) }),
+            .rerun_cmd = rerun_cmd,
+        };
+    };
+
+    var res = bind.TVMFFIAny{ .type_index = bind.kTVMFFINone, .zero_padding = 0, .payload = .{ .v_uint64 = 0 } };
+    const rc = fn_op(null, &prepared.ffi_args, @intCast(prepared.ffi_args.len), &res);
+    if (rc != 0) {
+        const err_msg = std.mem.span(zig_last_error());
+        return .{
+            .op_name = op_name,
+            .family = family_name,
+            .case_id = case.id,
+            .shape_str = shape_str,
+            .tolerance = "-",
+            .max_diff_str = "launch_err",
+            .passed = false,
+            .skipped = false,
+            .cached = false,
+            .error_detail = try std.fmt.allocPrint(report_arena, "__tvm_ffi_{s} returned {d}: {s}", .{ op_name, rc, err_msg }),
+            .rerun_cmd = rerun_cmd,
+        };
+    }
+
+    cuda.sync() catch |err| {
+        return .{
+            .op_name = op_name,
+            .family = family_name,
+            .case_id = case.id,
+            .shape_str = shape_str,
+            .tolerance = "-",
+            .max_diff_str = "sync_err",
+            .passed = false,
+            .skipped = false,
+            .cached = false,
+            .error_detail = try std.fmt.allocPrint(report_arena, "cuCtxSynchronize failed: {s}", .{@errorName(err)}),
+            .rerun_cmd = rerun_cmd,
+        };
+    };
+
+    const is_split_k = if (comptime @hasDecl(Op, "isSplitK")) Op.isSplitK(dev, prepared.params) else false;
+
+    const Params = Op.Params;
+    const s_info = @typeInfo(Params).@"struct";
+
+    var all_passed = true;
+    var tol_summary: []const u8 = "-";
+    var max_diff_summary: []const u8 = "0";
+    var err_detail: ?[]const u8 = null;
+    var fail_heatmap: ?ref_compare.Heatmap2D = null;
+    var worst_abs: f64 = -1.0;
+    var worst_ulp: u64 = 0;
+
+    inline for (s_info.field_names, s_info.field_types, 0..) |fname, ft, idx| {
+        const k = comptime tl.ParamKind.fromZigType(ft);
+        if (k == .mut_tensor or k == .opt_mut_tensor) {
+            if (@field(case.tolerances, fname)) |out_tol| {
+                const eff_tol = if (is_split_k) (out_tol.on_split_k orelse out_tol.default) else out_tol.default;
+                if (std.mem.eql(u8, tol_summary, "-")) {
+                    tol_summary = try formatToleranceShort(report_arena, eff_tol);
+                }
+
+                if (prepared.out_tensors[idx]) |ot| check_field: {
+                    const raw_len = ot.alloc_bytes;
+                    const raw_host = try gpa.alloc(u8, raw_len);
+                    defer gpa.free(raw_host);
+
+                    if (raw_len > 0) {
+                        if (ot.dl.isCpu()) {
+                            @memcpy(raw_host, ot.host_buf.?[0..raw_len]);
+                        } else {
+                            if (cuda.cuMemcpyDtoH(raw_host.ptr, ot.dev_ptr, raw_len) != CUDA_SUCCESS) {
+                                all_passed = false;
+                                if (err_detail == null) {
+                                    err_detail = try std.fmt.allocPrint(report_arena, "output '{s}': cuMemcpyDtoH failed", .{fname});
+                                }
+                                max_diff_summary = "dtoh_err";
+                                break :check_field;
+                            }
+                        }
+                    }
+
+                    const dims_arr = ot.dimsU64();
+                    const dims_slice = dims_arr[0..@intCast(ot.dl.ndim)];
+                    const got_contig = try compactStridedToRowMajor(
+                        gpa,
+                        ot.element_type,
+                        dims_slice,
+                        ot.strides[0..dims_slice.len],
+                        ot.has_custom_strides,
+                        raw_host,
+                    );
+                    defer gpa.free(got_contig);
+
+                    var cmp = ref_compare.compareAgainstCache(
+                        gpa,
+                        io,
+                        case_ref_dir,
+                        fname,
+                        ot.element_type,
+                        dims_slice,
+                        got_contig,
+                        out_tol,
+                        is_split_k,
+                    ) catch |err| {
+                        all_passed = false;
+                        if (err_detail == null) {
+                            err_detail = try std.fmt.allocPrint(
+                                report_arena,
+                                "output '{s}' ref compare error at {s}: {s}",
+                                .{ fname, case_ref_dir, @errorName(err) },
+                            );
+                        }
+                        max_diff_summary = "ref_err";
+                        break :check_field;
+                    };
+                    defer cmp.deinit(gpa);
+
+                    if (cmp.max_ulp_diff >= worst_ulp and (eff_tol == .ulp or eff_tol == .ulp_split or eff_tol == .bitwise)) {
+                        worst_ulp = cmp.max_ulp_diff;
+                        max_diff_summary = if (eff_tol == .bitwise and cmp.passed)
+                            "0"
+                        else
+                            try std.fmt.allocPrint(report_arena, "{d} ulp", .{cmp.max_ulp_diff});
+                    } else if (cmp.max_abs_diff > worst_abs) {
+                        worst_abs = cmp.max_abs_diff;
+                        max_diff_summary = try std.fmt.allocPrint(report_arena, "{e:.2}", .{cmp.max_abs_diff});
+                    }
+
+                    if (!cmp.passed) {
+                        all_passed = false;
+                        if (err_detail == null) {
+                            const coords_str = try formatCoords(report_arena, cmp.first_bad_coords, cmp.ndim);
+                            if (cmp.hash_only_mismatch) {
+                                err_detail = try std.fmt.allocPrint(
+                                    report_arena,
+                                    "output '{s}' ({s}): bitwise SHA-256 mismatch (no .bin cached)",
+                                    .{ fname, cmp.tolerance_label },
+                                );
+                            } else {
+                                err_detail = try std.fmt.allocPrint(
+                                    report_arena,
+                                    "output '{s}' ({s}): {d}/{d} mismatches (non_finite={d}), max_abs={e:.3}, max_ulp={d}, first@{s}: got={d:.6} (0x{x}) ref={d:.6} (0x{x})",
+                                    .{
+                                        fname,
+                                        cmp.tolerance_label,
+                                        cmp.mismatch_count,
+                                        cmp.total_elements,
+                                        cmp.non_finite_count,
+                                        cmp.max_abs_diff,
+                                        cmp.max_ulp_diff,
+                                        coords_str,
+                                        cmp.first_got_f64,
+                                        cmp.first_got_bits,
+                                        cmp.first_ref_f64,
+                                        cmp.first_ref_bits,
+                                    },
+                                );
+                            }
+                        }
+                        if (fail_heatmap == null) {
+                            if (cmp.heatmap) |hm| {
+                                fail_heatmap = .{
+                                    .width = hm.width,
+                                    .height = hm.height,
+                                    .max_val = hm.max_val,
+                                    .values = try report_arena.dupe(f32, hm.values),
+                                };
+                            }
+                        }
+                    }
+                } else {
+                    all_passed = false;
+                    if (err_detail == null) {
+                        err_detail = try std.fmt.allocPrint(report_arena, "output '{s}' has tolerance but resolved layout was null", .{fname});
+                    }
+                    max_diff_summary = "missing_out";
+                }
+            }
+        }
+    }
+
+    return .{
+        .op_name = op_name,
+        .family = family_name,
+        .case_id = case.id,
+        .shape_str = shape_str,
+        .tolerance = tol_summary,
+        .max_diff_str = max_diff_summary,
+        .passed = all_passed,
+        .skipped = false,
+        .cached = false,
+        .error_detail = err_detail,
+        .rerun_cmd = rerun_cmd,
+        .heatmap = fail_heatmap,
+    };
+}
+
+fn writeVerifyResultJson(
+    io: std.Io,
+    path: []const u8,
+    op_label: []const u8,
+    family_label: []const u8,
+    gpu_stamp: ?[]const u8,
+    reports: []const tui_report.TestCaseReport,
+) !void {
+    if (std.fs.path.dirname(path)) |parent| {
+        if (parent.len > 0) try std.Io.Dir.cwd().createDirPath(io, parent);
+    }
+    const file = try std.Io.Dir.cwd().createFile(io, path, .{});
+    defer file.close(io);
+    var fbuf: [32 * 1024]u8 = undefined;
+    var fw = file.writer(io, &fbuf);
+    const w = &fw.interface;
+
+    try w.writeAll("{\"op\":");
+    try dump_json.writeJsonString(w, op_label);
+    try w.writeAll(",\"family\":");
+    try dump_json.writeJsonString(w, family_label);
+    try w.writeAll(",\"gpu_stamp\":");
+    if (gpu_stamp) |gs| {
+        try dump_json.writeJsonString(w, gs);
+    } else {
+        try w.writeAll("null");
+    }
+    try w.writeAll(",\"cases\":[");
+
+    for (reports, 0..) |r, i| {
+        if (i > 0) try w.writeByte(',');
+        try w.writeAll("{\"op_name\":");
+        try dump_json.writeJsonString(w, r.op_name);
+        try w.writeAll(",\"family\":");
+        try dump_json.writeJsonString(w, r.family);
+        try w.writeAll(",\"case_id\":");
+        try dump_json.writeJsonString(w, r.case_id);
+        try w.writeAll(",\"shape_str\":");
+        try dump_json.writeJsonString(w, r.shape_str);
+        try w.writeAll(",\"tolerance\":");
+        try dump_json.writeJsonString(w, r.tolerance);
+        try w.writeAll(",\"max_diff_str\":");
+        try dump_json.writeJsonString(w, r.max_diff_str);
+        try w.print(",\"passed\":{},\"skipped\":{},\"error_detail\":", .{ r.passed, r.skipped });
+        if (r.error_detail) |ed| {
+            try dump_json.writeJsonString(w, ed);
+        } else {
+            try w.writeAll("null");
+        }
+        try w.writeAll(",\"rerun_cmd\":");
+        if (r.rerun_cmd) |rc| {
+            try dump_json.writeJsonString(w, rc);
+        } else {
+            try w.writeAll("null");
+        }
+        try w.writeAll(",\"heatmap\":");
+        if (r.heatmap) |hm| {
+            const mv: f64 = if (std.math.isFinite(hm.max_val)) @floatCast(hm.max_val) else 0.0;
+            try w.print("{{\"width\":{d},\"height\":{d},\"max_val\":{d},\"values\":[", .{ hm.width, hm.height, mv });
+            for (hm.values, 0..) |v, vi| {
+                if (vi > 0) try w.writeByte(',');
+                if (std.math.isFinite(v)) {
+                    try w.print("{d}", .{v});
+                } else {
+                    try w.print("{d}", .{std.math.floatMax(f32)});
+                }
+            }
+            try w.writeAll("]}");
+        } else {
+            try w.writeAll("null");
+        }
+        try w.writeByte('}');
+    }
+    try w.writeAll("]}\n");
+    try w.flush();
+}
+
+fn runVerify(init: std.process.Init, args: []const []const u8) !u8 {
+    @setEvalBranchQuota(100_000);
+    const gpa = init.gpa;
+    const io = init.io;
+
+    var op_filter: ?[]const u8 = null;
+    var substr_filter: ?[]const u8 = null;
+    var cubins_dir: ?[]const u8 = null;
+    var refs_dir: ?[]const u8 = null;
+    var lock_file: ?[]const u8 = null;
+    var gpu_stamp: ?[]const u8 = null;
+    var out_result: ?[]const u8 = null;
+    var light = false;
+
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const a = args[i];
+        if (std.mem.eql(u8, a, "--light")) {
+            light = true;
+        } else if (parseOptValue(args, &i, "--op")) |v| {
+            op_filter = v;
+        } else if (parseOptValue(args, &i, "--filter")) |v| {
+            substr_filter = v;
+        } else if (parseOptValue(args, &i, "--cubins")) |v| {
+            cubins_dir = v;
+        } else if (parseOptValue(args, &i, "--refs")) |v| {
+            refs_dir = v;
+        } else if (parseOptValue(args, &i, "--lock-file")) |v| {
+            lock_file = v;
+        } else if (parseOptValue(args, &i, "--gpu-stamp")) |v| {
+            gpu_stamp = v;
+        } else if (parseOptValue(args, &i, "--out-result")) |v| {
+            out_result = v;
+        } else if (parseOptValue(args, &i, "--cases")) |_| {
+            // Optional compatibility flag; ref_cache_key is computed identically from Zig specs.
+        } else {
+            return error.InvalidArguments;
+        }
+    }
+
+    const cubins = cubins_dir orelse return error.MissingCubinsDir;
+    const refs = refs_dir orelse return error.MissingRefsDir;
+
+    var lock = try GpuLock.acquire(io, lock_file);
+    defer lock.release(io);
+
+    var cuda = try CudaRuntime.init(0);
+    defer cuda.deinit();
+
+    const cubins_z = try gpa.dupeSentinel(u8, cubins, 0);
+    defer gpa.free(cubins_z);
+    if (zig_set_cubin_dir(cubins_z.ptr) != 0) return error.SetCubinDirFailed;
+
+    const dev = try host.cuda.device.getInfo(0);
+
+    var report_arena = std.heap.ArenaAllocator.init(gpa);
+    defer report_arena.deinit();
+    var reports: std.ArrayList(tui_report.TestCaseReport) = .empty;
+    defer reports.deinit(gpa);
+
+    var matched_op = (op_filter == null);
+    var first_op_name: []const u8 = "all";
+    var first_family_name: []const u8 = "all";
+
+    inline for (ops_table.all_ops) |entry| {
+        const fam = comptime cases.familyForOp(entry.name);
+        const run_this_op = if (op_filter) |want| std.mem.eql(u8, entry.name, want) else true;
+        if (run_this_op) {
+            matched_op = true;
+            if (op_filter != null) {
+                first_op_name = entry.name;
+                first_family_name = fam.label();
+            }
+            const op_cases = dump_json.opCases(entry.name);
+            for (op_cases) |case| {
+                if (!matchesFilter(substr_filter, entry.name, fam.label(), case.id)) continue;
+                const rep = try verifyOneCase(
+                    entry.Op,
+                    entry.name,
+                    fam.label(),
+                    case,
+                    &cuda,
+                    dev,
+                    refs,
+                    io,
+                    gpa,
+                    report_arena.allocator(),
+                );
+                try reports.append(gpa, rep);
+            }
+        }
+    }
+
+    if (!matched_op) return error.UnknownOp;
+
+    var any_failed = false;
+    for (reports.items) |r| {
+        if (!r.skipped and !r.passed) {
+            any_failed = true;
+            break;
+        }
+    }
+
+    if (out_result) |out_path| {
+        try writeVerifyResultJson(io, out_path, first_op_name, first_family_name, gpu_stamp, reports.items);
+        if (any_failed) {
+            for (reports.items) |r| {
+                if (!r.skipped and !r.passed) {
+                    std.debug.print(
+                        "FAIL {s}/{s} ({s}): {s}\n  rerun: {s}\n",
+                        .{ r.op_name, r.case_id, r.shape_str, r.error_detail orelse "failed", r.rerun_cmd orelse "" },
+                    );
+                }
+            }
+        }
+    } else {
+        try tui_report.renderTestSummary(gpa, io, init.environ_map, reports.items, .{ .light = light });
+    }
+
+    return if (any_failed) 1 else 0;
+}
+
+// ============================================================================
+// Subcommand 2: `report-tests`
+// ============================================================================
+
+fn jsonStrField(obj: std.json.ObjectMap, name: []const u8) ?[]const u8 {
+    const val = obj.get(name) orelse return null;
+    return switch (val) {
+        .string => |s| s,
+        else => null,
+    };
+}
+
+fn jsonBoolField(obj: std.json.ObjectMap, name: []const u8, fallback: bool) bool {
+    const val = obj.get(name) orelse return fallback;
+    return switch (val) {
+        .bool => |b| b,
+        else => fallback,
+    };
+}
+
+fn jsonNumF64(val: std.json.Value) ?f64 {
+    return switch (val) {
+        .float => |f| f,
+        .integer => |n| @floatFromInt(n),
+        else => null,
+    };
+}
+
+fn runReportTests(init: std.process.Init, args: []const []const u8) !u8 {
+    const gpa = init.gpa;
+    const io = init.io;
+
+    var result_paths: std.ArrayList([]const u8) = .empty;
+    defer result_paths.deinit(gpa);
+    var light = false;
+    var fresh_since_ns: ?i96 = null;
+
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const a = args[i];
+        if (std.mem.eql(u8, a, "--light")) {
+            light = true;
+        } else if (std.mem.eql(u8, a, "--results")) {
+            while (i + 1 < args.len and !std.mem.startsWith(u8, args[i + 1], "--")) {
+                i += 1;
+                try result_paths.append(gpa, args[i]);
+            }
+        } else if (std.mem.startsWith(u8, a, "--results=")) {
+            try result_paths.append(gpa, a["--results=".len..]);
+        } else if (parseOptValue(args, &i, "--fresh-since")) |v| {
+            fresh_since_ns = try std.fmt.parseInt(i96, v, 10);
+        } else if (!std.mem.startsWith(u8, a, "--")) {
+            try result_paths.append(gpa, a);
+        } else {
+            return error.InvalidArguments;
+        }
+    }
+
+    var report_arena = std.heap.ArenaAllocator.init(gpa);
+    defer report_arena.deinit();
+    const ra = report_arena.allocator();
+
+    var reports: std.ArrayList(tui_report.TestCaseReport) = .empty;
+    defer reports.deinit(gpa);
+
+    for (result_paths.items) |path| {
+        var is_cached = false;
+        if (fresh_since_ns) |cutoff| {
+            if (std.Io.Dir.cwd().openFile(io, path, .{})) |f| {
+                defer f.close(io);
+                if (f.stat(io)) |st| {
+                    is_cached = st.mtime.nanoseconds < cutoff;
+                } else |_| {}
+            } else |_| {}
+        }
+
+        const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(64 * 1024 * 1024));
+        defer gpa.free(bytes);
+
+        const parsed = try std.json.parseFromSlice(std.json.Value, gpa, bytes, .{});
+        defer parsed.deinit();
+        if (parsed.value != .object) continue;
+        const root = parsed.value.object;
+        const top_op = jsonStrField(root, "op") orelse "unknown";
+        const top_fam = jsonStrField(root, "family") orelse "unknown";
+        const cases_val = root.get("cases") orelse continue;
+        if (cases_val != .array) continue;
+
+        for (cases_val.array.items) |item| {
+            if (item != .object) continue;
+            const obj = item.object;
+            var hm_opt: ?ref_compare.Heatmap2D = null;
+            if (obj.get("heatmap")) |hv| {
+                if (hv == .object) {
+                    const ho = hv.object;
+                    const w_val = ho.get("width");
+                    const h_val = ho.get("height");
+                    const m_val = ho.get("max_val");
+                    const vs_val = ho.get("values");
+                    if (w_val != null and h_val != null and m_val != null and vs_val != null and
+                        w_val.? == .integer and h_val.? == .integer and vs_val.? == .array)
+                    {
+                        const vals = try ra.alloc(f32, vs_val.?.array.items.len);
+                        for (vs_val.?.array.items, 0..) |ev, vi| {
+                            vals[vi] = @floatCast(jsonNumF64(ev) orelse 0.0);
+                        }
+                        hm_opt = .{
+                            .width = @intCast(w_val.?.integer),
+                            .height = @intCast(h_val.?.integer),
+                            .max_val = @floatCast(jsonNumF64(m_val.?) orelse 0.0),
+                            .values = vals,
+                        };
+                    }
+                }
+            }
+
+            try reports.append(gpa, .{
+                .op_name = try ra.dupe(u8, jsonStrField(obj, "op_name") orelse top_op),
+                .family = try ra.dupe(u8, jsonStrField(obj, "family") orelse top_fam),
+                .case_id = try ra.dupe(u8, jsonStrField(obj, "case_id") orelse "unknown"),
+                .shape_str = try ra.dupe(u8, jsonStrField(obj, "shape_str") orelse "-"),
+                .tolerance = try ra.dupe(u8, jsonStrField(obj, "tolerance") orelse "-"),
+                .max_diff_str = try ra.dupe(u8, jsonStrField(obj, "max_diff_str") orelse "-"),
+                .passed = jsonBoolField(obj, "passed", false),
+                .skipped = jsonBoolField(obj, "skipped", false),
+                .cached = is_cached,
+                .error_detail = if (jsonStrField(obj, "error_detail")) |s| try ra.dupe(u8, s) else null,
+                .rerun_cmd = if (jsonStrField(obj, "rerun_cmd")) |s| try ra.dupe(u8, s) else null,
+                .heatmap = hm_opt,
+            });
+        }
+    }
+
+    try tui_report.renderTestSummary(gpa, io, init.environ_map, reports.items, .{ .light = light });
+
+    for (reports.items) |r| {
+        if (!r.skipped and !r.passed) return 1;
+    }
+    return 0;
+}
+
+// ============================================================================
+// Subcommand 3: `bench`
+// ============================================================================
+
+const bench_warmup_iters: usize = 3;
+const bench_timed_trials: usize = 15;
+
+const L2Flusher = struct {
+    mod: CUmodule = null,
+    func: CUfunction = null,
+    buf: CUdeviceptr = 0,
+    num_vec4: u64 = 0,
+    grid_x: u32 = 256,
+
+    fn init(gpa: std.mem.Allocator, cuda: *const CudaRuntime, cubins_dir: []const u8, sol: sol_bench.SolCalibration) !L2Flusher {
+        const cubin_path = try std.fs.path.joinZ(gpa, &.{ cubins_dir, "sol_bw.cubin" });
+        defer gpa.free(cubin_path);
+
+        var mod: CUmodule = null;
+        if (cuda.cuModuleLoad(&mod, cubin_path.ptr) != CUDA_SUCCESS) return .{};
+        errdefer _ = cuda.cuModuleUnload(mod);
+
+        var func: CUfunction = null;
+        if (cuda.cuModuleGetFunction(&func, mod, "sol_l2_flush") != CUDA_SUCCESS) {
+            _ = cuda.cuModuleUnload(mod);
+            return .{};
+        }
+
+        const min_bytes: u64 = 128 * 1024 * 1024;
+        const l2_bytes: u64 = 2 * @as(u64, sol.l2_cache_bytes);
+        const total_bytes: u64 = @max(min_bytes, l2_bytes);
+        const num_vec4: u64 = total_bytes / 16;
+        const buf = try cuda.allocDevice(@intCast(num_vec4 * 16));
+
+        return .{
+            .mod = mod,
+            .func = func,
+            .buf = buf,
+            .num_vec4 = num_vec4,
+            .grid_x = @max(sol.sm_count * 8, 256),
+        };
+    }
+
+    fn flush(self: *const L2Flusher, cuda: *const CudaRuntime, iter: u32) !void {
+        const func = self.func orelse return;
+        var buf_arg: u64 = self.buf;
+        var n_arg: u64 = self.num_vec4;
+        var val_arg: u32 = 0xA5A5_5A5A ^ iter;
+        var params = [_]?*anyopaque{
+            @ptrCast(&buf_arg),
+            @ptrCast(&n_arg),
+            @ptrCast(&val_arg),
+        };
+        if (cuda.cuLaunchKernel(func, self.grid_x, 1, 1, 256, 1, 1, 0, null, &params, null) != CUDA_SUCCESS) {
+            return error.CudaLaunchFailed;
+        }
+    }
+
+    fn deinit(self: *L2Flusher, cuda: *const CudaRuntime) void {
+        cuda.freeDevice(self.buf);
+        self.buf = 0;
+        if (self.mod != null) {
+            _ = cuda.cuModuleUnload(self.mod);
+            self.mod = null;
+        }
+        self.func = null;
+    }
+};
+
+fn quantileSorted(sorted: []const f64, q: f64) f64 {
+    if (sorted.len == 0) return 0.0;
+    if (sorted.len == 1) return sorted[0];
+    const pos = std.math.clamp(q, 0.0, 1.0) * @as(f64, @floatFromInt(sorted.len - 1));
+    const lo: usize = @intFromFloat(@floor(pos));
+    const hi: usize = @min(lo + 1, sorted.len - 1);
+    const frac = pos - @as(f64, @floatFromInt(lo));
+    return sorted[lo] * (1.0 - frac) + sorted[hi] * frac;
+}
+
+fn benchOneCase(
+    comptime Op: type,
+    comptime op_name: [:0]const u8,
+    comptime family_name: []const u8,
+    case: kc.KernelCase(Op.Params),
+    cuda: *const CudaRuntime,
+    dev: tl.DeviceInfo,
+    sol: sol_bench.SolCalibration,
+    flusher: ?*const L2Flusher,
+    start_ev: CUevent,
+    stop_ev: CUevent,
+    gpa: std.mem.Allocator,
+    report_arena: std.mem.Allocator,
+) !tui_report.BenchCaseReport {
+    var mem = CaseMem.init(gpa, cuda);
+    defer mem.deinit();
+
+    var prepared = try prepareOpCase(Op, op_name, case, dev, &mem);
+    const fn_op = try resolveTvmOp(op_name);
+    var res = bind.TVMFFIAny{ .type_index = bind.kTVMFFINone, .zero_padding = 0, .payload = .{ .v_uint64 = 0 } };
+
+    for (0..bench_warmup_iters) |_| {
+        if (fn_op(null, &prepared.ffi_args, @intCast(prepared.ffi_args.len), &res) != 0) {
+            std.debug.print("bench warmup failed for {s}/{s}: {s}\n", .{ op_name, case.id, std.mem.span(zig_last_error()) });
+            return error.BenchLaunchFailed;
+        }
+    }
+    try cuda.sync();
+
+    const trials_us = try report_arena.alloc(f64, bench_timed_trials);
+    for (trials_us, 0..) |*slot, ti| {
+        if (flusher) |fl| try fl.flush(cuda, @intCast(ti));
+        if (cuda.cuEventRecord(start_ev, null) != CUDA_SUCCESS) return error.CudaEventFailed;
+        if (fn_op(null, &prepared.ffi_args, @intCast(prepared.ffi_args.len), &res) != 0) {
+            std.debug.print("bench trial failed for {s}/{s}: {s}\n", .{ op_name, case.id, std.mem.span(zig_last_error()) });
+            return error.BenchLaunchFailed;
+        }
+        if (cuda.cuEventRecord(stop_ev, null) != CUDA_SUCCESS) return error.CudaEventFailed;
+        if (cuda.cuEventSynchronize(stop_ev) != CUDA_SUCCESS) return error.CudaEventFailed;
+        var elapsed_ms: f32 = 0.0;
+        if (cuda.cuEventElapsedTime(&elapsed_ms, start_ev, stop_ev) != CUDA_SUCCESS) return error.CudaEventFailed;
+        slot.* = @as(f64, @floatCast(elapsed_ms)) * 1000.0;
+    }
+
+    var sorted: [bench_timed_trials]f64 = undefined;
+    @memcpy(&sorted, trials_us);
+    std.mem.sort(f64, &sorted, {}, std.sort.asc(f64));
+    const median_us = quantileSorted(&sorted, 0.50);
+    const p95_us = quantileSorted(&sorted, 0.95);
+
+    const work = Op.workCounts(prepared.params);
+    const roof = sol_bench.evaluateRoofline(sol, work, median_us);
+    const is_compute = roof.regime == .bf16_tc or roof.regime == .fp8_tc or roof.regime == .mxfp8_tc;
+    const achieved_str = if (is_compute)
+        try std.fmt.allocPrint(report_arena, "{d:.1} TF", .{roof.achieved_tflops})
+    else
+        try std.fmt.allocPrint(report_arena, "{d:.1} GB/s", .{roof.achieved_gbps});
+
+    return .{
+        .op_name = op_name,
+        .family = family_name,
+        .case_id = case.id,
+        .dynamic_group = case.dynamic_group,
+        .shape_str = try formatCaseShape(Op, report_arena, case),
+        .dynamic_extent = firstDynamicExtent(Op, case),
+        .median_us = median_us,
+        .p95_us = p95_us,
+        .trials_us = trials_us,
+        .achieved_str = achieved_str,
+        .achieved_tflops = roof.achieved_tflops,
+        .achieved_gbps = roof.achieved_gbps,
+        .arithmetic_intensity = roof.arithmetic_intensity,
+        .regime = roof.regime,
+        .pct_sol = roof.pct_sol,
+        .suspect = roof.suspect,
+        .num_regs = 0,
+        .smem_bytes = 0,
+        .delta_pct = null,
+    };
+}
+
+fn runBench(init: std.process.Init, args: []const []const u8) !u8 {
+    @setEvalBranchQuota(100_000);
+    const gpa = init.gpa;
+    const io = init.io;
+
+    var op_filter: ?[]const u8 = null;
+    var substr_filter: ?[]const u8 = null;
+    var cubins_dir: ?[]const u8 = null;
+    var lock_file: ?[]const u8 = null;
+    var opts: tui_report.ReportOptions = .{};
+    var warm_l2 = false;
+
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const a = args[i];
+        if (std.mem.eql(u8, a, "--light")) {
+            opts.light = true;
+        } else if (std.mem.eql(u8, a, "--fullscreen")) {
+            opts.fullscreen = true;
+        } else if (std.mem.eql(u8, a, "--warm-l2")) {
+            warm_l2 = true;
+        } else if (parseOptValue(args, &i, "--op")) |v| {
+            op_filter = v;
+        } else if (parseOptValue(args, &i, "--filter")) |v| {
+            substr_filter = v;
+        } else if (parseOptValue(args, &i, "--cubins")) |v| {
+            cubins_dir = v;
+        } else if (parseOptValue(args, &i, "--lock-file")) |v| {
+            lock_file = v;
+        } else if (parseOptValue(args, &i, "--jsonl")) |v| {
+            opts.jsonl_path = v;
+        } else if (parseOptValue(args, &i, "--compare")) |v| {
+            opts.compare_path = v;
+        } else if (parseOptValue(args, &i, "--save-png")) |v| {
+            opts.save_png_dir = v;
+        } else if (parseOptValue(args, &i, "--trace")) |v| {
+            opts.trace_path = v;
+        } else {
+            return error.InvalidArguments;
+        }
+    }
+
+    const cubins = cubins_dir orelse return error.MissingCubinsDir;
+
+    var lock = try GpuLock.acquire(io, lock_file);
+    defer lock.release(io);
+
+    const sol = try sol_bench.measureSol(gpa, cubins, 0);
+
+    var cuda = try CudaRuntime.init(0);
+    defer cuda.deinit();
+
+    const cubins_z = try gpa.dupeSentinel(u8, cubins, 0);
+    defer gpa.free(cubins_z);
+    if (zig_set_cubin_dir(cubins_z.ptr) != 0) return error.SetCubinDirFailed;
+
+    const dev = try host.cuda.device.getInfo(0);
+
+    var flusher: L2Flusher = if (warm_l2) .{} else try L2Flusher.init(gpa, &cuda, cubins, sol);
+    defer flusher.deinit(&cuda);
+
+    var start_ev: CUevent = null;
+    var stop_ev: CUevent = null;
+    if (cuda.cuEventCreate(&start_ev, CU_EVENT_DEFAULT) != CUDA_SUCCESS) return error.CudaEventFailed;
+    defer _ = cuda.cuEventDestroy(start_ev);
+    if (cuda.cuEventCreate(&stop_ev, CU_EVENT_DEFAULT) != CUDA_SUCCESS) return error.CudaEventFailed;
+    defer _ = cuda.cuEventDestroy(stop_ev);
+
+    var total_cases: u64 = 0;
+    inline for (ops_table.all_ops) |entry| {
+        const fam = comptime cases.familyForOp(entry.name);
+        if (op_filter == null or std.mem.eql(u8, entry.name, op_filter.?)) {
+            for (dump_json.opCases(entry.name)) |case| {
+                if (!case.benchmark) continue;
+                if (dev.sm_arch < case.min_sm_arch or dev.sm_arch > case.max_sm_arch) continue;
+                if (!matchesFilter(substr_filter, entry.name, fam.label(), case.id)) continue;
+                total_cases += 1;
+            }
+        }
+    }
+
+    var report_arena = std.heap.ArenaAllocator.init(gpa);
+    defer report_arena.deinit();
+
+    var rows: std.ArrayList(tui_report.BenchCaseReport) = .empty;
+    defer rows.deinit(gpa);
+
+    {
+        var progress = try tui_report.BenchProgress.init(gpa, io, init.environ_map, total_cases, opts.light);
+        defer progress.deinit();
+
+        var done: u64 = 0;
+        inline for (ops_table.all_ops) |entry| {
+            const fam = comptime cases.familyForOp(entry.name);
+            if (op_filter == null or std.mem.eql(u8, entry.name, op_filter.?)) {
+                for (dump_json.opCases(entry.name)) |case| {
+                    if (!case.benchmark) continue;
+                    if (dev.sm_arch < case.min_sm_arch or dev.sm_arch > case.max_sm_arch) continue;
+                    if (!matchesFilter(substr_filter, entry.name, fam.label(), case.id)) continue;
+
+                    try progress.update(done, case.id);
+                    const row = try benchOneCase(
+                        entry.Op,
+                        entry.name,
+                        fam.label(),
+                        case,
+                        &cuda,
+                        dev,
+                        sol,
+                        if (warm_l2) null else &flusher,
+                        start_ev,
+                        stop_ev,
+                        gpa,
+                        report_arena.allocator(),
+                    );
+                    try rows.append(gpa, row);
+                    done += 1;
+                }
+            }
+        }
+
+        try progress.finish();
+    }
+
+    const baselines: []tui_report.BaselineEntry = if (opts.compare_path) |cp|
+        try tui_report.loadCompareJsonl(gpa, io, cp)
+    else
+        &.{};
+    defer if (opts.compare_path != null) tui_report.freeBaselines(gpa, baselines);
+
+    for (rows.items) |*r| {
+        for (baselines) |b| {
+            if (std.mem.eql(u8, b.case_id, r.case_id)) {
+                if (b.median_us > 0.0 and r.median_us > 0.0) {
+                    r.delta_pct = ((b.median_us - r.median_us) / b.median_us) * 100.0;
+                }
+                break;
+            }
+        }
+    }
+
+    try tui_report.renderBenchReport(gpa, io, init.environ_map, sol, rows.items, baselines, opts);
+    return 0;
+}
+
+// ============================================================================
+// CLI Entrypoint
+// ============================================================================
+
+fn parseOptValue(args: []const []const u8, idx: *usize, prefix: []const u8) ?[]const u8 {
+    const arg = args[idx.*];
+    if (std.mem.startsWith(u8, arg, prefix)) {
+        if (arg.len > prefix.len and arg[prefix.len] == '=') {
+            return arg[prefix.len + 1 ..];
+        }
+        if (arg.len == prefix.len and idx.* + 1 < args.len) {
+            idx.* += 1;
+            return args[idx.*];
+        }
+    }
+    return null;
+}
+
+pub fn main(init: std.process.Init) !void {
+    const arena = init.arena.allocator();
+    const args = try init.minimal.args.toSlice(arena);
+    if (args.len < 2) return error.MissingSubcommand;
+
+    const sub = args[1];
+    const rest = args[2..];
+
+    const rc: u8 = if (std.mem.eql(u8, sub, "verify"))
+        try runVerify(init, rest)
+    else if (std.mem.eql(u8, sub, "report-tests"))
+        try runReportTests(init, rest)
+    else if (std.mem.eql(u8, sub, "bench"))
+        try runBench(init, rest)
+    else
+        return error.UnknownSubcommand;
+
+    if (rc != 0) std.process.exit(rc);
+}

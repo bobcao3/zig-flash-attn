@@ -1,10 +1,7 @@
-.venv/
 .pixi/
-.scratch/
 .zig-cache/
+.zigfa-ref-cache/
 zig-out/
-build/
-dist/
-*.egg-info/
+zig-pkg/
 __pycache__/
-src/zigfa/cubin/
+*.pyc

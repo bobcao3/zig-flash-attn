@@ -2,6 +2,48 @@ const std = @import("std");
 const configurations = @import("zig/configs/root.zig");
 
 const Source = configurations.Source;
+const ops = configurations.ops;
+const Sha256 = std.crypto.hash.sha2.Sha256;
+
+const OpBuildInfo = struct {
+    name: []const u8,
+    family: []const u8,
+};
+
+const registered_ops = [_]OpBuildInfo{
+    // Elementwise
+    .{ .name = "axpby", .family = "elementwise" },
+    .{ .name = "randn", .family = "elementwise" },
+    // Normalization & RoPE
+    .{ .name = "rms_norm", .family = "norm" },
+    .{ .name = "rms_norm_residual", .family = "norm" },
+    .{ .name = "qk_rms_norm_rope", .family = "quant" },
+    // Quantization & GLU
+    .{ .name = "quantize_fp8", .family = "quant" },
+    .{ .name = "quantize_mxfp8", .family = "quant" },
+    .{ .name = "glu_quantize", .family = "quant" },
+    .{ .name = "glu_bwd", .family = "quant" },
+    .{ .name = "glu_quantize_mxfp8_bwd", .family = "quant" },
+    // GEMM & fused epilogues
+    .{ .name = "gemm_bf16", .family = "gemm" },
+    .{ .name = "gemm_fp8", .family = "gemm" },
+    .{ .name = "gemm_mxfp8", .family = "gemm" },
+    .{ .name = "gemm_glu_quantize", .family = "gemm" },
+    .{ .name = "gemm_mxfp8_qk_rms_norm_rope", .family = "gemm" },
+    // FlashAttention
+    .{ .name = "attn_fwd", .family = "attn" },
+    .{ .name = "attn_bwd", .family = "attn" },
+    .{ .name = "prepare_inter_seq_meta", .family = "attn" },
+    .{ .name = "inter_seq_attn_fwd", .family = "attn" },
+    .{ .name = "inter_seq_attn_bwd", .family = "attn" },
+};
+
+const CubinEntry = struct {
+    name: []const u8,
+    cubin: std.Build.LazyPath,
+    ops_family: ?ops.Family = null,
+    is_attn: bool = false,
+};
 
 fn instance(comptime source: Source, comptime variant: []const u8, head_dim: u32) []const u8 {
     return std.fmt.comptimePrint("{s}{s}_hd{d}", .{ @tagName(source), variant, head_dim });
@@ -25,23 +67,528 @@ fn cubinTargets(comptime source: Source) []const []const u8 {
     return &.{ptxTarget(source)};
 }
 
+fn solCubinTargets() []const []const u8 {
+    return &.{ "sm_80", "sm_86", "sm_89", "sm_90a", "sm_100f", "sm_120f" };
+}
+
 pub fn build(b: *std.Build) void {
-    const optimize =
-        b.option(std.lang.Optimize, "kernel-optimize", "Kernel optimization mode") orelse .fast;
+    @setEvalBranchQuota(400_000);
+    const optimize_option =
+        b.option(std.lang.Optimize, "kernel-optimize", "Kernel optimization mode");
+    const optimize = optimize_option orelse .fast;
     const ptxas_option = b.option([]const u8, "ptxas", "Path to ptxas");
     const profile = b.option(bool, "profile", "Record kernel zones into a profile buffer") orelse false;
     const sources = b.option([]const []const u8, "source", "Only build these kernel sources");
+    const module_names = b.option([]const []const u8, "module", "Only build these op modules");
     const targets = b.option([]const []const u8, "sm", "Only assemble cubins for these targets");
-    const head_dims = b.option([]const []const u8, "head-dim", "Only build these head dimensions");
+    const head_dims = b.option([]const []const u8, "head-dim", "Only build these attention head dimensions");
     const variant_names = b.option(
         []const []const u8,
         "variant",
-        "Only build these variants, named without the leading underscore or as unrestricted",
+        "Only build these attention variants, named without the leading underscore or as unrestricted",
     );
+    const filter = b.option([]const u8, "filter", "Filter ops or case IDs for test/bench/test-torch");
+    const force = b.option(bool, "force", "Force GPU test/test-torch steps to rerun even on cache hit") orelse false;
+    const python_opt = b.option([]const u8, "python", "Python interpreter with PyTorch for reference generation and test-torch");
+    const bundle_hashes_only = b.option(
+        bool,
+        "bundle-bitwise-hashes-only",
+        "Ship only SHA-256 hashes (omit .bin files) for .bitwise cases in test-bundle",
+    ) orelse false;
+
     const ptxas = ptxas_option orelse b.findProgram(.{ .names = &.{"ptxas"} }) orelse
         b.findProgram(.{ .names = &.{"/usr/local/cuda/bin/ptxas"} }) orelse "ptxas";
     const fatbinary = b.pathJoin(&.{ std.fs.path.dirname(ptxas) orelse "", "fatbinary" });
+    const python = python_opt orelse "python3";
 
+    for (targets orelse &.{}) |target| {
+        if (isKnownTarget(target)) continue;
+        std.process.fatal("-Dsm={s} names no target of any kernel", .{target});
+    }
+
+    const host_target = b.standardTargetOptions(.{});
+    const host_optimize = b.option(std.lang.Optimize, "host-optimize", "Host library optimization mode") orelse .fast;
+
+    const attn_step = b.step("attn", "Build only the FlashAttention kernels");
+    const ops_step = b.step("ops", "Build only the GEMM, norm, quantization, and elementwise kernels");
+    const host_step = b.step("host", "Build libzigfa.so and generate src/zigfa/_output_allocators.py");
+
+    var cubins: std.ArrayList(CubinEntry) = .empty;
+    buildAttn(b, attn_step, optimize, profile, ptxas, fatbinary, sources, targets, head_dims, variant_names, &cubins);
+    buildOps(b, ops_step, optimize_option, optimize, ptxas, fatbinary, sources, module_names, targets, &cubins);
+    const sol_cubin = buildSolCubin(b, ops_step, optimize, ptxas, fatbinary, targets);
+
+    const host_artifacts = buildHost(b, host_step, host_target, host_optimize);
+
+    b.getInstallStep().dependOn(attn_step);
+    b.getInstallStep().dependOn(ops_step);
+    b.getInstallStep().dependOn(host_step);
+
+    const all_step = b.step("all", "Build all kernels and the host library");
+    all_step.dependOn(b.getInstallStep());
+
+    // Build test/benchmark tools & Kit.zig TUI integration
+    const kit_dep = b.dependency("kit", .{
+        .target = host_target,
+        .optimize = host_optimize,
+    });
+    const kit_mod = kit_dep.module("kit");
+
+    const dump_json_exe = buildDumpJson(b, host_target, host_optimize, host_artifacts.configs_mod, host_artifacts.meta_mod);
+    const gpu_runner_exe = buildGpuRunner(
+        b,
+        host_target,
+        host_optimize,
+        host_artifacts.configs_mod,
+        host_artifacts.meta_mod,
+        host_artifacts.lib,
+        kit_mod,
+    );
+
+    // Pure-CPU host unit & multi-arch property tests (zero GPU required)
+    const test_host_step = b.step("test-host", "Run pure-CPU layout, multi-arch workspace bound, and TUI unit tests");
+    buildTestHost(b, test_host_step, host_target, host_optimize, host_artifacts.configs_mod, host_artifacts.meta_mod, kit_mod);
+
+    // Query GPU hardware/driver stamp once for cache invalidation on GPU/driver switches
+    const gpu_stamp = queryGpuStamp(b);
+
+    // Shared helper cubin directory for PyTorch reference generation (randn + quant cubins only)
+    const refgen_cubins_wf = b.addWriteFiles();
+    for (cubins.items) |entry| {
+        if (std.mem.eql(u8, entry.name, "randn_sm80") or entry.ops_family == .quant) {
+            _ = refgen_cubins_wf.addCopyFile(entry.cubin, b.fmt("{s}.cubin", .{entry.name}));
+        }
+    }
+
+    // All cubins directory (including sol_bw.cubin) for bench and bundle
+    const all_cubins_wf = b.addWriteFiles();
+    for (cubins.items) |entry| {
+        _ = all_cubins_wf.addCopyFile(entry.cubin, b.fmt("{s}.cubin", .{entry.name}));
+    }
+    if (sol_cubin) |sc| {
+        _ = all_cubins_wf.addCopyFile(sc, "sol_bw.cubin");
+    }
+
+    // Per-op cached `test`, `test-torch`, and `test-bundle` DAGs
+    const test_step = b.step("test", "Run per-op cached GPU accuracy verification with Kit.zig TUI summary");
+    const test_torch_step = b.step("test-torch", "Run per-op cached PyTorch eager, cpp_wrapper, and AOTInductor checks");
+    const bench_step = b.step("bench", "Run live SoL calibration and cold-L2 GPU benchmarks with Kit.zig TUI");
+    const bundle_step = b.step("test-bundle", "Package self-contained zig-out/test-bundle/ for remote GPU testing");
+
+    const build_start_ns = std.Io.Clock.real.now(b.graph.io).nanoseconds;
+    const report_cmd = b.addRunArtifact(gpu_runner_exe);
+    report_cmd.addArgs(&.{ "report-tests", b.fmt("--fresh-since={d}", .{build_start_ns}), "--results" });
+    report_cmd.stdio = .inherit;
+    report_cmd.has_side_effects = true;
+    var matched_ops: usize = 0;
+
+    // Bundle staging
+    const bundle_bin = b.addInstallFile(gpu_runner_exe.getEmittedBin(), "test-bundle/bin/gpu_runner");
+    const bundle_lib = b.addInstallFile(host_artifacts.lib.getEmittedBin(), "test-bundle/lib/libzigfa.so");
+    bundle_step.dependOn(&bundle_bin.step);
+    bundle_step.dependOn(&bundle_lib.step);
+    for (cubins.items) |entry| {
+        bundle_step.dependOn(&b.addInstallFile(entry.cubin, b.fmt("test-bundle/cubin/{s}.cubin", .{entry.name})).step);
+    }
+    if (sol_cubin) |sc| {
+        bundle_step.dependOn(&b.addInstallFile(sc, "test-bundle/cubin/sol_bw.cubin").step);
+    }
+
+    for (registered_ops) |op| {
+        const op_matches_filter = matchesFilter(filter, op.name, op.family);
+
+        // Step 1: dump_json --op=X -> X.cases.json (cached)
+        const dump_run = b.addRunArtifact(dump_json_exe);
+        dump_run.addArg(b.fmt("--op={s}", .{op.name}));
+        const cases_json = dump_run.addOutputFileArg2(b.fmt("{s}.cases.json", .{op.name}), .{ .prefix = "--out=" });
+
+        // Step 2: python -m tests.torch generate-refs -> X.refs/ (cached per op)
+        const ref_run = b.addSystemCommand(&.{ python, "-m", "tests.torch", "generate-refs" });
+        ref_run.addFileArg2(cases_json, .{ .prefix = "--cases=" });
+        const refs_dir = ref_run.addOutputDirectoryArg2(b.fmt("{s}.refs", .{op.name}), .{ .prefix = "--out-dir=" });
+        ref_run.addFileArg2(host_artifacts.lib.getEmittedBin(), .{ .prefix = "--lib=" });
+        ref_run.addDirectoryArg2(refgen_cubins_wf.getDirectory(), .{ .prefix = "--cubins=" });
+        ref_run.addArg("--lock-file=.zig-cache/gpu.lock");
+        ref_run.addFileInput(host_artifacts.allocators_py);
+        ref_run.addFileInput(b.path("tests/torch/runner.py"));
+        ref_run.addFileInput(b.path("tests/torch/__main__.py"));
+        ref_run.addFileInput(b.path("tests/torch/reference/_common.py"));
+        ref_run.addFileInput(b.path(b.fmt("tests/torch/reference/{s}.py", .{op.family})));
+        if (std.mem.eql(u8, op.family, "gemm")) {
+            ref_run.addFileInput(b.path("tests/torch/reference/quant.py"));
+        }
+
+        // Bundle reference generation (honors -Dbundle-bitwise-hashes-only)
+        if (op_matches_filter) {
+            const bundle_ref_dir = if (bundle_hashes_only) blk: {
+                const bref = b.addSystemCommand(&.{ python, "-m", "tests.torch", "generate-refs", "--bitwise-hashes-only" });
+                bref.addFileArg2(cases_json, .{ .prefix = "--cases=" });
+                const bdir = bref.addOutputDirectoryArg2(b.fmt("{s}.bundle.refs", .{op.name}), .{ .prefix = "--out-dir=" });
+                bref.addFileArg2(host_artifacts.lib.getEmittedBin(), .{ .prefix = "--lib=" });
+                bref.addDirectoryArg2(refgen_cubins_wf.getDirectory(), .{ .prefix = "--cubins=" });
+                bref.addArg("--lock-file=.zig-cache/gpu.lock");
+                bref.addFileInput(host_artifacts.allocators_py);
+                bref.addFileInput(b.path("tests/torch/runner.py"));
+                bref.addFileInput(b.path("tests/torch/reference/_common.py"));
+                bref.addFileInput(b.path(b.fmt("tests/torch/reference/{s}.py", .{op.family})));
+                break :blk bdir;
+            } else refs_dir;
+            bundle_step.dependOn(&b.addInstallDirectory(.{
+                .source_dir = bundle_ref_dir,
+                .install_dir = .prefix,
+                .install_subdir = "test-bundle/refs",
+            }).step);
+        }
+
+        if (!op_matches_filter) continue;
+        matched_ops += 1;
+
+        // Per-op minimal cubin directory so editing one kernel only invalidates its ops!
+        const op_cubins_wf = b.addWriteFiles();
+        for (cubins.items) |entry| {
+            if (opNeedsCubin(op, entry)) {
+                _ = op_cubins_wf.addCopyFile(entry.cubin, b.fmt("{s}.cubin", .{entry.name}));
+            }
+        }
+
+        // Step 3: gpu_runner verify --op=X -> X.result.json (cached per op unless -Dforce)
+        const gpu_run = b.addRunArtifact(gpu_runner_exe);
+        gpu_run.addArgs(&.{ "verify", b.fmt("--op={s}", .{op.name}), b.fmt("--gpu-stamp={s}", .{gpu_stamp}), "--lock-file=.zig-cache/gpu.lock" });
+        gpu_run.addDirectoryArg2(op_cubins_wf.getDirectory(), .{ .prefix = "--cubins=" });
+        gpu_run.addDirectoryArg2(refs_dir, .{ .prefix = "--refs=" });
+        gpu_run.addFileInput(cases_json);
+        const result_json = gpu_run.addOutputFileArg2(b.fmt("{s}.result.json", .{op.name}), .{ .prefix = "--out-result=" });
+        if (force) gpu_run.has_side_effects = true;
+
+        report_cmd.addFileArg(result_json);
+
+        // Per-op cached PyTorch binding test (eager + dynamic cpp_wrapper + grouped AOTInductor)
+        const torch_run = b.addSystemCommand(&.{ python, "-m", "tests.torch", "test-bindings" });
+        torch_run.addArg(b.fmt("--op={s}", .{op.name}));
+        torch_run.addArg(b.fmt("--gpu-stamp={s}", .{gpu_stamp}));
+        torch_run.addArg("--lock-file=.zig-cache/gpu.lock");
+        torch_run.addFileArg2(cases_json, .{ .prefix = "--cases=" });
+        torch_run.addFileArg2(host_artifacts.lib.getEmittedBin(), .{ .prefix = "--lib=" });
+        torch_run.addDirectoryArg2(op_cubins_wf.getDirectory(), .{ .prefix = "--cubins=" });
+        const torch_out = torch_run.addOutputFileArg2(b.fmt("{s}.torch.json", .{op.name}), .{ .prefix = "--out=" });
+        _ = torch_out;
+        torch_run.addFileInput(host_artifacts.allocators_py);
+        torch_run.addFileInput(b.path("src/zigfa/_ops.py"));
+        torch_run.addFileInput(b.path("src/zigfa/__init__.py"));
+        torch_run.addFileInput(b.path(b.fmt("src/zigfa/{s}.py", .{op.family})));
+        torch_run.addFileInput(b.path("tests/torch/runner.py"));
+        torch_run.addFileInput(b.path("tests/torch/__main__.py"));
+        if (force) torch_run.has_side_effects = true;
+        test_torch_step.dependOn(&torch_run.step);
+    }
+
+    if (matched_ops > 0) {
+        test_step.dependOn(&report_cmd.step);
+    } else if (filter != null) {
+        // Case-level filter: run standalone verify with --filter across all ops
+        const fallback_run = b.addRunArtifact(gpu_runner_exe);
+        fallback_run.addArgs(&.{ "verify", b.fmt("--filter={s}", .{filter.?}), "--lock-file=.zig-cache/gpu.lock" });
+        fallback_run.addDirectoryArg2(all_cubins_wf.getDirectory(), .{ .prefix = "--cubins=" });
+        fallback_run.stdio = .inherit;
+        fallback_run.has_side_effects = true;
+        test_step.dependOn(&fallback_run.step);
+    }
+
+    // Bench step: prereqs cached, live GPU timing always executes
+    const bench_run = b.addRunArtifact(gpu_runner_exe);
+    bench_run.addArgs(&.{ "bench", "--lock-file=.zig-cache/gpu.lock" });
+    bench_run.addDirectoryArg2(all_cubins_wf.getDirectory(), .{ .prefix = "--cubins=" });
+    if (filter) |f| bench_run.addArg(b.fmt("--filter={s}", .{f}));
+    bench_run.addPassthruArgs();
+    bench_run.stdio = .inherit;
+    bench_run.has_side_effects = true;
+    bench_step.dependOn(&bench_run.step);
+}
+
+fn matchesFilter(filter: ?[]const u8, op_name: []const u8, family: []const u8) bool {
+    const f = filter orelse return true;
+    return std.mem.indexOf(u8, op_name, f) != null or std.mem.indexOf(u8, family, f) != null;
+}
+
+fn opNeedsCubin(op: OpBuildInfo, entry: CubinEntry) bool {
+    if (std.mem.eql(u8, entry.name, "randn_sm80")) return true;
+    if (std.mem.eql(u8, op.name, "axpby")) {
+        return std.mem.eql(u8, entry.name, "axpby_sm80");
+    }
+    if (std.mem.eql(u8, op.name, "randn")) {
+        return false;
+    }
+    if (std.mem.eql(u8, op.family, "norm")) {
+        return entry.ops_family == .norm_registers or entry.ops_family == .norm_bulk;
+    }
+    if (std.mem.eql(u8, op.family, "quant")) {
+        return entry.ops_family == .quant;
+    }
+    if (std.mem.eql(u8, op.family, "gemm")) {
+        const fam = entry.ops_family orelse return false;
+        return fam == .gemm_mma_sync or fam == .gemm_wgmma or fam == .gemm_tcgen05 or
+            fam == .gemm_sm120 or fam == .decode_reduce or fam == .quant;
+    }
+    if (std.mem.eql(u8, op.family, "attn")) {
+        return entry.is_attn;
+    }
+    return true;
+}
+
+fn queryGpuStamp(b: *std.Build) []const u8 {
+    const res = std.process.run(b.allocator, b.graph.io, .{
+        .argv = &.{
+            "nvidia-smi",
+            "--query-gpu=name,compute_cap,driver_version",
+            "--format=csv,noheader",
+        },
+    }) catch return "no-gpu";
+    if (res.term != .exited or res.term.exited != 0) return "no-gpu";
+    var lines = std.mem.splitScalar(u8, std.mem.trim(u8, res.stdout, " \t\r\n"), '\n');
+    const first = std.mem.trim(u8, lines.first(), " \t\r\n");
+    if (first.len == 0) return "no-gpu";
+    var out: std.ArrayList(u8) = .empty;
+    var parts = std.mem.splitScalar(u8, first, ',');
+    var idx: usize = 0;
+    while (parts.next()) |part| {
+        const trimmed = std.mem.trim(u8, part, " \t\r\n");
+        if (idx > 0) out.append(b.allocator, '|') catch @panic("OOM");
+        out.appendSlice(b.allocator, trimmed) catch @panic("OOM");
+        idx += 1;
+    }
+    return out.items;
+}
+
+const HostArtifacts = struct {
+    lib: *std.Build.Step.Compile,
+    configs_mod: *std.Build.Module,
+    meta_mod: *std.Build.Module,
+    allocators_py: std.Build.LazyPath,
+};
+
+fn buildHost(
+    b: *std.Build,
+    step: *std.Build.Step,
+    host_target: std.Build.ResolvedTarget,
+    host_optimize: std.lang.Optimize,
+) HostArtifacts {
+    const host_configs = b.createModule(.{
+        .root_source_file = b.path("zig/configs/root.zig"),
+        .target = host_target,
+        .optimize = host_optimize,
+    });
+    const host_mod = b.createModule(.{
+        .root_source_file = b.path("zig/host/root.zig"),
+        .target = host_target,
+        .optimize = host_optimize,
+        .link_libc = true,
+        .imports = &.{.{ .name = "configs", .module = host_configs }},
+    });
+    const lib = b.addLibrary(.{
+        .name = "zigfa",
+        .linkage = .dynamic,
+        .root_module = host_mod,
+    });
+    step.dependOn(&b.addInstallArtifact(lib, .{}).step);
+
+    const meta_mod = b.createModule(.{
+        .root_source_file = b.path("zig/host/meta.zig"),
+        .target = host_target,
+        .optimize = host_optimize,
+        .link_libc = true,
+        .imports = &.{.{ .name = "configs", .module = host_configs }},
+    });
+
+    // Build-time Python allocator codegen: emits src/zigfa/_output_allocators.py
+    const gen_exe = b.addExecutable(.{
+        .name = "emit_python_allocators",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("zig/tools/emit_python_allocators.zig"),
+            .target = host_target,
+            .optimize = .debug,
+            .imports = &.{
+                .{ .name = "configs", .module = host_configs },
+                .{ .name = "host", .module = meta_mod },
+            },
+        }),
+    });
+    const run_gen = b.addRunArtifact(gen_exe);
+    const allocators_py = run_gen.addOutputFileArg("_output_allocators.py");
+    const update_py = b.addUpdateSourceFiles();
+    update_py.addCopyFileToSource(allocators_py, "src/zigfa/_output_allocators.py");
+    step.dependOn(&update_py.step);
+
+    return .{
+        .lib = lib,
+        .configs_mod = host_configs,
+        .meta_mod = meta_mod,
+        .allocators_py = allocators_py,
+    };
+}
+
+fn buildDumpJson(
+    b: *std.Build,
+    host_target: std.Build.ResolvedTarget,
+    host_optimize: std.lang.Optimize,
+    configs_mod: *std.Build.Module,
+    meta_mod: *std.Build.Module,
+) *std.Build.Step.Compile {
+    return b.addExecutable(.{
+        .name = "dump_json",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/dump_json.zig"),
+            .target = host_target,
+            .optimize = host_optimize,
+            .imports = &.{
+                .{ .name = "configs", .module = configs_mod },
+                .{ .name = "host", .module = meta_mod },
+            },
+        }),
+    });
+}
+
+fn buildGpuRunner(
+    b: *std.Build,
+    host_target: std.Build.ResolvedTarget,
+    host_optimize: std.lang.Optimize,
+    configs_mod: *std.Build.Module,
+    meta_mod: *std.Build.Module,
+    libzigfa: *std.Build.Step.Compile,
+    kit_mod: *std.Build.Module,
+) *std.Build.Step.Compile {
+    const runner_mod = b.createModule(.{
+        .root_source_file = b.path("tests/gpu_runner.zig"),
+        .target = host_target,
+        .optimize = host_optimize,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "configs", .module = configs_mod },
+            .{ .name = "host", .module = meta_mod },
+            .{ .name = "kit", .module = kit_mod },
+        },
+    });
+    runner_mod.linkLibrary(libzigfa);
+    runner_mod.addRPathSpecial("$ORIGIN/../lib");
+    return b.addExecutable(.{
+        .name = "gpu_runner",
+        .root_module = runner_mod,
+    });
+}
+
+fn buildTestHost(
+    b: *std.Build,
+    step: *std.Build.Step,
+    host_target: std.Build.ResolvedTarget,
+    host_optimize: std.lang.Optimize,
+    configs_mod: *std.Build.Module,
+    meta_mod: *std.Build.Module,
+    kit_mod: *std.Build.Module,
+) void {
+    const host_tests = b.addTest(.{
+        .name = "host_tests",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/host_tests.zig"),
+            .target = host_target,
+            .optimize = host_optimize,
+            .link_libc = true,
+            .imports = &.{
+                .{ .name = "configs", .module = configs_mod },
+                .{ .name = "host", .module = meta_mod },
+            },
+        }),
+    });
+    step.dependOn(&b.addRunArtifact(host_tests).step);
+
+    const sol_tests = b.addTest(.{
+        .name = "sol_bench_tests",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/sol_bench.zig"),
+            .target = host_target,
+            .optimize = host_optimize,
+            .link_libc = true,
+            .imports = &.{
+                .{ .name = "configs", .module = configs_mod },
+                .{ .name = "host", .module = meta_mod },
+            },
+        }),
+    });
+    step.dependOn(&b.addRunArtifact(sol_tests).step);
+
+    const tui_tests = b.addTest(.{
+        .name = "tui_report_tests",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/tui_report.zig"),
+            .target = host_target,
+            .optimize = host_optimize,
+            .link_libc = true,
+            .imports = &.{
+                .{ .name = "configs", .module = configs_mod },
+                .{ .name = "host", .module = meta_mod },
+                .{ .name = "kit", .module = kit_mod },
+            },
+        }),
+    });
+    step.dependOn(&b.addRunArtifact(tui_tests).step);
+}
+
+fn buildSolCubin(
+    b: *std.Build,
+    step: *std.Build.Step,
+    optimize: std.lang.Optimize,
+    ptxas: []const u8,
+    fatbinary: []const u8,
+    targets: ?[]const []const u8,
+) ?std.Build.LazyPath {
+    const device_target = b.resolveTargetQuery(std.Target.Query.parse(.{
+        .arch_os_abi = "nvptx64-cuda",
+        .cpu_features = "sm_80+ptx90",
+    }) catch @panic("invalid target"));
+    const sol_mod = b.createModule(.{
+        .root_source_file = b.path("tests/sol_kernels.zig"),
+        .target = device_target,
+        .optimize = optimize,
+    });
+    const kernel = b.addExecutable(.{
+        .name = "sol_bw",
+        .use_llvm = false,
+        .root_module = sol_mod,
+    });
+    const ptx = kernel.getEmittedBin();
+    step.dependOn(&b.addInstallFile(ptx, "ptx/sol_bw.ptx").step);
+
+    const pack = b.addSystemCommand(&.{ fatbinary, "-64" });
+    const cubin = pack.addOutputFileArg2("sol_bw.cubin", .{ .prefix = "--create=" });
+    var images: u32 = 0;
+    for (solCubinTargets()) |target| {
+        if (selected(targets, target)) {
+            const assemble = b.addSystemCommand(&.{ ptxas, b.fmt("-arch={s}", .{target}) });
+            assemble.addFileArg2(ptx, .{});
+            assemble.addArg("-o");
+            const image = assemble.addOutputFileArg2(b.fmt("sol_bw.{s}.cubin", .{target}), .{});
+            pack.addFileArg2(image, .{ .prefix = b.fmt("--image3=kind=elf,sm={s},file=", .{
+                target["sm_".len..],
+            }) });
+            images += 1;
+        }
+    }
+    if (images == 0) return null;
+    step.dependOn(&b.addInstallFile(cubin, "cubin/sol_bw.cubin").step);
+    return cubin;
+}
+
+fn buildAttn(
+    b: *std.Build,
+    step: *std.Build.Step,
+    optimize: std.lang.Optimize,
+    profile: bool,
+    ptxas: []const u8,
+    fatbinary: []const u8,
+    sources: ?[]const []const u8,
+    targets: ?[]const []const u8,
+    head_dims: ?[]const []const u8,
+    variant_names: ?[]const []const u8,
+    cubins: *std.ArrayList(CubinEntry),
+) void {
     var manifest: std.Io.Writer.Allocating = .init(b.allocator);
     var declared: std.Io.Writer.Allocating = .init(b.allocator);
     if (sources != null or targets != null or head_dims != null or variant_names != null) {
@@ -78,60 +625,88 @@ pub fn build(b: *std.Build) void {
                         }
                     }
                     manifest.writer.writeByte('\n') catch @panic("OOM");
-                    addInstance(b, source, index, head_dim, optimize, profile, ptxas, fatbinary, targets);
+                    addAttnInstance(b, step, source, index, head_dim, optimize, profile, ptxas, fatbinary, targets, cubins);
                 }
             }
         }
     }
     const files = b.addWriteFiles();
-    inline for (.{ .{
-        "kernels.manifest", &manifest,
-    }, .{ "kernels.declared", &declared } }) |output| {
-        b.getInstallStep()
-            .dependOn(&b.addInstallFile(files.add(output[0], output[1].written()), output[0]).step);
+    inline for (.{
+        .{ "kernels.manifest", &manifest },
+        .{ "kernels.declared", &declared },
+    }) |output| {
+        step.dependOn(&b.addInstallFile(files.add(output[0], output[1].written()), output[0]).step);
     }
+}
 
-    const tests = b.step("test", "Run the host unit tests");
-    const host_configs = b.createModule(.{
-        .root_source_file = b.path("zig/configs/root.zig"),
-        .target = b.graph.host,
-    });
-    const host_hw_base = b.createModule(.{
-        .root_source_file = b.path("zig/hw/base/root.zig"),
-        .target = b.graph.host,
-        .imports = &.{.{ .name = "configs", .module = host_configs }},
-    });
-    const host_hw_async = b.createModule(.{
-        .root_source_file = b.path("zig/hw/async/root.zig"),
-        .target = b.graph.host,
-        .imports = &.{
-            .{ .name = "configs", .module = host_configs },
-            .{ .name = "hw_base", .module = host_hw_base },
-        },
-    });
-    const mbarrier_tests = b.addTest(.{ .root_module = host_hw_async });
-    tests.dependOn(&b.addRunArtifact(mbarrier_tests).step);
+fn buildOps(
+    b: *std.Build,
+    step: *std.Build.Step,
+    optimize_option: ?std.lang.Optimize,
+    optimize: std.lang.Optimize,
+    ptxas: []const u8,
+    fatbinary: []const u8,
+    sources: ?[]const []const u8,
+    module_names: ?[]const []const u8,
+    targets: ?[]const []const u8,
+    cubins: *std.ArrayList(CubinEntry),
+) void {
+    @setEvalBranchQuota(400_000);
+    var manifest: std.Io.Writer.Allocating = .init(b.allocator);
+    var declared: std.Io.Writer.Allocating = .init(b.allocator);
+    if (sources != null or module_names != null or targets != null) {
+        declared.writer.writeAll("partial\n") catch @panic("OOM");
+    }
+    manifest.writer.writeAll("# kernel module arch") catch @panic("OOM");
+    inline for (@typeInfo(ops.Launch).@"struct".field_names) |field_name| {
+        manifest.writer.print(" {s}", .{field_name}) catch @panic("OOM");
+    }
+    manifest.writer.print("\n# sources sha256 {s}\n# options", .{&sourceDigest(b)}) catch
+        @panic("OOM");
+    if (optimize_option) |mode| {
+        manifest.writer.print(" -Dkernel-optimize={t}", .{mode}) catch @panic("OOM");
+    }
+    const filters = .{ .{ "source", sources }, .{ "module", module_names }, .{ "sm", targets } };
+    inline for (filters) |filter| {
+        for (filter[1] orelse &.{}) |value| {
+            manifest.writer.print(" -D{s}={s}", .{ filter[0], value }) catch @panic("OOM");
+        }
+    }
+    manifest.writer.writeByte('\n') catch @panic("OOM");
 
-    const profile_config = b.addOptions();
-    profile_config.addOption(bool, "profile", true);
-    const host_attn = b.createModule(.{
-        .root_source_file = b.path("zig/attn/root.zig"),
-        .target = b.graph.host,
-        .imports = &.{
-            .{ .name = "configs", .module = host_configs },
-            .{ .name = "hw_base", .module = host_hw_base },
-            .{ .name = "hw_async", .module = host_hw_async },
-            .{ .name = "profile_opts", .module = profile_config.createModule() },
-        },
-    });
-    const attn_tests = b.addTest(.{ .root_module = host_attn });
-    tests.dependOn(&b.addRunArtifact(attn_tests).step);
-
-    const hygiene_tests = b.addTest(.{ .root_module = b.createModule(.{
-        .root_source_file = b.path("tests/zig_import_hygiene.zig"),
-        .target = b.graph.host,
-    }) });
-    tests.dependOn(&b.addRunArtifact(hygiene_tests).step);
+    var module_installs: std.ArrayList(*std.Build.Step) = .empty;
+    inline for (ops.modules) |module| {
+        inline for (module.kernels) |kernel| {
+            declared.writer.print("{s}\n", .{kernel.name}) catch @panic("OOM");
+        }
+        if (selected(sources, module.source) and selected(module_names, module.name)) {
+            const module_targets = selectedOpsTargets(b, module, targets);
+            manifest.writer.print("# targets {s}", .{module.name}) catch @panic("OOM");
+            for (module_targets) |target| {
+                manifest.writer.print(" {s}", .{target}) catch @panic("OOM");
+            }
+            manifest.writer.writeByte('\n') catch @panic("OOM");
+            inline for (module.kernels) |kernel| {
+                manifest.writer.print("{s} {s} {d}", .{ kernel.name, module.name, module.arch }) catch
+                    @panic("OOM");
+                inline for (@typeInfo(ops.Launch).@"struct".field_names) |field_name| {
+                    manifest.writer.print(" {d}", .{@field(kernel.launch, field_name)}) catch
+                        @panic("OOM");
+                }
+                manifest.writer.writeByte('\n') catch @panic("OOM");
+            }
+            addOpsModule(b, module, optimize, ptxas, fatbinary, module_targets, &module_installs, cubins);
+        }
+    }
+    const files = b.addWriteFiles();
+    inline for (.{
+        .{ "ops.manifest", &manifest },
+        .{ "ops.declared", &declared },
+    }) |output| {
+        const install = b.addInstallFile(files.add(output[0], output[1].written()), output[0]);
+        for (module_installs.items) |module_install| install.step.dependOn(module_install);
+        step.dependOn(&install.step);
+    }
 }
 
 fn selected(filter: ?[]const []const u8, name: []const u8) bool {
@@ -148,8 +723,37 @@ fn selectedHeadDim(filter: ?[]const []const u8, head_dim: u32) bool {
     return false;
 }
 
-fn addInstance(
+fn isKnownTarget(name: []const u8) bool {
+    @setEvalBranchQuota(400_000);
+    inline for (comptime std.enums.values(Source)) |source| {
+        for (comptime cubinTargets(source)) |target| {
+            if (std.mem.eql(u8, target, name)) return true;
+        }
+    }
+    inline for (ops.modules) |module| {
+        for (comptime ops.cubinTargets(module)) |target| {
+            if (std.mem.eql(u8, target, name)) return true;
+        }
+    }
+    return false;
+}
+
+fn selectedOpsTargets(
     b: *std.Build,
+    comptime module: ops.Module,
+    filter: ?[]const []const u8,
+) []const []const u8 {
+    if (filter == null) return comptime ops.defaultTargets(module);
+    var list: std.ArrayList([]const u8) = .empty;
+    for (comptime ops.cubinTargets(module)) |target| {
+        if (selected(filter, target)) list.append(b.allocator, target) catch @panic("OOM");
+    }
+    return list.items;
+}
+
+fn addAttnInstance(
+    b: *std.Build,
+    step: *std.Build.Step,
     comptime source: Source,
     comptime index: usize,
     comptime head_dim: u32,
@@ -158,6 +762,7 @@ fn addInstance(
     ptxas: []const u8,
     fatbinary: []const u8,
     targets: ?[]const []const u8,
+    cubins: *std.ArrayList(CubinEntry),
 ) void {
     const variant = comptime configurations.variants(source, head_dim)[index].specialization.name();
     const name = comptime instance(source, variant, head_dim);
@@ -213,7 +818,7 @@ fn addInstance(
     });
     switch (source.family()) {
         .mma_sync => root_mod.addImport("mma_sync", b.createModule(.{
-            .root_source_file = b.path("zig/kernels/mma_sync/root.zig"),
+            .root_source_file = b.path("zig/kernels/attn/mma_sync/root.zig"),
             .target = device_target,
             .optimize = optimize,
             .imports = &.{
@@ -225,12 +830,12 @@ fn addInstance(
         })),
         .wgmma => {
             const device_hw_wgmma = b.createModule(.{
-                .root_source_file = b.path("zig/hw/wgmma/wgmma.zig"),
+                .root_source_file = b.path("zig/hw/wgmma/root.zig"),
                 .target = device_target,
                 .optimize = optimize,
             });
             root_mod.addImport("wgmma", b.createModule(.{
-                .root_source_file = b.path("zig/kernels/wgmma/root.zig"),
+                .root_source_file = b.path("zig/kernels/attn/wgmma/root.zig"),
                 .target = device_target,
                 .optimize = optimize,
                 .imports = &.{
@@ -244,7 +849,7 @@ fn addInstance(
         },
         .tcgen05 => {
             const device_hw_tcgen05 = b.createModule(.{
-                .root_source_file = b.path("zig/hw/tcgen05/tcgen05.zig"),
+                .root_source_file = b.path("zig/hw/tcgen05/root.zig"),
                 .target = device_target,
                 .optimize = optimize,
                 .imports = &.{
@@ -253,7 +858,7 @@ fn addInstance(
                 },
             });
             root_mod.addImport("tcgen05", b.createModule(.{
-                .root_source_file = b.path("zig/kernels/tcgen05/root.zig"),
+                .root_source_file = b.path("zig/kernels/attn/tcgen05/root.zig"),
                 .target = device_target,
                 .optimize = optimize,
                 .imports = &.{
@@ -272,7 +877,7 @@ fn addInstance(
         .root_module = root_mod,
     });
     const ptx = kernel.getEmittedBin();
-    b.getInstallStep().dependOn(&b.addInstallFile(ptx, b.fmt("ptx/{s}.ptx", .{name})).step);
+    step.dependOn(&b.addInstallFile(ptx, b.fmt("ptx/{s}.ptx", .{name})).step);
     const pack = b.addSystemCommand(&.{ fatbinary, "-64" });
     const cubin = pack.addOutputFileArg2(b.fmt("{s}.cubin", .{name}), .{ .prefix = "--create=" });
     var images: u32 = 0;
@@ -288,6 +893,302 @@ fn addInstance(
             images += 1;
         }
     }
-    if (images > 0) b.getInstallStep()
-        .dependOn(&b.addInstallFile(cubin, b.fmt("cubin/{s}.cubin", .{name})).step);
+    if (images > 0) {
+        step.dependOn(&b.addInstallFile(cubin, b.fmt("cubin/{s}.cubin", .{name})).step);
+        cubins.append(b.allocator, .{
+            .name = name,
+            .cubin = cubin,
+            .is_attn = true,
+        }) catch @panic("OOM");
+    }
+}
+
+fn opsModulePtx(
+    b: *std.Build,
+    comptime module: ops.Module,
+    optimize: std.lang.Optimize,
+    cpu: []const u8,
+) std.Build.LazyPath {
+    const device_target = b.resolveTargetQuery(std.Target.Query.parse(.{
+        .arch_os_abi = "nvptx64-cuda",
+        .cpu_features = b.fmt("{s}+ptx90", .{cpu}),
+    }) catch @panic("invalid target"));
+    const device_configs = b.createModule(.{
+        .root_source_file = b.path("zig/configs/root.zig"),
+        .target = device_target,
+        .optimize = optimize,
+    });
+    const device_hw_base = b.createModule(.{
+        .root_source_file = b.path("zig/hw/base/root.zig"),
+        .target = device_target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "configs", .module = device_configs }},
+    });
+    const root_mod = b.createModule(.{
+        .root_source_file = b.path(module.export_path),
+        .target = device_target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "configs", .module = device_configs }},
+    });
+    switch (module.family) {
+        .elementwise => root_mod.addImport("elementwise", b.createModule(.{
+            .root_source_file = b.path("zig/kernels/elementwise/root.zig"),
+            .target = device_target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "configs", .module = device_configs },
+                .{ .name = "hw_base", .module = device_hw_base },
+            },
+        })),
+        .gemm_mma_sync => root_mod.addImport("gemm_mma_sync", b.createModule(.{
+            .root_source_file = b.path("zig/kernels/gemm/mma_sync/root.zig"),
+            .target = device_target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "configs", .module = device_configs },
+                .{ .name = "hw_base", .module = device_hw_base },
+            },
+        })),
+        .quant => root_mod.addImport("quant", b.createModule(.{
+            .root_source_file = b.path("zig/kernels/quant/root.zig"),
+            .target = device_target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "configs", .module = device_configs },
+                .{ .name = "hw_base", .module = device_hw_base },
+            },
+        })),
+        .decode_reduce => root_mod.addImport("decode_reduce", b.createModule(.{
+            .root_source_file = b.path("zig/kernels/gemm/decode_reduce.zig"),
+            .target = device_target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "configs", .module = device_configs },
+                .{ .name = "hw_base", .module = device_hw_base },
+            },
+        })),
+        .norm_registers => {
+            const build_options = b.addOptions();
+            build_options.addOption(usize, "variant", module.variant);
+            root_mod.addImport("build_options", build_options.createModule());
+            root_mod.addImport("norm_registers", b.createModule(.{
+                .root_source_file = b.path("zig/kernels/norm/registers.zig"),
+                .target = device_target,
+                .optimize = optimize,
+                .imports = &.{
+                    .{ .name = "configs", .module = device_configs },
+                    .{ .name = "hw_base", .module = device_hw_base },
+                },
+            }));
+        },
+        .norm_bulk => {
+            const build_options = b.addOptions();
+            build_options.addOption(usize, "variant", module.variant);
+            root_mod.addImport("build_options", build_options.createModule());
+            const device_hw_async = b.createModule(.{
+                .root_source_file = b.path("zig/hw/async/root.zig"),
+                .target = device_target,
+                .optimize = optimize,
+                .imports = &.{
+                    .{ .name = "configs", .module = device_configs },
+                    .{ .name = "hw_base", .module = device_hw_base },
+                },
+            });
+            root_mod.addImport("norm_bulk", b.createModule(.{
+                .root_source_file = b.path("zig/kernels/norm/bulk.zig"),
+                .target = device_target,
+                .optimize = optimize,
+                .imports = &.{
+                    .{ .name = "configs", .module = device_configs },
+                    .{ .name = "hw_base", .module = device_hw_base },
+                    .{ .name = "hw_async", .module = device_hw_async },
+                },
+            }));
+        },
+        .gemm_wgmma => {
+            const device_hw_async = b.createModule(.{
+                .root_source_file = b.path("zig/hw/async/root.zig"),
+                .target = device_target,
+                .optimize = optimize,
+                .imports = &.{
+                    .{ .name = "configs", .module = device_configs },
+                    .{ .name = "hw_base", .module = device_hw_base },
+                },
+            });
+            const device_hw_wgmma = b.createModule(.{
+                .root_source_file = b.path("zig/hw/wgmma/root.zig"),
+                .target = device_target,
+                .optimize = optimize,
+            });
+            root_mod.addImport("gemm_wgmma", b.createModule(.{
+                .root_source_file = b.path("zig/kernels/gemm/wgmma/root.zig"),
+                .target = device_target,
+                .optimize = optimize,
+                .imports = &.{
+                    .{ .name = "configs", .module = device_configs },
+                    .{ .name = "hw_base", .module = device_hw_base },
+                    .{ .name = "hw_async", .module = device_hw_async },
+                    .{ .name = "hw_wgmma", .module = device_hw_wgmma },
+                },
+            }));
+        },
+        .gemm_tcgen05 => {
+            const device_hw_async = b.createModule(.{
+                .root_source_file = b.path("zig/hw/async/root.zig"),
+                .target = device_target,
+                .optimize = optimize,
+                .imports = &.{
+                    .{ .name = "configs", .module = device_configs },
+                    .{ .name = "hw_base", .module = device_hw_base },
+                },
+            });
+            const device_hw_tcgen05 = b.createModule(.{
+                .root_source_file = b.path("zig/hw/tcgen05/root.zig"),
+                .target = device_target,
+                .optimize = optimize,
+                .imports = &.{
+                    .{ .name = "configs", .module = device_configs },
+                    .{ .name = "hw_base", .module = device_hw_base },
+                },
+            });
+            root_mod.addImport("gemm_tcgen05", b.createModule(.{
+                .root_source_file = b.path("zig/kernels/gemm/tcgen05/root.zig"),
+                .target = device_target,
+                .optimize = optimize,
+                .imports = &.{
+                    .{ .name = "configs", .module = device_configs },
+                    .{ .name = "hw_base", .module = device_hw_base },
+                    .{ .name = "hw_async", .module = device_hw_async },
+                    .{ .name = "hw_tcgen05", .module = device_hw_tcgen05 },
+                },
+            }));
+        },
+        .gemm_sm120 => {
+            const device_hw_async = b.createModule(.{
+                .root_source_file = b.path("zig/hw/async/root.zig"),
+                .target = device_target,
+                .optimize = optimize,
+                .imports = &.{
+                    .{ .name = "configs", .module = device_configs },
+                    .{ .name = "hw_base", .module = device_hw_base },
+                },
+            });
+            const device_hw_mma_sm120 = b.createModule(.{
+                .root_source_file = b.path("zig/hw/mma_sm120/mma_sm120.zig"),
+                .target = device_target,
+                .optimize = optimize,
+            });
+            root_mod.addImport("gemm_sm120", b.createModule(.{
+                .root_source_file = b.path("zig/kernels/gemm/sm120/root.zig"),
+                .target = device_target,
+                .optimize = optimize,
+                .imports = &.{
+                    .{ .name = "configs", .module = device_configs },
+                    .{ .name = "hw_base", .module = device_hw_base },
+                    .{ .name = "hw_async", .module = device_hw_async },
+                    .{ .name = "hw_mma_sm120", .module = device_hw_mma_sm120 },
+                },
+            }));
+        },
+    }
+    const own = std.mem.eql(u8, cpu, ops.ownCpu(module));
+    const kernel = b.addExecutable(.{
+        .name = if (own) module.name else b.fmt("{s}_sm{s}", .{ module.name, cpu["sm_".len..] }),
+        .use_llvm = false,
+        .root_module = root_mod,
+    });
+    return kernel.getEmittedBin();
+}
+
+fn addOpsModule(
+    b: *std.Build,
+    comptime module: ops.Module,
+    optimize: std.lang.Optimize,
+    ptxas: []const u8,
+    fatbinary: []const u8,
+    targets: []const []const u8,
+    installs: *std.ArrayList(*std.Build.Step),
+    cubins: *std.ArrayList(CubinEntry),
+) void {
+    if (targets.len == 0) {
+        const ptx = opsModulePtx(b, module, optimize, ops.ownCpu(module));
+        const ptx_install = b.addInstallFile(ptx, b.fmt("ptx/{s}.ptx", .{module.name}));
+        installs.append(b.allocator, &ptx_install.step) catch @panic("OOM");
+        return;
+    }
+    const pack = b.addSystemCommand(&.{ fatbinary, "-64" });
+    const cubin = pack.addOutputFileArg2(b.fmt("{s}.cubin", .{module.name}), .{ .prefix = "--create=" });
+    var cpus: [8][]const u8 = undefined;
+    var ptxs: [8]std.Build.LazyPath = undefined;
+    var compiled: usize = 0;
+    for (targets) |target| {
+        const cpu = ops.ptxCpu(module, target);
+        const ptx = for (cpus[0..compiled], ptxs[0..compiled]) |known, known_ptx| {
+            if (std.mem.eql(u8, known, cpu)) break known_ptx;
+        } else ptx: {
+            const ptx = opsModulePtx(b, module, optimize, cpu);
+            const name = if (std.mem.eql(u8, cpu, ops.ownCpu(module)))
+                b.fmt("ptx/{s}.ptx", .{module.name})
+            else
+                b.fmt("ptx/{s}.sm{s}.ptx", .{ module.name, cpu["sm_".len..] });
+            const ptx_install = b.addInstallFile(ptx, name);
+            installs.append(b.allocator, &ptx_install.step) catch @panic("OOM");
+            cpus[compiled] = cpu;
+            ptxs[compiled] = ptx;
+            compiled += 1;
+            break :ptx ptx;
+        };
+        const assemble = b.addSystemCommand(&.{ ptxas, b.fmt("-arch={s}", .{target}) });
+        assemble.addFileArg2(ptx, .{});
+        assemble.addArg("-o");
+        const image = assemble.addOutputFileArg2(b.fmt("{s}.{s}.cubin", .{ module.name, target }), .{});
+        pack.addFileArg2(image, .{ .prefix = b.fmt("--image3=kind=elf,sm={s},file=", .{
+            target["sm_".len..],
+        }) });
+    }
+    const cubin_install = b.addInstallFile(cubin, b.fmt("cubin/{s}.cubin", .{module.name}));
+    installs.append(b.allocator, &cubin_install.step) catch @panic("OOM");
+    cubins.append(b.allocator, .{
+        .name = module.name,
+        .cubin = cubin,
+        .ops_family = module.family,
+    }) catch @panic("OOM");
+}
+
+fn sourceDigest(b: *std.Build) [Sha256.digest_length * 2]u8 {
+    const io = b.graph.io;
+    const zig_path = b.root().join(b.allocator, "zig") catch @panic("OOM");
+    var zig_dir = zig_path.root_dir.handle.openDir(io, zig_path.sub_path, .{ .iterate = true }) catch |err|
+        std.process.fatal("unable to open zig/: {t}", .{err});
+    defer zig_dir.close(io);
+
+    var paths: std.ArrayList([]const u8) = .empty;
+    paths.append(b.allocator, "build.zig") catch @panic("OOM");
+    var walker = zig_dir.walk(b.allocator) catch @panic("OOM");
+    defer walker.deinit(io);
+    while (walker.next(io) catch |err| std.process.fatal("unable to walk zig/: {t}", .{err})) |entry| {
+        if (entry.kind == .file and std.mem.endsWith(u8, entry.basename, ".zig")) {
+            paths.append(b.allocator, b.fmt("zig/{s}", .{entry.path})) catch @panic("OOM");
+        }
+    }
+    std.mem.sortUnstable([]const u8, paths.items, {}, lessThan);
+
+    var digest: Sha256 = .init(.{});
+    for (paths.items) |path| {
+        b.dependOnFileContents(b.path(path));
+        const full = b.root().join(b.allocator, path) catch @panic("OOM");
+        const contents = full.root_dir.handle.readFileAlloc(io, full.sub_path, b.allocator, .unlimited) catch |err|
+            std.process.fatal("unable to read {s}: {t}", .{ path, err });
+        var size: [8]u8 = undefined;
+        std.mem.writeInt(u64, &size, contents.len, .little);
+        digest.update(path);
+        digest.update(&.{0});
+        digest.update(&size);
+        digest.update(contents);
+    }
+    return std.fmt.bytesToHex(digest.finalResult(), .lower);
+}
+
+fn lessThan(_: void, lhs: []const u8, rhs: []const u8) bool {
+    return std.mem.lessThan(u8, lhs, rhs);
 }

@@ -1,0 +1,13 @@
+.{
+    .name = .zig_flash_attn,
+    .version = "0.0.1",
+    .dependencies = .{
+        .kit = .{
+            .url = "kit-0.0.0-1RjPzvhOWAAFsDzZ_UXDCloN4s8UEHEbIsuWejsI8RJL",
+            .hash = "kit-0.0.0-1RjPzvhOWAAFsDzZ_UXDCloN4s8UEHEbIsuWejsI8RJL",
+        },
+    },
+    .minimum_zig_version = "0.18.0-dev.2032+175679034",
+    .paths = .{""},
+    .fingerprint = 0x1fb975b47496bbd9,
+}
