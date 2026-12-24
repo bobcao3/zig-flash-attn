@@ -1,0 +1,997 @@
+//! Single-source-of-truth Zig `comptime` ABI engine for Apache TVM FFI, PyTorch Stable C ABI,
+//! AOTInductor direct C shims, host output-layout resolution, validation, and roofline work counts.
+//!
+//! Derives `__tvm_ffi_<op>`, `aoti_torch_cuda_<ns>_<op>`, `boxed_<ns>_<op>`, `zig_ops_manifest`,
+//! `zig_register_all_ops`, ONE generic `zig_op_workspace_bytes` (delegating directly to
+//! `Op.outputLayouts` with `HostLayoutEvaluator`), ONE generic `zig_op_work_counts`, and
+//! `zig_last_error`. Contains zero symbolic tape in `libzigfa.so`.
+
+const std = @import("std");
+const types = @import("../select/types.zig");
+const device = @import("../cuda/device.zig");
+pub const tensor_layout = @import("tensor_layout.zig");
+
+pub const DeviceInfo = tensor_layout.DeviceInfo;
+pub const kDLCPU = tensor_layout.kDLCPU;
+pub const kDLCUDA = tensor_layout.kDLCUDA;
+pub const kDLInt = tensor_layout.kDLInt;
+pub const kDLUInt = tensor_layout.kDLUInt;
+pub const kDLFloat = tensor_layout.kDLFloat;
+pub const kDLBfloat = tensor_layout.kDLBfloat;
+pub const kDLBool = tensor_layout.kDLBool;
+pub const kDLFloat8_e4m3fn = tensor_layout.kDLFloat8_e4m3fn;
+pub const kDLFloat8_e5m2 = tensor_layout.kDLFloat8_e5m2;
+pub const kDLFloat8_e8m0fnu = tensor_layout.kDLFloat8_e8m0fnu;
+pub const DLDevice = tensor_layout.DLDevice;
+pub const DLDataType = tensor_layout.DLDataType;
+pub const DLTensor = tensor_layout.DLTensor;
+pub const Tensor = tensor_layout.Tensor;
+pub const MutTensor = tensor_layout.MutTensor;
+pub const ParamKind = tensor_layout.ParamKind;
+pub const ElementType = tensor_layout.ElementType;
+pub const max_ndim = tensor_layout.max_ndim;
+pub const max_params = tensor_layout.max_params;
+pub const max_outputs = tensor_layout.max_outputs;
+pub const BufferRole = tensor_layout.BufferRole;
+pub const StrideRule = tensor_layout.StrideRule;
+pub const OutputPresence = tensor_layout.OutputPresence;
+pub const ComputeUnit = tensor_layout.ComputeUnit;
+pub const WorkCounts = tensor_layout.WorkCounts;
+pub const LayoutBranch = tensor_layout.LayoutBranch;
+pub const HostLayoutEvaluator = tensor_layout.HostLayoutEvaluator;
+pub const OutputLayoutArgs = tensor_layout.OutputLayoutArgs;
+pub const OutputLayoutArgsWithExtents = tensor_layout.OutputLayoutArgsWithExtents;
+pub const OpOutputLayoutArgs = tensor_layout.OpOutputLayoutArgs;
+pub const OutputLayouts = tensor_layout.OutputLayouts;
+pub const fp8GemmWorkspaceBoundBytes = tensor_layout.fp8GemmWorkspaceBoundBytes;
+pub const leadingAxisProductDL = tensor_layout.leadingAxisProductDL;
+pub const lastAxisDL = tensor_layout.lastAxisDL;
+pub const optionalBytesDL = tensor_layout.optionalBytesDL;
+pub const optionalMutBytesDL = tensor_layout.optionalMutBytesDL;
+
+extern "c" fn dlopen(filename: ?[*:0]const u8, flags: c_int) ?*anyopaque;
+extern "c" fn dlsym(handle: ?*anyopaque, symbol: [*:0]const u8) ?*anyopaque;
+
+const RTLD_DEFAULT: ?*anyopaque = null;
+
+pub const AOTITorchError = i32;
+pub const TorchLibraryHandle = ?*anyopaque;
+pub const AtenTensorHandle = ?*anyopaque;
+pub const StableIValue = u64;
+pub const BoxedFn = *const fn ([*]StableIValue, u64, u64) callconv(.c) void;
+
+pub const kTVMFFINone: i32 = 0;
+pub const kTVMFFIInt: i32 = 1;
+pub const kTVMFFIBool: i32 = 2;
+pub const kTVMFFIFloat: i32 = 3;
+pub const kTVMFFIOpaquePtr: i32 = 4;
+pub const kTVMFFIDLTensorPtr: i32 = 7;
+
+pub const TVMFFIAny = extern struct {
+    type_index: i32,
+    zero_padding: u32,
+    payload: extern union {
+        v_int64: i64,
+        v_float64: f64,
+        v_ptr: ?*anyopaque,
+        v_uint64: u64,
+    },
+};
+
+pub const CUstream = ?*anyopaque;
+
+threadlocal var last_err_msg: [*:0]const u8 = "unknown error";
+
+pub fn lastError() [*:0]const u8 {
+    return last_err_msg;
+}
+
+const FnTvmEnvGetStream = *const fn (i32, i32) callconv(.c) ?*anyopaque;
+const FnTvmErrorSet = *const fn ([*:0]const u8, [*:0]const u8) callconv(.c) void;
+var tvm_syms_checked: std.atomic.Value(u32) = .init(0);
+var p_tvm_get_stream: ?FnTvmEnvGetStream = null;
+var p_tvm_err_set: ?FnTvmErrorSet = null;
+
+fn resolveTvmSyms() void {
+    if (tvm_syms_checked.load(.acquire) != 0) return;
+    if (dlsym(RTLD_DEFAULT, "TVMFFIEnvGetStream")) |p| {
+        p_tvm_get_stream = @ptrCast(@alignCast(p));
+    }
+    if (dlsym(RTLD_DEFAULT, "TVMFFIErrorSetRaisedFromCStr")) |p| {
+        p_tvm_err_set = @ptrCast(@alignCast(p));
+    }
+    tvm_syms_checked.store(1, .release);
+}
+
+fn setTvmError(msg: [*:0]const u8) void {
+    last_err_msg = msg;
+    resolveTvmSyms();
+    if (p_tvm_err_set) |f| f("RuntimeError", msg);
+}
+
+fn cShimType(comptime kind: ParamKind) type {
+    return switch (kind) {
+        .tensor, .mut_tensor => AtenTensorHandle,
+        .opt_tensor, .opt_mut_tensor => ?*const AtenTensorHandle,
+        .int, .int_enum => i64,
+        .float => f64,
+        .bool => i32,
+    };
+}
+
+fn cDeclType(comptime kind: ParamKind) []const u8 {
+    return switch (kind) {
+        .tensor, .mut_tensor => "AtenTensorHandle",
+        .opt_tensor, .opt_mut_tensor => "AtenTensorHandle*",
+        .int, .int_enum => "int64_t",
+        .float => "double",
+        .bool => "int32_t",
+    };
+}
+
+pub fn OpParams(comptime Op: type) type {
+    if (@hasDecl(Op, "Params")) return Op.Params;
+    const fn_info = @typeInfo(@TypeOf(Op.launch)).@"fn";
+    return fn_info.param_types[0].?;
+}
+
+pub fn layoutArgsFromParams(comptime Op: type, params: OpParams(Op)) !OpOutputLayoutArgs(HostLayoutEvaluator, Op) {
+    const Params = OpParams(Op);
+    const extent_fields = comptime tensor_layout.opExtentScalarFields(Op);
+    const ArgsT = OpOutputLayoutArgs(HostLayoutEvaluator, Op);
+    const s_info = @typeInfo(Params).@"struct";
+    var args: ArgsT = undefined;
+
+    inline for (s_info.field_names, s_info.field_types) |fname, ft| {
+        const k = comptime ParamKind.fromZigType(ft);
+        const val = @field(params, fname);
+        switch (k) {
+            .tensor => @field(args, fname) = try HostLayoutEvaluator.TensorDescriptor.fromDL(val.dl),
+            .opt_tensor => @field(args, fname) = if (val) |t| try HostLayoutEvaluator.TensorDescriptor.fromDL(t.dl) else null,
+            .mut_tensor => @field(args, fname) = try HostLayoutEvaluator.CallerOutput.fromDL(val.dl),
+            .opt_mut_tensor => @field(args, fname) = try HostLayoutEvaluator.CallerOutput.fromOptDL(val),
+            .int => {
+                if (comptime tensor_layout.isExtentScalarField(extent_fields, fname)) {
+                    if (val < 0) return error.InvalidShape;
+                    @field(args, fname) = @intCast(val);
+                } else {
+                    @field(args, fname) = val;
+                }
+            },
+            .int_enum, .float, .bool => @field(args, fname) = val,
+        }
+    }
+    return args;
+}
+
+pub fn resolveHostOutputLayouts(
+    comptime Op: type,
+    dev: DeviceInfo,
+    args: OpOutputLayoutArgs(HostLayoutEvaluator, Op),
+) !OutputLayouts(HostLayoutEvaluator, OpParams(Op)) {
+    const Params = OpParams(Op);
+    const s_info = @typeInfo(Params).@"struct";
+    const eval: HostLayoutEvaluator = .{ .device = dev };
+    var layouts = try Op.outputLayouts(&eval, args);
+
+    // Collapse concrete 0-byte optional workspace buffers to `null` for native callers.
+    inline for (s_info.field_names, s_info.field_types) |fname, ft| {
+        const k = comptime ParamKind.fromZigType(ft);
+        if (k == .opt_mut_tensor) {
+            if (@field(layouts, fname)) |buf| {
+                if (buf.role == .workspace and (try buf.nbytes()) == 0) {
+                    @field(layouts, fname) = null;
+                }
+            }
+        }
+    }
+    return layouts;
+}
+
+pub fn validateOutputBuffers(
+    comptime Op: type,
+    dev: DeviceInfo,
+    params: OpParams(Op),
+) !void {
+    const Params = OpParams(Op);
+    const s_info = @typeInfo(Params).@"struct";
+    const args = try layoutArgsFromParams(Op, params);
+    const eval: HostLayoutEvaluator = .{ .device = dev };
+    const layouts = try Op.outputLayouts(&eval, args);
+
+    inline for (s_info.field_names, s_info.field_types) |fname, ft| {
+        const k = comptime ParamKind.fromZigType(ft);
+        if (k == .mut_tensor) {
+            try @field(layouts, fname).validateDL(@field(params, fname).dl);
+        } else if (k == .opt_mut_tensor) {
+            const actual_opt = @field(params, fname);
+            if (@field(layouts, fname)) |expected| {
+                if (expected.role == .workspace) {
+                    const req_bytes = try expected.nbytes();
+                    if (actual_opt) |actual| {
+                        try expected.validateDL(actual.dl);
+                    } else if (req_bytes > 0) {
+                        return error.WorkspaceRequired;
+                    }
+                } else {
+                    const actual = actual_opt orelse return error.MissingOutput;
+                    try expected.validateDL(actual.dl);
+                }
+            } else if (actual_opt != null) {
+                return error.UnexpectedOptionalOutput;
+            }
+        }
+    }
+}
+
+pub const Abi = struct {
+    const FnInitImpl = *const fn ([*:0]const u8, [*:0]const u8, [*:0]const u8, u32, *TorchLibraryHandle) callconv(.c) AOTITorchError;
+    const FnImpl = *const fn (TorchLibraryHandle, [*:0]const u8, BoxedFn, u64) callconv(.c) AOTITorchError;
+    const FnAbiVersion = *const fn () callconv(.c) u64;
+    const FnGetDataPtr = *const fn (AtenTensorHandle, *?*anyopaque) callconv(.c) AOTITorchError;
+    const FnGetDim = *const fn (AtenTensorHandle, *i64) callconv(.c) AOTITorchError;
+    const FnGetSizes = *const fn (AtenTensorHandle, *?[*]i64) callconv(.c) AOTITorchError;
+    const FnGetStrides = *const fn (AtenTensorHandle, *?[*]i64) callconv(.c) AOTITorchError;
+    const FnGetDtype = *const fn (AtenTensorHandle, *i32) callconv(.c) AOTITorchError;
+    const FnGetDevType = *const fn (AtenTensorHandle, *i32) callconv(.c) AOTITorchError;
+    const FnGetDevIdx = *const fn (AtenTensorHandle, *i32) callconv(.c) AOTITorchError;
+    const FnGetStream = *const fn (i32, *?*anyopaque) callconv(.c) AOTITorchError;
+    const FnDelTensor = *const fn (AtenTensorHandle) callconv(.c) AOTITorchError;
+    const FnDelSiv = *const fn (*StableIValue) callconv(.c) AOTITorchError;
+    const FnCheck = *const fn (bool, [*:0]const u8, [*:0]const u8, u32, [*:0]const u8) callconv(.c) void;
+    const FnConstI32 = *const fn () callconv(.c) i32;
+
+    pub var init_impl: FnInitImpl = undefined;
+    pub var register_impl: FnImpl = undefined;
+    pub var abi_version: FnAbiVersion = undefined;
+    pub var get_data_ptr: FnGetDataPtr = undefined;
+    pub var get_dim: FnGetDim = undefined;
+    pub var get_sizes: FnGetSizes = undefined;
+    pub var get_strides: FnGetStrides = undefined;
+    pub var get_dtype: FnGetDtype = undefined;
+    pub var get_dev_type: FnGetDevType = undefined;
+    pub var get_dev_idx: FnGetDevIdx = undefined;
+    pub var get_stream: FnGetStream = undefined;
+    pub var del_tensor: FnDelTensor = undefined;
+    pub var del_siv: FnDelSiv = undefined;
+    pub var check: FnCheck = undefined;
+
+    var dev_cuda: i32 = 0;
+    var dtype_f32: i32 = 0;
+    var dtype_bf16: i32 = 0;
+    var dtype_f16: i32 = 0;
+    var dtype_fp8_e4m3fn: i32 = 0;
+    var dtype_fp8_e5m2: i32 = 0;
+    var dtype_fp8_e8m0fnu: i32 = 0;
+    var dtype_i32: i32 = 0;
+    var dtype_i64: i32 = 0;
+    var dtype_u8: i32 = 0;
+    var dtype_bool: i32 = 0;
+    pub var lib_impl: TorchLibraryHandle = null;
+
+    fn sym(comptime T: type, lib: ?*anyopaque, name: [*:0]const u8) ?T {
+        const p = dlsym(lib, name) orelse return null;
+        return @ptrCast(@alignCast(p));
+    }
+
+    pub fn load(libtorch_path: [*:0]const u8) bool {
+        const lt = dlopen(libtorch_path, 1) orelse return false;
+        init_impl = sym(FnInitImpl, lt, "aoti_torch_library_init_impl") orelse return false;
+        register_impl = sym(FnImpl, lt, "torch_library_impl") orelse return false;
+        abi_version = sym(FnAbiVersion, lt, "aoti_torch_abi_version") orelse return false;
+        get_data_ptr = sym(FnGetDataPtr, lt, "aoti_torch_get_data_ptr") orelse return false;
+        get_dim = sym(FnGetDim, lt, "aoti_torch_get_dim") orelse return false;
+        get_sizes = sym(FnGetSizes, lt, "aoti_torch_get_sizes") orelse return false;
+        get_strides = sym(FnGetStrides, lt, "aoti_torch_get_strides") orelse return false;
+        get_dtype = sym(FnGetDtype, lt, "aoti_torch_get_dtype") orelse return false;
+        get_dev_type = sym(FnGetDevType, lt, "aoti_torch_get_device_type") orelse return false;
+        get_dev_idx = sym(FnGetDevIdx, lt, "aoti_torch_get_device_index") orelse return false;
+        get_stream = sym(FnGetStream, lt, "aoti_torch_get_current_cuda_stream") orelse return false;
+        del_tensor = sym(FnDelTensor, lt, "aoti_torch_delete_tensor_object") orelse return false;
+        del_siv = sym(FnDelSiv, lt, "torch_delete_stable_ivalue") orelse return false;
+        check = sym(FnCheck, lt, "aoti_torch_check") orelse return false;
+
+        dev_cuda = (sym(FnConstI32, lt, "aoti_torch_device_type_cuda") orelse return false)();
+        dtype_f32 = (sym(FnConstI32, lt, "aoti_torch_dtype_float32") orelse return false)();
+        dtype_bf16 = (sym(FnConstI32, lt, "aoti_torch_dtype_bfloat16") orelse return false)();
+        dtype_f16 = (sym(FnConstI32, lt, "aoti_torch_dtype_float16") orelse return false)();
+        dtype_fp8_e4m3fn = (sym(FnConstI32, lt, "aoti_torch_dtype_float8_e4m3fn") orelse return false)();
+        dtype_fp8_e5m2 = (sym(FnConstI32, lt, "aoti_torch_dtype_float8_e5m2") orelse return false)();
+        dtype_fp8_e8m0fnu = (sym(FnConstI32, lt, "aoti_torch_dtype_float8_e8m0fnu") orelse return false)();
+        dtype_i32 = (sym(FnConstI32, lt, "aoti_torch_dtype_int32") orelse return false)();
+        dtype_i64 = (sym(FnConstI32, lt, "aoti_torch_dtype_int64") orelse return false)();
+        dtype_u8 = (sym(FnConstI32, lt, "aoti_torch_dtype_uint8") orelse return false)();
+        dtype_bool = (sym(FnConstI32, lt, "aoti_torch_dtype_bool") orelse return false)();
+        return true;
+    }
+
+    inline fn mapDtype(torch_dtype: i32) DLDataType {
+        if (torch_dtype == dtype_bf16) return .{ .code = kDLBfloat, .bits = 16, .lanes = 1 };
+        if (torch_dtype == dtype_f32) return .{ .code = kDLFloat, .bits = 32, .lanes = 1 };
+        if (torch_dtype == dtype_f16) return .{ .code = kDLFloat, .bits = 16, .lanes = 1 };
+        if (torch_dtype == dtype_fp8_e4m3fn) return .{ .code = kDLFloat8_e4m3fn, .bits = 8, .lanes = 1 };
+        if (torch_dtype == dtype_fp8_e5m2) return .{ .code = kDLFloat8_e5m2, .bits = 8, .lanes = 1 };
+        if (torch_dtype == dtype_fp8_e8m0fnu) return .{ .code = kDLFloat8_e8m0fnu, .bits = 8, .lanes = 1 };
+        if (torch_dtype == dtype_i32) return .{ .code = kDLInt, .bits = 32, .lanes = 1 };
+        if (torch_dtype == dtype_i64) return .{ .code = kDLInt, .bits = 64, .lanes = 1 };
+        if (torch_dtype == dtype_u8) return .{ .code = kDLUInt, .bits = 8, .lanes = 1 };
+        if (torch_dtype == dtype_bool) return .{ .code = kDLBool, .bits = 8, .lanes = 1 };
+        return .{ .code = 255, .bits = 0, .lanes = 0 };
+    }
+
+    pub inline fn fillDL(ath: AtenTensorHandle, dl: *DLTensor) void {
+        var data: ?*anyopaque = null;
+        var dim: i64 = 0;
+        var sizes: ?[*]i64 = null;
+        var strides: ?[*]i64 = null;
+        var dtype: i32 = 0;
+        var dev_type: i32 = 0;
+        var dev_idx: i32 = 0;
+        _ = get_data_ptr(ath, &data);
+        _ = get_dim(ath, &dim);
+        _ = get_sizes(ath, &sizes);
+        _ = get_strides(ath, &strides);
+        _ = get_dtype(ath, &dtype);
+        _ = get_dev_type(ath, &dev_type);
+        _ = get_dev_idx(ath, &dev_idx);
+        dl.* = .{
+            .data = data,
+            .device = .{
+                .device_type = if (dev_type == dev_cuda) kDLCUDA else kDLCPU,
+                .device_id = dev_idx,
+            },
+            .ndim = @intCast(dim),
+            .dtype = mapDtype(dtype),
+            .shape = sizes,
+            .strides = strides,
+            .byte_offset = 0,
+        };
+    }
+
+    pub inline fn takeOptTensor(slot: StableIValue) AtenTensorHandle {
+        const sivp: ?*StableIValue = @ptrFromInt(slot);
+        if (sivp) |p| {
+            const ath: AtenTensorHandle = @ptrFromInt(p.*);
+            _ = del_siv(p);
+            return ath;
+        }
+        return null;
+    }
+};
+
+fn decodeElementI64(raw: i64) !ElementType {
+    if (raw < 0 or raw > std.math.maxInt(u8)) return error.UnsupportedDtype;
+    return std.enums.fromInt(ElementType, @as(u8, @intCast(raw))) orelse error.UnsupportedDtype;
+}
+
+const FlatArgCursor = struct {
+    ptr: [*]const i64,
+    len: usize,
+    pos: usize = 0,
+
+    fn next(self: *FlatArgCursor) !i64 {
+        if (self.pos >= self.len) return error.InvalidArgCount;
+        const v = self.ptr[self.pos];
+        self.pos += 1;
+        return v;
+    }
+
+    fn nextU64(self: *FlatArgCursor) !u64 {
+        const v = try self.next();
+        if (v < 0) return error.InvalidShape;
+        return @intCast(v);
+    }
+
+    fn nextTensorDescriptor(self: *FlatArgCursor, cuda_dev: DLDevice) !HostLayoutEvaluator.TensorDescriptor {
+        const et = try decodeElementI64(try self.next());
+        const nd_raw = try self.nextU64();
+        if (nd_raw > max_ndim) return error.InvalidRank;
+        const nd: u8 = @intCast(nd_raw);
+        var desc: HostLayoutEvaluator.TensorDescriptor = .{
+            .element_type = et,
+            .ndim = nd,
+            .device = cuda_dev,
+        };
+        for (0..nd) |k| desc.shape[k] = try self.nextU64();
+        return desc;
+    }
+
+    fn nextOptTensorDescriptor(self: *FlatArgCursor, cuda_dev: DLDevice) !?HostLayoutEvaluator.TensorDescriptor {
+        const et_raw = try self.next();
+        const nd_raw = try self.nextU64();
+        if (et_raw == 0) return null;
+        if (nd_raw > max_ndim) return error.InvalidRank;
+        const nd: u8 = @intCast(nd_raw);
+        var desc: HostLayoutEvaluator.TensorDescriptor = .{
+            .element_type = try decodeElementI64(et_raw),
+            .ndim = nd,
+            .device = cuda_dev,
+        };
+        for (0..nd) |k| desc.shape[k] = try self.nextU64();
+        return desc;
+    }
+
+    fn nextCallerOutput(self: *FlatArgCursor, cuda_dev: DLDevice) !HostLayoutEvaluator.CallerOutput {
+        const pres_raw = try self.next();
+        if (pres_raw < 0 or pres_raw > 2) return error.InvalidHint;
+        const pres: OutputPresence = @fromBackingInt(@as(u8, @intCast(pres_raw)));
+        if (pres == .default or pres == .omitted) return .{ .presence = pres };
+        const et_raw = try self.next();
+        const et: ?ElementType = if (et_raw == 0) null else try decodeElementI64(et_raw);
+        const has_le = try self.next();
+        const le: ?u64 = if (has_le != 0) try self.nextU64() else null;
+        return .{
+            .presence = pres,
+            .element_type = et,
+            .last_extent = le,
+            .device = cuda_dev,
+        };
+    }
+};
+
+pub fn BindOp(comptime ns: [:0]const u8, comptime name: [:0]const u8, comptime Op: type) type {
+    comptime {
+        @setEvalBranchQuota(50_000);
+        if (!@hasDecl(Op, "launch")) {
+            @compileError("Op '" ++ name ++ "' struct must define `pub fn launch(Params, CUstream) !void`");
+        }
+        if (!@hasDecl(Op, "outputLayouts")) {
+            @compileError("Op '" ++ name ++ "' struct must define `pub fn outputLayouts(eval: anytype, args) !OutputLayouts`");
+        }
+        if (!@hasDecl(Op, "workCounts")) {
+            @compileError("Op '" ++ name ++ "' struct must define `pub fn workCounts(Params) WorkCounts`");
+        }
+    }
+
+    const impl = Op.launch;
+    const work_fn = Op.workCounts;
+    const extent_fields = comptime tensor_layout.opExtentScalarFields(Op);
+
+    const fn_info = @typeInfo(@TypeOf(impl)).@"fn";
+    comptime {
+        if (fn_info.param_types.len != 2 or fn_info.param_types[1].? != CUstream) {
+            @compileError("Op '" ++ name ++ "' `.launch` must have signature `fn (Params, CUstream) !void`");
+        }
+    }
+
+    const ParamsT = OpParams(Op);
+    comptime {
+        if (fn_info.param_types[0].? != ParamsT) {
+            @compileError("Op '" ++ name ++ "' `launch` first parameter must match `Op.Params`");
+        }
+        const work_info = @typeInfo(@TypeOf(work_fn)).@"fn";
+        if (work_info.param_types.len != 1 or work_info.param_types[0].? != ParamsT or work_info.return_type.? != WorkCounts) {
+            @compileError("Op '" ++ name ++ "' `.workCounts` must have signature `fn (Params) WorkCounts`");
+        }
+    }
+
+    const HostArgsT = OpOutputLayoutArgs(HostLayoutEvaluator, Op);
+    const HostLayoutsT = OutputLayouts(HostLayoutEvaluator, ParamsT);
+
+    const s_info = @typeInfo(ParamsT).@"struct";
+    const field_names = s_info.field_names;
+    const field_types = s_info.field_types;
+    const N = field_names.len;
+    const M = tensor_layout.countMutOutputs(ParamsT);
+    comptime {
+        if (N > max_params) @compileError("Op '" ++ name ++ "' exceeds max_params");
+        if (M > max_outputs) @compileError("Op '" ++ name ++ "' exceeds max_outputs");
+    }
+
+    const kinds: [N]ParamKind = comptime blk: {
+        var k: [N]ParamKind = undefined;
+        var has_mut = false;
+        for (field_types, 0..) |ft, i| {
+            k[i] = ParamKind.fromZigType(ft);
+            if (k[i] == .mut_tensor or k[i] == .opt_mut_tensor) has_mut = true;
+        }
+        if (!has_mut) @compileError("Op '" ++ name ++ "' must declare at least one MutTensor or ?MutTensor");
+        break :blk k;
+    };
+
+    const op_full_name: [:0]const u8 = ns ++ "_" ++ name;
+    const tvm_sym_name: [:0]const u8 = "__tvm_ffi_" ++ name;
+    const cshim_sym_name: [:0]const u8 = "aoti_torch_cuda_" ++ op_full_name;
+
+    return struct {
+        pub const OpType = Op;
+        pub const full_name = op_full_name;
+        pub const op_name = name;
+        pub const Params = ParamsT;
+        pub const HostArgs = HostArgsT;
+        pub const HostLayouts = HostLayoutsT;
+
+        pub const launch = impl;
+        pub const workCounts = work_fn;
+
+        pub fn resolveLayouts(dev: DeviceInfo, args: HostArgs) !HostLayouts {
+            return resolveHostOutputLayouts(Op, dev, args);
+        }
+
+        pub fn validate(dev: DeviceInfo, params: Params) !void {
+            return validateOutputBuffers(Op, dev, params);
+        }
+
+        /// Generic workspace byte query backed strictly by `Op.outputLayouts(&eval, args)`.
+        /// Returns `std.math.maxInt(u64)` on error (with `last_err_msg` populated).
+        pub fn abiWorkspaceBytes(dev: DeviceInfo, dev_id: i32, args_ptr: ?[*]const i64, args_len: u32) u64 {
+            const cuda_dev: DLDevice = .{ .device_type = kDLCUDA, .device_id = dev_id };
+            var cur: FlatArgCursor = .{
+                .ptr = args_ptr orelse if (args_len == 0) undefined else {
+                    setTvmError("NullArgs");
+                    return std.math.maxInt(u64);
+                },
+                .len = args_len,
+            };
+            var args: HostArgs = undefined;
+            inline for (field_names, 0..) |fname, i| {
+                switch (kinds[i]) {
+                    .tensor => @field(args, fname) = cur.nextTensorDescriptor(cuda_dev) catch |err| {
+                        setTvmError(@errorName(err).ptr);
+                        return std.math.maxInt(u64);
+                    },
+                    .opt_tensor => @field(args, fname) = cur.nextOptTensorDescriptor(cuda_dev) catch |err| {
+                        setTvmError(@errorName(err).ptr);
+                        return std.math.maxInt(u64);
+                    },
+                    .mut_tensor, .opt_mut_tensor => @field(args, fname) = cur.nextCallerOutput(cuda_dev) catch |err| {
+                        setTvmError(@errorName(err).ptr);
+                        return std.math.maxInt(u64);
+                    },
+                    .int => {
+                        if (comptime tensor_layout.isExtentScalarField(extent_fields, fname)) {
+                            @field(args, fname) = cur.nextU64() catch |err| {
+                                setTvmError(@errorName(err).ptr);
+                                return std.math.maxInt(u64);
+                            };
+                        } else {
+                            @field(args, fname) = cur.next() catch |err| {
+                                setTvmError(@errorName(err).ptr);
+                                return std.math.maxInt(u64);
+                            };
+                        }
+                    },
+                    .int_enum => {
+                        const raw = cur.next() catch |err| {
+                            setTvmError(@errorName(err).ptr);
+                            return std.math.maxInt(u64);
+                        };
+                        @field(args, fname) = std.enums.fromInt(field_types[i], raw) orelse {
+                            setTvmError("InvalidEnumValue");
+                            return std.math.maxInt(u64);
+                        };
+                    },
+                    .float => @field(args, fname) = 0.0,
+                    .bool => {
+                        const v = cur.next() catch |err| {
+                            setTvmError(@errorName(err).ptr);
+                            return std.math.maxInt(u64);
+                        };
+                        @field(args, fname) = v != 0;
+                    },
+                }
+            }
+
+            const eval: HostLayoutEvaluator = .{ .device = dev };
+            const layouts = Op.outputLayouts(&eval, args) catch |err| {
+                setTvmError(@errorName(err).ptr);
+                return std.math.maxInt(u64);
+            };
+
+            inline for (field_names, 0..) |fname, i| {
+                if (kinds[i] == .mut_tensor) {
+                    const buf = @field(layouts, fname);
+                    if (buf.role == .workspace) {
+                        return buf.nbytes() catch |err| {
+                            setTvmError(@errorName(err).ptr);
+                            return std.math.maxInt(u64);
+                        };
+                    }
+                } else if (kinds[i] == .opt_mut_tensor) {
+                    if (@field(layouts, fname)) |buf| {
+                        if (buf.role == .workspace) {
+                            return buf.nbytes() catch |err| {
+                                setTvmError(@errorName(err).ptr);
+                                return std.math.maxInt(u64);
+                            };
+                        }
+                    }
+                }
+            }
+            return 0;
+        }
+
+        fn unpackTvmParams(args: [*]const TVMFFIAny, num_args: i32, out_first_dev: *i32, out_have_dev: *bool) ?Params {
+            if (num_args != N and num_args != N + 1) {
+                setTvmError("InvalidArgCount");
+                return null;
+            }
+            var params: Params = undefined;
+            var first_dev: i32 = 0;
+            var have_dev = false;
+            inline for (field_names, 0..) |fname, i| {
+                const a = args[i];
+                switch (kinds[i]) {
+                    .tensor, .mut_tensor => {
+                        if (a.type_index != kTVMFFIDLTensorPtr or a.payload.v_ptr == null) {
+                            setTvmError("ExpectedTensor");
+                            return null;
+                        }
+                        const dl: *const DLTensor = @ptrCast(@alignCast(a.payload.v_ptr.?));
+                        if (!have_dev and dl.isCuda()) {
+                            first_dev = dl.device.device_id;
+                            have_dev = true;
+                        }
+                        @field(params, fname) = .{ .dl = dl };
+                    },
+                    .opt_tensor, .opt_mut_tensor => {
+                        if (a.type_index == kTVMFFINone) {
+                            @field(params, fname) = null;
+                        } else if (a.type_index == kTVMFFIDLTensorPtr and a.payload.v_ptr != null) {
+                            const dl: *const DLTensor = @ptrCast(@alignCast(a.payload.v_ptr.?));
+                            if (!have_dev and dl.isCuda()) {
+                                first_dev = dl.device.device_id;
+                                have_dev = true;
+                            }
+                            @field(params, fname) = .{ .dl = dl };
+                        } else {
+                            setTvmError("ExpectedOptionalTensor");
+                            return null;
+                        }
+                    },
+                    .int => {
+                        if (a.type_index != kTVMFFIInt) {
+                            setTvmError("ExpectedInt");
+                            return null;
+                        }
+                        @field(params, fname) = a.payload.v_int64;
+                    },
+                    .int_enum => {
+                        if (a.type_index != kTVMFFIInt) {
+                            setTvmError("ExpectedInt");
+                            return null;
+                        }
+                        @field(params, fname) = std.enums.fromInt(field_types[i], a.payload.v_int64) orelse {
+                            setTvmError("InvalidEnumValue");
+                            return null;
+                        };
+                    },
+                    .float => {
+                        if (a.type_index == kTVMFFIFloat) {
+                            @field(params, fname) = a.payload.v_float64;
+                        } else if (a.type_index == kTVMFFIInt) {
+                            @field(params, fname) = @floatFromInt(a.payload.v_int64);
+                        } else {
+                            setTvmError("ExpectedFloat");
+                            return null;
+                        }
+                    },
+                    .bool => {
+                        if (a.type_index != kTVMFFIBool and a.type_index != kTVMFFIInt) {
+                            setTvmError("ExpectedBool");
+                            return null;
+                        }
+                        @field(params, fname) = a.payload.v_int64 != 0;
+                    },
+                }
+            }
+            out_first_dev.* = first_dev;
+            out_have_dev.* = have_dev;
+            return params;
+        }
+
+        pub fn abiWorkCounts(args: [*]const TVMFFIAny, num_args: i32, out_work: *WorkCounts) c_int {
+            var first_dev: i32 = 0;
+            var have_dev = false;
+            const params = unpackTvmParams(args, num_args, &first_dev, &have_dev) orelse return -1;
+            out_work.* = work_fn(params);
+            return 0;
+        }
+
+        pub fn tvmFfi(
+            _: ?*anyopaque,
+            args: [*]const TVMFFIAny,
+            num_args: i32,
+            _: *TVMFFIAny,
+        ) callconv(.c) c_int {
+            var first_dev: i32 = 0;
+            var have_dev = false;
+            const params = unpackTvmParams(args, num_args, &first_dev, &have_dev) orelse return -1;
+
+            const stream: CUstream = if (num_args == N + 1 and args[N].type_index == kTVMFFIOpaquePtr)
+                args[N].payload.v_ptr
+            else blk: {
+                resolveTvmSyms();
+                break :blk if (p_tvm_get_stream) |f| f(kDLCUDA, first_dev) else null;
+            };
+
+            impl(params, stream) catch |err| {
+                setTvmError(@errorName(err).ptr);
+                return -1;
+            };
+            return 0;
+        }
+
+        fn invokeFromCShimTuple(c_vals: anytype) c_int {
+            var dls: [N]DLTensor = undefined;
+            var ffi_args: [N + 1]TVMFFIAny = undefined;
+            var dev_id: i32 = 0;
+            var have_dev = false;
+
+            inline for (0..N) |i| {
+                const v = c_vals[i];
+                switch (kinds[i]) {
+                    .tensor, .mut_tensor => {
+                        Abi.fillDL(v, &dls[i]);
+                        if (!have_dev and dls[i].isCuda()) {
+                            dev_id = dls[i].device.device_id;
+                            have_dev = true;
+                        }
+                        ffi_args[i] = .{ .type_index = kTVMFFIDLTensorPtr, .zero_padding = 0, .payload = .{ .v_ptr = &dls[i] } };
+                    },
+                    .opt_tensor, .opt_mut_tensor => {
+                        if (v) |ptr| {
+                            Abi.fillDL(ptr.*, &dls[i]);
+                            if (!have_dev and dls[i].isCuda()) {
+                                dev_id = dls[i].device.device_id;
+                                have_dev = true;
+                            }
+                            ffi_args[i] = .{ .type_index = kTVMFFIDLTensorPtr, .zero_padding = 0, .payload = .{ .v_ptr = &dls[i] } };
+                        } else {
+                            ffi_args[i] = .{ .type_index = kTVMFFINone, .zero_padding = 0, .payload = .{ .v_uint64 = 0 } };
+                        }
+                    },
+                    .int, .int_enum => ffi_args[i] = .{ .type_index = kTVMFFIInt, .zero_padding = 0, .payload = .{ .v_int64 = v } },
+                    .float => ffi_args[i] = .{ .type_index = kTVMFFIFloat, .zero_padding = 0, .payload = .{ .v_float64 = v } },
+                    .bool => ffi_args[i] = .{ .type_index = kTVMFFIBool, .zero_padding = 0, .payload = .{ .v_int64 = @intFromBool(v != 0) } },
+                }
+            }
+            var stream: ?*anyopaque = null;
+            _ = Abi.get_stream(dev_id, &stream);
+            ffi_args[N] = .{ .type_index = kTVMFFIOpaquePtr, .zero_padding = 0, .payload = .{ .v_ptr = stream } };
+
+            var res = TVMFFIAny{ .type_index = kTVMFFINone, .zero_padding = 0, .payload = .{ .v_uint64 = 0 } };
+            return tvmFfi(null, &ffi_args, N + 1, &res);
+        }
+
+        fn checkCShim(rc: c_int) AOTITorchError {
+            if (rc != 0) {
+                Abi.check(false, cshim_sym_name, @src().file, @src().line, last_err_msg);
+                return 1;
+            }
+            return 0;
+        }
+
+        const CShimWrapper = switch (N) {
+            1 => struct {
+                pub fn call(a0: cShimType(kinds[0]), _: ?*anyopaque) callconv(.c) AOTITorchError {
+                    return checkCShim(invokeFromCShimTuple(.{a0}));
+                }
+            },
+            2 => struct {
+                pub fn call(a0: cShimType(kinds[0]), a1: cShimType(kinds[1]), _: ?*anyopaque) callconv(.c) AOTITorchError {
+                    return checkCShim(invokeFromCShimTuple(.{ a0, a1 }));
+                }
+            },
+            3 => struct {
+                pub fn call(a0: cShimType(kinds[0]), a1: cShimType(kinds[1]), a2: cShimType(kinds[2]), _: ?*anyopaque) callconv(.c) AOTITorchError {
+                    return checkCShim(invokeFromCShimTuple(.{ a0, a1, a2 }));
+                }
+            },
+            4 => struct {
+                pub fn call(a0: cShimType(kinds[0]), a1: cShimType(kinds[1]), a2: cShimType(kinds[2]), a3: cShimType(kinds[3]), _: ?*anyopaque) callconv(.c) AOTITorchError {
+                    return checkCShim(invokeFromCShimTuple(.{ a0, a1, a2, a3 }));
+                }
+            },
+            5 => struct {
+                pub fn call(a0: cShimType(kinds[0]), a1: cShimType(kinds[1]), a2: cShimType(kinds[2]), a3: cShimType(kinds[3]), a4: cShimType(kinds[4]), _: ?*anyopaque) callconv(.c) AOTITorchError {
+                    return checkCShim(invokeFromCShimTuple(.{ a0, a1, a2, a3, a4 }));
+                }
+            },
+            6 => struct {
+                pub fn call(a0: cShimType(kinds[0]), a1: cShimType(kinds[1]), a2: cShimType(kinds[2]), a3: cShimType(kinds[3]), a4: cShimType(kinds[4]), a5: cShimType(kinds[5]), _: ?*anyopaque) callconv(.c) AOTITorchError {
+                    return checkCShim(invokeFromCShimTuple(.{ a0, a1, a2, a3, a4, a5 }));
+                }
+            },
+            7 => struct {
+                pub fn call(a0: cShimType(kinds[0]), a1: cShimType(kinds[1]), a2: cShimType(kinds[2]), a3: cShimType(kinds[3]), a4: cShimType(kinds[4]), a5: cShimType(kinds[5]), a6: cShimType(kinds[6]), _: ?*anyopaque) callconv(.c) AOTITorchError {
+                    return checkCShim(invokeFromCShimTuple(.{ a0, a1, a2, a3, a4, a5, a6 }));
+                }
+            },
+            8 => struct {
+                pub fn call(a0: cShimType(kinds[0]), a1: cShimType(kinds[1]), a2: cShimType(kinds[2]), a3: cShimType(kinds[3]), a4: cShimType(kinds[4]), a5: cShimType(kinds[5]), a6: cShimType(kinds[6]), a7: cShimType(kinds[7]), _: ?*anyopaque) callconv(.c) AOTITorchError {
+                    return checkCShim(invokeFromCShimTuple(.{ a0, a1, a2, a3, a4, a5, a6, a7 }));
+                }
+            },
+            9 => struct {
+                pub fn call(a0: cShimType(kinds[0]), a1: cShimType(kinds[1]), a2: cShimType(kinds[2]), a3: cShimType(kinds[3]), a4: cShimType(kinds[4]), a5: cShimType(kinds[5]), a6: cShimType(kinds[6]), a7: cShimType(kinds[7]), a8: cShimType(kinds[8]), _: ?*anyopaque) callconv(.c) AOTITorchError {
+                    return checkCShim(invokeFromCShimTuple(.{ a0, a1, a2, a3, a4, a5, a6, a7, a8 }));
+                }
+            },
+            10 => struct {
+                pub fn call(a0: cShimType(kinds[0]), a1: cShimType(kinds[1]), a2: cShimType(kinds[2]), a3: cShimType(kinds[3]), a4: cShimType(kinds[4]), a5: cShimType(kinds[5]), a6: cShimType(kinds[6]), a7: cShimType(kinds[7]), a8: cShimType(kinds[8]), a9: cShimType(kinds[9]), _: ?*anyopaque) callconv(.c) AOTITorchError {
+                    return checkCShim(invokeFromCShimTuple(.{ a0, a1, a2, a3, a4, a5, a6, a7, a8, a9 }));
+                }
+            },
+            11 => struct {
+                pub fn call(a0: cShimType(kinds[0]), a1: cShimType(kinds[1]), a2: cShimType(kinds[2]), a3: cShimType(kinds[3]), a4: cShimType(kinds[4]), a5: cShimType(kinds[5]), a6: cShimType(kinds[6]), a7: cShimType(kinds[7]), a8: cShimType(kinds[8]), a9: cShimType(kinds[9]), a10: cShimType(kinds[10]), _: ?*anyopaque) callconv(.c) AOTITorchError {
+                    return checkCShim(invokeFromCShimTuple(.{ a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10 }));
+                }
+            },
+            12 => struct {
+                pub fn call(a0: cShimType(kinds[0]), a1: cShimType(kinds[1]), a2: cShimType(kinds[2]), a3: cShimType(kinds[3]), a4: cShimType(kinds[4]), a5: cShimType(kinds[5]), a6: cShimType(kinds[6]), a7: cShimType(kinds[7]), a8: cShimType(kinds[8]), a9: cShimType(kinds[9]), a10: cShimType(kinds[10]), a11: cShimType(kinds[11]), _: ?*anyopaque) callconv(.c) AOTITorchError {
+                    return checkCShim(invokeFromCShimTuple(.{ a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11 }));
+                }
+            },
+            13 => struct {
+                pub fn call(a0: cShimType(kinds[0]), a1: cShimType(kinds[1]), a2: cShimType(kinds[2]), a3: cShimType(kinds[3]), a4: cShimType(kinds[4]), a5: cShimType(kinds[5]), a6: cShimType(kinds[6]), a7: cShimType(kinds[7]), a8: cShimType(kinds[8]), a9: cShimType(kinds[9]), a10: cShimType(kinds[10]), a11: cShimType(kinds[11]), a12: cShimType(kinds[12]), _: ?*anyopaque) callconv(.c) AOTITorchError {
+                    return checkCShim(invokeFromCShimTuple(.{ a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12 }));
+                }
+            },
+            14 => struct {
+                pub fn call(a0: cShimType(kinds[0]), a1: cShimType(kinds[1]), a2: cShimType(kinds[2]), a3: cShimType(kinds[3]), a4: cShimType(kinds[4]), a5: cShimType(kinds[5]), a6: cShimType(kinds[6]), a7: cShimType(kinds[7]), a8: cShimType(kinds[8]), a9: cShimType(kinds[9]), a10: cShimType(kinds[10]), a11: cShimType(kinds[11]), a12: cShimType(kinds[12]), a13: cShimType(kinds[13]), _: ?*anyopaque) callconv(.c) AOTITorchError {
+                    return checkCShim(invokeFromCShimTuple(.{ a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13 }));
+                }
+            },
+            15 => struct {
+                pub fn call(a0: cShimType(kinds[0]), a1: cShimType(kinds[1]), a2: cShimType(kinds[2]), a3: cShimType(kinds[3]), a4: cShimType(kinds[4]), a5: cShimType(kinds[5]), a6: cShimType(kinds[6]), a7: cShimType(kinds[7]), a8: cShimType(kinds[8]), a9: cShimType(kinds[9]), a10: cShimType(kinds[10]), a11: cShimType(kinds[11]), a12: cShimType(kinds[12]), a13: cShimType(kinds[13]), a14: cShimType(kinds[14]), _: ?*anyopaque) callconv(.c) AOTITorchError {
+                    return checkCShim(invokeFromCShimTuple(.{ a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14 }));
+                }
+            },
+            16 => struct {
+                pub fn call(a0: cShimType(kinds[0]), a1: cShimType(kinds[1]), a2: cShimType(kinds[2]), a3: cShimType(kinds[3]), a4: cShimType(kinds[4]), a5: cShimType(kinds[5]), a6: cShimType(kinds[6]), a7: cShimType(kinds[7]), a8: cShimType(kinds[8]), a9: cShimType(kinds[9]), a10: cShimType(kinds[10]), a11: cShimType(kinds[11]), a12: cShimType(kinds[12]), a13: cShimType(kinds[13]), a14: cShimType(kinds[14]), a15: cShimType(kinds[15]), _: ?*anyopaque) callconv(.c) AOTITorchError {
+                    return checkCShim(invokeFromCShimTuple(.{ a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15 }));
+                }
+            },
+            17 => struct {
+                pub fn call(a0: cShimType(kinds[0]), a1: cShimType(kinds[1]), a2: cShimType(kinds[2]), a3: cShimType(kinds[3]), a4: cShimType(kinds[4]), a5: cShimType(kinds[5]), a6: cShimType(kinds[6]), a7: cShimType(kinds[7]), a8: cShimType(kinds[8]), a9: cShimType(kinds[9]), a10: cShimType(kinds[10]), a11: cShimType(kinds[11]), a12: cShimType(kinds[12]), a13: cShimType(kinds[13]), a14: cShimType(kinds[14]), a15: cShimType(kinds[15]), a16: cShimType(kinds[16]), _: ?*anyopaque) callconv(.c) AOTITorchError {
+                    return checkCShim(invokeFromCShimTuple(.{ a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15, a16 }));
+                }
+            },
+            18 => struct {
+                pub fn call(a0: cShimType(kinds[0]), a1: cShimType(kinds[1]), a2: cShimType(kinds[2]), a3: cShimType(kinds[3]), a4: cShimType(kinds[4]), a5: cShimType(kinds[5]), a6: cShimType(kinds[6]), a7: cShimType(kinds[7]), a8: cShimType(kinds[8]), a9: cShimType(kinds[9]), a10: cShimType(kinds[10]), a11: cShimType(kinds[11]), a12: cShimType(kinds[12]), a13: cShimType(kinds[13]), a14: cShimType(kinds[14]), a15: cShimType(kinds[15]), a16: cShimType(kinds[16]), a17: cShimType(kinds[17]), _: ?*anyopaque) callconv(.c) AOTITorchError {
+                    return checkCShim(invokeFromCShimTuple(.{ a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15, a16, a17 }));
+                }
+            },
+            else => @compileError("unsupported arity in CShimWrapper"),
+        };
+
+        pub fn boxed(stack: [*]StableIValue, _: u64, _: u64) callconv(.c) void {
+            var owned_tensors: [N]AtenTensorHandle = @splat(null);
+            var c_vals: blk: {
+                var types_arr: [N]type = undefined;
+                for (0..N) |i| types_arr[i] = cShimType(kinds[i]);
+                break :blk @Tuple(&types_arr);
+            } = undefined;
+
+            inline for (0..N) |i| {
+                switch (kinds[i]) {
+                    .tensor, .mut_tensor => {
+                        const ath: AtenTensorHandle = @ptrFromInt(stack[i]);
+                        owned_tensors[i] = ath;
+                        c_vals[i] = ath;
+                    },
+                    .opt_tensor, .opt_mut_tensor => {
+                        const ath = Abi.takeOptTensor(stack[i]);
+                        owned_tensors[i] = ath;
+                        c_vals[i] = if (ath != null) &owned_tensors[i] else null;
+                    },
+                    .int, .int_enum => c_vals[i] = @bitCast(stack[i]),
+                    .float => c_vals[i] = @bitCast(stack[i]),
+                    .bool => c_vals[i] = @intFromBool(stack[i] != 0),
+                }
+            }
+
+            const rc = invokeFromCShimTuple(c_vals);
+            inline for (0..N) |i| {
+                if (owned_tensors[i] != null) _ = Abi.del_tensor(owned_tensors[i]);
+            }
+            if (rc != 0) {
+                Abi.check(false, op_full_name, @src().file, @src().line, last_err_msg);
+            }
+        }
+
+        pub const torch_schema: []const u8 = blk: {
+            var out: []const u8 = op_full_name ++ "(";
+            var alias_char: u8 = 'a';
+            for (field_names, 0..) |fname, i| {
+                if (i > 0) out = out ++ ", ";
+                const ty: []const u8 = switch (kinds[i]) {
+                    .tensor => "Tensor",
+                    .opt_tensor => "Tensor?",
+                    .mut_tensor => "Tensor(" ++ &[_]u8{alias_char} ++ "!)",
+                    .opt_mut_tensor => "Tensor(" ++ &[_]u8{alias_char} ++ "!)?",
+                    .int, .int_enum => "int",
+                    .float => "float",
+                    .bool => "bool",
+                };
+                if (kinds[i] == .mut_tensor or kinds[i] == .opt_mut_tensor) alias_char += 1;
+                out = out ++ ty ++ " " ++ fname;
+            }
+            break :blk out ++ ") -> ()";
+        };
+
+        pub const cshim_decl: []const u8 = blk: {
+            var out: []const u8 = "AOTITorchError " ++ cshim_sym_name ++ "(";
+            for (0..N) |i| {
+                if (i > 0) out = out ++ ", ";
+                out = out ++ cDeclType(kinds[i]);
+            }
+            break :blk out ++ ", void*)";
+        };
+
+        comptime {
+            @export(&tvmFfi, .{ .name = tvm_sym_name });
+            @export(&CShimWrapper.call, .{ .name = cshim_sym_name });
+        }
+    };
+}
+
+pub fn ExportRegistry(comptime ns: [:0]const u8, comptime all_ops: anytype) type {
+    const manifest: [:0]const u8 = comptime blk: {
+        var out: []const u8 = "";
+        for (all_ops) |B| {
+            out = out ++ B.full_name ++ "\t" ++ B.torch_schema ++ "\t" ++ B.cshim_decl ++ "\n";
+        }
+        break :blk out ++ "";
+    };
+
+    return struct {
+        pub fn opsManifest() callconv(.c) [*:0]const u8 {
+            return manifest.ptr;
+        }
+
+        pub fn registerAllOps(libtorch_path: [*:0]const u8) callconv(.c) c_int {
+            if (!Abi.load(libtorch_path)) return -1;
+            if (Abi.init_impl(ns, "CUDA", @src().file, @src().line, &Abi.lib_impl) != 0) return -2;
+            const ver = Abi.abi_version();
+            inline for (all_ops) |B| {
+                if (Abi.register_impl(Abi.lib_impl, B.full_name, &B.boxed, ver) != 0) return -3;
+            }
+            return 0;
+        }
+
+        pub fn opWorkspaceBytes(
+            op_index: u32,
+            device_id: i32,
+            args_ptr: ?[*]const i64,
+            args_len: u32,
+        ) callconv(.c) u64 {
+            const dev = device.getInfo(device_id) catch |err| {
+                setTvmError(@errorName(err).ptr);
+                return std.math.maxInt(u64);
+            };
+            inline for (all_ops, 0..) |B, idx| {
+                if (op_index == idx) return B.abiWorkspaceBytes(dev, device_id, args_ptr, args_len);
+            }
+            setTvmError("UnknownOpIndex");
+            return std.math.maxInt(u64);
+        }
+
+        pub fn opWorkCounts(
+            op_index: u32,
+            args: [*]const TVMFFIAny,
+            num_args: i32,
+            out_work: *WorkCounts,
+        ) callconv(.c) c_int {
+            inline for (all_ops, 0..) |B, idx| {
+                if (op_index == idx) return B.abiWorkCounts(args, num_args, out_work);
+            }
+            setTvmError("UnknownOpIndex");
+            return -1;
+        }
+
+        pub fn getLastError() callconv(.c) [*:0]const u8 {
+            return last_err_msg;
+        }
+
+        comptime {
+            for (all_ops) |B| _ = B;
+            @export(&opsManifest, .{ .name = "zig_ops_manifest" });
+            @export(&registerAllOps, .{ .name = "zig_register_all_ops" });
+            @export(&opWorkspaceBytes, .{ .name = "zig_op_workspace_bytes" });
+            @export(&opWorkCounts, .{ .name = "zig_op_work_counts" });
+            @export(&getLastError, .{ .name = "zig_last_error" });
+        }
+    };
+}

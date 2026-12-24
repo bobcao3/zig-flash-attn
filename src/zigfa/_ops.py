@@ -1,0 +1,176 @@
+"""Generic PyTorch Stable C ABI, AOTInductor C-shim, and workspace query bootstrap for libzigfa.so."""
+
+from __future__ import annotations
+
+import ctypes
+import functools
+import os
+from pathlib import Path
+from typing import Callable
+
+import torch
+
+_FAKE_VALIDATORS: dict[str, Callable[..., None]] = {}
+
+
+def _find_library() -> Path:
+    if env := os.environ.get("ZIGFA_LIB_PATH"):
+        if (p := Path(env)).is_file():
+            return p
+    here = Path(__file__).resolve().parent
+    for c in (here / "libzigfa.so", here.parent.parent / "zig-out" / "lib" / "libzigfa.so"):
+        if c.is_file():
+            return c
+    raise FileNotFoundError("libzigfa.so not found; build with `zig build host` or set ZIGFA_LIB_PATH")
+
+
+_DLL = ctypes.CDLL(str(_find_library()), mode=ctypes.RTLD_GLOBAL)
+_DLL.zig_ops_manifest.restype = ctypes.c_char_p
+_DLL.zig_register_all_ops.argtypes = [ctypes.c_char_p]
+_DLL.zig_register_all_ops.restype = ctypes.c_int
+_DLL.zig_set_cubin_dir.argtypes = [ctypes.c_char_p]
+_DLL.zig_set_cubin_dir.restype = ctypes.c_int
+_DLL.zig_op_workspace_bytes.argtypes = [
+    ctypes.c_uint32,
+    ctypes.c_int32,
+    ctypes.POINTER(ctypes.c_int64),
+    ctypes.c_uint32,
+]
+_DLL.zig_op_workspace_bytes.restype = ctypes.c_uint64
+_DLL.zig_last_error.argtypes = []
+_DLL.zig_last_error.restype = ctypes.c_char_p
+_DLL.zig_device_props.argtypes = [
+    ctypes.c_int32,
+    ctypes.POINTER(ctypes.c_uint32),
+    ctypes.POINTER(ctypes.c_uint32),
+    ctypes.POINTER(ctypes.c_uint32),
+    ctypes.POINTER(ctypes.c_uint32),
+]
+_DLL.zig_device_props.restype = ctypes.c_int
+
+if _cubin_env := os.environ.get("ZIGFA_CUBIN_DIR"):
+    if _DLL.zig_set_cubin_dir(_cubin_env.encode()) != 0:
+        raise RuntimeError(f"zig_set_cubin_dir failed for {_cubin_env!r}")
+
+_ENTRIES = [line.split("\t") for line in _DLL.zig_ops_manifest().decode().splitlines() if line]
+
+# 1. Define schemas and fake kernels from the Zig comptime manifest.
+_LIB = torch.library.Library("zfa", "DEF")
+for _full_name, _schema, _ in _ENTRIES:
+    _LIB.define(_schema, tags=[torch.Tag.pt2_compliant_tag])
+    torch.library.register_fake(f"zfa::{_full_name}")(_FAKE_VALIDATORS.get(_full_name, lambda *args: None))
+
+# 2. Register CUDA Stable C ABI kernels in Zig.
+_LIBTORCH_PATH = Path(torch.__file__).parent / "lib" / "libtorch.so"
+if (_rc := _DLL.zig_register_all_ops(str(_LIBTORCH_PATH).encode())) != 0:
+    raise RuntimeError(f"zig_register_all_ops failed with code {_rc}")
+
+# 3. Register direct C-shim prototypes once for cpp_wrapper=True and AOTInductor.
+_SHIMS = torch._inductor.config.aot_inductor.custom_ops_to_c_shims
+for _full_name, _, _cshim_decl in _ENTRIES:
+    _SHIMS[getattr(torch.ops.zfa, _full_name).default] = [_cshim_decl]
+
+# Matches `ElementType` in `zig/host/abi/tensor_layout.zig`.
+_DTYPE_TO_ELEMENT_ID: dict[torch.dtype, int] = {
+    torch.bfloat16: 1,
+    torch.float16: 2,
+    torch.float32: 3,
+    torch.float8_e4m3fn: 4,
+    torch.float8_e5m2: 5,
+    torch.uint8: 7,
+    torch.int32: 8,
+    torch.int64: 9,
+    torch.bool: 10,
+}
+if (_E8M0_DTYPE := getattr(torch, "float8_e8m0fnu", None)) is not None:
+    _DTYPE_TO_ELEMENT_ID[_E8M0_DTYPE] = 6
+
+
+def dtype_id(dtype: torch.dtype) -> int:
+    eid = _DTYPE_TO_ELEMENT_ID.get(dtype)
+    if eid is None:
+        raise TypeError(f"unsupported dtype: {dtype}")
+    return eid
+
+
+def dev_index(device: torch.device) -> int:
+    return int(device.index) if device.index is not None else 0
+
+
+@functools.lru_cache(maxsize=4096)
+def query_ws_bytes(op_index: int, dev_id: int, *flat_args: int) -> int:
+    n = len(flat_args)
+    arr = (ctypes.c_int64 * n)(*flat_args) if n else None
+    nbytes = int(_DLL.zig_op_workspace_bytes(op_index, dev_id, arr, n))
+    if nbytes == 0xFFFF_FFFF_FFFF_FFFF:
+        msg = _DLL.zig_last_error()
+        raise RuntimeError(msg.decode() if msg else "zig_op_workspace_bytes failed")
+    return nbytes
+
+
+@functools.lru_cache(maxsize=32)
+def _device_cc_and_sm(dev_id: int) -> tuple[int, int]:
+    sm_arch = ctypes.c_uint32()
+    sm_count = ctypes.c_uint32()
+    l2_bytes = ctypes.c_uint32()
+    max_smem = ctypes.c_uint32()
+    rc = _DLL.zig_device_props(
+        dev_id,
+        ctypes.byref(sm_arch),
+        ctypes.byref(sm_count),
+        ctypes.byref(l2_bytes),
+        ctypes.byref(max_smem),
+    )
+    if rc != 0:
+        raise RuntimeError(f"zig_device_props failed for device {dev_id} with code {rc}")
+    return int(sm_arch.value) // 10, int(sm_count.value)
+
+
+@torch.compiler.assume_constant_result
+def device_cc_and_sm(dev_id: int) -> tuple[int, int]:
+    return _device_cc_and_sm(dev_id)
+
+
+_DTYPE_TO_DL: dict[torch.dtype, tuple[int, int]] = {
+    torch.float32: (2, 32),
+    torch.bfloat16: (4, 16),
+    torch.float16: (2, 16),
+    torch.float8_e4m3fn: (10, 8),
+    torch.float8_e5m2: (12, 8),
+}
+_DLL.zig_randn_cpu.argtypes = [
+    ctypes.c_void_p,
+    ctypes.c_uint8,
+    ctypes.c_uint8,
+    ctypes.c_uint32,
+    ctypes.POINTER(ctypes.c_int64),
+    ctypes.c_uint64,
+    ctypes.c_float,
+    ctypes.c_float,
+]
+_DLL.zig_randn_cpu.restype = ctypes.c_int
+
+
+def randn_cpu(out: torch.Tensor, key: int, mean: float, std: float) -> None:
+    if out.device.type != "cpu":
+        raise ValueError(f"expected CPU tensor, got {out.device}")
+    if not out.is_contiguous():
+        raise ValueError("expected contiguous tensor")
+    spec = _DTYPE_TO_DL.get(out.dtype)
+    if spec is None:
+        raise TypeError(f"unsupported dtype for randn: {out.dtype}")
+    ndim = out.ndim
+    shape_arr = (ctypes.c_int64 * ndim)(*out.shape) if ndim > 0 else None
+    ptr = ctypes.c_void_p(out.data_ptr()) if out.numel() > 0 else None
+    rc = _DLL.zig_randn_cpu(
+        ptr,
+        spec[0],
+        spec[1],
+        ndim,
+        shape_arr,
+        int(key) & 0xFFFF_FFFF_FFFF_FFFF,
+        float(mean),
+        float(std),
+    )
+    if rc != 0:
+        raise RuntimeError(f"zig_randn_cpu failed with code {rc}")
