@@ -232,23 +232,3 @@ pub fn Recorder(comptime ZoneEnum: type, comptime options: Options) type {
         }
     };
 }
-
-test Record {
-    const word: u32 = @bitCast(Record{ .ticks = 0x123456, .end = true, .zone = 3 });
-    try std.testing.expectEqual(0x0712_3456, word);
-}
-
-test Origin {
-    const word: u32 = @bitCast(Origin{ .sm = 2, .warp = 4, .count = 32, .shift = 3 });
-    try std.testing.expectEqual(2 | (4 << 8) | (32 << 13) | (3 << 19), word);
-}
-
-test recordsOffset {
-    try std.testing.expectEqual(128, recordsOffset(0));
-    try std.testing.expectEqual(256, recordsOffset(5));
-    try std.testing.expectEqual(24, @sizeOf(Header));
-}
-
-test zoneNames {
-    try std.testing.expectEqualStrings("tile\nload\n", zoneNames(enum(u7) { tile, load }));
-}

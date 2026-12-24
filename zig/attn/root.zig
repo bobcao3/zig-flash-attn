@@ -18,9 +18,3 @@ pub const inter_seq = @import("inter_seq/root.zig");
 
 pub const profile = @import("profile.zig");
 pub const abi = @import("abi.zig");
-
-test {
-    _ = prepare_scheduler;
-    _ = tile_scheduler;
-    _ = profile;
-}

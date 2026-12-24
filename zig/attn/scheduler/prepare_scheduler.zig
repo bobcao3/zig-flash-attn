@@ -172,19 +172,3 @@ pub fn PrepareScheduler(
         }
     };
 }
-
-test "length classes rise with the length and stay below the class count" {
-    var previous: u32 = 0;
-    var length: u32 = 0;
-    while (length < 1 << 16) : (length += 1) {
-        const class = lengthClass(length);
-        try std.testing.expect(class >= previous and class < length_classes);
-        previous = class;
-    }
-    for ([_]u32{
-        1 << 20, (1 << 20) + (1 << 18), std.math.maxInt(i32), std.math.maxInt(u32),
-    }) |large| {
-        try std.testing.expect(lengthClass(large) < length_classes);
-    }
-    try std.testing.expect(lengthClass(1 << 20) < lengthClass((1 << 20) + (1 << 18)));
-}

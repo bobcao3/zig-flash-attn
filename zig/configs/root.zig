@@ -6,6 +6,7 @@ pub const sm100 = @import("sm100.zig");
 pub const sm120 = @import("sm120.zig");
 pub const inter_sequence = @import("inter_sequence.zig");
 pub const manifest = @import("manifest.zig");
+pub const ops = @import("ops/root.zig");
 
 pub const warps_per_warp_group = swizzle.warps_per_warp_group;
 pub const registers_per_cta = swizzle.registers_per_cta;

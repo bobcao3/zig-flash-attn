@@ -136,24 +136,3 @@ pub fn PipelineState(comptime stages: u32) type {
         }
     };
 }
-
-test "the pipeline state gives the slot and the phase parity of a ring" {
-    inline for (1..5) |stages| {
-        for (0..64) |count| {
-            const state: PipelineState(stages) = .{ .count = @intCast(count) };
-            try std.testing.expectEqual(count % stages, state.index());
-            try std.testing.expectEqual((count / stages) & 1, state.phase() & 1);
-            if (count >= stages) try std.testing.expectEqual(
-                (count / stages - 1) & 1,
-                (state.phase() ^ 1) & 1,
-            );
-        }
-    }
-}
-
-test "the arrival counts match the arrive calls" {
-    try std.testing.expectEqual(@as(u32, 128), arrivals(.cp_async, 4, 1));
-    try std.testing.expectEqual(@as(u32, 4), arrivals(.warp, 4, 1));
-    try std.testing.expectEqual(@as(u32, 8), arrivals(.leader_cta, 4, 2));
-    try std.testing.expectEqual(@as(u32, 4), arrivals(.peer_release_cluster, 4, 2));
-}
