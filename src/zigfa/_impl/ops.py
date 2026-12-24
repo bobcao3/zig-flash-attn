@@ -1,7 +1,7 @@
 import torch
 
-from ..torch import InterSequenceMetadata
 from . import inter_sequence
+from .types import InterSequenceMetadata
 from .backward import compute_scratch_shapes as compute_backward_scratch_shapes
 from .backward import backward as launch_backward
 from .forward import compute_scratch_shapes as compute_forward_scratch_shapes

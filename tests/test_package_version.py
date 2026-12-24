@@ -50,7 +50,7 @@ def version_at(source, **options):
     return setup_command(source, "--version", **options).stdout.strip()
 
 
-@pytest.mark.parametrize("name", ["src/zigfa/torch.py", "zig/entry.zig", "reports/assets/report.css"])
+@pytest.mark.parametrize("name", ["src/zigfa/torch.py", "zig/attn/abi.zig", "reports/assets/report.css"])
 def test_development_version_tracks_package_sources(package_source, name):
     version = version_at(package_source)
     release = (package_source / "VERSION").read_text().strip()

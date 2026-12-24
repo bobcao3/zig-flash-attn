@@ -1,5 +1,5 @@
 const std = @import("std");
-const configurations = @import("zig/configurations.zig");
+const configurations = @import("zig/configs/root.zig");
 
 const Source = configurations.Source;
 
@@ -92,23 +92,46 @@ pub fn build(b: *std.Build) void {
     }
 
     const tests = b.step("test", "Run the host unit tests");
-    inline for (.{
-        "zig/tile_scheduler.zig", "zig/prepare_scheduler.zig", "zig/mbarrier.zig",
-    }) |root| {
-        const unit_tests = b.addTest(.{ .root_module = b.createModule(.{
-            .root_source_file = b.path(root),
-            .target = b.graph.host,
-        }) });
-        tests.dependOn(&b.addRunArtifact(unit_tests).step);
-    }
+    const host_configs = b.createModule(.{
+        .root_source_file = b.path("zig/configs/root.zig"),
+        .target = b.graph.host,
+    });
+    const host_hw_base = b.createModule(.{
+        .root_source_file = b.path("zig/hw/base/root.zig"),
+        .target = b.graph.host,
+        .imports = &.{.{ .name = "configs", .module = host_configs }},
+    });
+    const host_hw_async = b.createModule(.{
+        .root_source_file = b.path("zig/hw/async/root.zig"),
+        .target = b.graph.host,
+        .imports = &.{
+            .{ .name = "configs", .module = host_configs },
+            .{ .name = "hw_base", .module = host_hw_base },
+        },
+    });
+    const mbarrier_tests = b.addTest(.{ .root_module = host_hw_async });
+    tests.dependOn(&b.addRunArtifact(mbarrier_tests).step);
+
     const profile_config = b.addOptions();
     profile_config.addOption(bool, "profile", true);
-    const profile_tests = b.addTest(.{ .root_module = b.createModule(.{
-        .root_source_file = b.path("zig/profile.zig"),
+    const host_attn = b.createModule(.{
+        .root_source_file = b.path("zig/attn/root.zig"),
         .target = b.graph.host,
-        .imports = &.{.{ .name = "config", .module = profile_config.createModule() }},
+        .imports = &.{
+            .{ .name = "configs", .module = host_configs },
+            .{ .name = "hw_base", .module = host_hw_base },
+            .{ .name = "hw_async", .module = host_hw_async },
+            .{ .name = "profile_opts", .module = profile_config.createModule() },
+        },
+    });
+    const attn_tests = b.addTest(.{ .root_module = host_attn });
+    tests.dependOn(&b.addRunArtifact(attn_tests).step);
+
+    const hygiene_tests = b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("tests/zig_import_hygiene.zig"),
+        .target = b.graph.host,
     }) });
-    tests.dependOn(&b.addRunArtifact(profile_tests).step);
+    tests.dependOn(&b.addRunArtifact(hygiene_tests).step);
 }
 
 fn selected(filter: ?[]const []const u8, name: []const u8) bool {
@@ -138,37 +161,130 @@ fn addInstance(
 ) void {
     const variant = comptime configurations.variants(source, head_dim)[index].specialization.name();
     const name = comptime instance(source, variant, head_dim);
-    const config = b.addOptions();
-    config.addOption(u32, "head_dim", head_dim);
-    config.addOption(usize, "variant", index);
-    config.addOption(bool, "profile", profile);
+    const build_options = b.addOptions();
+    build_options.addOption(u32, "head_dim", head_dim);
+    build_options.addOption(usize, "variant", index);
+    const profile_opts = b.addOptions();
+    profile_opts.addOption(bool, "profile", profile);
+    const device_target = b.resolveTargetQuery(std.Target.Query.parse(.{
+        .arch_os_abi = "nvptx64-cuda",
+        .cpu_features = b.fmt("{s}+ptx90", .{ptxTarget(source)}),
+    }) catch @panic("invalid target"));
+    const device_configs = b.createModule(.{
+        .root_source_file = b.path("zig/configs/root.zig"),
+        .target = device_target,
+        .optimize = optimize,
+    });
+    const device_hw_base = b.createModule(.{
+        .root_source_file = b.path("zig/hw/base/root.zig"),
+        .target = device_target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "configs", .module = device_configs }},
+    });
+    const device_hw_async = b.createModule(.{
+        .root_source_file = b.path("zig/hw/async/root.zig"),
+        .target = device_target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "configs", .module = device_configs },
+            .{ .name = "hw_base", .module = device_hw_base },
+        },
+    });
+    const device_attn = b.createModule(.{
+        .root_source_file = b.path("zig/attn/root.zig"),
+        .target = device_target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "configs", .module = device_configs },
+            .{ .name = "hw_base", .module = device_hw_base },
+            .{ .name = "hw_async", .module = device_hw_async },
+            .{ .name = "profile_opts", .module = profile_opts.createModule() },
+        },
+    });
+    const root_mod = b.createModule(.{
+        .root_source_file = b.path(comptime source.exportPath()),
+        .target = device_target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "build_options", .module = build_options.createModule() },
+            .{ .name = "configs", .module = device_configs },
+            .{ .name = "attn", .module = device_attn },
+        },
+    });
+    switch (source.family()) {
+        .mma_sync => root_mod.addImport("mma_sync", b.createModule(.{
+            .root_source_file = b.path("zig/kernels/mma_sync/root.zig"),
+            .target = device_target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "configs", .module = device_configs },
+                .{ .name = "hw_base", .module = device_hw_base },
+                .{ .name = "hw_async", .module = device_hw_async },
+                .{ .name = "attn", .module = device_attn },
+            },
+        })),
+        .wgmma => {
+            const device_hw_wgmma = b.createModule(.{
+                .root_source_file = b.path("zig/hw/wgmma/wgmma.zig"),
+                .target = device_target,
+                .optimize = optimize,
+            });
+            root_mod.addImport("wgmma", b.createModule(.{
+                .root_source_file = b.path("zig/kernels/wgmma/root.zig"),
+                .target = device_target,
+                .optimize = optimize,
+                .imports = &.{
+                    .{ .name = "configs", .module = device_configs },
+                    .{ .name = "hw_base", .module = device_hw_base },
+                    .{ .name = "hw_async", .module = device_hw_async },
+                    .{ .name = "hw_wgmma", .module = device_hw_wgmma },
+                    .{ .name = "attn", .module = device_attn },
+                },
+            }));
+        },
+        .tcgen05 => {
+            const device_hw_tcgen05 = b.createModule(.{
+                .root_source_file = b.path("zig/hw/tcgen05/tcgen05.zig"),
+                .target = device_target,
+                .optimize = optimize,
+                .imports = &.{
+                    .{ .name = "configs", .module = device_configs },
+                    .{ .name = "hw_base", .module = device_hw_base },
+                },
+            });
+            root_mod.addImport("tcgen05", b.createModule(.{
+                .root_source_file = b.path("zig/kernels/tcgen05/root.zig"),
+                .target = device_target,
+                .optimize = optimize,
+                .imports = &.{
+                    .{ .name = "configs", .module = device_configs },
+                    .{ .name = "hw_base", .module = device_hw_base },
+                    .{ .name = "hw_async", .module = device_hw_async },
+                    .{ .name = "hw_tcgen05", .module = device_hw_tcgen05 },
+                    .{ .name = "attn", .module = device_attn },
+                },
+            }));
+        },
+    }
     const kernel = b.addExecutable(.{
         .name = name,
         .use_llvm = false,
-        .root_module = b.createModule(.{
-            .root_source_file = b.path(b.fmt("zig/{s}.zig", .{@tagName(source)})),
-            .target = b.resolveTargetQuery(std.Target.Query.parse(.{
-                .arch_os_abi = "nvptx64-cuda",
-                .cpu_features = b.fmt("{s}+ptx90", .{ptxTarget(source)}),
-            }) catch @panic("invalid target")),
-            .optimize = optimize,
-            .imports = &.{.{ .name = "config", .module = config.createModule() }},
-        }),
+        .root_module = root_mod,
     });
     const ptx = kernel.getEmittedBin();
     b.getInstallStep().dependOn(&b.addInstallFile(ptx, b.fmt("ptx/{s}.ptx", .{name})).step);
     const pack = b.addSystemCommand(&.{ fatbinary, "-64" });
-    const cubin = pack.addPrefixedOutputFileArg("--create=", b.fmt("{s}.cubin", .{name}));
+    const cubin = pack.addOutputFileArg2(b.fmt("{s}.cubin", .{name}), .{ .prefix = "--create=" });
     var images: u32 = 0;
     inline for (comptime cubinTargets(source)) |target| {
         if (selected(targets, target)) {
             const assemble = b.addSystemCommand(&.{ ptxas, b.fmt("-arch={s}", .{target}) });
-            assemble.addFileArg(ptx);
+            assemble.addFileArg2(ptx, .{});
             assemble.addArg("-o");
-            const image = assemble.addOutputFileArg(b.fmt("{s}.{s}.cubin", .{ name, target }));
-            pack.addPrefixedFileArg(b.fmt("--image3=kind=elf,sm={s},file=", .{
+            const image = assemble.addOutputFileArg2(b.fmt("{s}.{s}.cubin", .{ name, target }), .{});
+            pack.addFileArg2(image, .{ .prefix = b.fmt("--image3=kind=elf,sm={s},file=", .{
                 target["sm_".len..],
-            }), image);
+            }) });
             images += 1;
         }
     }
