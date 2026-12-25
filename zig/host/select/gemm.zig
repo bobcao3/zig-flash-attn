@@ -591,12 +591,33 @@ const sm89_block128_gated = [_]Sm89Tile{
     sm89Tile("fp8_gemm_block128_gated_128x128", null),
     sm89Tile("fp8_gemm_block128_gated_128x64", null),
 };
+const sm89_block128_fast_store = [_]Sm89Tile{
+    sm89Tile("fp8_gemm_block128_fast_store_128x256", null),
+    sm89Tile("fp8_gemm_block128_fast_store_64x128", null),
+    sm89Tile("fp8_gemm_block128_fast_store_32x64", null),
+    sm89Tile("fp8_gemm_block128_fast_store_128x128", null),
+    sm89Tile("fp8_gemm_block128_fast_store_128x64", null),
+};
+const sm89_block128_fast_gated = [_]Sm89Tile{
+    sm89Tile("fp8_gemm_block128_fast_gated_128x256", null),
+    sm89Tile("fp8_gemm_block128_fast_gated_64x128", null),
+    sm89Tile("fp8_gemm_block128_fast_gated_32x64", null),
+    sm89Tile("fp8_gemm_block128_fast_gated_128x128", null),
+    sm89Tile("fp8_gemm_block128_fast_gated_128x64", null),
+};
 const sm89_mxfp8_store = [_]Sm89Tile{
     sm89Tile("mxfp8_mm_abt_sm89_128x256", "mxfp8_mm_abt_low_rank_sm89_128x256"),
     sm89Tile("mxfp8_mm_abt_sm89_128x128", "mxfp8_mm_abt_low_rank_sm89_128x128"),
     sm89Tile("mxfp8_mm_abt_sm89_64x128", "mxfp8_mm_abt_low_rank_sm89_64x128"),
     sm89Tile("mxfp8_mm_abt_sm89_32x64", "mxfp8_mm_abt_low_rank_sm89_32x64"),
     sm89Tile("mxfp8_mm_abt_sm89_32x32", "mxfp8_mm_abt_low_rank_sm89_32x32"),
+};
+const sm89_mxfp8_fast_store = [_]Sm89Tile{
+    sm89Tile("mxfp8_mm_abt_sm89_fast_128x256", "mxfp8_mm_abt_low_rank_sm89_fast_128x256"),
+    sm89Tile("mxfp8_mm_abt_sm89_fast_128x128", "mxfp8_mm_abt_low_rank_sm89_fast_128x128"),
+    sm89Tile("mxfp8_mm_abt_sm89_fast_64x128", "mxfp8_mm_abt_low_rank_sm89_fast_64x128"),
+    sm89Tile("mxfp8_mm_abt_sm89_fast_32x64", "mxfp8_mm_abt_low_rank_sm89_fast_32x64"),
+    sm89Tile("mxfp8_mm_abt_sm89_fast_32x32", "mxfp8_mm_abt_low_rank_sm89_fast_32x32"),
 };
 
 const sm89_mxfp8_few_rows = sm89Tile("mxfp8_mm_abt_sm89_m16", null);
@@ -705,9 +726,9 @@ fn chooseMxfp8Raster(
 
 pub fn sm89GluKernelId(scaling: Fp8Scaling, fast_accum: bool) ?u16 {
     return switch (scaling) {
-        .mxfp8 => types.opsKernelId("mxfp8_mm_glu_sm89_128x256"),
-        .block128 => types.opsKernelId("fp8_gemm_block128_glu_128x256"),
-        .rowwise, .tensorwise => if (fast_accum) null else types.opsKernelId("fp8_gemm_rowwise_glu_128x256"),
+        .mxfp8 => if (fast_accum) types.opsKernelId("mxfp8_mm_glu_sm89_fast_128x256") else types.opsKernelId("mxfp8_mm_glu_sm89_128x256"),
+        .block128 => if (fast_accum) types.opsKernelId("fp8_gemm_block128_fast_glu_128x256") else types.opsKernelId("fp8_gemm_block128_glu_128x256"),
+        .rowwise, .tensorwise => if (fast_accum) types.opsKernelId("fp8_gemm_rowwise_fast_glu_128x256") else types.opsKernelId("fp8_gemm_rowwise_glu_128x256"),
     };
 }
 
@@ -754,7 +775,7 @@ pub fn selectFp8GemmSm89(
     const sms = @max(@as(u32, 1), dev.sm_count);
     const effective_scaling: Fp8Scaling = if (scaling == .tensorwise) .rowwise else scaling;
     const is_gated = (kind == .gated or kind == .glu);
-    const use_fast = fast_accum and effective_scaling == .rowwise;
+    const use_fast = fast_accum;
 
     // Dedicated skinny-M (`m <= 16`) FP8 decode kernels:
     // - `m <= 4`: 1-warp-per-row contiguous `ld.global.cs.v4.u32` streaming B with pre-scaled A in SMEM.
@@ -858,8 +879,11 @@ pub fn selectFp8GemmSm89(
     }
 
     const candidates: []const Sm89Tile = switch (effective_scaling) {
-        .mxfp8 => &sm89_mxfp8_store,
-        .block128 => if (is_gated) &sm89_block128_gated else &sm89_block128_store,
+        .mxfp8 => if (use_fast) &sm89_mxfp8_fast_store else &sm89_mxfp8_store,
+        .block128 => if (use_fast)
+            (if (is_gated) &sm89_block128_fast_gated else &sm89_block128_fast_store)
+        else
+            (if (is_gated) &sm89_block128_gated else &sm89_block128_store),
         .rowwise, .tensorwise => if (use_fast)
             (if (is_gated) &sm89_rowwise_fast_gated else &sm89_rowwise_fast_store)
         else
@@ -1808,6 +1832,7 @@ pub fn selectFp8MmGlu(
     hidden: u32,
     k: u32,
     has_z_out: bool,
+    fast_accum: bool,
 ) !Fp8MmGluPlan {
     const sms = @max(@as(u32, 1), dev.sm_count);
     const row_quant_id = types.opsKernelId("fp8_rowwise_quant_bf16");
@@ -1815,8 +1840,8 @@ pub fn selectFp8MmGlu(
     // SM89 fused GLU check
     if (dev.cc_major == 8 and !has_z_out and half % 128 == 0 and m > 0) {
         const scaling = recipeToSm89Scaling(recipe);
-        const store_plan = selectFp8GemmSm89(dev, scaling, .store, false, true, m, 2 * half, k);
-        const glu_id = sm89GluKernelId(scaling, false).?;
+        const store_plan = selectFp8GemmSm89(dev, scaling, .store, fast_accum, true, m, 2 * half, k);
+        const glu_id = sm89GluKernelId(scaling, fast_accum).?;
         const glu_l = types.ops_kernels[glu_id].launch;
         const no_sk = store_plan.data_parallel_tiles == store_plan.tiles_m * store_plan.tiles_n;
         const use_fused = if (recipe == .mxfp8)
@@ -1824,7 +1849,7 @@ pub fn selectFp8MmGlu(
         else
             (no_sk and store_plan.tile_m == glu_l.tile_m and store_plan.tile_n == glu_l.tile_n);
         if (use_fused) {
-            const gplan = selectFp8GemmSm89(dev, scaling, .glu, false, recipe == .mxfp8, m, half, k);
+            const gplan = selectFp8GemmSm89(dev, scaling, .glu, fast_accum, recipe == .mxfp8, m, half, k);
             const h_bytes: u64 = if (recipe == .fp8_rowwise) types.alignUp(@as(u64, m) * hidden * 2, 16) else 0;
             return .{
                 .fused = true,
@@ -1945,7 +1970,7 @@ pub fn selectFp8MmGlu(
     }
 
     // Composed fallback: fp8_mm + glu_quant (+ optional fp8_rowwise_quant_bf16)
-    const mm_plan = try selectFp8Mm(dev, recipe, m, 2 * half, 2 * half, k, false, false, false, false, false);
+    const mm_plan = try selectFp8Mm(dev, recipe, m, 2 * half, 2 * half, k, false, false, false, false, fast_accum);
     const gq = gluQuantKernelId(recipe, act, hidden);
     const z_bytes: u64 = if (has_z_out) 0 else types.alignUp(@as(u64, m) * 2 * half * 2, 16);
     const h_bytes: u64 = if (recipe == .fp8_rowwise and !gq.one_pass) types.alignUp(@as(u64, m) * hidden * 2, 16) else 0;
@@ -1982,8 +2007,9 @@ pub fn fp8MmGluWorkspaceBytes(
     hidden: u32,
     k: u32,
     has_z_out: bool,
+    fast_accum: bool,
 ) u64 {
-    const plan = selectFp8MmGlu(dev, recipe, act, m, half, hidden, k, has_z_out) catch return 0;
+    const plan = selectFp8MmGlu(dev, recipe, act, m, half, hidden, k, has_z_out, fast_accum) catch return 0;
     return plan.total_workspace_bytes;
 }
 
@@ -2003,10 +2029,14 @@ pub fn selectFp8MmQkvPrep(
     k: u32,
     head_dim: u32,
     has_saved_qkv: bool,
+    fast_accum: bool,
 ) !Fp8MmQkvPrepPlan {
     const prep_id = try qkvPrepKernelId(head_dim);
     if (dev.cc_major == 8 and head_dim == 128 and m > 0 and attn_dim % 256 == 0 and k % 128 == 0) {
-        const kid = types.opsKernelId("mxfp8_mm_qkv_prep_d128_sm89_128x256");
+        const kid = if (fast_accum)
+            types.opsKernelId("mxfp8_mm_qkv_prep_d128_sm89_fast_128x256")
+        else
+            types.opsKernelId("mxfp8_mm_qkv_prep_d128_sm89_128x256");
         const kl = types.ops_kernels[kid].launch;
         const sms = @max(@as(u32, 1), dev.sm_count);
         const tm = types.ceilDiv(m, kl.tile_m);
@@ -2029,7 +2059,7 @@ pub fn selectFp8MmQkvPrep(
             .low_rank_kernel_id = kid,
             .scaling = .mxfp8,
             .kind = .store,
-            .fast_accum = false,
+            .fast_accum = fast_accum,
             .tile_m = kl.tile_m,
             .tile_n = kl.tile_n,
             .tile_k = kl.tile_k,
@@ -2084,7 +2114,7 @@ pub fn selectFp8MmQkvPrep(
     }
 
     const mm_plan = if (dev.cc_major == 8) blk: {
-        const s89 = selectFp8GemmSm89(dev, .mxfp8, .store, false, false, m, 3 * attn_dim, k);
+        const s89 = selectFp8GemmSm89(dev, .mxfp8, .store, fast_accum, false, m, 3 * attn_dim, k);
         break :blk Fp8MmPlan{
             .path = .sm89_tiled,
             .recipe = .mxfp8,
@@ -2109,7 +2139,7 @@ pub fn selectFp8MmQkvPrep(
             .counters_offset = 0,
             .total_workspace_bytes = 0,
         };
-    } else try selectFp8Mm(dev, .mxfp8, m, 3 * attn_dim, 3 * attn_dim, k, false, false, false, false, false);
+    } else try selectFp8Mm(dev, .mxfp8, m, 3 * attn_dim, 3 * attn_dim, k, false, false, false, false, fast_accum);
     const z_bytes: u64 = if (has_saved_qkv) 0 else types.alignUp(@as(u64, m) * 3 * attn_dim * 2, 16);
     const total_ws = z_bytes + mm_plan.total_workspace_bytes;
     return .{
@@ -2133,7 +2163,8 @@ pub fn fp8MmQkvPrepWorkspaceBytes(
     k: u32,
     head_dim: u32,
     has_saved_qkv: bool,
+    fast_accum: bool,
 ) u64 {
-    const plan = selectFp8MmQkvPrep(dev, m, attn_dim, k, head_dim, has_saved_qkv) catch return 0;
+    const plan = selectFp8MmQkvPrep(dev, m, attn_dim, k, head_dim, has_saved_qkv, fast_accum) catch return 0;
     return plan.total_workspace_bytes;
 }

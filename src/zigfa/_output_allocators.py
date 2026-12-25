@@ -385,7 +385,7 @@ def allocate_gemm_fp8_outputs(a, b, a_scale, b_scale, *, b_up=None, up_scale=Non
     return (out, workspace)
 
 
-def allocate_gemm_mxfp8_outputs(a, b, a_scale, b_scale, *, bias=None, residual=None, low=None, up=None, transpose_a=False, out=None, n=None, workspace=None):
+def allocate_gemm_mxfp8_outputs(a, b, a_scale, b_scale, *, bias=None, residual=None, low=None, up=None, transpose_a=False, fast_accum=False, out=None, n=None, workspace=None):
     if not transpose_a:
         _n = out.shape[-1] if out is not None else (b.shape[0] if n is None else n)
         if out is None:
@@ -393,7 +393,7 @@ def allocate_gemm_mxfp8_outputs(a, b, a_scale, b_scale, *, bias=None, residual=N
         if workspace is None:
             _dev_id = 0 if a.device.index is None else a.device.index
             if not _is_compiling():
-                _ws_bytes = _ops.query_ws_bytes(12, _dev_id, _ops.dtype_id(a.dtype), a.ndim, *a.shape, _ops.dtype_id(b.dtype), b.ndim, *b.shape, _ops.dtype_id(a_scale.dtype), a_scale.ndim, *a_scale.shape, _ops.dtype_id(b_scale.dtype), b_scale.ndim, *b_scale.shape, *_opt_tensor_flat(bias), *_opt_tensor_flat(residual), *_opt_tensor_flat(low), *_opt_tensor_flat(up), 1 if transpose_a else 0, 2, _ops.dtype_id(out.dtype), 1, _n, 0)
+                _ws_bytes = _ops.query_ws_bytes(12, _dev_id, _ops.dtype_id(a.dtype), a.ndim, *a.shape, _ops.dtype_id(b.dtype), b.ndim, *b.shape, _ops.dtype_id(a_scale.dtype), a_scale.ndim, *a_scale.shape, _ops.dtype_id(b_scale.dtype), b_scale.ndim, *b_scale.shape, *_opt_tensor_flat(bias), *_opt_tensor_flat(residual), *_opt_tensor_flat(low), *_opt_tensor_flat(up), 1 if transpose_a else 0, 1 if fast_accum else 0, 2, _ops.dtype_id(out.dtype), 1, _n, 0)
             else:
                 _DEV_CC_MAJOR, _DEV_SM_COUNT = _ops.device_cc_and_sm(_dev_id)
                 _ws_bytes = torch.sym_max((((1048576 * _DEV_SM_COUNT) + ((((math.prod(a.shape[:-1]) + 31) // 32) * ((b.shape[0] + 31) // 32)) * 4)) + 4096), ((((b.shape[0] + 127) // 128) * 1048576) + 4096))
@@ -405,7 +405,7 @@ def allocate_gemm_mxfp8_outputs(a, b, a_scale, b_scale, *, bias=None, residual=N
         return (out, None)
 
 
-def allocate_gemm_glu_quantize_outputs(a, w1, a_scale, w1_scale, *, format=0, activation=0, gate_first=False, hidden=0, h_out=None, h_scale_out=None, z_out=None, return_z_out=False, workspace=None):
+def allocate_gemm_glu_quantize_outputs(a, w1, a_scale, w1_scale, *, format=0, activation=0, gate_first=False, hidden=0, fast_accum=False, h_out=None, h_scale_out=None, z_out=None, return_z_out=False, workspace=None):
     if format == 0:
         if return_z_out or z_out is not None:
             _t0 = ((hidden + 127) // 128)
@@ -418,7 +418,7 @@ def allocate_gemm_glu_quantize_outputs(a, w1, a_scale, w1_scale, *, format=0, ac
             if workspace is None:
                 _dev_id = 0 if a.device.index is None else a.device.index
                 if not _is_compiling():
-                    _ws_bytes = _ops.query_ws_bytes(13, _dev_id, _ops.dtype_id(a.dtype), a.ndim, *a.shape, _ops.dtype_id(w1.dtype), w1.ndim, *w1.shape, _ops.dtype_id(a_scale.dtype), a_scale.ndim, *a_scale.shape, _ops.dtype_id(w1_scale.dtype), w1_scale.ndim, *w1_scale.shape, int(format), int(activation), 1 if gate_first else 0, int(hidden), 0, 0, 2, 0, 0, 0)
+                    _ws_bytes = _ops.query_ws_bytes(13, _dev_id, _ops.dtype_id(a.dtype), a.ndim, *a.shape, _ops.dtype_id(w1.dtype), w1.ndim, *w1.shape, _ops.dtype_id(a_scale.dtype), a_scale.ndim, *a_scale.shape, _ops.dtype_id(w1_scale.dtype), w1_scale.ndim, *w1_scale.shape, int(format), int(activation), 1 if gate_first else 0, int(hidden), 1 if fast_accum else 0, 0, 0, 2, 0, 0, 0)
                 else:
                     _DEV_CC_MAJOR, _DEV_SM_COUNT = _ops.device_cc_and_sm(_dev_id)
                     _w0 = (2 * (w1.shape[0] // 2))
@@ -434,7 +434,7 @@ def allocate_gemm_glu_quantize_outputs(a, w1, a_scale, w1_scale, *, format=0, ac
             if workspace is None:
                 _dev_id = 0 if a.device.index is None else a.device.index
                 if not _is_compiling():
-                    _ws_bytes = _ops.query_ws_bytes(13, _dev_id, _ops.dtype_id(a.dtype), a.ndim, *a.shape, _ops.dtype_id(w1.dtype), w1.ndim, *w1.shape, _ops.dtype_id(a_scale.dtype), a_scale.ndim, *a_scale.shape, _ops.dtype_id(w1_scale.dtype), w1_scale.ndim, *w1_scale.shape, int(format), int(activation), 1 if gate_first else 0, int(hidden), 0, 0, 0, 0)
+                    _ws_bytes = _ops.query_ws_bytes(13, _dev_id, _ops.dtype_id(a.dtype), a.ndim, *a.shape, _ops.dtype_id(w1.dtype), w1.ndim, *w1.shape, _ops.dtype_id(a_scale.dtype), a_scale.ndim, *a_scale.shape, _ops.dtype_id(w1_scale.dtype), w1_scale.ndim, *w1_scale.shape, int(format), int(activation), 1 if gate_first else 0, int(hidden), 1 if fast_accum else 0, 0, 0, 0, 0)
                 else:
                     _DEV_CC_MAJOR, _DEV_SM_COUNT = _ops.device_cc_and_sm(_dev_id)
                     _w0 = (w1.shape[0] // 2)
@@ -453,7 +453,7 @@ def allocate_gemm_glu_quantize_outputs(a, w1, a_scale, w1_scale, *, format=0, ac
             if workspace is None:
                 _dev_id = 0 if a.device.index is None else a.device.index
                 if not _is_compiling():
-                    _ws_bytes = _ops.query_ws_bytes(13, _dev_id, _ops.dtype_id(a.dtype), a.ndim, *a.shape, _ops.dtype_id(w1.dtype), w1.ndim, *w1.shape, _ops.dtype_id(a_scale.dtype), a_scale.ndim, *a_scale.shape, _ops.dtype_id(w1_scale.dtype), w1_scale.ndim, *w1_scale.shape, int(format), int(activation), 1 if gate_first else 0, int(hidden), 0, 0, 2, 0, 0, 0)
+                    _ws_bytes = _ops.query_ws_bytes(13, _dev_id, _ops.dtype_id(a.dtype), a.ndim, *a.shape, _ops.dtype_id(w1.dtype), w1.ndim, *w1.shape, _ops.dtype_id(a_scale.dtype), a_scale.ndim, *a_scale.shape, _ops.dtype_id(w1_scale.dtype), w1_scale.ndim, *w1_scale.shape, int(format), int(activation), 1 if gate_first else 0, int(hidden), 1 if fast_accum else 0, 0, 0, 2, 0, 0, 0)
                 else:
                     _DEV_CC_MAJOR, _DEV_SM_COUNT = _ops.device_cc_and_sm(_dev_id)
                     _w0 = (2 * (w1.shape[0] // 2))
@@ -468,7 +468,7 @@ def allocate_gemm_glu_quantize_outputs(a, w1, a_scale, w1_scale, *, format=0, ac
             if workspace is None:
                 _dev_id = 0 if a.device.index is None else a.device.index
                 if not _is_compiling():
-                    _ws_bytes = _ops.query_ws_bytes(13, _dev_id, _ops.dtype_id(a.dtype), a.ndim, *a.shape, _ops.dtype_id(w1.dtype), w1.ndim, *w1.shape, _ops.dtype_id(a_scale.dtype), a_scale.ndim, *a_scale.shape, _ops.dtype_id(w1_scale.dtype), w1_scale.ndim, *w1_scale.shape, int(format), int(activation), 1 if gate_first else 0, int(hidden), 0, 0, 0, 0)
+                    _ws_bytes = _ops.query_ws_bytes(13, _dev_id, _ops.dtype_id(a.dtype), a.ndim, *a.shape, _ops.dtype_id(w1.dtype), w1.ndim, *w1.shape, _ops.dtype_id(a_scale.dtype), a_scale.ndim, *a_scale.shape, _ops.dtype_id(w1_scale.dtype), w1_scale.ndim, *w1_scale.shape, int(format), int(activation), 1 if gate_first else 0, int(hidden), 1 if fast_accum else 0, 0, 0, 0, 0)
                 else:
                     _DEV_CC_MAJOR, _DEV_SM_COUNT = _ops.device_cc_and_sm(_dev_id)
                     _w0 = (w1.shape[0] // 2)
@@ -487,7 +487,7 @@ def allocate_gemm_glu_quantize_outputs(a, w1, a_scale, w1_scale, *, format=0, ac
             if workspace is None:
                 _dev_id = 0 if a.device.index is None else a.device.index
                 if not _is_compiling():
-                    _ws_bytes = _ops.query_ws_bytes(13, _dev_id, _ops.dtype_id(a.dtype), a.ndim, *a.shape, _ops.dtype_id(w1.dtype), w1.ndim, *w1.shape, _ops.dtype_id(a_scale.dtype), a_scale.ndim, *a_scale.shape, _ops.dtype_id(w1_scale.dtype), w1_scale.ndim, *w1_scale.shape, int(format), int(activation), 1 if gate_first else 0, int(hidden), 0, 0, 2, 0, 0, 0)
+                    _ws_bytes = _ops.query_ws_bytes(13, _dev_id, _ops.dtype_id(a.dtype), a.ndim, *a.shape, _ops.dtype_id(w1.dtype), w1.ndim, *w1.shape, _ops.dtype_id(a_scale.dtype), a_scale.ndim, *a_scale.shape, _ops.dtype_id(w1_scale.dtype), w1_scale.ndim, *w1_scale.shape, int(format), int(activation), 1 if gate_first else 0, int(hidden), 1 if fast_accum else 0, 0, 0, 2, 0, 0, 0)
                 else:
                     _DEV_CC_MAJOR, _DEV_SM_COUNT = _ops.device_cc_and_sm(_dev_id)
                     _w0 = (2 * (w1.shape[0] // 2))
@@ -502,7 +502,7 @@ def allocate_gemm_glu_quantize_outputs(a, w1, a_scale, w1_scale, *, format=0, ac
             if workspace is None:
                 _dev_id = 0 if a.device.index is None else a.device.index
                 if not _is_compiling():
-                    _ws_bytes = _ops.query_ws_bytes(13, _dev_id, _ops.dtype_id(a.dtype), a.ndim, *a.shape, _ops.dtype_id(w1.dtype), w1.ndim, *w1.shape, _ops.dtype_id(a_scale.dtype), a_scale.ndim, *a_scale.shape, _ops.dtype_id(w1_scale.dtype), w1_scale.ndim, *w1_scale.shape, int(format), int(activation), 1 if gate_first else 0, int(hidden), 0, 0, 0, 0)
+                    _ws_bytes = _ops.query_ws_bytes(13, _dev_id, _ops.dtype_id(a.dtype), a.ndim, *a.shape, _ops.dtype_id(w1.dtype), w1.ndim, *w1.shape, _ops.dtype_id(a_scale.dtype), a_scale.ndim, *a_scale.shape, _ops.dtype_id(w1_scale.dtype), w1_scale.ndim, *w1_scale.shape, int(format), int(activation), 1 if gate_first else 0, int(hidden), 1 if fast_accum else 0, 0, 0, 0, 0)
                 else:
                     _DEV_CC_MAJOR, _DEV_SM_COUNT = _ops.device_cc_and_sm(_dev_id)
                     _w0 = (w1.shape[0] // 2)
@@ -521,7 +521,7 @@ def allocate_gemm_glu_quantize_outputs(a, w1, a_scale, w1_scale, *, format=0, ac
             if workspace is None:
                 _dev_id = 0 if a.device.index is None else a.device.index
                 if not _is_compiling():
-                    _ws_bytes = _ops.query_ws_bytes(13, _dev_id, _ops.dtype_id(a.dtype), a.ndim, *a.shape, _ops.dtype_id(w1.dtype), w1.ndim, *w1.shape, _ops.dtype_id(a_scale.dtype), a_scale.ndim, *a_scale.shape, _ops.dtype_id(w1_scale.dtype), w1_scale.ndim, *w1_scale.shape, int(format), int(activation), 1 if gate_first else 0, int(hidden), 0, 0, 2, 0, 0, 0)
+                    _ws_bytes = _ops.query_ws_bytes(13, _dev_id, _ops.dtype_id(a.dtype), a.ndim, *a.shape, _ops.dtype_id(w1.dtype), w1.ndim, *w1.shape, _ops.dtype_id(a_scale.dtype), a_scale.ndim, *a_scale.shape, _ops.dtype_id(w1_scale.dtype), w1_scale.ndim, *w1_scale.shape, int(format), int(activation), 1 if gate_first else 0, int(hidden), 1 if fast_accum else 0, 0, 0, 2, 0, 0, 0)
                 else:
                     _DEV_CC_MAJOR, _DEV_SM_COUNT = _ops.device_cc_and_sm(_dev_id)
                     _w0 = (2 * (w1.shape[0] // 2))
@@ -536,7 +536,7 @@ def allocate_gemm_glu_quantize_outputs(a, w1, a_scale, w1_scale, *, format=0, ac
             if workspace is None:
                 _dev_id = 0 if a.device.index is None else a.device.index
                 if not _is_compiling():
-                    _ws_bytes = _ops.query_ws_bytes(13, _dev_id, _ops.dtype_id(a.dtype), a.ndim, *a.shape, _ops.dtype_id(w1.dtype), w1.ndim, *w1.shape, _ops.dtype_id(a_scale.dtype), a_scale.ndim, *a_scale.shape, _ops.dtype_id(w1_scale.dtype), w1_scale.ndim, *w1_scale.shape, int(format), int(activation), 1 if gate_first else 0, int(hidden), 0, 0, 0, 0)
+                    _ws_bytes = _ops.query_ws_bytes(13, _dev_id, _ops.dtype_id(a.dtype), a.ndim, *a.shape, _ops.dtype_id(w1.dtype), w1.ndim, *w1.shape, _ops.dtype_id(a_scale.dtype), a_scale.ndim, *a_scale.shape, _ops.dtype_id(w1_scale.dtype), w1_scale.ndim, *w1_scale.shape, int(format), int(activation), 1 if gate_first else 0, int(hidden), 1 if fast_accum else 0, 0, 0, 0, 0)
                 else:
                     _DEV_CC_MAJOR, _DEV_SM_COUNT = _ops.device_cc_and_sm(_dev_id)
                     _w0 = (w1.shape[0] // 2)
@@ -547,7 +547,7 @@ def allocate_gemm_glu_quantize_outputs(a, w1, a_scale, w1_scale, *, format=0, ac
     raise ValueError(f"Invalid format for gemm_glu_quantize: {format}")
 
 
-def allocate_gemm_mxfp8_qk_rms_norm_rope_outputs(a, b, a_scale, b_scale, qk_scales, rope, *, head_dim=0, q_out=None, kv_out=None, z_out=None, return_z_out=False, workspace=None):
+def allocate_gemm_mxfp8_qk_rms_norm_rope_outputs(a, b, a_scale, b_scale, qk_scales, rope, *, head_dim=0, fast_accum=False, q_out=None, kv_out=None, z_out=None, return_z_out=False, workspace=None):
     if return_z_out or z_out is not None:
         _t0 = (b.shape[0] // 3)
         if q_out is None:
@@ -559,7 +559,7 @@ def allocate_gemm_mxfp8_qk_rms_norm_rope_outputs(a, b, a_scale, b_scale, qk_scal
         if workspace is None:
             _dev_id = 0 if a.device.index is None else a.device.index
             if not _is_compiling():
-                _ws_bytes = _ops.query_ws_bytes(14, _dev_id, _ops.dtype_id(a.dtype), a.ndim, *a.shape, _ops.dtype_id(b.dtype), b.ndim, *b.shape, _ops.dtype_id(a_scale.dtype), a_scale.ndim, *a_scale.shape, _ops.dtype_id(b_scale.dtype), b_scale.ndim, *b_scale.shape, _ops.dtype_id(qk_scales.dtype), qk_scales.ndim, *qk_scales.shape, _ops.dtype_id(rope.dtype), rope.ndim, *rope.shape, int(head_dim), 0, 0, 2, 0, 0, 0)
+                _ws_bytes = _ops.query_ws_bytes(14, _dev_id, _ops.dtype_id(a.dtype), a.ndim, *a.shape, _ops.dtype_id(b.dtype), b.ndim, *b.shape, _ops.dtype_id(a_scale.dtype), a_scale.ndim, *a_scale.shape, _ops.dtype_id(b_scale.dtype), b_scale.ndim, *b_scale.shape, _ops.dtype_id(qk_scales.dtype), qk_scales.ndim, *qk_scales.shape, _ops.dtype_id(rope.dtype), rope.ndim, *rope.shape, int(head_dim), 1 if fast_accum else 0, 0, 0, 2, 0, 0, 0)
             else:
                 _DEV_CC_MAJOR, _DEV_SM_COUNT = _ops.device_cc_and_sm(_dev_id)
                 _w0 = (3 * (b.shape[0] // 3))
@@ -575,7 +575,7 @@ def allocate_gemm_mxfp8_qk_rms_norm_rope_outputs(a, b, a_scale, b_scale, qk_scal
         if workspace is None:
             _dev_id = 0 if a.device.index is None else a.device.index
             if not _is_compiling():
-                _ws_bytes = _ops.query_ws_bytes(14, _dev_id, _ops.dtype_id(a.dtype), a.ndim, *a.shape, _ops.dtype_id(b.dtype), b.ndim, *b.shape, _ops.dtype_id(a_scale.dtype), a_scale.ndim, *a_scale.shape, _ops.dtype_id(b_scale.dtype), b_scale.ndim, *b_scale.shape, _ops.dtype_id(qk_scales.dtype), qk_scales.ndim, *qk_scales.shape, _ops.dtype_id(rope.dtype), rope.ndim, *rope.shape, int(head_dim), 0, 0, 0, 0)
+                _ws_bytes = _ops.query_ws_bytes(14, _dev_id, _ops.dtype_id(a.dtype), a.ndim, *a.shape, _ops.dtype_id(b.dtype), b.ndim, *b.shape, _ops.dtype_id(a_scale.dtype), a_scale.ndim, *a_scale.shape, _ops.dtype_id(b_scale.dtype), b_scale.ndim, *b_scale.shape, _ops.dtype_id(qk_scales.dtype), qk_scales.ndim, *qk_scales.shape, _ops.dtype_id(rope.dtype), rope.ndim, *rope.shape, int(head_dim), 1 if fast_accum else 0, 0, 0, 0, 0)
             else:
                 _DEV_CC_MAJOR, _DEV_SM_COUNT = _ops.device_cc_and_sm(_dev_id)
                 _w0 = (b.shape[0] // 3)

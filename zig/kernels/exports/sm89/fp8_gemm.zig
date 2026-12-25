@@ -5,6 +5,7 @@ const configurations = configs.ops.fp8_gemm;
 const fp8_gemm = gemm_mma_sync.fp8_gemm_sm89;
 
 comptime {
+    @setEvalBranchQuota(100_000);
     for (configurations.variants) |variant| {
         for (configurations.tilingsOf(variant)) |tiling| {
             const Store = fp8_gemm.Gemm(variant, .store, tiling);
@@ -13,7 +14,7 @@ comptime {
             });
             if (variant.scaling == .mxfp8) {
                 @export(&Store.lowRankKernel, .{
-                    .name = configurations.lowRankName(tiling),
+                    .name = configurations.lowRankName(variant, tiling),
                 });
             }
             if (variant.scaling != .mxfp8) {

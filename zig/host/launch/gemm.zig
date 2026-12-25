@@ -49,6 +49,7 @@ pub const GemmMxfp8Params = struct {
     low: ?bind.Tensor,
     up: ?bind.Tensor,
     transpose_a: bool,
+    fast_accum: bool,
     out: bind.MutTensor,
     workspace: ?bind.MutTensor,
 };
@@ -63,6 +64,7 @@ pub const GemmGluQuantizeParams = struct {
     gate_first: bool,
     clamp_limit: f64,
     hidden: i64,
+    fast_accum: bool,
     h_out: bind.MutTensor,
     h_scale_out: bind.MutTensor,
     z_out: ?bind.MutTensor,
@@ -78,6 +80,7 @@ pub const GemmMxfp8QkRmsNormRopeParams = struct {
     rope: bind.Tensor,
     eps: f64,
     head_dim: i64,
+    fast_accum: bool,
     q_out: bind.MutTensor,
     kv_out: bind.MutTensor,
     z_out: ?bind.MutTensor,
@@ -405,7 +408,7 @@ pub const gemm_mxfp8 = struct {
                 w.args.residual != null,
                 w.args.low != null and w.args.up != null,
                 false,
-                false,
+                w.args.fast_accum,
             );
         }
 
@@ -501,7 +504,7 @@ pub const gemm_mxfp8 = struct {
             p.residual != null,
             p.low != null and p.up != null,
             false,
-            false,
+            p.fast_accum,
         ) catch return false;
         return fp8MmPlanIsSplitK(plan);
     }
@@ -534,6 +537,7 @@ pub const gemm_glu_quantize = struct {
                 @intCast(w.hidden),
                 @intCast(w.k),
                 w.has_z,
+                w.fast_accum,
             );
         }
 
@@ -600,6 +604,7 @@ pub const gemm_glu_quantize = struct {
                 .format = args.format,
                 .activation = args.activation,
                 .has_z = has_z,
+                .fast_accum = args.fast_accum,
                 .m = m,
                 .half = half,
                 .hidden = hidden,
@@ -630,7 +635,7 @@ pub const gemm_glu_quantize = struct {
         const half = prodLeadingDims(p.w1.dl) / 2;
         if (m == 0 or half == 0 or k == 0 or p.hidden <= 0) return false;
         const hidden: u32 = @intCast(p.hidden);
-        const plan = sel.selectFp8MmGlu(dev, p.format, p.activation, m, half, hidden, k, p.z_out != null) catch return false;
+        const plan = sel.selectFp8MmGlu(dev, p.format, p.activation, m, half, hidden, k, p.z_out != null, p.fast_accum) catch return false;
         if (plan.sm89_plan) |sp| return sp.data_parallel_tiles < sp.tiles_m * sp.tiles_n;
         return if (plan.mm_plan) |mp| fp8MmPlanIsSplitK(mp) else false;
     }
@@ -658,6 +663,7 @@ pub const gemm_mxfp8_qk_rms_norm_rope = struct {
                 @intCast(w.k),
                 @intCast(w.head_dim),
                 w.has_z,
+                w.fast_accum,
             );
         }
 
@@ -708,6 +714,7 @@ pub const gemm_mxfp8_qk_rms_norm_rope = struct {
                 .k = k,
                 .head_dim = args.head_dim,
                 .has_z = has_z,
+                .fast_accum = args.fast_accum,
             }, dev),
         };
     }
@@ -735,7 +742,7 @@ pub const gemm_mxfp8_qk_rms_norm_rope = struct {
         const attn_dim = lastDim(p.q_out.dl);
         if (m == 0 or attn_dim == 0 or k == 0 or p.head_dim <= 0) return false;
         const head_dim: u32 = @intCast(p.head_dim);
-        const plan = sel.selectFp8MmQkvPrep(dev, m, attn_dim, k, head_dim, p.z_out != null) catch return false;
+        const plan = sel.selectFp8MmQkvPrep(dev, m, attn_dim, k, head_dim, p.z_out != null, p.fast_accum) catch return false;
         if (plan.sm89_plan) |sp| return sp.data_parallel_tiles < sp.tiles_m * sp.tiles_n;
         return if (plan.mm_plan) |mp| fp8MmPlanIsSplitK(mp) else false;
     }
@@ -1676,7 +1683,7 @@ pub fn launchGemmMxfp8(p: GemmMxfp8Params, stream: bind.CUstream) !void {
         p.residual != null,
         p.low != null and p.up != null,
         p.transpose_a,
-        false,
+        p.fast_accum,
     );
     const ws_addr = try requireWorkspace(p.workspace, plan.total_workspace_bytes);
     return launchFp8MmWithPlan(
@@ -1734,7 +1741,7 @@ pub fn launchGemmGluQuantize(p: GemmGluQuantizeParams, stream: bind.CUstream) !v
     const hidden: u32 = @intCast(p.hidden);
     if (m == 0 or half == 0 or hidden == 0 or k == 0) return;
 
-    const plan = try sel.selectFp8MmGlu(dev, recipe, act, m, half, hidden, k, p.z_out != null);
+    const plan = try sel.selectFp8MmGlu(dev, recipe, act, m, half, hidden, k, p.z_out != null, p.fast_accum);
     const ws_addr = try requireWorkspace(p.workspace, plan.total_workspace_bytes);
     const gate_first_u32: u32 = @intFromBool(p.gate_first);
     const limit_f32: f32 = @floatCast(p.clamp_limit);
@@ -2002,7 +2009,7 @@ pub fn launchGemmMxfp8QkRmsNormRope(p: GemmMxfp8QkRmsNormRopeParams, stream: bin
     const scales_bf16: u32 = @intFromBool(p.qk_scales.dl.isBf16());
     const eps_f32: f32 = @floatCast(p.eps);
 
-    const plan = try sel.selectFp8MmQkvPrep(dev, m, attn_dim, k, head_dim, p.z_out != null);
+    const plan = try sel.selectFp8MmQkvPrep(dev, m, attn_dim, k, head_dim, p.z_out != null, p.fast_accum);
     const ws_addr = try requireWorkspace(p.workspace, plan.total_workspace_bytes);
 
     if (plan.fused) {

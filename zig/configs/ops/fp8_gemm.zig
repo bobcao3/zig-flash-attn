@@ -8,8 +8,10 @@ pub const ScaleFormat = ops.ScaleFormat;
 /// tensorwise scales. `block128` kernels multiply each chain by the scales of its scale group.
 /// `mxfp8` kernels multiply each chain of 32 values by the E8M0 scales of its row of A and of B.
 pub const Scaling = enum { rowwise, block128, mxfp8 };
-/// `chains` kernels add the `mma` sum of each chain of at most 64 values of k to FP32 sums. `fast`
-/// kernels let the tensor cores accumulate all k of a warp.
+/// `chains` kernels add the FP32 `mma` sum of each chain of at most 64 values of k to FP32 sums.
+/// `fast` kernels use `QMMA.16832.F16` with in-register 4-byte E4M3 exponent preshift and two-level
+/// promotion into full FP32 outer accumulators (2x consumer Ada Tensor Core rate, zero FP16
+/// overflow even on adversarial all-448 inputs).
 pub const Accumulation = enum { chains, fast };
 pub const Variant = struct {
     scaling: Scaling,
@@ -19,8 +21,37 @@ pub const variants: []const Variant = &.{
     .{ .scaling = .rowwise },
     .{ .scaling = .rowwise, .accumulation = .fast },
     .{ .scaling = .block128 },
+    .{ .scaling = .block128, .accumulation = .fast },
     .{ .scaling = .mxfp8 },
+    .{ .scaling = .mxfp8, .accumulation = .fast },
 };
+
+/// Bit-parallel 4-byte E4M3FN exponent decrement by `d` (`0..8`), dividing each finite E4M3 lane
+/// by `2^d` without cross-byte borrows. Each byte is `[s:1 | exp:4 | man:3]` (bias 7):
+/// - `exp > d` (normal stays normal): exact `exp' = exp - d`, sign and mantissa preserved.
+/// - `exp == d` (normal becomes subnormal): `exp' = 0`, sign and mantissa preserved (`<= 0.5 * 2^-6` error).
+/// - `exp < d` (includes `0` and subnormals): clamped cleanly to `0x00`.
+/// For `d == 8` (MSB of the 4-bit exponent), `exp >= 8` iff bit 6 (`0x40`) is set and subtracting
+/// 8 simply clears bit 6, requiring only 4 integer ops (`SHF`, `LOP3`, `IMAD`, `LOP3`).
+/// Expects finite E4M3 codes (quantized inputs are always finite; NaN `0x7F`/`0xFF` is not preserved).
+pub inline fn preshiftE4m3x4(x: u32, comptime d: u4) u32 {
+    if (d == 0) return x;
+    if (d == 8) {
+        const keep = (x >> 6) & 0x0101_0101;
+        // 0xBF preserves sign (bit 7), low exponent bits (5..3), and mantissa (2..0) while clearing bit 6.
+        return x & (keep *% 0xBF);
+    }
+    comptime std.debug.assert(d <= 8);
+    const d_rep: u32 = (@as(u32, d) << 3) * 0x0101_0101;
+    // Bit 7 guard prevents borrows across byte lanes; `d_rep` has zero low 3 bits so mantissas pass through.
+    const guarded = x | 0x8080_8080;
+    const shifted = guarded -% d_rep;
+    // Bit 7 of each byte in `shifted` is 1 iff `exp >= d`.
+    const keep_bits = shifted & 0x8080_8080;
+    // Expand per-byte bit 7 (0x80 or 0x00) into 7-bit magnitude mask (0x7F or 0x00).
+    const mask_lo7 = keep_bits -% (keep_bits >> 7);
+    return (x & keep_bits) | (shifted & mask_lo7);
+}
 pub const Kind = enum { store, gated, glu, qkv_prep };
 pub const GluActivation = enum(u32) { swiglu, geglu_tanh };
 pub const Element = enum { bf16, f32 };
@@ -147,16 +178,17 @@ pub fn gemmName(
     comptime kind: Kind,
     comptime tiling: Tiling,
 ) []const u8 {
+    const fast_suffix = if (variant.accumulation == .fast) "_fast" else "";
     if (variant.scaling == .mxfp8) {
         if (kind == .qkv_prep) {
-            return std.fmt.comptimePrint("mxfp8_mm_qkv_prep_d128_sm89_{d}x{d}", .{ tiling.tile_m, tiling.tile_n });
+            return std.fmt.comptimePrint("mxfp8_mm_qkv_prep_d128_sm89{s}_{d}x{d}", .{ fast_suffix, tiling.tile_m, tiling.tile_n });
         }
         const operation = if (kind == .glu) "glu" else "abt";
-        return std.fmt.comptimePrint("mxfp8_mm_{s}_sm89_{d}x{d}", .{ operation, tiling.tile_m, tiling.tile_n });
+        return std.fmt.comptimePrint("mxfp8_mm_{s}_sm89{s}_{d}x{d}", .{ operation, fast_suffix, tiling.tile_m, tiling.tile_n });
     }
     return std.fmt.comptimePrint("fp8_gemm_{s}{s}_{s}_{d}x{d}", .{
         @tagName(variant.scaling),
-        if (variant.accumulation == .fast) "_fast" else "",
+        fast_suffix,
         @tagName(kind),
         tiling.tile_m,
         tiling.tile_n,
@@ -175,8 +207,9 @@ pub fn decodeContigName(comptime scaling: Scaling) []const u8 {
     return std.fmt.comptimePrint("fp8_gemm_{s}_store_m4", .{@tagName(scaling)});
 }
 
-pub fn lowRankName(comptime tiling: Tiling) []const u8 {
-    return std.fmt.comptimePrint("mxfp8_mm_abt_low_rank_sm89_{d}x{d}", .{ tiling.tile_m, tiling.tile_n });
+pub fn lowRankName(comptime variant: Variant, comptime tiling: Tiling) []const u8 {
+    const fast_suffix = if (variant.accumulation == .fast) "_fast" else "";
+    return std.fmt.comptimePrint("mxfp8_mm_abt_low_rank_sm89{s}_{d}x{d}", .{ fast_suffix, tiling.tile_m, tiling.tile_n });
 }
 
 pub fn quantizerName(
@@ -209,12 +242,13 @@ pub const modules: []const ops.Module = &.{
 };
 
 fn gemmKernels() []const ops.Kernel {
+    @setEvalBranchQuota(100_000);
     var kernels: []const ops.Kernel = &.{};
     for (variants) |variant| {
         for (tilingsOf(variant)) |tiling| {
             const glu: []const Kind = if (hasGlu(variant, tiling)) &.{.glu} else &.{};
             const qkv: []const Kind = if (hasQkvPrep(variant, tiling)) &.{.qkv_prep} else &.{};
-            const low_rank: []const []const u8 = if (variant.scaling == .mxfp8) &.{lowRankName(tiling)} else &.{};
+            const low_rank: []const []const u8 = if (variant.scaling == .mxfp8) &.{lowRankName(variant, tiling)} else &.{};
             var names: []const []const u8 = low_rank;
             for (kinds(variant) ++ glu ++ qkv) |kind| names = names ++ .{gemmName(variant, kind, tiling)};
             for (names) |name| {
@@ -285,7 +319,7 @@ pub fn hasGlu(comptime variant: Variant, comptime tiling: Tiling) bool {
     return switch (variant.scaling) {
         .block128 => std.meta.eql(tiling, tiling_128x256x128),
         .mxfp8 => std.meta.eql(tiling, mxfp8_tilings[0]),
-        .rowwise => variant.accumulation == .chains and std.meta.eql(tiling, tiling_128x256x128),
+        .rowwise => std.meta.eql(tiling, tiling_128x256x128),
     };
 }
 

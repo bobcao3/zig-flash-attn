@@ -177,10 +177,12 @@ def ref_gemm_mxfp8(
     low: Tensor | None,
     up: Tensor | None,
     transpose_a: bool,
+    fast_accum: bool = False,
     *,
     out_specs: dict[str, dict] | None = None,
 ) -> dict[str, Tensor]:
     """Reference for `gemm_mxfp8` (AB^T with optional bias/residual/low-rank, and A^T B)."""
+    del fast_accum
     if transpose_a:
         a_deq = _dequant_mxfp8_col(a, a_scale)
         b_deq = _dequant_mxfp8_col(b, b_scale)
@@ -224,10 +226,12 @@ def ref_gemm_glu_quantize(
     gate_first: bool,
     clamp_limit: float,
     hidden: int,
+    fast_accum: bool = False,
     *,
     out_specs: dict[str, dict] | None = None,
 ) -> dict[str, Tensor]:
     """Reference for `gemm_glu_quantize` across all 4 FP8/MXFP8 recipes."""
+    del fast_accum
     a_deq = dequant_fp8_input(a, a_scale)
     w1_deq = dequant_fp8_weight(w1, w1_scale)
     z = F.linear(a_deq, w1_deq).to(torch.bfloat16)
@@ -261,10 +265,12 @@ def ref_gemm_mxfp8_qk_rms_norm_rope(
     rope: Tensor,
     eps: float,
     head_dim: int,
+    fast_accum: bool = False,
     *,
     out_specs: dict[str, dict] | None = None,
 ) -> dict[str, Tensor]:
     """Reference for `gemm_mxfp8_qk_rms_norm_rope`."""
+    del fast_accum
     a_deq = dequant_fp8_input(a, a_scale)
     b_deq = dequant_fp8_weight(b, b_scale)
     z = F.linear(a_deq, b_deq).to(torch.bfloat16)

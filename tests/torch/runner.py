@@ -1112,9 +1112,11 @@ def _invoke_public_op(
 
     if op_name == "gemm_fp8":
         act_str = _INT_TO_GEMM_ACT[int(inputs["activation"])]
+        fast = bool(inputs["fast_accum"])
         if inputs["b_up"] is not None:
+            fn = zigfa.gemm_fp8_gated_fast_accum if fast else zigfa.gemm_fp8_gated
             return (
-                zigfa.gemm_fp8_gated(
+                fn(
                     inputs["a"],
                     inputs["b"],
                     inputs["b_up"],
@@ -1125,7 +1127,6 @@ def _invoke_public_op(
                     bias_up=inputs["bias_up"],
                     residual=inputs["residual"],
                     activation=act_str,
-                    fast_accum=bool(inputs["fast_accum"]),
                 ),
             )
         n_override = _requested_last_extent(out_specs, "out")
@@ -1134,8 +1135,9 @@ def _invoke_public_op(
             if n_override is not None and n_override != inputs["b"].shape[0]
             else None
         )
+        fn = zigfa.gemm_fp8_fast_accum if fast else zigfa.gemm_fp8
         return (
-            zigfa.gemm_fp8(
+            fn(
                 inputs["a"],
                 inputs["b"],
                 inputs["a_scale"],
@@ -1143,7 +1145,6 @@ def _invoke_public_op(
                 bias=inputs["bias"],
                 residual=inputs["residual"],
                 activation=act_str,
-                fast_accum=bool(inputs["fast_accum"]),
                 out=out_buf,
             ),
         )
@@ -1157,8 +1158,9 @@ def _invoke_public_op(
             if n_override is not None and n_override != inputs["b"].shape[0]
             else None
         )
+        fn = zigfa.gemm_mxfp8_fast_accum if bool(inputs.get("fast_accum", False)) else zigfa.gemm_mxfp8
         return (
-            zigfa.gemm_mxfp8(
+            fn(
                 inputs["a"],
                 inputs["b"],
                 inputs["a_scale"],
@@ -1174,44 +1176,38 @@ def _invoke_public_op(
     if op_name == "gemm_glu_quantize":
         fmt = int(inputs["format"])
         act_str = _INT_TO_GLU_ACT[int(inputs["activation"])]
+        fast = bool(inputs.get("fast_accum", False))
         out_z = (
             torch.empty((inputs["a"].shape[0], inputs["w1"].shape[0]), dtype=torch.bfloat16, device=inputs["a"].device)
             if _is_requested_output(out_specs, "z_out")
             else None
         )
         if fmt == 0:
-            h_out, s_out = zigfa.gemm_mxfp8_glu_quantize(
-                inputs["a"],
-                inputs["w1"],
-                inputs["a_scale"],
-                inputs["w1_scale"],
-                activation=act_str,
-                gate_first=bool(inputs["gate_first"]),
-                clamp_limit=float(inputs["clamp_limit"]),
-                hidden=int(inputs["hidden"]),
-                out_z=out_z,
-            )
+            fn = zigfa.gemm_mxfp8_glu_quantize_fast_accum if fast else zigfa.gemm_mxfp8_glu_quantize
         else:
-            h_out, s_out = zigfa.gemm_fp8_glu_quantize(
-                inputs["a"],
-                inputs["w1"],
-                inputs["a_scale"],
-                inputs["w1_scale"],
-                activation=act_str,
-                gate_first=bool(inputs["gate_first"]),
-                clamp_limit=float(inputs["clamp_limit"]),
-                hidden=int(inputs["hidden"]),
-                out_z=out_z,
-            )
+            fn = zigfa.gemm_fp8_glu_quantize_fast_accum if fast else zigfa.gemm_fp8_glu_quantize
+        h_out, s_out = fn(
+            inputs["a"],
+            inputs["w1"],
+            inputs["a_scale"],
+            inputs["w1_scale"],
+            activation=act_str,
+            gate_first=bool(inputs["gate_first"]),
+            clamp_limit=float(inputs["clamp_limit"]),
+            hidden=int(inputs["hidden"]),
+            out_z=out_z,
+        )
         return (h_out, s_out, out_z) if out_z is not None else (h_out, s_out)
 
     if op_name == "gemm_mxfp8_qk_rms_norm_rope":
+        fast = bool(inputs.get("fast_accum", False))
         out_z = (
             torch.empty((inputs["a"].shape[0], inputs["b"].shape[0]), dtype=torch.bfloat16, device=inputs["a"].device)
             if _is_requested_output(out_specs, "z_out")
             else None
         )
-        q_out, kv_out = zigfa.gemm_mxfp8_qk_rms_norm_rope(
+        fn = zigfa.gemm_mxfp8_qk_rms_norm_rope_fast_accum if fast else zigfa.gemm_mxfp8_qk_rms_norm_rope
+        q_out, kv_out = fn(
             inputs["a"],
             inputs["b"],
             inputs["a_scale"],

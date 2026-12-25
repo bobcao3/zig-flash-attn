@@ -90,6 +90,30 @@ def gemm_fp8(
     return out
 
 
+def gemm_fp8_fast_accum(
+    a: Tensor,
+    b: Tensor,
+    a_scale: Tensor,
+    b_scale: Tensor,
+    *,
+    bias: Tensor | None = None,
+    residual: Tensor | None = None,
+    activation: str = "none",
+    out: Tensor | None = None,
+) -> Tensor:
+    return gemm_fp8(
+        a,
+        b,
+        a_scale,
+        b_scale,
+        bias=bias,
+        residual=residual,
+        activation=activation,
+        fast_accum=True,
+        out=out,
+    )
+
+
 def gemm_fp8_gated(
     a: Tensor,
     w_gate: Tensor,
@@ -126,6 +150,68 @@ def gemm_fp8_gated(
     return out
 
 
+def gemm_fp8_gated_fast_accum(
+    a: Tensor,
+    w_gate: Tensor,
+    w_up: Tensor,
+    a_scale: Tensor,
+    gate_scale: Tensor,
+    up_scale: Tensor,
+    *,
+    bias_gate: Tensor | None = None,
+    bias_up: Tensor | None = None,
+    residual: Tensor | None = None,
+    activation: str = "silu",
+    out: Tensor | None = None,
+) -> Tensor:
+    return gemm_fp8_gated(
+        a,
+        w_gate,
+        w_up,
+        a_scale,
+        gate_scale,
+        up_scale,
+        bias_gate=bias_gate,
+        bias_up=bias_up,
+        residual=residual,
+        activation=activation,
+        fast_accum=True,
+        out=out,
+    )
+
+
+def _gemm_mxfp8(
+    a: Tensor,
+    b: Tensor,
+    a_scale: Tensor,
+    b_scale: Tensor,
+    *,
+    bias: Tensor | None = None,
+    residual: Tensor | None = None,
+    low: Tensor | None = None,
+    up: Tensor | None = None,
+    fast_accum: bool = False,
+    out: Tensor | None = None,
+) -> Tensor:
+    out, ws = allocate_gemm_mxfp8_outputs(
+        a,
+        b,
+        a_scale,
+        b_scale,
+        bias=bias,
+        residual=residual,
+        low=low,
+        up=up,
+        transpose_a=False,
+        fast_accum=fast_accum,
+        out=out,
+    )
+    torch.ops.zfa.zfa_gemm_mxfp8.default(
+        a, b, a_scale, b_scale, bias, residual, low, up, False, fast_accum, out, ws,
+    )
+    return out
+
+
 def gemm_mxfp8(
     a: Tensor,
     b: Tensor,
@@ -138,11 +224,26 @@ def gemm_mxfp8(
     up: Tensor | None = None,
     out: Tensor | None = None,
 ) -> Tensor:
-    out, ws = allocate_gemm_mxfp8_outputs(
-        a, b, a_scale, b_scale, bias=bias, residual=residual, low=low, up=up, transpose_a=False, out=out,
+    return _gemm_mxfp8(
+        a, b, a_scale, b_scale, bias=bias, residual=residual, low=low, up=up, fast_accum=False, out=out,
     )
-    torch.ops.zfa.zfa_gemm_mxfp8.default(a, b, a_scale, b_scale, bias, residual, low, up, False, out, ws)
-    return out
+
+
+def gemm_mxfp8_fast_accum(
+    a: Tensor,
+    b: Tensor,
+    a_scale: Tensor,
+    b_scale: Tensor,
+    *,
+    bias: Tensor | None = None,
+    residual: Tensor | None = None,
+    low: Tensor | None = None,
+    up: Tensor | None = None,
+    out: Tensor | None = None,
+) -> Tensor:
+    return _gemm_mxfp8(
+        a, b, a_scale, b_scale, bias=bias, residual=residual, low=low, up=up, fast_accum=True, out=out,
+    )
 
 
 def gemm_mxfp8_tn(
@@ -153,12 +254,12 @@ def gemm_mxfp8_tn(
     *,
     out: Tensor | None = None,
 ) -> Tensor:
-    out, ws = allocate_gemm_mxfp8_outputs(a, b, a_scale, b_scale, transpose_a=True, out=out)
-    torch.ops.zfa.zfa_gemm_mxfp8.default(a, b, a_scale, b_scale, None, None, None, None, True, out, ws)
+    out, ws = allocate_gemm_mxfp8_outputs(a, b, a_scale, b_scale, transpose_a=True, fast_accum=False, out=out)
+    torch.ops.zfa.zfa_gemm_mxfp8.default(a, b, a_scale, b_scale, None, None, None, None, True, False, out, ws)
     return out
 
 
-def gemm_fp8_glu_quantize(
+def _gemm_fp8_glu_quantize(
     a: Tensor,
     w1: Tensor,
     a_scale: Tensor,
@@ -168,6 +269,7 @@ def gemm_fp8_glu_quantize(
     gate_first: bool = True,
     clamp_limit: float = float("inf"),
     hidden: int | None = None,
+    fast_accum: bool = False,
     out_z: Tensor | None = None,
 ) -> tuple[Tensor, Tensor]:
     act = _GLU_ACT[activation]
@@ -185,10 +287,96 @@ def gemm_fp8_glu_quantize(
         activation=act,
         gate_first=gate_first,
         hidden=hid,
+        fast_accum=fast_accum,
         z_out=out_z,
     )
     torch.ops.zfa.zfa_gemm_glu_quantize.default(
-        a, w1, a_scale, w1_scale, fmt, act, gate_first, float(clamp_limit), hid, h_out, s_out, out_z, ws,
+        a, w1, a_scale, w1_scale, fmt, act, gate_first, float(clamp_limit), hid, fast_accum, h_out, s_out, out_z, ws,
+    )
+    return h_out, s_out
+
+
+def gemm_fp8_glu_quantize(
+    a: Tensor,
+    w1: Tensor,
+    a_scale: Tensor,
+    w1_scale: Tensor,
+    *,
+    activation: str = "swiglu",
+    gate_first: bool = True,
+    clamp_limit: float = float("inf"),
+    hidden: int | None = None,
+    out_z: Tensor | None = None,
+) -> tuple[Tensor, Tensor]:
+    return _gemm_fp8_glu_quantize(
+        a,
+        w1,
+        a_scale,
+        w1_scale,
+        activation=activation,
+        gate_first=gate_first,
+        clamp_limit=clamp_limit,
+        hidden=hidden,
+        fast_accum=False,
+        out_z=out_z,
+    )
+
+
+def gemm_fp8_glu_quantize_fast_accum(
+    a: Tensor,
+    w1: Tensor,
+    a_scale: Tensor,
+    w1_scale: Tensor,
+    *,
+    activation: str = "swiglu",
+    gate_first: bool = True,
+    clamp_limit: float = float("inf"),
+    hidden: int | None = None,
+    out_z: Tensor | None = None,
+) -> tuple[Tensor, Tensor]:
+    return _gemm_fp8_glu_quantize(
+        a,
+        w1,
+        a_scale,
+        w1_scale,
+        activation=activation,
+        gate_first=gate_first,
+        clamp_limit=clamp_limit,
+        hidden=hidden,
+        fast_accum=True,
+        out_z=out_z,
+    )
+
+
+def _gemm_mxfp8_glu_quantize(
+    a: Tensor,
+    w1: Tensor,
+    a_scale: Tensor,
+    w1_scale: Tensor,
+    *,
+    activation: str = "swiglu",
+    gate_first: bool = True,
+    clamp_limit: float = float("inf"),
+    hidden: int | None = None,
+    fast_accum: bool = False,
+    out_z: Tensor | None = None,
+) -> tuple[Tensor, Tensor]:
+    act = _GLU_ACT[activation]
+    hid = w1.shape[0] // 2 if hidden is None else hidden
+    h_out, s_out, out_z, ws = allocate_gemm_glu_quantize_outputs(
+        a,
+        w1,
+        a_scale,
+        w1_scale,
+        format=0,
+        activation=act,
+        gate_first=gate_first,
+        hidden=hid,
+        fast_accum=fast_accum,
+        z_out=out_z,
+    )
+    torch.ops.zfa.zfa_gemm_glu_quantize.default(
+        a, w1, a_scale, w1_scale, 0, act, gate_first, float(clamp_limit), hid, fast_accum, h_out, s_out, out_z, ws,
     )
     return h_out, s_out
 
@@ -205,23 +393,66 @@ def gemm_mxfp8_glu_quantize(
     hidden: int | None = None,
     out_z: Tensor | None = None,
 ) -> tuple[Tensor, Tensor]:
-    act = _GLU_ACT[activation]
-    hid = w1.shape[0] // 2 if hidden is None else hidden
-    h_out, s_out, out_z, ws = allocate_gemm_glu_quantize_outputs(
+    return _gemm_mxfp8_glu_quantize(
         a,
         w1,
         a_scale,
         w1_scale,
-        format=0,
-        activation=act,
+        activation=activation,
         gate_first=gate_first,
-        hidden=hid,
-        z_out=out_z,
+        clamp_limit=clamp_limit,
+        hidden=hidden,
+        fast_accum=False,
+        out_z=out_z,
     )
-    torch.ops.zfa.zfa_gemm_glu_quantize.default(
-        a, w1, a_scale, w1_scale, 0, act, gate_first, float(clamp_limit), hid, h_out, s_out, out_z, ws,
+
+
+def gemm_mxfp8_glu_quantize_fast_accum(
+    a: Tensor,
+    w1: Tensor,
+    a_scale: Tensor,
+    w1_scale: Tensor,
+    *,
+    activation: str = "swiglu",
+    gate_first: bool = True,
+    clamp_limit: float = float("inf"),
+    hidden: int | None = None,
+    out_z: Tensor | None = None,
+) -> tuple[Tensor, Tensor]:
+    return _gemm_mxfp8_glu_quantize(
+        a,
+        w1,
+        a_scale,
+        w1_scale,
+        activation=activation,
+        gate_first=gate_first,
+        clamp_limit=clamp_limit,
+        hidden=hidden,
+        fast_accum=True,
+        out_z=out_z,
     )
-    return h_out, s_out
+
+
+def _gemm_mxfp8_qk_rms_norm_rope(
+    a: Tensor,
+    b: Tensor,
+    a_scale: Tensor,
+    b_scale: Tensor,
+    qk_scales: Tensor,
+    rope: Tensor,
+    *,
+    head_dim: int,
+    eps: float = 1e-6,
+    fast_accum: bool = False,
+    out_z: Tensor | None = None,
+) -> tuple[Tensor, Tensor]:
+    q_out, kv_out, out_z, ws = allocate_gemm_mxfp8_qk_rms_norm_rope_outputs(
+        a, b, a_scale, b_scale, qk_scales, rope, head_dim=int(head_dim), fast_accum=fast_accum, z_out=out_z,
+    )
+    torch.ops.zfa.zfa_gemm_mxfp8_qk_rms_norm_rope.default(
+        a, b, a_scale, b_scale, qk_scales, rope, float(eps), int(head_dim), fast_accum, q_out, kv_out, out_z, ws,
+    )
+    return q_out, kv_out
 
 
 def gemm_mxfp8_qk_rms_norm_rope(
@@ -236,10 +467,23 @@ def gemm_mxfp8_qk_rms_norm_rope(
     eps: float = 1e-6,
     out_z: Tensor | None = None,
 ) -> tuple[Tensor, Tensor]:
-    q_out, kv_out, out_z, ws = allocate_gemm_mxfp8_qk_rms_norm_rope_outputs(
-        a, b, a_scale, b_scale, qk_scales, rope, head_dim=int(head_dim), z_out=out_z,
+    return _gemm_mxfp8_qk_rms_norm_rope(
+        a, b, a_scale, b_scale, qk_scales, rope, head_dim=head_dim, eps=eps, fast_accum=False, out_z=out_z,
     )
-    torch.ops.zfa.zfa_gemm_mxfp8_qk_rms_norm_rope.default(
-        a, b, a_scale, b_scale, qk_scales, rope, float(eps), int(head_dim), q_out, kv_out, out_z, ws,
+
+
+def gemm_mxfp8_qk_rms_norm_rope_fast_accum(
+    a: Tensor,
+    b: Tensor,
+    a_scale: Tensor,
+    b_scale: Tensor,
+    qk_scales: Tensor,
+    rope: Tensor,
+    *,
+    head_dim: int,
+    eps: float = 1e-6,
+    out_z: Tensor | None = None,
+) -> tuple[Tensor, Tensor]:
+    return _gemm_mxfp8_qk_rms_norm_rope(
+        a, b, a_scale, b_scale, qk_scales, rope, head_dim=head_dim, eps=eps, fast_accum=True, out_z=out_z,
     )
-    return q_out, kv_out

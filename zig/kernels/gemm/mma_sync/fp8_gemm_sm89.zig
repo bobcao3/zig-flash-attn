@@ -32,11 +32,39 @@ const mma_options: nvptx.matrix.MmaOptions = .{
     .accumulator = .f32,
 };
 
+/// `mma.sync.aligned.m16n8k32.row.col.f16.e4m3.e4m3.f16` (PTX ISA 9.7.16.5.14, requires PTX 8.7+).
+/// Runs at full 2x Tensor Core throughput on consumer `sm_89` (RTX 4090) and halves partial
+/// accumulator register pressure (`2` regs vs `4` regs per `16x8` fragment).
+const mma_f16_options: nvptx.matrix.MmaOptions = .{
+    .shape = .m16n8k32,
+    .element = .e4m3,
+    .accumulator = .f16,
+};
+
 const low_rank_mma: nvptx.matrix.MmaOptions = .{
     .shape = .m16n8k16,
     .element = .bf16,
     .accumulator = .f32,
 };
+
+/// Unpacks two IEEE-754 `f16` values from a `.b32` register into two `f32` registers using
+/// `cvt.f32.f16` (PTX ISA 9.7.10.24 -> `F2F.F32.F16`).
+inline fn unpackF16x2(pair: u32) @Vector(2, f32) {
+    var lo: f32 = undefined;
+    var hi: f32 = undefined;
+    asm ("{\n.reg .b16 h0, h1;\nmov.b32 {h0, h1}, %[p];\ncvt.f32.f16 %[lo], h0;\ncvt.f32.f16 %[hi], h1;\n}"
+        : [lo] "=f" (lo),
+          [hi] "=f" (hi),
+        : [p] "r" (pair),
+    );
+    return .{ lo, hi };
+}
+
+inline fn unpackF16x4(packed_frag: @Vector(2, u32)) @Vector(4, f32) {
+    const lo = unpackF16x2(packed_frag[0]);
+    const hi = unpackF16x2(packed_frag[1]);
+    return .{ lo[0], lo[1], hi[0], hi[1] };
+}
 
 inline fn pick(comptime T: type, pair: [2]T, index: u32) T {
     return if (index == 1) pair[1] else pair[0];
@@ -65,8 +93,24 @@ pub fn Gemm(comptime variant: Variant, comptime kind: Kind, comptime tiling: Til
         const block_columns = tile_n / halves;
         const row_chunks = tile_k / 16;
         const k_steps = tile_k / 32 / k_warps;
-        const chain_steps = if (atom_scales) 1 else if (block_scales) @min(k_steps, 4) else @min(k_steps, 2);
+        const chain_steps = if (atom_scales) 1 else if (block_scales and !fast) @min(k_steps, 4) else @min(k_steps, 2);
         const chains = k_steps / chain_steps;
+        // Overflow-proof E4M3 exponent preshift for `QMMA.16832.F16`:
+        // Preshift B (weights) by `d_b = 8` (`1/256`) using the 4-op MSB specialization while
+        // keeping activations A untouched (`d_a = 0`, preserving activation outliers and hoisting
+        // preshift into `loadB` outside the A-fragment loop).
+        // Worst-case all-448 dot product:
+        // - `chain_steps == 1` (`k=32`, MXFP8): `32 * 448 * 1.75 = 25,088 < 65,504` (FP16 max).
+        // - `chain_steps == 2` (`k=64`, block128/rowwise): `64 * 448 * 1.75 = 50,176 < 65,504`.
+        // The `2^8 = 256` restoration factor is split evenly (`16 * 16`) across `scale_a` and
+        // `scale_b` so no single BF16-quantized E8M0 scale (max `2^120`) can overflow FP32.
+        const preshift_a: u4 = 0;
+        const preshift_b: u4 = 8;
+        const total_preshift: u5 = @as(u5, preshift_a) + @as(u5, preshift_b);
+        const scale_shift_a: u5 = total_preshift / 2;
+        const scale_shift_b: u5 = total_preshift - scale_shift_a;
+        const preshift_a_scale: f32 = @floatFromInt(@as(u32, 1) << scale_shift_a);
+        const preshift_b_scale: f32 = @floatFromInt(@as(u32, 1) << scale_shift_b);
         const blocks_per_stage = @max(1, tile_k / scale_group);
         const stages_per_block = @max(1, scale_group / tile_k);
         const a_fragments = warp_m / 16;
@@ -99,8 +143,7 @@ pub fn Gemm(comptime variant: Variant, comptime kind: Kind, comptime tiling: Til
             if (block_scales and threads < (a_scale_copies + 2) * blocks_per_stage) {
                 @compileError("the work items copy the scales of A and of both halves of B");
             }
-            if (block_scales and fast) @compileError("block128 kernels scale each chain");
-            if (atom_scales and (fast or kind == .gated or tile_k % mxfp8_atom_k != 0)) {
+            if (atom_scales and (kind == .gated or tile_k % mxfp8_atom_k != 0)) {
                 @compileError("mxfp8 kernels store whole scale atoms of each chain");
             }
             const glu_tile = k_warps == 1 and half_fragments == 4 and
@@ -153,6 +196,7 @@ pub fn Gemm(comptime variant: Variant, comptime kind: Kind, comptime tiling: Til
 
         const Accumulators = [a_fragments][b_fragments]@Vector(4, f32);
         const Partial = [b_fragments]@Vector(4, f32);
+        const PartialF16 = [b_fragments]@Vector(2, u32);
         const BlockFactors = if (block_scales) [a_fragments][halves][2]f32 else void;
         const a_scale_words = @max(1, warp_m / 32);
         const b_scale_words = @max(1, warp_n / 32);
@@ -1380,9 +1424,13 @@ pub fn Gemm(comptime variant: Variant, comptime kind: Kind, comptime tiling: Til
             comptime i: u32,
             lanes: Lanes,
         ) @Vector(4, u32) {
-            return nvptx.ldmatrix(.x4, false, &layout.stages[stage].a[
+            var frag = nvptx.ldmatrix(.x4, false, &layout.stages[stage].a[
                 (lanes.a ^ (k_step * 2)) + i * 16 * row_chunks
             ]);
+            if (fast) {
+                inline for (0..4) |w| frag[w] = configurations.preshiftE4m3x4(frag[w], preshift_a);
+            }
+            return frag;
         }
 
         const ChainB = [chain_steps][b_fragments]@Vector(2, u32);
@@ -1391,9 +1439,12 @@ pub fn Gemm(comptime variant: Variant, comptime kind: Kind, comptime tiling: Til
             var fragments: ChainB = undefined;
             inline for (&fragments, chain * chain_steps..) |*step_fragments, k_step| {
                 inline for (0..b_fragments / 2) |j| {
-                    const pair = nvptx.ldmatrix(.x4, false, &layout.stages[stage].b[
+                    var pair = nvptx.ldmatrix(.x4, false, &layout.stages[stage].b[
                         (lanes.b ^ (k_step * 2)) + (bRow(0, j) - bRow(0, 0)) * row_chunks
                     ]);
+                    if (fast) {
+                        inline for (0..4) |w| pair[w] = configurations.preshiftE4m3x4(pair[w], preshift_b);
+                    }
                     step_fragments[j * 2] = .{ pair[0], pair[1] };
                     step_fragments[j * 2 + 1] = .{ pair[2], pair[3] };
                 }
@@ -1553,7 +1604,7 @@ pub fn Gemm(comptime variant: Variant, comptime kind: Kind, comptime tiling: Til
                 inline for (&weights, 0..) |*weight, half| {
                     const slot = warp.box + @as(u32, half);
                     const word = layout.b_scales[stage][warp.localBlock()][slot];
-                    weight.* = if (pick(bool, scales.b_e8m0, slot)) one_byte: {
+                    var w = if (pick(bool, scales.b_e8m0, slot)) one_byte: {
                         const row = @min(pick(u32, tile.b_rows, slot), problem.columns - 1);
                         const tile_row = row / scale_group;
                         const address = @as(u32, @truncate(pick(u64, scales.b, slot))) +%
@@ -1561,6 +1612,8 @@ pub fn Gemm(comptime variant: Variant, comptime kind: Kind, comptime tiling: Til
                             block *% pick(u32, scales.b_blocks, slot);
                         break :one_byte decodeByte(word, address);
                     } else word;
+                    if (fast) w *= preshift_b_scale;
+                    weight.* = w;
                 }
                 var factors: BlockFactors = undefined;
                 if (scales.a_e8m0) {
@@ -1575,7 +1628,8 @@ pub fn Gemm(comptime variant: Variant, comptime kind: Kind, comptime tiling: Til
                         inline for (0..2) |h| {
                             const row = warp.m + fragmentRow(i, h, warp.lane);
                             const word = layout.a_scales[stage][warp.localBlock()][row];
-                            const scale_a = e8m0ToF32Fast(@truncate(@as(u32, @bitCast(word)) >> shift));
+                            var scale_a = e8m0ToF32Fast(@truncate(@as(u32, @bitCast(word)) >> shift));
+                            if (fast) scale_a *= preshift_a_scale;
                             inline for (row_factors, weights) |*pair, weight| pair[h] = scale_a * weight;
                         }
                     }
@@ -1583,7 +1637,8 @@ pub fn Gemm(comptime variant: Variant, comptime kind: Kind, comptime tiling: Til
                     inline for (&factors, 0..) |*row_factors, i| {
                         inline for (0..2) |h| {
                             const row = warp.m + fragmentRow(i, h, warp.lane);
-                            const scale_a = layout.a_scales[stage][warp.localBlock()][row];
+                            var scale_a = layout.a_scales[stage][warp.localBlock()][row];
+                            if (fast) scale_a *= preshift_a_scale;
                             inline for (row_factors, weights) |*pair, weight| pair[h] = scale_a * weight;
                         }
                     }
@@ -1591,9 +1646,22 @@ pub fn Gemm(comptime variant: Variant, comptime kind: Kind, comptime tiling: Til
                 return factors;
             }
 
-            inline fn shuffleIdx(x: f32, src_lane: u32) f32 {
+            inline fn shuffleIdxU32(x: u32, src_lane: u32) u32 {
                 const clamp: nvptx.ShuffleClamp = .{ .clamp = 31, .segment_mask = 0 };
-                return nvptx.shflSync(.idx, f32, x, src_lane, clamp, .all);
+                return nvptx.shflSync(.idx, u32, x, src_lane, clamp, .all);
+            }
+
+            inline fn shuffleXorU32(x: u32, lane_mask: u32) u32 {
+                const clamp: nvptx.ShuffleClamp = .{ .clamp = 31, .segment_mask = 0 };
+                return nvptx.shflSync(.bfly, u32, x, lane_mask, clamp, .all);
+            }
+
+            inline fn prmt(a: u32, b: u32, comptime selector: u32) u32 {
+                return asm (std.fmt.comptimePrint("prmt.b32 %[d], %[a], %[b], 0x{x};", .{selector})
+                    : [d] "=r" (-> u32),
+                    : [a] "r" (a),
+                      [b] "r" (b),
+                );
             }
 
             /// Fast branchless E8M0-to-F32 decode: shifts `b << 23` and sets bit 22 (`0x0040_0000`)
@@ -1603,6 +1671,16 @@ pub fn Gemm(comptime variant: Variant, comptime kind: Kind, comptime tiling: Til
                 const shifted = b << 23;
                 const bits: u32 = if (b -% 1 >= 254) shifted | 0x0040_0000 else shifted;
                 return @bitCast(bits);
+            }
+
+            /// Fast branchless E8M0-to-BF16 decode: every E8M0 byte (2^-127..2^127, NaN) has 0
+            /// mantissa bits and converts bit-exact to BF16 (`b << 7`, setting bit 6 `0x0040` for
+            /// both special cases `b == 0` subnormal `2^-127` and `b == 255` quiet NaN).
+            inline fn e8m0ToBf16Fast(byte: u8) u16 {
+                const b: u32 = byte;
+                const shifted = b << 7;
+                const bits: u32 = if (b -% 1 >= 254) shifted | 0x0040 else shifted;
+                return @truncate(bits);
             }
 
             inline fn localKWord(warp: Warp) u32 {
@@ -1626,8 +1704,9 @@ pub fn Gemm(comptime variant: Variant, comptime kind: Kind, comptime tiling: Til
             ) AtomScalePtrs {
                 const row_atoms = (problem.k + mxfp8_atom_k - 1) / mxfp8_atom_k;
                 const k_word = cursor.k_tile * (tile_k / mxfp8_atom_k) + warp.localKWord();
-                const a_atom_row = tile.m_offset / 128;
-                const m32 = ((tile.m_offset % 128) + warp.m) / 32;
+                const a_row_start = tile.m_offset + warp.m;
+                const a_atom_row = a_row_start / 128;
+                const m32 = (a_row_start % 128) / 32;
                 const a_lane_base = warp.lane * 16 + m32 * 4;
                 const a_addr = problem.scales.a + (@as(u64, a_atom_row) * row_atoms + k_word) * 512 + a_lane_base;
 
@@ -1691,29 +1770,46 @@ pub fn Gemm(comptime variant: Variant, comptime kind: Kind, comptime tiling: Til
                 return .{ .a = a_words, .b = b_words, .a_row_bit = ptrs.a_row_bit };
             }
 
-            /// Decodes only 1-2 E8M0 B column scales per lane and broadcasts the warp's B column
-            /// scales via `shfl.sync.idx`, keeping INT32/LSU Datapath 0 free for FP32 FMA.
+            /// Decodes 1-2 E8M0 B column scales per lane as bit-exact BF16, packs adjacent even/odd
+            /// column pairs via one `shfl.sync.bfly(1)` + `prmt`, broadcasts packed `bf16x2` pairs via
+            /// `shfl.sync.idx` (-37.5% loop shuffles, -8..11 regs), and unpacks to FP32 once per chain.
             inline fn atomColumnScales(
                 warp: Warp,
                 atoms: AtomWords,
                 comptime chain: u32,
             ) [b_fragments][2]f32 {
                 const shift: u5 = @intCast((warp.localKByte0() + chain) * 8);
-                var sb: [b_scale_words]f32 = undefined;
-                inline for (&sb, atoms.b) |*dst, word| {
-                    dst.* = e8m0ToF32Fast(@truncate(word >> shift));
+                var packed_pairs: [b_scale_words]u32 = undefined;
+                if (b_scale_words == 2) {
+                    const sb0: u32 = e8m0ToBf16Fast(@truncate(atoms.b[0] >> shift));
+                    const sb1: u32 = e8m0ToBf16Fast(@truncate(atoms.b[1] >> shift));
+                    const both = sb0 | (sb1 << 16);
+                    const partner = shuffleXorU32(both, 1);
+                    packed_pairs[0] = prmt(both, partner, 0x5410);
+                    packed_pairs[1] = prmt(both, partner, 0x7632);
+                } else {
+                    const sb0: u32 = e8m0ToBf16Fast(@truncate(atoms.b[0] >> shift));
+                    const partner = shuffleXorU32(sb0, 1);
+                    packed_pairs[0] = prmt(sb0, partner, 0x5410);
                 }
                 var scales: [b_fragments][2]f32 = undefined;
                 const quad_col = (warp.lane % 4) * 2;
                 inline for (0..b_fragments) |j| {
-                    const src = sb[j / 4];
+                    const src = packed_pairs[j / 4];
                     const base: u32 = @as(u32, (j % 4) * 8) + quad_col;
-                    scales[j][0] = shuffleIdx(src, base);
-                    scales[j][1] = shuffleIdx(src, base + 1);
+                    const pair: nvptx.Bf16x2 = @fromBackingInt(shuffleIdxU32(src, base));
+                    var u = pair.toF32();
+                    if (fast) {
+                        u[0] *= preshift_b_scale;
+                        u[1] *= preshift_b_scale;
+                    }
+                    scales[j] = .{ u[0], u[1] };
                 }
                 return scales;
             }
 
+            /// Decodes 1 E8M0 A row scale per lane as bit-exact BF16, packs rows `(r, r + 8)` via
+            /// `shfl.sync.bfly(8)`, broadcasts via `shfl.sync.idx`, and unpacks once per part.
             inline fn atomPartRowScales(
                 warp: Warp,
                 atoms: AtomWords,
@@ -1722,7 +1818,9 @@ pub fn Gemm(comptime variant: Variant, comptime kind: Kind, comptime tiling: Til
             ) [@max(1, a_fragments / 2)][2]f32 {
                 const shift: u5 = @intCast((warp.localKByte0() + chain) * 8);
                 const word_idx = if (a_scale_words == 2) part else 0;
-                const sa = e8m0ToF32Fast(@truncate(atoms.a[word_idx] >> shift));
+                const sa: u32 = e8m0ToBf16Fast(@truncate(atoms.a[word_idx] >> shift));
+                const partner = shuffleXorU32(sa, 8);
+                const packed_pair = prmt(sa, partner, 0x5410);
                 const rows = @max(1, a_fragments / 2);
                 const lane_row = warp.lane / 4;
                 const row_off: u32 = if (tile_m == 16) atoms.a_row_bit else 0;
@@ -1730,8 +1828,13 @@ pub fn Gemm(comptime variant: Variant, comptime kind: Kind, comptime tiling: Til
                 inline for (0..rows) |r| {
                     const i = part * rows + r;
                     const base: u32 = row_off + @as(u32, (i % 2) * 16) + lane_row;
-                    out[r][0] = shuffleIdx(sa, base);
-                    out[r][1] = shuffleIdx(sa, base + 8);
+                    const pair: nvptx.Bf16x2 = @fromBackingInt(shuffleIdxU32(packed_pair, base));
+                    var u = pair.toF32();
+                    if (fast) {
+                        u[0] *= preshift_a_scale;
+                        u[1] *= preshift_a_scale;
+                    }
+                    out[r] = .{ u[0], u[1] };
                 }
                 return out;
             }
@@ -1820,53 +1923,59 @@ pub fn Gemm(comptime variant: Variant, comptime kind: Kind, comptime tiling: Til
                 else {};
                 inline for (sums[part * rows ..][0..rows], part * rows.., 0..) |*row, i, r| {
                     if (i < active) {
-                        if (fast) {
-                            inline for (b, chain * chain_steps..) |b_step, k_step| {
-                                const a = loadA(stage, k_step, i, warp.lanes);
-                                inline for (row, b_step) |*sum, fragment| {
-                                    sum.* = nvptx.mmaSync(mma_options, a, fragment, sum.*);
+                        var partial: if (fast) PartialF16 else Partial = @splat(@splat(0));
+                        inline for (b, chain * chain_steps..) |b_step, k_step| {
+                            const a = loadA(stage, k_step, i, warp.lanes);
+                            inline for (&partial, b_step) |*sum, fragment| {
+                                sum.* = nvptx.mmaSync(
+                                    if (fast) mma_f16_options else mma_options,
+                                    a,
+                                    fragment,
+                                    sum.*,
+                                );
+                            }
+                        }
+                        if (atom_scales) {
+                            const scale_a = part_a_scales[r];
+                            // Software-pipeline factor FMULs (and F16->F32 unpacks in `fast`)
+                            // one fragment ahead of FFMAs so conversion/FMUL latency is hidden
+                            // behind 4 FFMAs.
+                            var cur_factor: @Vector(4, f32) = .{
+                                scale_a[0] * columns[0][0],
+                                scale_a[0] * columns[0][1],
+                                scale_a[1] * columns[0][0],
+                                scale_a[1] * columns[0][1],
+                            };
+                            var cur_p: @Vector(4, f32) = if (fast) unpackF16x4(partial[0]) else partial[0];
+                            inline for (0..b_fragments) |j| {
+                                var next_factor: @Vector(4, f32) = undefined;
+                                var next_p: @Vector(4, f32) = undefined;
+                                if (j + 1 < b_fragments) {
+                                    next_factor = .{
+                                        scale_a[0] * columns[j + 1][0],
+                                        scale_a[0] * columns[j + 1][1],
+                                        scale_a[1] * columns[j + 1][0],
+                                        scale_a[1] * columns[j + 1][1],
+                                    };
+                                    next_p = if (fast) unpackF16x4(partial[j + 1]) else partial[j + 1];
                                 }
+                                row[j] = @mulAdd(@Vector(4, f32), cur_p, cur_factor, row[j]);
+                                if (j + 1 < b_fragments) {
+                                    cur_factor = next_factor;
+                                    cur_p = next_p;
+                                }
+                            }
+                        } else if (!block_scales) {
+                            inline for (row, partial) |*sum, p| {
+                                sum.* += if (fast) unpackF16x4(p) else p;
                             }
                         } else {
-                            var partial: Partial = @splat(@splat(0));
-                            inline for (b, chain * chain_steps..) |b_step, k_step| {
-                                const a = loadA(stage, k_step, i, warp.lanes);
-                                inline for (&partial, b_step) |*sum, fragment| {
-                                    sum.* = nvptx.mmaSync(mma_options, a, fragment, sum.*);
-                                }
-                            }
-                            if (atom_scales) {
-                                const scale_a = part_a_scales[r];
-                                // Software-pipeline factor FMULs one fragment ahead of FFMAs so
-                                // each FMUL latency is hidden behind 4 FFMAs using only 8 regs.
-                                var cur_factor: @Vector(4, f32) = .{
-                                    scale_a[0] * columns[0][0],
-                                    scale_a[0] * columns[0][1],
-                                    scale_a[1] * columns[0][0],
-                                    scale_a[1] * columns[0][1],
-                                };
-                                inline for (0..b_fragments) |j| {
-                                    var next_factor: @Vector(4, f32) = undefined;
-                                    if (j + 1 < b_fragments) {
-                                        next_factor = .{
-                                            scale_a[0] * columns[j + 1][0],
-                                            scale_a[0] * columns[j + 1][1],
-                                            scale_a[1] * columns[j + 1][0],
-                                            scale_a[1] * columns[j + 1][1],
-                                        };
-                                    }
-                                    row[j] = @mulAdd(@Vector(4, f32), partial[j], cur_factor, row[j]);
-                                    if (j + 1 < b_fragments) cur_factor = next_factor;
-                                }
-                            } else if (!block_scales) {
-                                inline for (row, partial) |*sum, p| sum.* += p;
-                            } else {
-                                inline for (row, partial, 0..) |*sum, p, j| {
-                                    const pair = block_factors[i][j / half_fragments];
-                                    const factor: @Vector(4, f32) =
-                                        .{ pair[0], pair[0], pair[1], pair[1] };
-                                    sum.* = @mulAdd(@Vector(4, f32), p, factor, sum.*);
-                                }
+                            inline for (row, partial, 0..) |*sum, p, j| {
+                                const pair = block_factors[i][j / half_fragments];
+                                const factor: @Vector(4, f32) =
+                                    .{ pair[0], pair[0], pair[1], pair[1] };
+                                const p_f32: @Vector(4, f32) = if (fast) unpackF16x4(p) else p;
+                                sum.* = @mulAdd(@Vector(4, f32), p_f32, factor, sum.*);
                             }
                         }
                     }
@@ -1976,10 +2085,12 @@ pub fn Gemm(comptime variant: Variant, comptime kind: Kind, comptime tiling: Til
                 inline for (&row_scales, 0..) |*pair, i| {
                     inline for (pair, 0..) |*scale, h| {
                         const row = tile.m_offset + warp.m + fragmentRow(i, h, warp.lane);
-                        scale.* = if (owns(warp.k_index, i))
+                        var s: f32 = if (owns(warp.k_index, i))
                             globalScale(scales.a, @min(row, problem.m - 1), scales.a_rows)
                         else
                             0;
+                        if (fast) s *= preshift_a_scale;
+                        scale.* = s;
                     }
                 }
                 const quad = warp.lane % 4;
@@ -1990,7 +2101,9 @@ pub fn Gemm(comptime variant: Variant, comptime kind: Kind, comptime tiling: Til
                     var column_scales: [2]f32 = undefined;
                     inline for (&column_scales, 0..) |*scale, e| {
                         const row = @min(column + e, problem.columns - 1);
-                        scale.* = globalScale(scales.b[half], row, scales.b_rows[half]);
+                        var s = globalScale(scales.b[half], row, scales.b_rows[half]);
+                        if (fast) s *= preshift_b_scale;
+                        scale.* = s;
                     }
                     inline for (sums, row_scales, 0..) |*row, pair, i| {
                         if (owns(warp.k_index, i)) {

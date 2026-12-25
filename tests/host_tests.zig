@@ -5,6 +5,7 @@
 //!   up to 256 SMs.
 
 const std = @import("std");
+const configs = @import("configs");
 const host = @import("host");
 const tl = host.tensor_layout;
 const bind = host.bind;
@@ -17,6 +18,66 @@ const cases = @import("cases/root.zig");
 
 const test_arches = [_]u32{ 80, 86, 89, 90, 100, 120 };
 const test_sm_counts = [_]u32{ 16, 48, 84, 108, 132, 142, 170, 256 };
+
+fn decodeE4m3Fn(byte: u8) f64 {
+    const sign: f64 = if ((byte & 0x80) != 0) -1.0 else 1.0;
+    const exp: u4 = @truncate((byte >> 3) & 0xF);
+    const man: u3 = @truncate(byte & 0x7);
+    if (exp == 15 and man == 7) return std.math.nan(f64);
+    if (exp == 0) return sign * @as(f64, @floatFromInt(man)) * std.math.pow(f64, 2.0, -9.0);
+    const frac = 1.0 + @as(f64, @floatFromInt(man)) / 8.0;
+    return sign * frac * std.math.pow(f64, 2.0, @as(f64, @floatFromInt(@as(i32, exp) - 7)));
+}
+
+test "preshiftE4m3x4 exhaustive bit-exactness across all 256 byte values, 4 lanes, and d=0..8" {
+    const fp8_cfg = configs.ops.fp8_gemm;
+    const neighbor_bytes = [_]u8{ 0x00, 0x01, 0x07, 0x17, 0x18, 0x1F, 0x7E, 0x7F, 0x80, 0x81, 0x98, 0xFE, 0xFF };
+    inline for (.{ 0, 1, 2, 3, 4, 5, 6, 7, 8 }) |d| {
+        const shift: u4 = @intCast(d);
+        const scale = std.math.pow(f64, 2.0, @as(f64, @floatFromInt(d)));
+        for (0..256) |b_usize| {
+            const b: u8 = @intCast(b_usize);
+            const sign: u8 = b & 0x80;
+            const exp: u8 = (b >> 3) & 0x0F;
+            const man: u8 = b & 0x07;
+            const expected_byte: u8 = if (d == 0)
+                b
+            else if (exp < d)
+                0x00
+            else
+                sign | ((exp - d) << 3) | man;
+
+            // Verify zero cross-lane borrow/carry across all 4 byte positions and extreme neighbors.
+            for (neighbor_bytes) |nb| {
+                const fill: u32 = @as(u32, nb) * 0x0101_0101;
+                for (0..4) |lane| {
+                    const bit_off: u5 = @intCast(lane * 8);
+                    const word: u32 = (fill & ~(@as(u32, 0xFF) << bit_off)) | (@as(u32, b) << bit_off);
+                    const out_word = fp8_cfg.preshiftE4m3x4(word, shift);
+                    const got_byte: u8 = @truncate(out_word >> bit_off);
+                    try std.testing.expectEqual(expected_byte, got_byte);
+                }
+            }
+
+            // Numerical invariants for all finite E4M3 values (everything except 0x7F, 0xFF).
+            if ((b & 0x7F) != 0x7F and d > 0) {
+                const orig_val = decodeE4m3Fn(b);
+                const got_val = decodeE4m3Fn(expected_byte);
+                if (exp > d) {
+                    // Normal -> normal: bit-exact division by 2^d.
+                    try std.testing.expectEqual(orig_val / scale, got_val);
+                } else if (exp == d) {
+                    // Normal -> subnormal: sign preserved, bounded subnormal error <= 0.5 * 2^-6.
+                    try std.testing.expect(@abs(got_val - orig_val / scale) <= std.math.pow(f64, 2.0, -7.0));
+                } else {
+                    // exp < d (including 0 and subnormals): cleanly zeroed.
+                    try std.testing.expectEqual(@as(u8, 0x00), expected_byte);
+                    try std.testing.expectEqual(@as(f64, 0.0), got_val);
+                }
+            }
+        }
+    }
+}
 
 test "all 20 ops have cases and valid BindOp contracts" {
     inline for (host.ops_table.all_ops) |entry| {
@@ -153,37 +214,39 @@ test "multi-arch workspace exact <= bound for gemm_fp8 and gemm_mxfp8" {
             const eval: HostEval = .{ .device = dev };
             for (ms) |m| for (ns) |padded_n| for (ks) |k| {
                 const bound = tl.fp8GemmWorkspaceBoundBytes(&eval, m, padded_n);
-                // Rowwise FP8
-                const rw = try bind.resolveHostOutputLayouts(Fp8Op, dev, .{
-                    .a = HostEval.TensorDescriptor.init(&.{ m, k }, .fp8_e4m3),
-                    .b = HostEval.TensorDescriptor.init(&.{ padded_n, k }, .fp8_e4m3),
-                    .a_scale = HostEval.TensorDescriptor.init(&.{ m, 1 }, .f32),
-                    .b_scale = HostEval.TensorDescriptor.init(&.{ padded_n, 1 }, .f32),
-                    .activation = .none,
-                    .fast_accum = false,
-                });
-                try std.testing.expect((if (rw.workspace) |w| try w.nbytes() else 0) <= bound);
+                // Rowwise & swizzled block128 FP8 (default and fast_accum)
+                for ([_]bool{ false, true }) |fast| {
+                    const rw = try bind.resolveHostOutputLayouts(Fp8Op, dev, .{
+                        .a = HostEval.TensorDescriptor.init(&.{ m, k }, .fp8_e4m3),
+                        .b = HostEval.TensorDescriptor.init(&.{ padded_n, k }, .fp8_e4m3),
+                        .a_scale = HostEval.TensorDescriptor.init(&.{ m, 1 }, .f32),
+                        .b_scale = HostEval.TensorDescriptor.init(&.{ padded_n, 1 }, .f32),
+                        .activation = .none,
+                        .fast_accum = fast,
+                    });
+                    try std.testing.expect((if (rw.workspace) |w| try w.nbytes() else 0) <= bound);
 
-                // Swizzled block128 E8M0 FP8
-                const b128 = try bind.resolveHostOutputLayouts(Fp8Op, dev, .{
-                    .a = HostEval.TensorDescriptor.init(&.{ m, k }, .fp8_e4m3),
-                    .b = HostEval.TensorDescriptor.init(&.{ padded_n, k }, .fp8_e4m3),
-                    .a_scale = HostEval.TensorDescriptor.init(&.{ (m + 127) / 128, (k + 511) / 512, 32, 16 }, .e8m0),
-                    .b_scale = HostEval.TensorDescriptor.init(&.{ padded_n / 128, 4 * ((k + 511) / 512) }, .e8m0),
-                    .activation = .none,
-                    .fast_accum = false,
-                });
-                try std.testing.expect((if (b128.workspace) |w| try w.nbytes() else 0) <= bound);
+                    const b128 = try bind.resolveHostOutputLayouts(Fp8Op, dev, .{
+                        .a = HostEval.TensorDescriptor.init(&.{ m, k }, .fp8_e4m3),
+                        .b = HostEval.TensorDescriptor.init(&.{ padded_n, k }, .fp8_e4m3),
+                        .a_scale = HostEval.TensorDescriptor.init(&.{ (m + 127) / 128, (k + 511) / 512, 32, 16 }, .e8m0),
+                        .b_scale = HostEval.TensorDescriptor.init(&.{ padded_n / 128, 4 * ((k + 511) / 512) }, .e8m0),
+                        .activation = .none,
+                        .fast_accum = fast,
+                    });
+                    try std.testing.expect((if (b128.workspace) |w| try w.nbytes() else 0) <= bound);
 
-                // MXFP8 AB^T
-                const mx = try bind.resolveHostOutputLayouts(MxOp, dev, .{
-                    .a = HostEval.TensorDescriptor.init(&.{ m, k }, .fp8_e4m3),
-                    .b = HostEval.TensorDescriptor.init(&.{ padded_n, k }, .fp8_e4m3),
-                    .a_scale = HostEval.TensorDescriptor.init(&.{ (m + 127) / 128, k / 128, 32, 16 }, .e8m0),
-                    .b_scale = HostEval.TensorDescriptor.init(&.{ padded_n / 128, k / 128, 32, 16 }, .e8m0),
-                    .transpose_a = false,
-                });
-                try std.testing.expect((if (mx.workspace) |w| try w.nbytes() else 0) <= bound);
+                    // MXFP8 AB^T
+                    const mx = try bind.resolveHostOutputLayouts(MxOp, dev, .{
+                        .a = HostEval.TensorDescriptor.init(&.{ m, k }, .fp8_e4m3),
+                        .b = HostEval.TensorDescriptor.init(&.{ padded_n, k }, .fp8_e4m3),
+                        .a_scale = HostEval.TensorDescriptor.init(&.{ (m + 127) / 128, k / 128, 32, 16 }, .e8m0),
+                        .b_scale = HostEval.TensorDescriptor.init(&.{ padded_n / 128, k / 128, 32, 16 }, .e8m0),
+                        .transpose_a = false,
+                        .fast_accum = fast,
+                    });
+                    try std.testing.expect((if (mx.workspace) |w| try w.nbytes() else 0) <= bound);
+                }
             };
         }
     }
@@ -225,53 +288,61 @@ test "multi-arch workspace exact <= bound for glu_quantize, gemm_glu_quantize, g
                 // gemm_glu_quantize
                 for (std.enums.values(host.select.gemm.Recipe)) |rec| {
                     for ([_]bool{ false, true }) |has_z| {
-                        const l = try bind.resolveHostOutputLayouts(GemmGluOp, dev, .{
-                            .a = HostEval.TensorDescriptor.init(&.{ m, 1024 }, .fp8_e4m3),
-                            .w1 = HostEval.TensorDescriptor.init(&.{ 2048, 1024 }, .fp8_e4m3),
-                            .a_scale = HostEval.TensorDescriptor.init(&.{ (m + 127) / 128, 8, 32, 16 }, .e8m0),
-                            .w1_scale = HostEval.TensorDescriptor.init(&.{ 16, 8, 32, 16 }, .e8m0),
-                            .format = rec,
-                            .activation = .swiglu,
-                            .gate_first = true,
-                            .clamp_limit = std.math.inf(f64),
-                            .hidden = 1024,
-                            .z_out = if (has_z) .requested else .default,
-                        });
-                        const exact = if (l.workspace) |w| try w.nbytes() else 0;
-                        const bound = GemmGluOp.Workspace.boundBytes(&eval, .{
-                            .format = rec,
-                            .activation = host.select.gemm.GluAct.swiglu,
-                            .m = m,
-                            .half = 1024,
-                            .hidden = 1024,
-                            .k = 1024,
-                            .has_z = has_z,
-                        });
-                        try std.testing.expect(exact <= bound);
+                        for ([_]bool{ false, true }) |fast| {
+                            const l = try bind.resolveHostOutputLayouts(GemmGluOp, dev, .{
+                                .a = HostEval.TensorDescriptor.init(&.{ m, 1024 }, .fp8_e4m3),
+                                .w1 = HostEval.TensorDescriptor.init(&.{ 2048, 1024 }, .fp8_e4m3),
+                                .a_scale = HostEval.TensorDescriptor.init(&.{ (m + 127) / 128, 8, 32, 16 }, .e8m0),
+                                .w1_scale = HostEval.TensorDescriptor.init(&.{ 16, 8, 32, 16 }, .e8m0),
+                                .format = rec,
+                                .activation = .swiglu,
+                                .gate_first = true,
+                                .clamp_limit = std.math.inf(f64),
+                                .hidden = 1024,
+                                .fast_accum = fast,
+                                .z_out = if (has_z) .requested else .default,
+                            });
+                            const exact = if (l.workspace) |w| try w.nbytes() else 0;
+                            const bound = GemmGluOp.Workspace.boundBytes(&eval, .{
+                                .format = rec,
+                                .activation = host.select.gemm.GluAct.swiglu,
+                                .m = m,
+                                .half = 1024,
+                                .hidden = 1024,
+                                .k = 1024,
+                                .has_z = has_z,
+                                .fast_accum = fast,
+                            });
+                            try std.testing.expect(exact <= bound);
+                        }
                     }
                 }
                 // gemm_mxfp8_qk_rms_norm_rope
                 for ([_]bool{ false, true }) |has_z| {
-                    const l = try bind.resolveHostOutputLayouts(QkvOp, dev, .{
-                        .a = HostEval.TensorDescriptor.init(&.{ m, 1024 }, .fp8_e4m3),
-                        .b = HostEval.TensorDescriptor.init(&.{ 3072, 1024 }, .fp8_e4m3),
-                        .a_scale = HostEval.TensorDescriptor.init(&.{ (m + 127) / 128, 8, 32, 16 }, .e8m0),
-                        .b_scale = HostEval.TensorDescriptor.init(&.{ 24, 8, 32, 16 }, .e8m0),
-                        .qk_scales = HostEval.TensorDescriptor.init(&.{8}, .f32),
-                        .rope = HostEval.TensorDescriptor.init(&.{ m, 128 }, .f32),
-                        .eps = 1e-6,
-                        .head_dim = 128,
-                        .z_out = if (has_z) .requested else .default,
-                    });
-                    const exact = if (l.workspace) |w| try w.nbytes() else 0;
-                    const bound = QkvOp.Workspace.boundBytes(&eval, .{
-                        .m = m,
-                        .attn_dim = 1024,
-                        .k = 1024,
-                        .head_dim = 128,
-                        .has_z = has_z,
-                    });
-                    try std.testing.expect(exact <= bound);
+                    for ([_]bool{ false, true }) |fast| {
+                        const l = try bind.resolveHostOutputLayouts(QkvOp, dev, .{
+                            .a = HostEval.TensorDescriptor.init(&.{ m, 1024 }, .fp8_e4m3),
+                            .b = HostEval.TensorDescriptor.init(&.{ 3072, 1024 }, .fp8_e4m3),
+                            .a_scale = HostEval.TensorDescriptor.init(&.{ (m + 127) / 128, 8, 32, 16 }, .e8m0),
+                            .b_scale = HostEval.TensorDescriptor.init(&.{ 24, 8, 32, 16 }, .e8m0),
+                            .qk_scales = HostEval.TensorDescriptor.init(&.{8}, .f32),
+                            .rope = HostEval.TensorDescriptor.init(&.{ m, 128 }, .f32),
+                            .eps = 1e-6,
+                            .head_dim = 128,
+                            .fast_accum = fast,
+                            .z_out = if (has_z) .requested else .default,
+                        });
+                        const exact = if (l.workspace) |w| try w.nbytes() else 0;
+                        const bound = QkvOp.Workspace.boundBytes(&eval, .{
+                            .m = m,
+                            .attn_dim = 1024,
+                            .k = 1024,
+                            .head_dim = 128,
+                            .has_z = has_z,
+                            .fast_accum = fast,
+                        });
+                        try std.testing.expect(exact <= bound);
+                    }
                 }
             }
         }

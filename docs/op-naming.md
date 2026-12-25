@@ -9,14 +9,15 @@ For the host runtime and PyTorch ABI layer underneath these interfaces, see [the
 Every non-attention operator name is strictly verb-first and suffix-composed. Do not use operation prefixes such as `fused_` or `add_`.
 
 ```text
-<verb>[_<format>][_<fusion>...][_<layout|axis>][_<dir>]
+<verb>[_<format>][_<fusion>...][_<layout|axis>][_<dir>][_fast_accum]
 ```
 
 - Put `<verb>` first so every symbol starts with the primary operation.
 - Put `<format>` immediately after the verb or fusion stage whose numeric format it defines (`gemm_fp8`, `quantize_mxfp8`, `rms_norm_quantize_fp8`).
 - Append `<fusion>` tokens in dataflow order (`rms_norm_quantize_fp8`, `gemm_mxfp8_glu_quantize`).
 - Append `<layout|axis>` only for non-default layouts or quantization axes (`gemm_mxfp8_tn`, `quantize_mxfp8_col`).
-- Append `<dir>` (`_bwd`) at the end for backward passes (`glu_bwd`, `glu_quantize_mxfp8_bwd`); omit for forward passes.
+- Append `<dir>` (`_bwd`) for backward passes (`glu_bwd`, `glu_quantize_mxfp8_bwd`); omit for forward passes.
+- Append `_fast_accum` at the very end for high-throughput reduced-intermediate accumulation (`gemm_fp8_fast_accum`, `gemm_mxfp8_fast_accum`, `gemm_mxfp8_glu_quantize_fast_accum`); omit for default full-precision accumulation.
 
 ## Canonical vocabulary
 
@@ -53,7 +54,7 @@ Every non-attention operator name is strictly verb-first and suffix-composed. Do
 | `_quantize_mxfp8` | Trailing MXFP8 quantization on a `bf16` operator |
 | `_qk_rms_norm_rope` | QKV projection GEMM fused with per-head Q/K RMSNorm, RoPE, and V split |
 
-### Layouts, axes, directions, granularities, and activations
+### Layouts, axes, directions, modifiers, granularities, and activations
 
 | Category | Canonical value | Meaning |
 | --- | --- | --- |
@@ -64,6 +65,8 @@ Every non-attention operator name is strictly verb-first and suffix-composed. Do
 | Quantization axis suffix | `_dual` | Single-pass rowwise and columnwise quantization |
 | Direction modifier suffix | *(omitted)* | Forward pass |
 | Direction modifier suffix | `_bwd` | Backward pass (applied uniformly to any op, e.g. `glu_bwd`, `glu_quantize_mxfp8_bwd`) |
+| Accumulation modifier suffix | *(omitted)* | Default full-precision accumulation |
+| Accumulation modifier suffix | `_fast_accum` | High-throughput reduced-intermediate accumulation (e.g. `QMMA.16832.F16` + in-register E4M3 exponent preshift -> FP32 two-level promotion on `sm_89` for 2x consumer RTX 4090 Tensor Core rate, or fast FP22/F16 intermediate accumulation where applicable) |
 | Scale granularity (`granularity`) | `"tensorwise"` | One scalar scale per tensor |
 | Scale granularity (`granularity`) | `"rowwise"` | One scale per row (`[..., 1]`) |
 | Scale granularity (`granularity`) | `"block128"` | One scale per `1x128` activation block |
@@ -111,12 +114,18 @@ Every non-attention operator name is strictly verb-first and suffix-composed. Do
 | `gemm_bf16(a, b, *, bias=None, residual=None, activation="none", out_dtype=bfloat16, out=None)` | `out` | `gemm_bf16` | `bf16` or `f32` output |
 | `gemm_bf16_gated(a, w_gate, w_up, *, bias_gate=None, bias_up=None, residual=None, activation="silu", out=None)` | `out` | `gemm_bf16` | Two-matrix gated `bf16` GEMM |
 | `gemm_fp8(a, b, a_scale, b_scale, *, bias=None, residual=None, activation="none", fast_accum=False, out=None)` | `out` | `gemm_fp8` | Unifies linear and `swizzled_128x4` FP8 GEMM/decode across all targets |
+| `gemm_fp8_fast_accum(a, b, a_scale, b_scale, *, bias=None, residual=None, activation="none", out=None)` | `out` | `gemm_fp8` | Canonical `_fast_accum` FP8 GEMM (`fast_accum=True`) |
 | `gemm_fp8_gated(a, w_gate, w_up, a_scale, gate_scale, up_scale, *, bias_gate=None, bias_up=None, residual=None, activation="silu", fast_accum=False, out=None)` | `out` | `gemm_fp8` | Two-matrix gated FP8 GEMM writing `bf16` |
+| `gemm_fp8_gated_fast_accum(a, w_gate, w_up, a_scale, gate_scale, up_scale, *, bias_gate=None, bias_up=None, residual=None, activation="silu", out=None)` | `out` | `gemm_fp8` | Canonical `_fast_accum` two-matrix gated FP8 GEMM (`fast_accum=True`) |
 | `gemm_mxfp8(a, b, a_scale, b_scale, *, bias=None, residual=None, low=None, up=None, out=None)` | `out` | `gemm_mxfp8` | Dedicated MXFP8 NT GEMM/decode with optional low-rank adapter `low @ up^T` |
+| `gemm_mxfp8_fast_accum(a, b, a_scale, b_scale, *, bias=None, residual=None, low=None, up=None, out=None)` | `out` | `gemm_mxfp8` | Canonical `_fast_accum` MXFP8 NT GEMM (`fast_accum=True`) |
 | `gemm_mxfp8_tn(a, b, a_scale, b_scale, *, out=None)` | `out` | `gemm_mxfp8` | MXFP8 TN (`A^T @ B`) weight-gradient GEMM |
 | `gemm_fp8_glu_quantize(a, w1, a_scale, w1_scale, *, activation="swiglu", gate_first=True, clamp_limit=inf, hidden=None, out_z=None)` | `(h, h_scale)` | `gemm_glu_quantize` | Fused FP8 GEMM + GLU + FP8 requantization; optional caller-provided `out_z` |
+| `gemm_fp8_glu_quantize_fast_accum(a, w1, a_scale, w1_scale, *, activation="swiglu", gate_first=True, clamp_limit=inf, hidden=None, out_z=None)` | `(h, h_scale)` | `gemm_glu_quantize` | Canonical `_fast_accum` fused FP8 GEMM + GLU + FP8 requantization (`fast_accum=True`) |
 | `gemm_mxfp8_glu_quantize(a, w1, a_scale, w1_scale, *, activation="swiglu", gate_first=True, clamp_limit=inf, hidden=None, out_z=None)` | `(h, h_scale)` | `gemm_glu_quantize` | Fused MXFP8 GEMM + GLU + MXFP8 requantization; optional caller-provided `out_z` |
+| `gemm_mxfp8_glu_quantize_fast_accum(a, w1, a_scale, w1_scale, *, activation="swiglu", gate_first=True, clamp_limit=inf, hidden=None, out_z=None)` | `(h, h_scale)` | `gemm_glu_quantize` | Canonical `_fast_accum` fused MXFP8 GEMM + GLU + MXFP8 requantization (`fast_accum=True`) |
 | `gemm_mxfp8_qk_rms_norm_rope(a, b, a_scale, b_scale, qk_scales, rope, *, head_dim, eps=1e-6, out_z=None)` | `(q, kv)` | `gemm_mxfp8_qk_rms_norm_rope` | Fused MXFP8 QKV projection + Q/K RMSNorm + RoPE + V split |
+| `gemm_mxfp8_qk_rms_norm_rope_fast_accum(a, b, a_scale, b_scale, qk_scales, rope, *, head_dim, eps=1e-6, out_z=None)` | `(q, kv)` | `gemm_mxfp8_qk_rms_norm_rope` | Canonical `_fast_accum` fused MXFP8 QKV projection + Q/K RMSNorm + RoPE + V split (`fast_accum=True`) |
 
 ### Normalization and RoPE
 
