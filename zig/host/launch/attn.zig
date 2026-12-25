@@ -369,7 +369,9 @@ fn launchBwdFixDk(
 ) !void {
     const rows: u32 = num_head_kv * accum_rows;
     const chunks = @as(u64, rows) * (head_dim / 8);
-    const blocks: u32 = @intCast(@min(ceilDiv(chunks, 256), 2048));
+    const dev = try device.getInfo(dev_id);
+    const max_blocks: u64 = @max(@as(u64, 1), @as(u64, dev.sm_count) * 2);
+    const blocks: u32 = @intCast(@min(ceilDiv(chunks, 256), max_blocks));
     if (blocks == 0) return;
 
     const func = try registry.getAttnFunction(dev_id, mod_idx, .bwd_fix_dk);

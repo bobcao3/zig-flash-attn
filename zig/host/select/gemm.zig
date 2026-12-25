@@ -39,6 +39,13 @@ pub const GemmSm80Plan = struct {
     panel: u32,
     by_columns: u32,
     launch: types.LaunchConfig,
+    tail_n: u32 = 0,
+    tail_kernel_id: u16 = 0,
+    tail_tiles_m: u32 = 0,
+    tail_tiles_n: u32 = 0,
+    tail_panel: u32 = 1,
+    tail_by_columns: u32 = 0,
+    tail_launch: types.LaunchConfig = .{ .grid = .{ 1, 1, 1 }, .block = .{ 1, 1, 1 } },
     partials_bytes: u64,
     counters_offset: u64,
     total_workspace_bytes: u64,
@@ -234,7 +241,66 @@ fn chooseRaster(
     return .{ .panel = best_panel, .by_columns = best_by_col };
 }
 
+fn chooseBf16Raster(
+    l2_bytes: u32,
+    sm_count: u32,
+    tiles_m: u32,
+    tiles_n: u32,
+    tile_m: u32,
+    tile_n: u32,
+    k: u32,
+) struct { panel: u32, by_columns: u32 } {
+    if (tiles_m <= 1 or tiles_n <= 1) return .{ .panel = 1, .by_columns = 0 };
+    // Keep the L2 panel working set within 60% of L2 so an operand fits in one panel when it
+    // comfortably fits alongside active streaming tiles, while larger operands stay in serpentine
+    // panels without thrashing L2.
+    const budget: u64 = (@as(u64, l2_bytes) * 3) / 5;
+    const row_bytes_a: u64 = @as(u64, tile_m) * k * 2;
+    const row_bytes_b: u64 = @as(u64, tile_n) * k * 2;
+
+    var best_panel: u32 = 1;
+    var best_by_col: u32 = 0;
+    var best_score: f64 = std.math.inf(f64);
+    const wave = @max(@as(u32, 1), sm_count);
+
+    for ([_]u32{ 0, 1 }) |by_col| {
+        const major_tiles = if (by_col == 1) tiles_n else tiles_m;
+        const other_tiles = if (by_col == 1) tiles_m else tiles_n;
+        const panel_bytes = if (by_col == 1) row_bytes_b else row_bytes_a;
+        const other_bytes = if (by_col == 1) row_bytes_a else row_bytes_b;
+
+        const max_p: u32 = @min(major_tiles, 64);
+        var p: u32 = 1;
+        while (p <= max_p) : (p += 1) {
+            const ws: u64 = @as(u64, p) * panel_bytes + other_bytes;
+            if (ws > budget and p > 1) break;
+            const panels = types.ceilDiv(major_tiles, p);
+            const total_reads: f64 = @as(f64, @floatFromInt(major_tiles)) * @as(f64, @floatFromInt(panel_bytes)) +
+                @as(f64, @floatFromInt(panels)) * @as(f64, @floatFromInt(other_tiles)) * @as(f64, @floatFromInt(other_bytes));
+            const aligned_bonus: f64 = if ((p * other_tiles) % wave == 0) 0.96 else 1.0;
+            const score = total_reads * aligned_bonus;
+            if (score < best_score) {
+                best_score = score;
+                best_panel = p;
+                best_by_col = by_col;
+            }
+        }
+    }
+    return .{ .panel = best_panel, .by_columns = best_by_col };
+}
+
 pub fn selectGemmSm80(dev: types.DeviceInfo, kind: GemmKind, m: u32, n: u32, k: u32) GemmSm80Plan {
+    return selectGemmSm80Core(dev, kind, m, n, k, true);
+}
+
+fn selectGemmSm80Core(
+    dev: types.DeviceInfo,
+    kind: GemmKind,
+    m: u32,
+    n: u32,
+    k: u32,
+    allow_n_tail: bool,
+) GemmSm80Plan {
     if (m <= 32) {
         const kid = sm80FewRowsId(kind, m);
         const kl = types.ops_kernels[kid].launch;
@@ -274,6 +340,8 @@ pub fn selectGemmSm80(dev: types.DeviceInfo, kind: GemmKind, m: u32, n: u32, k: 
     var best_dp_tiles: u32 = 0;
     var best_sk_ctas: u32 = 0;
     var best_cost: f64 = std.math.inf(f64);
+    var best_body_tn: u32 = 0;
+    var best_tail: ?GemmSm80Plan = null;
     const sms = @max(@as(u32, 1), dev.sm_count);
 
     for (candidates) |t| {
@@ -281,9 +349,10 @@ pub fn selectGemmSm80(dev: types.DeviceInfo, kind: GemmKind, m: u32, n: u32, k: 
         const tm = types.ceilDiv(m, t.tile_m);
         const tn = types.ceilDiv(n, block_cols);
         const tiles = tm * tn;
-        // Allow 192x192 when it fills >= 2 waves (e.g. m4196=704 tiles=4.96 waves, m8392=1408 tiles=9.92 waves).
+        if (t.shared_bytes > dev.max_shared_mem_per_sm) continue;
+        // Allow 192x192 whenever it fills >= 1 wave (or can serve as a 1-wave N-split body).
         if (t.tile_m == 192 and t.tile_n == 192) {
-            if (tiles < 2 * sms) continue;
+            if (tiles < sms) continue;
             if (kind == .gated and m < 4096) continue;
         }
         const k_steps = types.ceilDiv(k, t.tile_k);
@@ -310,37 +379,80 @@ pub fn selectGemmSm80(dev: types.DeviceInfo, kind: GemmKind, m: u32, n: u32, k: 
                 best_splits = sp;
                 best_dp_tiles = tiles;
                 best_sk_ctas = 0;
+                best_body_tn = 0;
+                best_tail = null;
             }
         }
 
-        // Hybrid DP + tail-wave Stream-K when `sk_tiles` is at least half a wave (so tail splits
-        // are <= 2-way, keeping partials tiny in L2 and avoiding high atomic contention).
-        if (tiles > sms) {
-            const dp_tiles = (tiles / sms) * sms;
+        // Persistent 1-wave-per-SM hybrid DP + owner-reduces Stream-K:
+        if (tiles > sms and tiles % sms != 0 and @as(u64, tiles) * k_steps >= 4 * @as(u64, sms)) {
+            const full_waves = tiles / sms;
+            const dp_tiles: u32 = if (full_waves >= 2) (full_waves - 1) * sms else 0;
             const sk_tiles = tiles - dp_tiles;
-            if (sk_tiles * 2 >= sms and @as(u64, sk_tiles) * k_steps >= 4 * @as(u64, sms)) {
-                const dp_waves = dp_tiles / sms;
-                const sk_k_per_sm = types.ceilDiv(@as(u64, sk_tiles) * k_steps, sms);
-                const eff_k: f64 = @floatFromInt((@as(u64, dp_waves) * k_steps + sk_k_per_sm) * t.tile_k);
-                const sk_partials: u64 = @as(u64, 2) * sms * t.tile_m * t.tile_n * 4;
-                const sk_overhead_macs: f64 = if (sk_partials > dev.l2_cache_bytes) 1400.0 else 700.0;
-                const cost = tile_area * eff_k * reuse_factor + tile_area * sk_overhead_macs;
+            const dp_waves = dp_tiles / sms;
+            const sk_k_per_sm = types.ceilDiv(@as(u64, sk_tiles) * k_steps, sms);
+            const eff_k: f64 = @floatFromInt((@as(u64, dp_waves) * k_steps + sk_k_per_sm) * t.tile_k);
+            const sk_partials: u64 = @as(u64, sms) * t.tile_m * t.tile_n * 4;
+            const sk_overhead_macs: f64 = if (sk_partials > dev.l2_cache_bytes) 1800.0 else 1200.0;
+            const cost = tile_area * eff_k * reuse_factor + tile_area * sk_overhead_macs;
+            if (cost < best_cost) {
+                best_cost = cost;
+                best_tile = t;
+                best_splits = 1;
+                best_dp_tiles = dp_tiles;
+                best_sk_ctas = sms;
+                best_body_tn = 0;
+                best_tail = null;
+            }
+        }
+
+        // Zero-workspace two-launch pure-DP N-tail split for `store_bf16`:
+        // When a large tile has a wave overhang, peel whole `tile_n`-wide column strips to fit
+        // cleanly into `full_waves` waves, and run the remaining columns with a smaller pure-DP
+        // tile (reading A hot from L2, zero partials/atomics).
+        if (allow_n_tail and kind == .store_bf16 and t.tile_n >= 192 and tiles > sms and tiles % sms != 0) {
+            const full_waves = tiles / sms;
+            const max_body_tn = (full_waves * sms) / tm;
+            const min_body_tn = if (max_body_tn > 2) max_body_tn - 2 else 1;
+            var body_tn: u32 = max_body_tn;
+            while (body_tn >= min_body_tn) : (body_tn -= 1) {
+                if (body_tn == 0 or body_tn >= tn) continue;
+                const body_n = body_tn * t.tile_n;
+                if (body_n >= n) continue;
+                const rem_n = n - body_n;
+                const body_tiles = tm * body_tn;
+                const body_waves = types.ceilDiv(body_tiles, sms);
+                if (body_waves >= types.ceilDiv(tiles, sms)) continue;
+                const tp = selectGemmSm80Core(dev, .store_bf16, m, rem_n, k, false);
+                if (tp.splits != 1 or tp.dp_tiles != tp.tiles_m * tp.tiles_n) continue;
+                const tail_waves = types.ceilDiv(tp.tiles_m * tp.tiles_n, sms);
+                const tail_area: f64 = @floatFromInt(@as(u64, tp.tile_m) * @as(u64, tp.tile_n));
+                const tail_reuse: f64 = 1.0 + 24.0 * @as(f64, @floatFromInt(tp.tile_m + tp.tile_n)) / tail_area;
+                const aligned_tail_bonus: f64 = if (rem_n % tp.tile_n == 0) 0.98 else 1.0;
+                const body_cost = @as(f64, @floatFromInt(body_waves)) * tile_area * @as(f64, @floatFromInt(k)) * reuse_factor;
+                const tail_cost = @as(f64, @floatFromInt(tail_waves)) * tail_area * @as(f64, @floatFromInt(k)) * tail_reuse * aligned_tail_bonus;
+                // Small fixed cost (~3 us equivalent) for the second kernel launch.
+                const launch_cost = tile_area * 120.0;
+                const cost = body_cost + tail_cost + launch_cost;
                 if (cost < best_cost) {
                     best_cost = cost;
                     best_tile = t;
                     best_splits = 1;
-                    best_dp_tiles = dp_tiles;
-                    best_sk_ctas = sms;
+                    best_dp_tiles = body_tiles;
+                    best_sk_ctas = 0;
+                    best_body_tn = body_tn;
+                    best_tail = tp;
                 }
+                if (body_tn == 1) break;
             }
         }
     }
 
     const block_cols = if (kind == .gated) best_tile.tile_n / 2 else best_tile.tile_n;
     const tiles_m = types.ceilDiv(m, best_tile.tile_m);
-    const tiles_n = types.ceilDiv(n, block_cols);
+    const tiles_n = if (best_body_tn > 0) best_body_tn else types.ceilDiv(n, block_cols);
     const tiles = tiles_m * tiles_n;
-    const raster = chooseRaster(dev.l2_cache_bytes, sms, tiles_m, tiles_n, best_tile.tile_m, best_tile.tile_n, k, 2);
+    const raster = chooseBf16Raster(dev.l2_cache_bytes, sms, tiles_m, tiles_n, best_tile.tile_m, best_tile.tile_n, k);
 
     var partials_bytes: u64 = 0;
     var counters_offset: u64 = 0;
@@ -352,11 +464,31 @@ pub fn selectGemmSm80(dev: types.DeviceInfo, kind: GemmKind, m: u32, n: u32, k: 
         total_ws = counters_offset + @as(u64, tiles) * 4;
     } else if (best_sk_ctas > 0) {
         const sk_tiles = tiles - best_dp_tiles;
-        partials_bytes = @as(u64, 2) * best_sk_ctas * best_tile.tile_m * best_tile.tile_n * 4;
+        partials_bytes = @as(u64, best_sk_ctas) * best_tile.tile_m * best_tile.tile_n * 4;
         counters_offset = types.alignUp(partials_bytes, 16);
         total_ws = counters_offset + @as(u64, sk_tiles) * 4;
-        grid_x = best_dp_tiles + best_sk_ctas;
+        grid_x = best_sk_ctas;
     }
+
+    const tail_n: u32 = if (best_tail != null) n - best_body_tn * best_tile.tile_n else 0;
+    const tail_plan = best_tail orelse GemmSm80Plan{
+        .kernel_id = 0,
+        .kind = kind,
+        .is_few_rows = false,
+        .tile_m = 0,
+        .tile_n = 0,
+        .tile_k = 0,
+        .tiles_m = 0,
+        .tiles_n = 0,
+        .splits = 1,
+        .dp_tiles = 0,
+        .panel = 1,
+        .by_columns = 0,
+        .launch = .{ .grid = .{ 1, 1, 1 }, .block = .{ 1, 1, 1 } },
+        .partials_bytes = 0,
+        .counters_offset = 0,
+        .total_workspace_bytes = 0,
+    };
 
     return .{
         .kernel_id = best_tile.kernel_id,
@@ -376,6 +508,13 @@ pub fn selectGemmSm80(dev: types.DeviceInfo, kind: GemmKind, m: u32, n: u32, k: 
             .block = .{ best_tile.threads, 1, 1 },
             .shared_bytes = best_tile.shared_bytes,
         },
+        .tail_n = tail_n,
+        .tail_kernel_id = tail_plan.kernel_id,
+        .tail_tiles_m = tail_plan.tiles_m,
+        .tail_tiles_n = tail_plan.tiles_n,
+        .tail_panel = tail_plan.panel,
+        .tail_by_columns = tail_plan.by_columns,
+        .tail_launch = tail_plan.launch,
         .partials_bytes = partials_bytes,
         .counters_offset = counters_offset,
         .total_workspace_bytes = total_ws,
@@ -460,7 +599,63 @@ const sm89_mxfp8_store = [_]Sm89Tile{
     sm89Tile("mxfp8_mm_abt_sm89_32x32", "mxfp8_mm_abt_low_rank_sm89_32x32"),
 };
 
+const sm89_mxfp8_few_rows = sm89Tile("mxfp8_mm_abt_sm89_m16", null);
+
+fn selectMxfp8FewRowsSm89(m: u32, n: u32) Fp8GemmSm89Plan {
+    const t = sm89_mxfp8_few_rows;
+    const tn = types.ceilDiv(n, t.tile_n);
+    const wg = @max(@as(u32, 1), tn);
+    return .{
+        .kernel_id = t.kernel_id,
+        .low_rank_kernel_id = t.kernel_id,
+        .scaling = .mxfp8,
+        .kind = .store,
+        .fast_accum = false,
+        .tile_m = t.tile_m,
+        .tile_n = t.tile_n,
+        .tile_k = t.tile_k,
+        .tiles_m = if (m > 0) 1 else 0,
+        .tiles_n = tn,
+        .work_groups = wg,
+        .data_parallel_tiles = tn,
+        .panel = 1,
+        .along_m = 0,
+        .launch = .{
+            .grid = .{ wg, 1, 1 },
+            .block = .{ t.threads, 1, 1 },
+            .shared_bytes = t.shared_bytes,
+        },
+        .partials_bytes = 0,
+        .counters_offset = 0,
+        .total_workspace_bytes = 0,
+    };
+}
+
 const Mxfp8Raster = struct { panel: u32, by_columns: u32 };
+
+/// Chooses the DP tile boundary for Hybrid DP + Stream-K tail-wave balancing on SM89 MXFP8.
+/// When the final wave is sparse (`rem < sms / 2`), absorbs one full wave into Stream-K so
+/// tiles split <= 2-way and all SMs share partial reduction in parallel.
+fn chooseMxfp8HybridDpTiles(tiles: u32, k_tiles: u32, sms: u32) u32 {
+    if (tiles <= sms or k_tiles < 2) return tiles;
+    const rem = tiles % sms;
+    if (rem == 0) return tiles;
+    const full_waves = tiles / sms;
+    const dp_tiles = if (rem * 2 < sms and full_waves >= 2)
+        (full_waves - 1) * sms
+    else
+        full_waves * sms;
+    const sk_tiles = tiles - dp_tiles;
+    const sk_k_tiles: u64 = @as(u64, sk_tiles) * k_tiles;
+    if (sk_k_tiles < sms or sk_k_tiles * (@as(u64, sms) + 1) >= (@as(u64, 1) << 32)) return tiles;
+    const dp_only_k: u64 = @as(u64, full_waves + 1) * k_tiles;
+    const hybrid_k: u64 = @as(u64, dp_tiles / sms) * k_tiles + types.ceilDiv(sk_k_tiles, sms);
+    // Require saving >= 9 k-tiles (and >= 2% total work) so compute savings comfortably beat
+    // cold-L2 partial workspace traffic + memset launch overhead.
+    if (dp_only_k <= hybrid_k + 8) return tiles;
+    if ((dp_only_k - hybrid_k) * 50 < dp_only_k) return tiles;
+    return dp_tiles;
+}
 
 fn chooseMxfp8Raster(
     l2_bytes: u32,
@@ -561,6 +756,54 @@ pub fn selectFp8GemmSm89(
     const is_gated = (kind == .gated or kind == .glu);
     const use_fast = fast_accum and effective_scaling == .rowwise;
 
+    // Dedicated skinny-M (`m <= 16`) FP8 decode kernels:
+    // - `m <= 4`: 1-warp-per-row contiguous `ld.global.cs.v4.u32` streaming B with pre-scaled A in SMEM.
+    // - `5 <= m <= 16`: direct register-to-MMA streaming B with L2::evict_first and L1-cached A.
+    if (effective_scaling != .mxfp8 and kind == .store and m > 0 and m <= 16 and k >= 128 and k % 128 == 0 and n % 8 == 0) {
+        const kid: u16 = switch (effective_scaling) {
+            .block128 => if (m <= 4)
+                types.opsKernelId("fp8_gemm_block128_store_m4")
+            else if (m <= 8)
+                types.opsKernelId("fp8_gemm_block128_store_m8")
+            else
+                types.opsKernelId("fp8_gemm_block128_store_m16"),
+            .rowwise, .tensorwise => if (m <= 4)
+                types.opsKernelId("fp8_gemm_rowwise_store_m4")
+            else if (m <= 8)
+                types.opsKernelId("fp8_gemm_rowwise_store_m8")
+            else
+                types.opsKernelId("fp8_gemm_rowwise_store_m16"),
+            .mxfp8 => unreachable,
+        };
+        const kl = types.ops_kernels[kid].launch;
+        const tn = n / kl.tile_n;
+        const wg = if (m <= 4) @max(@as(u32, 1), @min(tn, sms * 3)) else @max(@as(u32, 1), tn);
+        return .{
+            .kernel_id = kid,
+            .low_rank_kernel_id = kid,
+            .scaling = scaling,
+            .kind = .store,
+            .fast_accum = use_fast,
+            .tile_m = kl.tile_m,
+            .tile_n = kl.tile_n,
+            .tile_k = kl.tile_k,
+            .tiles_m = 1,
+            .tiles_n = tn,
+            .work_groups = wg,
+            .data_parallel_tiles = tn,
+            .panel = 1,
+            .along_m = 0,
+            .launch = .{
+                .grid = .{ wg, 1, 1 },
+                .block = .{ kl.threads, 1, 1 },
+                .shared_bytes = kl.shared_bytes,
+            },
+            .partials_bytes = 0,
+            .counters_offset = 0,
+            .total_workspace_bytes = 0,
+        };
+    }
+
     if (kind == .glu) {
         const kid = sm89GluKernelId(effective_scaling, use_fast) orelse types.opsKernelId("fp8_gemm_rowwise_glu_128x256");
         const kl = types.ops_kernels[kid].launch;
@@ -569,6 +812,19 @@ pub fn selectFp8GemmSm89(
         const tn = types.ceilDiv(n, block_n);
         const tiles = tm * tn;
         const wg = @max(@as(u32, 1), @min(tiles, sms));
+        const k_tiles = types.ceilDiv(k, kl.tile_k);
+        const dp_tiles = if (effective_scaling == .mxfp8 and allow_stream_k)
+            chooseMxfp8HybridDpTiles(tiles, k_tiles, sms)
+        else
+            tiles;
+        var partials_bytes: u64 = 0;
+        var counters_offset: u64 = 0;
+        var total_ws: u64 = 0;
+        if (dp_tiles < tiles) {
+            partials_bytes = @as(u64, 2) * wg * kl.tile_m * kl.tile_n * 4;
+            counters_offset = types.alignUp(partials_bytes, 16);
+            total_ws = counters_offset + @as(u64, tiles - dp_tiles) * 4;
+        }
         const raster: Mxfp8Raster = if (effective_scaling == .mxfp8)
             chooseMxfp8Raster(dev.l2_cache_bytes, sms, tm, tn, kl.tile_m, kl.tile_n, k, 16)
         else blk: {
@@ -587,7 +843,7 @@ pub fn selectFp8GemmSm89(
             .tiles_m = tm,
             .tiles_n = tn,
             .work_groups = wg,
-            .data_parallel_tiles = tiles,
+            .data_parallel_tiles = dp_tiles,
             .panel = raster.panel,
             .along_m = if (effective_scaling == .mxfp8) raster.by_columns else (if (raster.by_columns == 0) 1 else 0),
             .launch = .{
@@ -595,9 +851,9 @@ pub fn selectFp8GemmSm89(
                 .block = .{ kl.threads, 1, 1 },
                 .shared_bytes = kl.shared_bytes,
             },
-            .partials_bytes = 0,
-            .counters_offset = 0,
-            .total_workspace_bytes = 0,
+            .partials_bytes = partials_bytes,
+            .counters_offset = counters_offset,
+            .total_workspace_bytes = total_ws,
         };
     }
 
@@ -664,6 +920,16 @@ pub fn selectFp8GemmSm89(
     const tm = types.ceilDiv(m, best_tile.tile_m);
     var tn = types.ceilDiv(n, block_n);
     var tiles = tm * tn;
+
+    // Hybrid DP + Stream-K tail-wave balancing for MXFP8 store GEMMs.
+    if (effective_scaling == .mxfp8 and allow_stream_k and best_dp == tiles and tiles > sms) {
+        const k_tiles = types.ceilDiv(k, best_tile.tile_k);
+        const hybrid_dp = chooseMxfp8HybridDpTiles(tiles, k_tiles, sms);
+        if (hybrid_dp < tiles) {
+            best_dp = hybrid_dp;
+            best_wg = sms;
+        }
+    }
 
     // Zero-workspace N-tail split: when a small final-wave overhang on a pure-DP 128x256 GEMM
     // can be eliminated by peeling off `c` 256-column strips (exact 128-col scale boundaries) and
@@ -1024,8 +1290,12 @@ pub fn selectFp8Mm(
     // SM89 (Ada) fallback / native path
     if (dev.cc_major == 8) {
         if (transpose_a) return error.UnsupportedOnArch;
-        const allow_sk = (m >= 65 and m <= 256);
-        const s89 = selectFp8GemmSm89(dev, recipeToSm89Scaling(recipe), .store, fast_accum, allow_sk, m, padded_n, k);
+        const s89 = if (recipe == .mxfp8 and !has_low_rank and m > 0 and m <= 16 and n % 8 == 0)
+            selectMxfp8FewRowsSm89(m, n)
+        else blk: {
+            const allow_sk = (recipe == .mxfp8) or (m >= 65 and m <= 256);
+            break :blk selectFp8GemmSm89(dev, recipeToSm89Scaling(recipe), .store, fast_accum, allow_sk, m, padded_n, k);
+        };
         const kid = if (has_low_rank and recipe == .mxfp8) s89.low_rank_kernel_id else s89.kernel_id;
         return .{
             .path = .sm89_tiled,
@@ -1554,7 +1824,7 @@ pub fn selectFp8MmGlu(
         else
             (no_sk and store_plan.tile_m == glu_l.tile_m and store_plan.tile_n == glu_l.tile_n);
         if (use_fused) {
-            const gplan = selectFp8GemmSm89(dev, scaling, .glu, false, false, m, half, k);
+            const gplan = selectFp8GemmSm89(dev, scaling, .glu, false, recipe == .mxfp8, m, half, k);
             const h_bytes: u64 = if (recipe == .fp8_rowwise) types.alignUp(@as(u64, m) * hidden * 2, 16) else 0;
             return .{
                 .fused = true,
@@ -1572,8 +1842,8 @@ pub fn selectFp8MmGlu(
                 .h_offset = 0,
                 .h_bytes = h_bytes,
                 .mm_ws_offset = h_bytes,
-                .mm_ws_bytes = 0,
-                .total_workspace_bytes = h_bytes,
+                .mm_ws_bytes = gplan.total_workspace_bytes,
+                .total_workspace_bytes = h_bytes + gplan.total_workspace_bytes,
             };
         }
     }
@@ -1743,6 +2013,16 @@ pub fn selectFp8MmQkvPrep(
         const tn = types.ceilDiv(3 * attn_dim, kl.tile_n);
         const tiles = tm * tn;
         const wg = @max(@as(u32, 1), @min(tiles, sms));
+        const k_tiles = types.ceilDiv(k, kl.tile_k);
+        const dp_tiles = chooseMxfp8HybridDpTiles(tiles, k_tiles, sms);
+        var partials_bytes: u64 = 0;
+        var counters_offset: u64 = 0;
+        var total_ws: u64 = 0;
+        if (dp_tiles < tiles) {
+            partials_bytes = @as(u64, 2) * wg * kl.tile_m * kl.tile_n * 4;
+            counters_offset = types.alignUp(partials_bytes, 16);
+            total_ws = counters_offset + @as(u64, tiles - dp_tiles) * 4;
+        }
         const raster = chooseMxfp8Raster(dev.l2_cache_bytes, sms, tm, tn, kl.tile_m, kl.tile_n, k, 32);
         const sp: Fp8GemmSm89Plan = .{
             .kernel_id = kid,
@@ -1756,7 +2036,7 @@ pub fn selectFp8MmQkvPrep(
             .tiles_m = tm,
             .tiles_n = tn,
             .work_groups = wg,
-            .data_parallel_tiles = tiles,
+            .data_parallel_tiles = dp_tiles,
             .panel = raster.panel,
             .along_m = raster.by_columns,
             .launch = .{
@@ -1764,9 +2044,9 @@ pub fn selectFp8MmQkvPrep(
                 .block = .{ kl.threads, 1, 1 },
                 .shared_bytes = kl.shared_bytes,
             },
-            .partials_bytes = 0,
-            .counters_offset = 0,
-            .total_workspace_bytes = 0,
+            .partials_bytes = partials_bytes,
+            .counters_offset = counters_offset,
+            .total_workspace_bytes = total_ws,
         };
         return .{
             .fused = true,
@@ -1778,8 +2058,8 @@ pub fn selectFp8MmQkvPrep(
             .z_offset = 0,
             .z_bytes = 0,
             .mm_ws_offset = 0,
-            .mm_ws_bytes = 0,
-            .total_workspace_bytes = 0,
+            .mm_ws_bytes = total_ws,
+            .total_workspace_bytes = total_ws,
         };
     }
     if (dev.cc_major == 12 and head_dim == 128 and m > 0 and attn_dim % 256 == 0) {

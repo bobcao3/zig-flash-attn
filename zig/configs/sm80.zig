@@ -68,6 +68,7 @@ pub const Sm80FwdTiling = struct {
     max_registers: ?u32 = null,
     mma_m_per_warp: u32 = 1,
     separate_v_empty: bool = false,
+    use_wait_group: bool = false,
     batch_major: bool = false,
     l2_swizzle: L2SwizzlePolicy = &.{},
     scheduling_mode: SchedulingMode = .single_tile,
@@ -200,7 +201,7 @@ fn forwardSm80Regular(head_dim: u32) Sm80FwdTiling {
 }
 
 /// Returns the tiling for dense and causal attention over short sequences. Rows of 64 queries waste
-/// less of the causal triangle, and two CTAs of 4 warps fit on an SM.
+/// less of the causal triangle, and `use_wait_group` avoids mbarrier spin-wait overhead.
 fn forwardSm80Short(head_dim: u32) Sm80FwdTiling {
     var tiling = forwardSm80(head_dim);
     tiling.block_m = 64;
@@ -209,6 +210,7 @@ fn forwardSm80Short(head_dim: u32) Sm80FwdTiling {
     tiling.prefetch_stages = 2;
     tiling.q_in_regs = true;
     tiling.separate_v_empty = false;
+    tiling.use_wait_group = true;
     return tiling;
 }
 

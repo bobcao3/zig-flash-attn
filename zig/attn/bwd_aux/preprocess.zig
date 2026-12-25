@@ -221,14 +221,33 @@ pub fn FlashAttnBwdPreprocess(comptime options: Options) type {
                     pivot_sums[index] = 0;
                     pivot_keys[index] = -1;
                 }
-                if (options.clear_dq_accum) {
-                    const zeros: [*]addrspace(.global) Chunk = @ptrFromInt(dq_accum);
-                    const row_offset = batch * dq_accum_batch_stride +
+            }
+            if (options.clear_dq_accum) {
+                const zeros: [*]addrspace(.global) Chunk = @ptrFromInt(dq_accum);
+                const head_offset = head * dq_accum_head_stride;
+                const batch_offset = batch * dq_accum_batch_stride;
+                const block_row = block * preprocess_rows;
+                const contiguous_clear = cu_seqlens_q == 0 and
+                    dq_accum_row_stride == options.head_dim and
+                    (seqlen_q % 8 == 0 or num_batch == 1) and
+                    batch_offset % (8 * options.head_dim) == 0;
+                if (contiguous_clear) {
+                    const block_rows = @min(preprocess_rows, sequence.seqlen_q -| block_row);
+                    const aligned_rows = (block_rows + 7) & ~@as(u32, 7);
+                    const total_chunks = aligned_rows * dq_accum_row_chunks;
+                    const base_chunk =
+                        (head_offset + batch_offset + @as(u64, block_row) * options.head_dim) /
+                        accumulator_elements;
+                    var idx: u32 = tid;
+                    while (idx < total_chunks) : (idx += auxiliary_threads) {
+                        zeros[base_chunk + idx] = @splat(0);
+                    }
+                } else if (valid) {
+                    const row_offset = batch_offset +
                         (if (options.fragment_ordered_dq_accum)
                             accumulatorRow(options, cu_seqlens_q, num_batch, sequence, batch, row)
                         else
                             sequence.offset_q + row) * dq_accum_row_stride;
-                    const head_offset = head * dq_accum_head_stride;
                     const accum_base = (row_offset + head_offset) / accumulator_elements;
                     var zero_column: u32 = lane;
                     while (zero_column < dq_accum_row_chunks) : (zero_column += preprocess_lanes) {

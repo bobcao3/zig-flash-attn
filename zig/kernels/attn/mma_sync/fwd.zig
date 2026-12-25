@@ -78,13 +78,15 @@ pub fn SharedStorage(
                 @compileError("a refill must not wait for the release of its own stage");
         }
 
+        const use_wait_group = tiling.use_wait_group and stages > 1 and !single_warp;
         extern var shared_storage: [0]u8 align(smem.alignment) addrspace(.shared);
         const tiles: *addrspace(.shared) Tiles = @ptrCast(&shared_storage);
         // With several stages, each warp waits only for the tiles that it reads, and a refill
-        // waits until every warp has released the stage.
-        var k_full: [stages]nvptx.Mbarrier addrspace(.shared) = undefined;
-        var v_full: [stages]nvptx.Mbarrier addrspace(.shared) = undefined;
-        var empty: [stages]nvptx.Mbarrier addrspace(.shared) = undefined;
+        // waits until every warp has released the stage. When `use_wait_group` is set, the kernel
+        // uses `cp.async.wait_group` + `barrier.sync.aligned 0` with zero static SMEM.
+        var k_full: if (use_wait_group) [0]nvptx.Mbarrier else [stages]nvptx.Mbarrier addrspace(.shared) = undefined;
+        var v_full: if (use_wait_group) [0]nvptx.Mbarrier else [stages]nvptx.Mbarrier addrspace(.shared) = undefined;
+        var empty: if (use_wait_group) [0]nvptx.Mbarrier else [stages]nvptx.Mbarrier addrspace(.shared) = undefined;
 
         /// Locates the chunks that one thread copies from the rows of a matrix in global memory.
         /// Each group of `swizzle_columns` threads copies whole rows. The swizzle repeats every 8
@@ -310,6 +312,16 @@ pub fn SharedStorage(
                     load.value_rows.copy(block_n, vTile(0), load.firstKey(0));
                 } else if (stages == 1) {
                     load.copyKeys(load.first_tile, 0);
+                } else if (use_wait_group) {
+                    inline for (0..tiling.prefetch_stages) |prefetched| {
+                        const index: u32 = prefetched;
+                        if (index < load.tile_count) load.copyTile(load.first_tile + index, index);
+                    }
+                    if (load.tile_count > 0) {
+                        waitKeep(@min(tiling.prefetch_stages - 1, load.tile_count - 1));
+                        convergedBarrier();
+                    }
+                    return;
                 } else {
                     if (thread.warp() == 0 and elect.oneSync()) {
                         inline for (&k_full, &v_full, &empty) |*k_stage, *v_stage, *empty_stage| {
@@ -410,10 +422,22 @@ pub fn SharedStorage(
             }
 
             fn copyTile(load: *const Load, n_block: u32, stage: u32) void {
+                if (use_wait_group) {
+                    load.copyKeys(n_block, stage);
+                    load.copyValues(n_block, stage);
+                    cp_async.commitGroup();
+                    return;
+                }
                 load.copyKeys(n_block, stage);
                 mbarrier.arrive(.cp_async, &k_full[stage]);
                 load.copyValues(n_block, stage);
                 mbarrier.arrive(.cp_async, &v_full[stage]);
+            }
+
+            inline fn waitKeep(keep: u32) void {
+                inline for (0..tiling.prefetch_stages) |k| {
+                    if (keep == k) cp_async.waitGroup(k);
+                }
             }
 
             /// Returns the first key of tile `index`. Past the last tile, it returns the end of
@@ -443,7 +467,7 @@ pub fn SharedStorage(
 
             pub fn start(load: *const Load) void {
                 if (single_warp) return load.startInParts();
-                if (stages > 1 and thread.warp() == 0 and elect.oneSync()) {
+                if (!use_wait_group and stages > 1 and thread.warp() == 0 and elect.oneSync()) {
                     inline for (&k_full, &v_full, &empty) |*k_stage, *v_stage, *empty_stage| {
                         k_stage.init(threads);
                         v_stage.init(threads);
@@ -451,7 +475,7 @@ pub fn SharedStorage(
                     }
                     mbarrier.pipelineInitFence();
                 }
-                if (stages > 1) elect.reconverge();
+                if (!use_wait_group and stages > 1) elect.reconverge();
                 if (specialization.pack_gqa) {
                     const packing = .{
                         .pack_gqa = load.pack_gqa,
@@ -486,6 +510,15 @@ pub fn SharedStorage(
                     if (0 < load.tile_count) load.copyKeys(load.first_tile, 0);
                     cp_async.commitGroup();
                     synchronize();
+                    return;
+                }
+                if (use_wait_group) {
+                    inline for (0..tiling.prefetch_stages) |prefetched| {
+                        const first: u32 = prefetched;
+                        if (first < load.tile_count) load.copyTile(load.first_tile + first, first);
+                    }
+                    waitKeep(@min(tiling.prefetch_stages - 1, load.tile_count -| 1));
+                    convergedBarrier();
                     return;
                 }
                 if (0 < load.tile_count) load.copyKeys(load.first_tile, 0);
@@ -554,7 +587,9 @@ pub fn SharedStorage(
             }
 
             pub fn queryConsumed(_: *const Load) void {
-                if (!single_warp) nvptx.barrierSyncAligned(.work_group, null);
+                if (!single_warp) {
+                    if (use_wait_group) convergedBarrier() else nvptx.barrierSyncAligned(.work_group, null);
+                }
             }
 
             pub fn acquireK(load: *const Load, index: u32) u32 {
@@ -563,6 +598,13 @@ pub fn SharedStorage(
                     load.copyValues(load.first_tile + index, 0);
                     cp_async.commitGroup();
                     return 0;
+                }
+                if (use_wait_group) {
+                    const refill = index + tiling.prefetch_stages;
+                    if (refill < load.tile_count) {
+                        load.copyTile(load.first_tile + refill, refill % stages);
+                    }
+                    return index % stages;
                 }
                 const refill = index + tiling.prefetch_stages;
                 if (refill < load.tile_count) {
@@ -580,12 +622,19 @@ pub fn SharedStorage(
             }
 
             pub fn acquireV(_: *const Load, index: u32) void {
-                if (stages == 1) return;
+                if (stages == 1 or use_wait_group) return;
                 const state: mbarrier.PipelineState(stages) = .{ .count = index };
                 state.consumerWait(&v_full);
             }
 
-            pub fn release(_: *const Load, index: u32) void {
+            pub fn release(load: *const Load, index: u32) void {
+                if (use_wait_group) {
+                    if (index + 1 < load.tile_count) {
+                        waitKeep(@min(tiling.prefetch_stages - 1, load.tile_count - 2 - index));
+                        convergedBarrier();
+                    }
+                    return;
+                }
                 const state: mbarrier.PipelineState(stages) = .{ .count = index };
                 state.consumerRelease(.warp, &empty);
             }
@@ -809,6 +858,17 @@ pub fn FlashAttnFwdSm80(
             lanes: anytype,
             prologue: anytype,
         ) Scores {
+            return qkScoresImpl(query, stage, visible, false, lanes, prologue);
+        }
+
+        fn qkScoresImpl(
+            query: Query,
+            stage: u32,
+            visible: Span,
+            comptime all_visible: bool,
+            lanes: anytype,
+            prologue: anytype,
+        ) Scores {
             @setEvalBranchQuota(100_000);
             const lane = thread.lane();
             const query_addresses = if (@TypeOf(lanes) == void) queryAddresses() else lanes.query;
@@ -818,6 +878,7 @@ pub fn FlashAttnFwdSm80(
                 lanes.keys;
             const tile = Storage.kTile(stage);
             var result: Scores = @splat(@splat(@splat(0)));
+            const n_j = block_n / 16;
             inline for (0..k_steps) |k_step_index| {
                 const k_step: u32 = k_step_index;
                 if (@TypeOf(prologue) != @TypeOf(null)) {
@@ -836,8 +897,8 @@ pub fn FlashAttnFwdSm80(
                             (k_step_index - register_steps) * 2,
                         ));
                 }
-                inline for (0..block_n / 16) |j| {
-                    if (j >= visible.first and j < visible.end) {
+                inline for (0..n_j) |j| {
+                    if (all_visible or (j >= visible.first and j < visible.end)) {
                         const b = nvptx.ldmatrix(.x4, false, keys.chunk(tile, j * 16, k_step * 2));
                         const low: @Vector(2, u32) = .{ b[0], b[1] };
                         const high: @Vector(2, u32) = .{ b[2], b[3] };
@@ -999,6 +1060,57 @@ pub fn FlashAttnFwdSm80(
             const has_rows = warp * warp_rows < tile_rows;
             const first_partial = work.split.tile_idx * params.num_splits * params.o_accum_warps;
             const state_slot = mma_m_per_warp * row_chunks;
+            const counters: [*]addrspace(.global) u32 = @ptrFromInt(params.split_counters);
+            const counter = &counters[work.split.tile_idx];
+            if (params.num_splits == 2) {
+                if (thread.id() == 0) {
+                    split_arrivals = nvptx.atomCas(.gpu, .monotonic, counter, 0, 1);
+                }
+                nvptx.barrierSyncAligned(.work_group, null);
+                const slot0 = &partials[first_partial + warp];
+                if (split_arrivals == 0) {
+                    if (has_rows) {
+                        const caching: nvptx.cache.StoreCaching = .{ .operator = .cache_global_level };
+                        inline for (output.*, softmax.*, 0..) |rows, rows_softmax, row_tile| {
+                            inline for (rows, 0..) |fragment, chunk| {
+                                const partial = &slot0[row_tile * row_chunks + chunk][lane];
+                                nvptx.cache.store(caching, partial, fragment);
+                            }
+                            const state: Accumulator = .{
+                                rows_softmax.row_max[0],  rows_softmax.row_max[1],
+                                rows_softmax.rest_sum[0], rows_softmax.rest_sum[1],
+                            };
+                            nvptx.cache.store(caching, &slot0[state_slot + row_tile][lane], state);
+                        }
+                    }
+                    nvptx.fence(.seq_cst, .gpu);
+                    nvptx.barrierSyncAligned(.work_group, null);
+                    if (thread.id() == 0) {
+                        _ = nvptx.atom(.gpu, .release, .exch, counter, 2);
+                    }
+                    return false;
+                }
+                if (thread.id() == 0) {
+                    while (nvptx.atom(.gpu, .acquire, .@"or", counter, 0) != 2) {}
+                }
+                nvptx.barrierSyncAligned(.work_group, null);
+                nvptx.fence(.seq_cst, .gpu);
+                if (!has_rows) return true;
+                const loading: nvptx.cache.LoadCaching = .{ .operator = .cache_global_level };
+                inline for (output, softmax, 0..) |*rows, *rows_softmax, row_tile| {
+                    const state = nvptx.cache.load(loading, &slot0[state_slot + row_tile][lane]);
+                    const own_scale, const other_scale = rows_softmax.combine(.{
+                        .row_max = .{ state[0], state[1] },
+                        .rest_sum = .{ state[2], state[3] },
+                    }, params.softmax_scale_log2);
+                    inline for (rows, 0..) |*fragment, chunk| {
+                        const partial = &slot0[row_tile * row_chunks + chunk][lane];
+                        fragment.* = fragment.* * own_scale +
+                            nvptx.cache.load(loading, partial) * other_scale;
+                    }
+                }
+                return true;
+            }
             if (has_rows) {
                 const caching: nvptx.cache.StoreCaching = .{ .operator = .cache_global_level };
                 const own = &partials[first_partial + work.split.idx * params.o_accum_warps + warp];
@@ -1017,8 +1129,6 @@ pub fn FlashAttnFwdSm80(
             nvptx.fence(.seq_cst, .gpu);
             nvptx.barrierSyncAligned(.work_group, null);
             if (thread.id() == 0) {
-                const counters: [*]addrspace(.global) u32 = @ptrFromInt(params.split_counters);
-                const counter = &counters[work.split.tile_idx];
                 split_arrivals = nvptx.atom(.gpu, .monotonic, .add, counter, 1);
             }
             nvptx.barrierSyncAligned(.work_group, null);
@@ -1026,9 +1136,8 @@ pub fn FlashAttnFwdSm80(
             nvptx.fence(.seq_cst, .gpu);
             if (!has_rows) return true;
             const loading: nvptx.cache.LoadCaching = .{ .operator = .cache_global_level };
-            inline for (softmax) |*rows_softmax| rows_softmax.* = Online.init();
-            output.* = @splat(@splat(@splat(0)));
             for (0..params.num_splits) |split_idx| {
+                if (split_idx == work.split.idx) continue;
                 const other = &partials[first_partial + split_idx * params.o_accum_warps + warp];
                 inline for (output, softmax, 0..) |*rows, *rows_softmax, row_tile| {
                     const state = nvptx.cache.load(loading, &other[state_slot + row_tile][lane]);
@@ -1284,6 +1393,123 @@ pub fn FlashAttnFwdSm80(
             trace.end(.tile);
         }
 
+        fn softmaxAndAccumulateUnmasked(
+            softmax: *Running,
+            output: *Output,
+            scores: Scores,
+            softmax_scale_log2: f32,
+            stage: u32,
+            load: *const Load,
+            index: u32,
+            lanes: anytype,
+        ) void {
+            @setEvalBranchQuota(100_000);
+            const decision = Online.raise(softmax[0], scores[0], softmax_scale_log2);
+            if (decision.should_rescale) {
+                const row_scale: Accumulator = .{
+                    decision.row_scale[0], decision.row_scale[0],
+                    decision.row_scale[1], decision.row_scale[1],
+                };
+                inline for (&output[0]) |*fragment| fragment.* *= row_scale;
+            }
+            if (decision.raised) {
+                const exponentiated = Online.exponentialsAfter(
+                    &softmax[0],
+                    true,
+                    decision,
+                    scores[0],
+                    softmax_scale_log2,
+                );
+                const step: Step = .{.{
+                    .row_scale = exponentiated.row_scale,
+                    .should_rescale = false,
+                    .probabilities = Online.pack(exponentiated.values),
+                }};
+                load.acquireV(index);
+                accumulateOutput(output, step, stage, Work.all_groups, lanes);
+                return;
+            }
+            const lane = thread.lane();
+            const pairs = if (@TypeOf(lanes) == void)
+                PairAddresses(block_n).init(lane % 8 + ((lane / 8) % 2) * 8, lane / 16)
+            else
+                lanes.values;
+            const tile = Storage.vTile(stage);
+            const offset = decision.offset;
+            const offsets: Accumulator = .{ offset[0], offset[0], offset[1], offset[1] };
+            const scale4: Accumulator = @splat(softmax_scale_log2);
+            const n_steps = block_n / 16;
+            const half_pairs = row_chunks / 4;
+            var block_sum: fragments.RowPair = @splat(0);
+
+            const expPack = struct {
+                inline fn run(
+                    left_s: Accumulator,
+                    right_s: Accumulator,
+                    sc: Accumulator,
+                    off: Accumulator,
+                    sum: *fragments.RowPair,
+                ) @Vector(4, u32) {
+                    const left = fragments.exp2(@mulAdd(Accumulator, left_s, sc, -off));
+                    const right = fragments.exp2(@mulAdd(Accumulator, right_s, sc, -off));
+                    sum.* += fragments.RowPair{ left[0] + left[1], left[2] + left[3] };
+                    sum.* += fragments.RowPair{ right[0] + right[1], right[2] + right[3] };
+                    return .{
+                        @backingInt(nvptx.Bf16x2.fromF32(left[0], left[1])),
+                        @backingInt(nvptx.Bf16x2.fromF32(left[2], left[3])),
+                        @backingInt(nvptx.Bf16x2.fromF32(right[0], right[1])),
+                        @backingInt(nvptx.Bf16x2.fromF32(right[2], right[3])),
+                    };
+                }
+            }.run;
+
+            var a_cur = expPack(scores[0][0], scores[0][1], scale4, offsets, &block_sum);
+            load.acquireV(index);
+            inline for (0..n_steps) |k_step| {
+                inline for (0..half_pairs) |pair| {
+                    const j: u32 = pair;
+                    const b = nvptx.ldmatrix(.x4, true, pairs.chunk(tile, k_step * 16, j * 2));
+                    const low: @Vector(2, u32) = .{ b[0], b[1] };
+                    const high: @Vector(2, u32) = .{ b[2], b[3] };
+                    output[0][2 * j] = nvptx.mmaSync(fragments.mma_m16n8k16, a_cur, low, output[0][2 * j]);
+                    output[0][2 * j + 1] = nvptx.mmaSync(fragments.mma_m16n8k16, a_cur, high, output[0][2 * j + 1]);
+                }
+                const a_next = if (k_step + 1 < n_steps)
+                    expPack(
+                        scores[0][2 * (k_step + 1)],
+                        scores[0][2 * (k_step + 1) + 1],
+                        scale4,
+                        offsets,
+                        &block_sum,
+                    )
+                else
+                    undefined;
+                inline for (half_pairs..row_chunks / 2) |pair| {
+                    const j: u32 = pair;
+                    const b = nvptx.ldmatrix(.x4, true, pairs.chunk(tile, k_step * 16, j * 2));
+                    const low: @Vector(2, u32) = .{ b[0], b[1] };
+                    const high: @Vector(2, u32) = .{ b[2], b[3] };
+                    output[0][2 * j] = nvptx.mmaSync(fragments.mma_m16n8k16, a_cur, low, output[0][2 * j]);
+                    output[0][2 * j + 1] = nvptx.mmaSync(fragments.mma_m16n8k16, a_cur, high, output[0][2 * j + 1]);
+                }
+                if (row_chunks % 2 == 1) {
+                    const tail = Layout.Addresses(block_n).init(lane % 16, 0);
+                    const b = nvptx.ldmatrix(.x2, true, tail.chunk(tile, k_step * 16, row_chunks - 1));
+                    output[0][row_chunks - 1] = nvptx.mmaSync(
+                        fragments.mma_m16n8k16,
+                        a_cur,
+                        b,
+                        output[0][row_chunks - 1],
+                    );
+                }
+                if (k_step + 1 < n_steps) a_cur = a_next;
+            }
+            softmax[0] = .{
+                .row_max = decision.row_max,
+                .rest_sum = softmax[0].rest_sum * decision.row_scale + block_sum,
+            };
+        }
+
         inline fn runTiles(
             params: ForwardParams,
             work: *const Work,
@@ -1294,52 +1520,118 @@ pub fn FlashAttnFwdSm80(
             lanes: anytype,
             trace: *Trace,
         ) void {
-            const tile_count = work.tile.n_block_max - work.tile.n_block_min;
+            const first_block = work.tile.n_block_min;
+            const last_block = work.tile.n_block_max;
+            const tile_count = last_block - first_block;
             const skips_groups = tiling.tma or block_m != block_n;
             const idle = skips_groups and specialization.pack_gqa and
                 work.tile.first_row + thread.warp() * warp_rows >= work.tile.pack_gqa.end_row;
-            var index: u32 = 0;
-            while (index < tile_count) : (index += 1) {
-                const n_block = work.tile.n_block_min + index;
-                trace.begin(.scores);
-                const slot = load.acquireK(index);
-                if (idle or work.tile.needsMask(n_block)) {
-                    // With square tiles of `cp.async` copies, the warps multiply every key group
-                    // of a masked tile, and the mask clears the groups that a warp cannot see.
-                    const visible =
-                        if (skips_groups) work.visibleGroups(n_block) else Work.all_groups;
-                    trace.begin(.qk_mma);
-                    var scores = qkScores(query, slot, visible, lanes, null);
-                    trace.end(.qk_mma);
-                    if (separate_v_empty) load.releaseKeys(index);
-                    maskScores(&scores, n_block, work);
-                    trace.end(.scores);
-                    trace.begin(.softmax);
-                    const step = softmaxStep(softmax, scores, params.softmax_scale_log2);
-                    trace.end(.softmax);
-                    trace.begin(.output);
-                    load.acquireV(index);
-                    trace.begin(.pv_mma);
-                    accumulateOutput(output, step, slot, visible, lanes);
-                    trace.end(.pv_mma);
-                } else {
-                    const visible = Work.all_groups;
-                    trace.begin(.qk_mma);
-                    const scores = qkScores(query, slot, visible, lanes, null);
-                    trace.end(.qk_mma);
-                    if (separate_v_empty) load.releaseKeys(index);
-                    trace.end(.scores);
-                    trace.begin(.softmax);
-                    const step = softmaxStep(softmax, scores, params.softmax_scale_log2);
-                    trace.end(.softmax);
-                    trace.begin(.output);
-                    load.acquireV(index);
-                    trace.begin(.pv_mma);
-                    accumulateOutput(output, step, slot, visible, lanes);
-                    trace.end(.pv_mma);
+            if (comptime !tiling.use_wait_group) {
+                var index: u32 = 0;
+                while (index < tile_count) : (index += 1) {
+                    const n_block = first_block + index;
+                    trace.begin(.scores);
+                    const slot = load.acquireK(index);
+                    if (idle or work.tile.needsMask(n_block)) {
+                        const visible =
+                            if (skips_groups) work.visibleGroups(n_block) else Work.all_groups;
+                        trace.begin(.qk_mma);
+                        var scores = qkScores(query, slot, visible, lanes, null);
+                        trace.end(.qk_mma);
+                        if (separate_v_empty) load.releaseKeys(index);
+                        maskScores(&scores, n_block, work);
+                        trace.end(.scores);
+                        trace.begin(.softmax);
+                        const step = softmaxStep(softmax, scores, params.softmax_scale_log2);
+                        trace.end(.softmax);
+                        trace.begin(.output);
+                        load.acquireV(index);
+                        trace.begin(.pv_mma);
+                        accumulateOutput(output, step, slot, visible, lanes);
+                        trace.end(.pv_mma);
+                    } else {
+                        const visible = Work.all_groups;
+                        trace.begin(.qk_mma);
+                        const scores = qkScores(query, slot, visible, lanes, null);
+                        trace.end(.qk_mma);
+                        if (separate_v_empty) load.releaseKeys(index);
+                        trace.end(.scores);
+                        trace.begin(.softmax);
+                        const step = softmaxStep(softmax, scores, params.softmax_scale_log2);
+                        trace.end(.softmax);
+                        trace.begin(.output);
+                        load.acquireV(index);
+                        trace.begin(.pv_mma);
+                        accumulateOutput(output, step, slot, visible, lanes);
+                        trace.end(.pv_mma);
+                    }
+                    if (separate_v_empty) load.releaseValues(index) else load.release(index);
+                    trace.end(.output);
                 }
-                if (separate_v_empty) load.releaseValues(index) else load.release(index);
-                trace.end(.output);
+                return;
+            }
+            const unmasked = work.tile.unmaskedBlocks();
+            const mid_begin = if (idle) tile_count else std.math.clamp(unmasked[0], first_block, last_block) - first_block;
+            const mid_end = if (idle) tile_count else std.math.clamp(unmasked[1], first_block + mid_begin, last_block) - first_block;
+            const ends = .{ mid_begin, mid_end, tile_count };
+            const masked_phases = .{ true, false, true };
+            var index: u32 = 0;
+            inline for (masked_phases, ends) |is_masked, end| {
+                while (index < end) : (index += 1) {
+                    const n_block = first_block + index;
+                    trace.begin(.scores);
+                    const slot = load.acquireK(index);
+                    if (is_masked) {
+                        const visible =
+                            if (skips_groups) work.visibleGroups(n_block) else Work.all_groups;
+                        trace.begin(.qk_mma);
+                        var scores = qkScores(query, slot, visible, lanes, null);
+                        trace.end(.qk_mma);
+                        if (separate_v_empty) load.releaseKeys(index);
+                        maskScores(&scores, n_block, work);
+                        trace.end(.scores);
+                        trace.begin(.softmax);
+                        const step = softmaxStep(softmax, scores, params.softmax_scale_log2);
+                        trace.end(.softmax);
+                        trace.begin(.output);
+                        load.acquireV(index);
+                        trace.begin(.pv_mma);
+                        accumulateOutput(output, step, slot, visible, lanes);
+                        trace.end(.pv_mma);
+                    } else {
+                        const visible = Work.all_groups;
+                        trace.begin(.qk_mma);
+                        const scores = qkScoresImpl(query, slot, visible, true, lanes, null);
+                        trace.end(.qk_mma);
+                        if (separate_v_empty) load.releaseKeys(index);
+                        trace.end(.scores);
+                        if (comptime tiling.use_wait_group and mma_m_per_warp == 1 and !single_warp) {
+                            trace.begin(.softmax);
+                            softmaxAndAccumulateUnmasked(
+                                softmax,
+                                output,
+                                scores,
+                                params.softmax_scale_log2,
+                                slot,
+                                load,
+                                index,
+                                lanes,
+                            );
+                            trace.end(.softmax);
+                        } else {
+                            trace.begin(.softmax);
+                            const step = softmaxStep(softmax, scores, params.softmax_scale_log2);
+                            trace.end(.softmax);
+                            trace.begin(.output);
+                            load.acquireV(index);
+                            trace.begin(.pv_mma);
+                            accumulateOutput(output, step, slot, visible, lanes);
+                            trace.end(.pv_mma);
+                        }
+                    }
+                    if (separate_v_empty) load.releaseValues(index) else load.release(index);
+                    trace.end(.output);
+                }
             }
         }
     };

@@ -44,13 +44,14 @@ pub const tiling_192x192x32: Tiling = .{
     .warp_n = 48,
 };
 
+/// 8 warps (2 warps/SMSP) and 4 stages (64 KiB SMEM) keep tensor pipes saturated on 1-wave tails.
 pub const tiling_128x128x32: Tiling = .{
     .tile_m = 128,
     .tile_n = 128,
     .tile_k = 32,
-    .stages = 3,
+    .stages = 4,
     .warp_m = 64,
-    .warp_n = 64,
+    .warp_n = 32,
 };
 
 /// A tile of this tiling holds up to 256 rows of A, so that a product of up to 256 rows copies each

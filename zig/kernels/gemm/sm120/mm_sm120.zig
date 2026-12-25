@@ -24,6 +24,7 @@ const Chunk = @Vector(4, u32);
 const atom_bytes = 512;
 const atom_rows = 128;
 const zero: mma.Accumulator = @splat(0);
+const unit_e8m0_scale: u32 = 0x7f7f_7f7f;
 const negative_log2e: f32 = @bitCast(@as(u32, 0xbfb8_aa3b));
 const gelu_linear: f32 = @bitCast(@as(u32, 0x4013_5761));
 const gelu_cubic: f32 = @bitCast(@as(u32, 0x3dd2_d3e8));
@@ -342,6 +343,15 @@ pub fn Gemm(comptime tile: Tile, comptime epilogue: Epilogue) type {
                             }
                             inline for (0..m_tiles) |i| {
                                 inline for (0..group_n) |j| {
+                                    // Plain `QMMA.16832.F32` (`kind::f8f6f4`) is throttled to 0.5x
+                                    // FP32-accum throughput on consumer Blackwell (`sm_120`,
+                                    // GeForce RTX 5090), while `QMMA.SF.16832.F32`
+                                    // (`kind::mxf8f6f4.block_scale.scale_vec::1X.ue8m0`, PTX ISA
+                                    // 9.7.14.5.14; Blackwell `sm_120` microbenchmark analysis /
+                                    // CUTLASS `SM120` block-scaled MMA) runs at full unthrottled
+                                    // rate. Unit `ue8m0` scale `0x7f` (= 1.0) in all bytes
+                                    // (`0x7f7f_7f7f`, selectors 0) preserves exact unscaled
+                                    // products for outer FP32 scaling.
                                     target[i][j] = switch (recipe) {
                                         .mxfp8, .fp8_b128_e8m0 => mma.mmaBlockScaled(
                                             .{
@@ -356,9 +366,19 @@ pub fn Gemm(comptime tile: Tile, comptime epilogue: Epilogue) type {
                                             scales.a[i / 2],
                                             scales.b[j / 4],
                                         ),
-                                        .fp8_b128_fp32,
-                                        .fp8_rowwise,
-                                        => mma.mma(a[i], b[j], target[i][j]),
+                                        .fp8_b128_fp32, .fp8_rowwise => mma.mmaBlockScaled(
+                                            .{
+                                                .a_byte = 0,
+                                                .a_thread = 0,
+                                                .b_byte = 0,
+                                                .b_thread = 0,
+                                            },
+                                            a[i],
+                                            b[j],
+                                            target[i][j],
+                                            unit_e8m0_scale,
+                                            unit_e8m0_scale,
+                                        ),
                                     };
                                 }
                             }
@@ -919,7 +939,7 @@ pub fn Gemm(comptime tile: Tile, comptime epilogue: Epilogue) type {
                                         }
                                         const row64: u64 = row;
                                         if (p.residual != 0) {
-                                            const index = (row64 * p.padded_n + column) / 2;
+                                            const index = (row64 * p.n + column) / 2;
                                             x += bf16.unpack(residual[index]);
                                         }
                                         if (p.bias != 0) x += bias_terms[j];

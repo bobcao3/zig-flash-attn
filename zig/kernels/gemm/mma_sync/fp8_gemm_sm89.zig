@@ -15,6 +15,7 @@ const epilogue = @import("epilogue.zig");
 const fp8_pack = hw_base.fp8_pack;
 const warp_functions = hw_base.warp;
 const configurations = configs.ops.fp8_gemm;
+pub const decode = @import("fp8_decode_sm89.zig");
 
 const Chunk = bf16.Chunk;
 const Variant = configurations.Variant;
@@ -64,7 +65,7 @@ pub fn Gemm(comptime variant: Variant, comptime kind: Kind, comptime tiling: Til
         const block_columns = tile_n / halves;
         const row_chunks = tile_k / 16;
         const k_steps = tile_k / 32 / k_warps;
-        const chain_steps = if (atom_scales) 1 else @min(k_steps, 2);
+        const chain_steps = if (atom_scales) 1 else if (block_scales) @min(k_steps, 4) else @min(k_steps, 2);
         const chains = k_steps / chain_steps;
         const blocks_per_stage = @max(1, tile_k / scale_group);
         const stages_per_block = @max(1, scale_group / tile_k);
@@ -94,7 +95,7 @@ pub fn Gemm(comptime variant: Variant, comptime kind: Kind, comptime tiling: Til
                 @compileError("the K steps of a warp lie in one K block");
             }
             if (warp_n % 32 != 0) @compileError("warp_n must be a multiple of 32");
-            if (a_fragments % 2 != 0) @compileError("a warp tile has two halves of A fragments");
+            if (!atom_scales and a_fragments % 2 != 0) @compileError("a warp tile has two halves of A fragments");
             if (block_scales and threads < (a_scale_copies + 2) * blocks_per_stage) {
                 @compileError("the work items copy the scales of A and of both halves of B");
             }
@@ -158,11 +159,13 @@ pub fn Gemm(comptime variant: Variant, comptime kind: Kind, comptime tiling: Til
         const AtomWords = if (atom_scales) struct {
             a: [a_scale_words]u32,
             b: [b_scale_words]u32,
+            a_row_bit: if (tile_m == 16) u32 else void = if (tile_m == 16) 0 else {},
         } else void;
         const AtomScalePtrs = if (atom_scales) struct {
             a: [*]addrspace(.global) const u8,
             b: [halves][*]addrspace(.global) const u8,
             b_valid: bool,
+            a_row_bit: if (tile_m == 16) u32 else void = if (tile_m == 16) 0 else {},
 
             inline fn advance(self: *@This()) void {
                 const stride = (tile_k / mxfp8_atom_k) * 512;
@@ -224,7 +227,7 @@ pub fn Gemm(comptime variant: Variant, comptime kind: Kind, comptime tiling: Til
                     const within = index - first * p.tiles_n;
                     row_tile = first + within % height;
                     const raw_col = within / height;
-                    column_tile = if (!atom_scales and (panel_idx & 1) == 1)
+                    column_tile = if ((panel_idx & 1) == 1)
                         p.tiles_n - 1 - raw_col
                     else
                         raw_col;
@@ -235,7 +238,7 @@ pub fn Gemm(comptime variant: Variant, comptime kind: Kind, comptime tiling: Til
                     const within = index - first * p.tiles_m;
                     column_tile = first + within % width;
                     const raw_row = within / width;
-                    row_tile = if (!atom_scales and (panel_idx & 1) == 1)
+                    row_tile = if ((panel_idx & 1) == 1)
                         p.tiles_m - 1 - raw_row
                     else
                         raw_row;
@@ -687,6 +690,8 @@ pub fn Gemm(comptime variant: Variant, comptime kind: Kind, comptime tiling: Til
             z_out: u64,
             qk_scales: u64,
             rope: u64,
+            workspace: u64,
+            counters: u64,
             a_stride: u32,
             b_stride: u32,
             scales_bf16: u32,
@@ -711,7 +716,7 @@ pub fn Gemm(comptime variant: Variant, comptime kind: Kind, comptime tiling: Til
                 .b_e8m0 = .{ true, true },
                 .a_vectors = undefined,
             }, m, 3 * attn_dim, k, panel, along_m);
-            run(problem, .init(problem, data_parallel_tiles, 0, 0), .{
+            run(problem, .init(problem, data_parallel_tiles, workspace, counters), .{
                 .out = undefined,
                 .out_stride = 0,
                 .bias = .{0},
@@ -774,11 +779,11 @@ pub fn Gemm(comptime variant: Variant, comptime kind: Kind, comptime tiling: Til
             output: Output,
             comptime with_low_rank: bool,
         ) void {
-            @setEvalBranchQuota(20_000);
+            @setEvalBranchQuota(40_000);
             const steps = schedule.steps();
             if (steps == 0) return;
             if (comptime !atom_scales) {
-                var copier: Copier = .init(schedule);
+                var copier: FastCopier = .init(schedule);
                 inline for (0..prefetch) |s| {
                     if (s < steps) copier.copy(problem, schedule, s);
                     cp_async.commitGroup();
@@ -789,24 +794,31 @@ pub fn Gemm(comptime variant: Variant, comptime kind: Kind, comptime tiling: Til
                 var active = warp.activeFragments(problem, tile);
                 var sums: Accumulators = @splat(@splat(@splat(0)));
                 var stage: u32 = 0;
-                var refill_stage: u32 = prefetch;
+                var refill_stage: u32 = if (stages == 2) undefined else prefetch;
                 var step: u32 = 0;
                 while (step < steps) : (step += 1) {
                     const current = stage;
+                    const next_refill = if (stages == 2) stage ^ 1 else refill_stage;
                     cp_async.waitGroup(prefetch - 1);
                     nvptx.barrierSyncAligned(.work_group, null);
-                    if (step + prefetch < steps) copier.copy(problem, schedule, refill_stage);
+                    if (step + prefetch < steps) copier.copy(problem, schedule, next_refill);
                     cp_async.commitGroup();
-                    const factors: BlockFactors = if (block_scales)
-                        warp.tileFactors(problem, tile, cursor, stage)
-                    else {};
-                    inline for (0..chains) |chain| {
-                        const b = loadB(stage, chain, warp.lanes);
-                        warp.multiplyRows(&sums, b, undefined, {}, factors, stage, chain, 0, active);
-                        warp.multiplyRows(&sums, b, undefined, {}, factors, stage, chain, 1, active);
+                    if (comptime block_scales and chain_steps == 4 and a_fragments == 4) {
+                        warp.multiplyBlock128SingleChain(problem, tile, cursor, &sums, stage, active);
+                    } else {
+                        const factors: BlockFactors = if (block_scales)
+                            warp.tileFactors(problem, tile, cursor, stage)
+                        else {};
+                        inline for (0..chains) |chain| {
+                            const b = loadB(stage, chain, warp.lanes);
+                            warp.multiplyRows(&sums, b, undefined, {}, factors, stage, chain, 0, active);
+                            warp.multiplyRows(&sums, b, undefined, {}, factors, stage, chain, 1, active);
+                        }
                     }
-                    stage = if (stage == stages - 1) 0 else stage + 1;
-                    refill_stage = if (refill_stage == stages - 1) 0 else refill_stage + 1;
+                    stage = if (stages == 2) stage ^ 1 else if (stage == stages - 1) 0 else stage + 1;
+                    if (stages != 2) {
+                        refill_stage = if (refill_stage == stages - 1) 0 else refill_stage + 1;
+                    }
                     if (cursor.k_tile + 1 == cursor.k_end) {
                         warp.addWarpSums(&sums, current);
                         const whole = cursor.whole(schedule) or
@@ -825,59 +837,42 @@ pub fn Gemm(comptime variant: Variant, comptime kind: Kind, comptime tiling: Til
                 cp_async.waitAll();
                 return;
             }
-            if (@workItemId(0) == 0) {
-                inline for (&full, &empty) |*full_stage, *empty_stage| {
-                    full_stage.init(threads);
-                    empty_stage.init(warps);
-                }
-            }
-            nvptx.barrierSyncAligned(.work_group, null);
             var copier: Copier = .init(schedule);
-            inline for (0..prefetch) |stage| {
-                if (stage < steps) {
-                    copier.copy(problem, schedule, stage);
-                    cp_async.mbarrierArriveNoinc(&full[stage]);
-                }
+            inline for (0..prefetch) |s| {
+                if (s < steps) copier.copy(problem, schedule, s);
+                cp_async.commitGroup();
             }
             const warp: Warp = .init();
             var cursor: Cursor = .init(schedule);
             var tile = problem.tileAt(cursor.tile);
             var active = warp.activeFragments(problem, tile);
-            var scale_ptrs: AtomScalePtrs = if (atom_scales) warp.initAtomScalePtrs(problem, tile, cursor) else {};
+            var scale_ptrs: AtomScalePtrs = warp.initAtomScalePtrs(problem, tile, cursor);
             var sums: Accumulators = @splat(@splat(@splat(0)));
             var stage: u32 = 0;
             var refill_stage: u32 = prefetch;
             var step: u32 = 0;
             while (step < steps) : (step += 1) {
                 const current = stage;
-                const atom_words: AtomWords = if (atom_scales)
-                    warp.loadAtomWords(problem, cursor, scale_ptrs)
-                else {};
-                while (!full[stage].testWaitParity(@truncate(step / stages))) {}
-                const factors: BlockFactors = if (block_scales)
-                    warp.tileFactors(problem, tile, cursor, stage)
-                else {};
-                const refill = step + prefetch < steps;
-                const round: u1 = @truncate((step + prefetch) / stages);
-                var early = false;
+                const atom_words = warp.loadAtomWords(problem, cursor, scale_ptrs);
+                cp_async.waitGroup(prefetch - 1);
+                nvptx.barrierSyncAligned(.work_group, null);
+                if (comptime chains == 1 or a_fragments == 1) {
+                    if (step + prefetch < steps) copier.copy(problem, schedule, refill_stage);
+                    cp_async.commitGroup();
+                }
                 inline for (0..chains) |chain| {
                     const b = loadB(stage, chain, warp.lanes);
-                    const columns: [b_fragments][2]f32 = if (atom_scales)
-                        warp.atomColumnScales(atom_words, chain)
-                    else
-                        undefined;
-                    warp.multiplyRows(&sums, b, columns, atom_words, factors, stage, chain, 0, active);
-                    if (chain == 0) {
-                        early = refill and empty[refill_stage].testWaitParity(round ^ 1);
-                        if (early) copier.refill(problem, schedule, refill_stage);
+                    const columns = warp.atomColumnScales(atom_words, chain);
+                    warp.multiplyRows(&sums, b, columns, atom_words, {}, stage, chain, 0, active);
+                    if (comptime chains > 1 and a_fragments > 1) {
+                        if (chain == 0) {
+                            if (step + prefetch < steps) copier.copy(problem, schedule, refill_stage);
+                            cp_async.commitGroup();
+                        }
                     }
-                    warp.multiplyRows(&sums, b, columns, atom_words, factors, stage, chain, 1, active);
-                }
-                nvptx.barWarpSync(.all);
-                if (warp.lane == 0) _ = empty[stage].arrive();
-                if (refill and !early) {
-                    while (!empty[refill_stage].testWaitParity(round ^ 1)) {}
-                    copier.refill(problem, schedule, refill_stage);
+                    if (comptime a_fragments > 1) {
+                        warp.multiplyRows(&sums, b, columns, atom_words, {}, stage, chain, 1, active);
+                    }
                 }
                 stage = if (stage == stages - 1) 0 else stage + 1;
                 refill_stage = if (refill_stage == stages - 1) 0 else refill_stage + 1;
@@ -896,21 +891,202 @@ pub fn Gemm(comptime variant: Variant, comptime kind: Kind, comptime tiling: Til
                     if (cursor.k_tile == cursor.k_begin) {
                         tile = problem.tileAt(cursor.tile);
                         active = warp.activeFragments(problem, tile);
-                        if (atom_scales) scale_ptrs = warp.initAtomScalePtrs(problem, tile, cursor);
-                    } else if (atom_scales) {
+                        scale_ptrs = warp.initAtomScalePtrs(problem, tile, cursor);
+                    } else {
                         scale_ptrs.advance();
                     }
                 }
             }
+            cp_async.waitAll();
         }
+
+        /// Low-register global-to-shared copier for non-MXFP8 tiles. Keeps only `1 + halves`
+        /// base pointers live across the K-loop (vs `a_passes + b_passes` in `Copier`) and uses
+        /// a uniform interior-tile fast path with zero per-pass predication.
+        const FastCopier = struct {
+            cursor: Cursor,
+            tile_m_offset: u32,
+            tile_col_offset: u32,
+            a_base: [*]addrspace(.global) const u8,
+            b_base: [halves][*]addrspace(.global) const u8,
+            valid: u32,
+            chunk: u32,
+
+            const all_valid: u32 = (@as(u32, 1) << (a_passes + b_passes)) - 1;
+
+            inline fn init(schedule: Schedule) FastCopier {
+                var copier: FastCopier = undefined;
+                copier.cursor = .init(schedule);
+                const tid = @workItemId(0);
+                copier.chunk = swizzle(tid / row_chunks, tid % row_chunks);
+                return copier;
+            }
+
+            inline fn start(copier: *FastCopier, problem: Problem) void {
+                const tid = @workItemId(0);
+                const row_in_pass = tid / row_chunks;
+                const column = (tid % row_chunks) * 16;
+                const tile = problem.tileAt(copier.cursor.tile);
+                copier.tile_m_offset = tile.m_offset;
+                copier.tile_col_offset = tile.column_offset;
+                copier.valid = 0;
+                const a_row0 = tile.m_offset + row_in_pass;
+                copier.a_base = problem.a + @as(u64, @min(a_row0, problem.m - 1)) * problem.a_stride + column;
+                inline for (0..a_passes) |pass| {
+                    const row = a_row0 + @as(u32, pass) * copy_rows;
+                    copier.valid |= @as(u32, @intFromBool(row < problem.m)) << pass;
+                }
+                inline for (0..halves) |h| {
+                    const b_row0 = tile.b_rows[h] + row_in_pass;
+                    copier.b_base[h] = problem.b[h] +
+                        @as(u64, @min(b_row0, problem.columns - 1)) * problem.b_stride + column;
+                }
+                inline for (0..b_passes) |pass| {
+                    const half = pass / (b_passes / 2);
+                    const row = tile.b_rows[half] + row_in_pass +
+                        @as(u32, pass % (b_passes / 2)) * copy_rows;
+                    const valid: u32 = @intFromBool(row < problem.columns);
+                    copier.valid |= valid << (a_passes + pass);
+                }
+            }
+
+            inline fn copy(copier: *FastCopier, problem: Problem, schedule: Schedule, stage: u32) void {
+                if (copier.cursor.k_tile == copier.cursor.k_begin) copier.start(problem);
+                const tid = @workItemId(0);
+                const column = tid % row_chunks;
+                const inside = (block_scales and tile_k <= scale_group) or
+                    copier.cursor.k_tile * tile_k + column * 16 < problem.k;
+                const offset: u64 = if (inside) copier.cursor.k_tile * tile_k else 0;
+                const a_chunks = layout.stages[stage].a[copier.chunk..];
+                const b_chunks = layout.stages[stage].b[copier.chunk..];
+                const a_step: u64 = @as(u64, copy_rows) * problem.a_stride;
+                const b_step: u64 = @as(u64, copy_rows) * problem.b_stride;
+                if (inside and copier.valid == all_valid) {
+                    var a_ptr = copier.a_base + offset;
+                    inline for (0..a_passes) |pass| {
+                        cp_async.copy(
+                            .cache_global_level,
+                            &a_chunks[pass * copy_rows * row_chunks],
+                            @as(*addrspace(.global) const Chunk, @ptrCast(@alignCast(a_ptr))),
+                        );
+                        if (pass + 1 < a_passes) a_ptr += a_step;
+                    }
+                    if (halves == 1) {
+                        var b_ptr = copier.b_base[0] + offset;
+                        inline for (0..b_passes) |pass| {
+                            cp_async.copy(
+                                .cache_global_level,
+                                &b_chunks[pass * copy_rows * row_chunks],
+                                @as(*addrspace(.global) const Chunk, @ptrCast(@alignCast(b_ptr))),
+                            );
+                            if (pass + 1 < b_passes) b_ptr += b_step;
+                        }
+                    } else {
+                        inline for (0..2) |half| {
+                            var b_ptr = copier.b_base[half] + offset;
+                            inline for (0..b_passes / 2) |p| {
+                                const rows = half * half_rows + p * copy_rows;
+                                cp_async.copy(
+                                    .cache_global_level,
+                                    &b_chunks[rows * row_chunks],
+                                    @as(*addrspace(.global) const Chunk, @ptrCast(@alignCast(b_ptr))),
+                                );
+                                if (p + 1 < b_passes / 2) b_ptr += b_step;
+                            }
+                        }
+                    }
+                } else {
+                    inline for (0..a_passes) |pass| {
+                        const ok = inside and (copier.valid >> pass) & 1 != 0;
+                        const src = if (ok) copier.a_base + @as(u64, pass) * a_step + offset else copier.a_base;
+                        cp_async.copyZeroFill(
+                            .cache_global_level,
+                            &a_chunks[pass * copy_rows * row_chunks],
+                            @as(*addrspace(.global) const Chunk, @ptrCast(@alignCast(src))),
+                            if (ok) 16 else 0,
+                        );
+                    }
+                    inline for (0..b_passes) |pass| {
+                        const ok = inside and (copier.valid >> (a_passes + pass)) & 1 != 0;
+                        const half = pass / (b_passes / 2);
+                        const p = pass % (b_passes / 2);
+                        const rows = half * half_rows + p * copy_rows;
+                        const base = if (halves == 1) copier.b_base[0] else copier.b_base[half];
+                        const row_off: u64 = if (halves == 1) @as(u64, pass) * b_step else @as(u64, p) * b_step;
+                        const src = if (ok) base + row_off + offset else base;
+                        cp_async.copyZeroFill(
+                            .cache_global_level,
+                            &b_chunks[rows * row_chunks],
+                            @as(*addrspace(.global) const Chunk, @ptrCast(@alignCast(src))),
+                            if (ok) 16 else 0,
+                        );
+                    }
+                }
+                if (block_scales) copier.copyScales(problem, stage);
+                copier.cursor.next(schedule);
+            }
+
+            inline fn copyScales(copier: *const FastCopier, problem: Problem, stage: u32) void {
+                const tid = @workItemId(0);
+                const first_block = copier.cursor.firstBlock();
+                const blocks = problem.k / scale_group;
+                const scales = problem.scales;
+                if (tid < blocks_per_stage * a_scale_copies) {
+                    const block = first_block + tid / a_scale_copies;
+                    const first_row = (tid % a_scale_copies) * 4;
+                    const row = copier.tile_m_offset + first_row;
+                    const count: u32 = if (row < problem.m and block < blocks)
+                        @min(problem.m - row, 4)
+                    else
+                        0;
+                    const first = if (scales.a_atoms)
+                        atomIndex(row, block, scales.a_blocks)
+                    else
+                        @as(u64, block) * scales.a_blocks + @as(u64, row) * scales.a_rows;
+                    const target = &layout.a_scales[stage][tid / a_scale_copies];
+                    if (scales.a_vectors and count == 4) {
+                        const source: *addrspace(.global) const Chunk =
+                            @ptrFromInt(scales.a + first * 4);
+                        const chunk: *addrspace(.shared) Chunk =
+                            @ptrCast(@alignCast(&target[first_row]));
+                        cp_async.copy(.cache_all_levels, chunk, source);
+                    } else {
+                        inline for (0..4) |e| {
+                            copyScale(
+                                &target[first_row + e],
+                                scales.a,
+                                first + e * scales.a_rows,
+                                scales.a_e8m0,
+                                e < count,
+                            );
+                        }
+                    }
+                } else if (tid < (a_scale_copies + 2) * blocks_per_stage) {
+                    const index = tid - blocks_per_stage * a_scale_copies;
+                    const half = index % 2;
+                    const block = first_block + index / 2;
+                    const b_row = switch (kind) {
+                        .store, .qkv_prep => copier.tile_col_offset + half * half_rows,
+                        .gated, .glu => copier.tile_col_offset,
+                    };
+                    copyScale(
+                        &layout.b_scales[stage][index / 2][half],
+                        pick(u64, scales.b, half),
+                        problem.weightIndex(half, b_row, block),
+                        pick(bool, scales.b_e8m0, half),
+                        block < blocks,
+                    );
+                }
+            }
+        };
 
         /// A copy past the last row of A or B or past the end of k reads nothing and zero-fills its
         /// chunk (PTX ISA 9.7.10.28.3.1). With `k % 16 == 0`, no chunk crosses the end of k.
         const Copier = struct {
             cursor: Cursor,
             tile: Tile,
-            a_sources: [a_passes][*]addrspace(.global) const u8,
-            b_sources: [b_passes][*]addrspace(.global) const u8,
+            a_sources: if (atom_scales) [*]addrspace(.global) const u8 else [a_passes][*]addrspace(.global) const u8,
+            b_sources: if (atom_scales) [halves][*]addrspace(.global) const u8 else [b_passes][*]addrspace(.global) const u8,
             valid: u32,
             chunk: u32,
 
@@ -927,6 +1103,27 @@ pub fn Gemm(comptime variant: Variant, comptime kind: Kind, comptime tiling: Til
                 const column = (tid % row_chunks) * 16;
                 copier.tile = problem.tileAt(copier.cursor.tile);
                 copier.valid = 0;
+                if (comptime atom_scales) {
+                    const base_row = tid / row_chunks;
+                    const a_row0 = copier.tile.m_offset + base_row;
+                    copier.a_sources = problem.a + @as(u64, @min(a_row0, problem.m - 1)) * problem.a_stride + column;
+                    inline for (0..a_passes) |pass| {
+                        const row = a_row0 + @as(u32, pass) * copy_rows;
+                        copier.valid |= @as(u32, @intFromBool(row < problem.m)) << pass;
+                    }
+                    const b_passes_per_half = b_passes / halves;
+                    inline for (0..halves) |half| {
+                        const b_row0 = copier.tile.b_rows[half] + base_row;
+                        copier.b_sources[half] = problem.b[half] +
+                            @as(u64, @min(b_row0, problem.columns - 1)) * problem.b_stride + column;
+                        inline for (0..b_passes_per_half) |p| {
+                            const pass = half * b_passes_per_half + p;
+                            const row = b_row0 + @as(u32, p) * copy_rows;
+                            copier.valid |= @as(u32, @intFromBool(row < problem.columns)) << (a_passes + pass);
+                        }
+                    }
+                    return;
+                }
                 inline for (&copier.a_sources, 0..) |*source, pass| {
                     const row = copier.tile.m_offset + tid / row_chunks +
                         @as(u32, pass) * copy_rows;
@@ -961,13 +1158,47 @@ pub fn Gemm(comptime variant: Variant, comptime kind: Kind, comptime tiling: Til
                 const column = tid % row_chunks;
                 const inside = (block_scales and tile_k <= scale_group) or
                     copier.cursor.k_tile * tile_k + column * 16 < problem.k;
-                const offset = if (inside) copier.cursor.k_tile * tile_k else 0;
+                const offset: u64 = if (inside) @as(u64, copier.cursor.k_tile) * tile_k else 0;
                 const a_chunks = layout.stages[stage].a[copier.chunk..];
+                const b_chunks = layout.stages[stage].b[copier.chunk..];
+                if (comptime atom_scales) {
+                    const a_step: u64 = @as(u64, copy_rows) * problem.a_stride;
+                    inline for (0..a_passes) |pass| {
+                        const rows = pass * copy_rows;
+                        const ok = inside and (copier.valid >> pass) & 1 != 0;
+                        const src = if (ok) copier.a_sources + @as(u64, pass) * a_step + offset else copier.a_sources;
+                        cp_async.copyZeroFill(
+                            .cache_global_level,
+                            &a_chunks[rows * row_chunks],
+                            @as(*addrspace(.global) const Chunk, @ptrCast(@alignCast(src))),
+                            if (ok) 16 else 0,
+                        );
+                    }
+                    const b_step: u64 = @as(u64, copy_rows) * problem.b_stride;
+                    const b_passes_per_half = b_passes / halves;
+                    inline for (0..b_passes) |pass| {
+                        const half = pass / b_passes_per_half;
+                        const p = pass % b_passes_per_half;
+                        const rows = if (halves == 2)
+                            half * half_rows + p * copy_rows
+                        else
+                            pass * copy_rows;
+                        const ok = inside and (copier.valid >> (a_passes + pass)) & 1 != 0;
+                        const src = if (ok) copier.b_sources[half] + @as(u64, p) * b_step + offset else copier.b_sources[half];
+                        cp_async.copyZeroFill(
+                            .cache_global_level,
+                            &b_chunks[rows * row_chunks],
+                            @as(*addrspace(.global) const Chunk, @ptrCast(@alignCast(src))),
+                            if (ok) 16 else 0,
+                        );
+                    }
+                    copier.cursor.next(schedule);
+                    return;
+                }
                 inline for (copier.a_sources, 0..) |source, pass| {
                     const rows = pass * copy_rows;
                     copier.copyChunk(&a_chunks[rows * row_chunks], source + offset, inside, pass);
                 }
-                const b_chunks = layout.stages[stage].b[copier.chunk..];
                 inline for (copier.b_sources, 0..) |source, pass| {
                     const rows = pass / (b_passes / 2) * half_rows + (pass % (b_passes / 2)) * copy_rows;
                     copier.copyChunk(
@@ -1005,7 +1236,7 @@ pub fn Gemm(comptime variant: Variant, comptime kind: Kind, comptime tiling: Til
                 if (tid < blocks_per_stage * a_scale_copies) {
                     const block = first_block + tid / a_scale_copies;
                     const first_row = (tid % a_scale_copies) * 4;
-                    const row = copier.tile.m_offset + first_row;
+                    const row = copier.tile_m_offset + first_row;
                     const count: u32 = if (row < problem.m and block < blocks)
                         @min(problem.m - row, 4)
                     else
@@ -1036,10 +1267,14 @@ pub fn Gemm(comptime variant: Variant, comptime kind: Kind, comptime tiling: Til
                     const index = tid - blocks_per_stage * a_scale_copies;
                     const half = index % 2;
                     const block = first_block + index / 2;
+                    const b_row = switch (kind) {
+                        .store, .qkv_prep => copier.tile_col_offset + half * half_rows,
+                        .gated, .glu => copier.tile_col_offset,
+                    };
                     copyScale(
                         &layout.b_scales[stage][index / 2][half],
                         pick(u64, scales.b, half),
-                        problem.weightIndex(half, pick(u32, copier.tile.b_rows, half), block),
+                        problem.weightIndex(half, b_row, block),
                         pick(bool, scales.b_e8m0, half),
                         block < blocks,
                     );
@@ -1107,7 +1342,9 @@ pub fn Gemm(comptime variant: Variant, comptime kind: Kind, comptime tiling: Til
 
         inline fn decodeByte(word: f32, address: u32) f32 {
             const bits: u32 = @bitCast(word);
-            return fp8.e8m0ToF32(@truncate(bits >> @intCast((address % 4) * 8)));
+            const byte: u32 = @as(u8, @truncate(bits >> @intCast((address & 3) * 8)));
+            const shifted = byte << 23;
+            return @bitCast(if (byte -% 1 >= 254) shifted | 0x0040_0000 else shifted);
         }
 
         inline fn swizzle(row: u32, column: u32) u32 {
@@ -1325,19 +1562,30 @@ pub fn Gemm(comptime variant: Variant, comptime kind: Kind, comptime tiling: Til
                         break :one_byte decodeByte(word, address);
                     } else word;
                 }
-                const first_row = tile.m_offset + warp.m + warp.lane / 4;
-                const a_address = if (scales.a_atoms)
-                    @as(u32, @truncate(scales.a)) +% block
-                else
-                    @as(u32, @truncate(scales.a)) +% block *% scales.a_blocks +%
-                        first_row *% scales.a_rows;
                 var factors: BlockFactors = undefined;
-                inline for (&factors, 0..) |*row_factors, i| {
-                    inline for (0..2) |h| {
-                        const row = warp.m + fragmentRow(i, h, warp.lane);
-                        const word = layout.a_scales[stage][warp.localBlock()][row];
-                        const scale_a = if (scales.a_e8m0) decodeByte(word, a_address) else word;
-                        inline for (row_factors, weights) |*pair, weight| pair[h] = scale_a * weight;
+                if (scales.a_e8m0) {
+                    const first_row = tile.m_offset + warp.m + warp.lane / 4;
+                    const a_address = if (scales.a_atoms)
+                        @as(u32, @truncate(scales.a)) +% block
+                    else
+                        @as(u32, @truncate(scales.a)) +% block *% scales.a_blocks +%
+                            first_row *% scales.a_rows;
+                    const shift: u5 = @intCast((a_address & 3) * 8);
+                    inline for (&factors, 0..) |*row_factors, i| {
+                        inline for (0..2) |h| {
+                            const row = warp.m + fragmentRow(i, h, warp.lane);
+                            const word = layout.a_scales[stage][warp.localBlock()][row];
+                            const scale_a = e8m0ToF32Fast(@truncate(@as(u32, @bitCast(word)) >> shift));
+                            inline for (row_factors, weights) |*pair, weight| pair[h] = scale_a * weight;
+                        }
+                    }
+                } else {
+                    inline for (&factors, 0..) |*row_factors, i| {
+                        inline for (0..2) |h| {
+                            const row = warp.m + fragmentRow(i, h, warp.lane);
+                            const scale_a = layout.a_scales[stage][warp.localBlock()][row];
+                            inline for (row_factors, weights) |*pair, weight| pair[h] = scale_a * weight;
+                        }
                     }
                 }
                 return factors;
@@ -1398,6 +1646,7 @@ pub fn Gemm(comptime variant: Variant, comptime kind: Kind, comptime tiling: Til
                     .a = @ptrFromInt(a_addr),
                     .b = b_ptrs,
                     .b_valid = b_valid,
+                    .a_row_bit = if (tile_m == 16) (tile.m_offset & 16) else {},
                 };
             }
 
@@ -1413,7 +1662,7 @@ pub fn Gemm(comptime variant: Variant, comptime kind: Kind, comptime tiling: Til
                 if (tile_k > mxfp8_atom_k) {
                     const row_atoms = (problem.k + mxfp8_atom_k - 1) / mxfp8_atom_k;
                     const k_word = cursor.k_tile * (tile_k / mxfp8_atom_k) + warp.localKWord();
-                    if (k_word >= row_atoms) return .{ .a = @splat(0), .b = @splat(0) };
+                    if (k_word >= row_atoms) return .{ .a = @splat(0), .b = @splat(0), .a_row_bit = ptrs.a_row_bit };
                 }
                 var a_words: [a_scale_words]u32 = undefined;
                 if (a_scale_words == 2) {
@@ -1439,7 +1688,7 @@ pub fn Gemm(comptime variant: Variant, comptime kind: Kind, comptime tiling: Til
                         b_words = .{word_ptr.*};
                     }
                 }
-                return .{ .a = a_words, .b = b_words };
+                return .{ .a = a_words, .b = b_words, .a_row_bit = ptrs.a_row_bit };
             }
 
             /// Decodes only 1-2 E8M0 B column scales per lane and broadcasts the warp's B column
@@ -1476,14 +1725,81 @@ pub fn Gemm(comptime variant: Variant, comptime kind: Kind, comptime tiling: Til
                 const sa = e8m0ToF32Fast(@truncate(atoms.a[word_idx] >> shift));
                 const rows = @max(1, a_fragments / 2);
                 const lane_row = warp.lane / 4;
+                const row_off: u32 = if (tile_m == 16) atoms.a_row_bit else 0;
                 var out: [rows][2]f32 = undefined;
                 inline for (0..rows) |r| {
                     const i = part * rows + r;
-                    const base: u32 = @as(u32, (i % 2) * 16) + lane_row;
+                    const base: u32 = row_off + @as(u32, (i % 2) * 16) + lane_row;
                     out[r][0] = shuffleIdx(sa, base);
                     out[r][1] = shuffleIdx(sa, base + 8);
                 }
                 return out;
+            }
+
+            /// Single-chain 4-step (`k=128`) block128 multiply using exactly 32 `ldmatrix` (16 B +
+            /// 16 A — zero redundant SMEM reads for optimal 290W TDP efficiency) and 128 scaling
+            /// FFMAs (50% fewer than 2-step chains). Loads each row's two `a_scales` from SMEM once
+            /// right before its 32 FFMAs, keeping only `weights` + `a_shift` live across QMMAs.
+            inline fn multiplyBlock128SingleChain(
+                warp: Warp,
+                problem: Problem,
+                tile: Tile,
+                cursor: Cursor,
+                sums: *Accumulators,
+                stage: u32,
+                active: u32,
+            ) void {
+                const scales = problem.scales;
+                const block = cursor.firstBlock() + warp.localBlock();
+                var weights: [halves]f32 = undefined;
+                inline for (&weights, 0..) |*weight, half| {
+                    const slot = warp.box + @as(u32, half);
+                    const word = layout.b_scales[stage][warp.localBlock()][slot];
+                    weight.* = if (pick(bool, scales.b_e8m0, slot)) one_byte: {
+                        const row = @min(pick(u32, tile.b_rows, slot), problem.columns - 1);
+                        const tile_row = row / scale_group;
+                        const address = @as(u32, @truncate(pick(u64, scales.b, slot))) +%
+                            tile_row *% pick(u32, scales.b_rows, slot) +%
+                            block *% pick(u32, scales.b_blocks, slot);
+                        break :one_byte decodeByte(word, address);
+                    } else word;
+                }
+                const first_row = tile.m_offset + warp.m + warp.lane / 4;
+                const a_address = if (scales.a_atoms)
+                    @as(u32, @truncate(scales.a)) +% block
+                else
+                    @as(u32, @truncate(scales.a)) +% block *% scales.a_blocks +%
+                        first_row *% scales.a_rows;
+                const a_shift: u5 = @intCast((a_address & 3) * 8);
+
+                const b = loadB(stage, 0, warp.lanes);
+                inline for (sums, 0..) |*row, r| {
+                    if (r < active) {
+                        var partial: Partial = @splat(@splat(0));
+                        inline for (b, 0..) |b_step, k_step| {
+                            const a = loadA(stage, k_step, r, warp.lanes);
+                            inline for (&partial, b_step) |*sum, fragment| {
+                                sum.* = nvptx.mmaSync(mma_options, a, fragment, sum.*);
+                            }
+                        }
+                        const w0 = layout.a_scales[stage][warp.localBlock()][warp.m + fragmentRow(r, 0, warp.lane)];
+                        const w1 = layout.a_scales[stage][warp.localBlock()][warp.m + fragmentRow(r, 1, warp.lane)];
+                        const sa0 = if (scales.a_e8m0)
+                            e8m0ToF32Fast(@truncate(@as(u32, @bitCast(w0)) >> a_shift))
+                        else
+                            w0;
+                        const sa1 = if (scales.a_e8m0)
+                            e8m0ToF32Fast(@truncate(@as(u32, @bitCast(w1)) >> a_shift))
+                        else
+                            w1;
+                        inline for (row, partial, 0..) |*sum, p, j| {
+                            const weight = weights[j / half_fragments];
+                            const f0 = sa0 * weight;
+                            const f1 = sa1 * weight;
+                            sum.* = @mulAdd(@Vector(4, f32), p, .{ f0, f0, f1, f1 }, sum.*);
+                        }
+                    }
+                }
             }
 
             inline fn multiplyRows(
@@ -2240,3 +2556,273 @@ inline fn gegluTanh(up: f32, gate: f32) f32 {
     const gelu = bf16.round(math.mulF32(.nearest_even, .{}, gate, half));
     return bf16.round(math.mulF32(.nearest_even, .{}, gelu, up));
 }
+
+/// Zero-workspace register-direct MXFP8 decode kernel for `m <= 16` (`16` B columns per CTA).
+/// Uses coalesced 128-bit (`Chunk`) global loads covering 64 contiguous bytes per instruction
+/// (`2` scale blocks of 32 bytes) followed by `shfl.xor(2)` so all 4 threads of a group hold
+/// matching K-elements within each 32-element MXFP8 scale block.
+pub const FewRowsMxfp8 = struct {
+    const warps = configurations.mxfp8_few_rows_warps;
+    const threads = configurations.mxfp8_few_rows_threads;
+    const max_m = configurations.mxfp8_few_rows_max_m;
+    const b_rows = configurations.mxfp8_few_rows_b_rows;
+    const partial_stride = configurations.mxfp8_few_rows_partial_stride;
+    const a_tiles = max_m / 8;
+    const Pair = @Vector(2, u32);
+    const Sums = @Vector(4, f32);
+    const Partials = [warps][max_m][partial_stride]f32;
+
+    const kernel_convention: std.builtin.CallingConvention = .{ .nvptx_kernel = .{
+        .required_work_group_size = .{ .x = threads },
+        .min_work_groups_per_sm = 2,
+    } };
+
+    extern var shared_storage: [0]u8 align(128) addrspace(.shared);
+
+    inline fn e8m0ToF32Fast(byte: u8) f32 {
+        const b: u32 = byte;
+        const shifted = b << 23;
+        const bits: u32 = if (b -% 1 >= 254) shifted | 0x0040_0000 else shifted;
+        return @bitCast(bits);
+    }
+
+    inline fn shuffleIdx(x: f32, src_lane: u32) f32 {
+        const clamp: nvptx.ShuffleClamp = .{ .clamp = 31, .segment_mask = 0 };
+        return nvptx.shflSync(.idx, f32, x, src_lane, clamp, .all);
+    }
+
+    inline fn unpackTwoBlocks(v: Chunk, t: u32) [2]Pair {
+        const hi = t >= 2;
+        const send0: u32 = if (hi) v[0] else v[2];
+        const send1: u32 = if (hi) v[1] else v[3];
+        const got0: u32 = @bitCast(warp_functions.shuffleXor(@bitCast(send0), 2));
+        const got1: u32 = @bitCast(warp_functions.shuffleXor(@bitCast(send1), 2));
+        return if (hi)
+            .{ .{ got0, got1 }, .{ v[2], v[3] } }
+        else
+            .{ .{ v[0], v[1] }, .{ got0, got1 } };
+    }
+
+    inline fn loadChunk(ptr: [*]addrspace(.global) const u8, offset: u32, in_k: bool, valid: bool) Chunk {
+        if (!in_k or !valid) return @splat(0);
+        const p: *addrspace(.global) const Chunk = @ptrCast(@alignCast(ptr + offset));
+        return p.*;
+    }
+
+    inline fn loadScaleWord(ptr: u64, k_atom: u32, valid: bool) u32 {
+        if (!valid) return 0;
+        const p: *addrspace(.global) const u32 = @ptrFromInt(ptr + @as(u64, k_atom) * 512);
+        return p.*;
+    }
+
+    inline fn scaleRowAddr(base: u64, row: u32, row_atoms: u32) u64 {
+        return base + (@as(u64, row / 128) * row_atoms) * 512 + (row % 32) * 16 + ((row % 128) / 32) * 4;
+    }
+
+    const Loaded = struct {
+        low: [2]Chunk,
+        high: [2]Chunk,
+        a: [a_tiles][2]Chunk,
+        sb_low: u32,
+        sb_high: u32,
+        sa: [a_tiles]u32,
+    };
+
+    const Sources = struct {
+        low: [*]addrspace(.global) const u8,
+        high: [*]addrspace(.global) const u8,
+        a: [a_tiles][*]addrspace(.global) const u8,
+        sb_low: u64,
+        sb_high: u64,
+        sa: [a_tiles]u64,
+        low_valid: bool,
+        high_valid: bool,
+        a_valid: [a_tiles]bool,
+        k: u32,
+        t: u32,
+
+        inline fn load(s: Sources, k_atom: u32) Loaded {
+            var out: Loaded = undefined;
+            const base_col = k_atom * 128 + s.t * 16;
+            // Issue both 64B halves of each 128B B cache line back-to-back before A and scales.
+            inline for (0..2) |h| {
+                const col = base_col + @as(u32, h) * 64;
+                out.low[h] = loadChunk(s.low, col, col < s.k, s.low_valid);
+            }
+            inline for (0..2) |h| {
+                const col = base_col + @as(u32, h) * 64;
+                out.high[h] = loadChunk(s.high, col, col < s.k, s.high_valid);
+            }
+            inline for (0..2) |h| {
+                const col = base_col + @as(u32, h) * 64;
+                const in_k = col < s.k;
+                inline for (0..a_tiles) |j| {
+                    out.a[j][h] = loadChunk(s.a[j], col, in_k, s.a_valid[j]);
+                }
+            }
+            out.sb_low = loadScaleWord(s.sb_low, k_atom, s.low_valid);
+            out.sb_high = loadScaleWord(s.sb_high, k_atom, s.high_valid);
+            inline for (0..a_tiles) |j| {
+                out.sa[j] = loadScaleWord(s.sa[j], k_atom, s.a_valid[j]);
+            }
+            return out;
+        }
+    };
+
+    inline fn multiply(loaded: Loaded, totals: *[a_tiles]Sums, t: u32) void {
+        const lane0 = t * 8;
+        const lane1 = t * 8 + 4;
+        inline for (0..2) |h| {
+            const low_blocks = unpackTwoBlocks(loaded.low[h], t);
+            const high_blocks = unpackTwoBlocks(loaded.high[h], t);
+            var a_blocks: [a_tiles][2]Pair = undefined;
+            inline for (0..a_tiles) |j| a_blocks[j] = unpackTwoBlocks(loaded.a[j][h], t);
+            inline for (0..2) |s| {
+                const c = h * 2 + s;
+                const shift: u5 = @intCast(c * 8);
+                const sb_low = e8m0ToF32Fast(@truncate(loaded.sb_low >> shift));
+                const sb_high = e8m0ToF32Fast(@truncate(loaded.sb_high >> shift));
+                const b_frag: @Vector(4, u32) = .{
+                    low_blocks[s][0],
+                    high_blocks[s][0],
+                    low_blocks[s][1],
+                    high_blocks[s][1],
+                };
+                inline for (0..a_tiles) |j| {
+                    const a_frag: @Vector(2, u32) = .{ a_blocks[j][s][0], a_blocks[j][s][1] };
+                    const p = nvptx.mmaSync(mma_options, b_frag, a_frag, @as(Sums, @splat(0)));
+                    const sa_lane = e8m0ToF32Fast(@truncate(loaded.sa[j] >> shift));
+                    const sa0 = shuffleIdx(sa_lane, lane0);
+                    const sa1 = shuffleIdx(sa_lane, lane1);
+                    totals[j] = @mulAdd(Sums, p, .{
+                        sb_low * sa0,
+                        sb_low * sa1,
+                        sb_high * sa0,
+                        sb_high * sa1,
+                    }, totals[j]);
+                }
+            }
+        }
+    }
+
+    inline fn storeChunk(out: [*]addrspace(.global) Chunk, index: u64, chunk: Chunk) void {
+        asm volatile ("st.global.cs.v4.u32 [%[p]], {%[x], %[y], %[z], %[w]};"
+            :
+            : [p] "l" (out + index),
+              [x] "r" (chunk[0]),
+              [y] "r" (chunk[1]),
+              [z] "r" (chunk[2]),
+              [w] "r" (chunk[3]),
+            : .{ .memory = true });
+    }
+
+    pub fn storeKernel(
+        a: [*]addrspace(.global) const u8,
+        b: [*]addrspace(.global) const u8,
+        scale_a: u64,
+        scale_b: u64,
+        out: [*]addrspace(.global) Chunk,
+        bias: u64,
+        residual: u64,
+        _: u64,
+        _: u64,
+        a_stride: u32,
+        b_stride: u32,
+        _: u32,
+        _: u32,
+        _: u32,
+        _: u32,
+        e8m0: u32,
+        out_stride: u32,
+        residual_stride: u32,
+        m: u32,
+        n: u32,
+        k: u32,
+        _: u32,
+        _: u32,
+        _: u32,
+        _: u32,
+    ) callconv(kernel_convention) void {
+        @setEvalBranchQuota(20_000);
+        const tid = @workItemId(0);
+        const lane = tid % 32;
+        const warp = tid / 32;
+        const group_id = lane / 4;
+        const t = lane % 4;
+        const first_col = @workGroupId(0) * b_rows;
+        const low_row = first_col + group_id;
+        const high_row = low_row + 8;
+        const row_atoms = (k + mxfp8_atom_k - 1) / mxfp8_atom_k;
+
+        var sources: Sources = .{
+            .low = b + @as(u64, @min(low_row, n - 1)) * b_stride,
+            .high = b + @as(u64, @min(high_row, n - 1)) * b_stride,
+            .a = undefined,
+            .sb_low = scaleRowAddr(scale_b, @min(low_row, n - 1), row_atoms),
+            .sb_high = scaleRowAddr(scale_b, @min(high_row, n - 1), row_atoms),
+            .sa = undefined,
+            .low_valid = low_row < n,
+            .high_valid = high_row < n,
+            .a_valid = undefined,
+            .k = k,
+            .t = t,
+        };
+        inline for (0..a_tiles) |j| {
+            const a_row = @as(u32, j) * 8 + group_id;
+            sources.a_valid[j] = a_row < m;
+            const safe_a = @min(a_row, m - 1);
+            sources.a[j] = a + @as(u64, safe_a) * a_stride;
+            sources.sa[j] = scaleRowAddr(scale_a, safe_a, row_atoms);
+        }
+
+        var totals: [a_tiles]Sums = @splat(@splat(0));
+        var k_turn = warp;
+        var current = if (k_turn < row_atoms) sources.load(k_turn) else undefined;
+        while (k_turn < row_atoms) : (k_turn += warps) {
+            const next = if (k_turn + warps < row_atoms) sources.load(k_turn + warps) else undefined;
+            multiply(current, &totals, t);
+            current = next;
+        }
+
+        const partials: *addrspace(.shared) Partials = @ptrCast(&shared_storage);
+        inline for (0..a_tiles) |j| {
+            const a_row = @as(u32, j) * 8 + t * 2;
+            partials[warp][a_row][group_id] = totals[j][0];
+            partials[warp][a_row + 1][group_id] = totals[j][1];
+            partials[warp][a_row][group_id + 8] = totals[j][2];
+            partials[warp][a_row + 1][group_id + 8] = totals[j][3];
+        }
+        nvptx.barrierSyncAligned(.work_group, null);
+
+        if (tid < max_m * 2) {
+            const row = tid / 2;
+            const chunk_idx = tid % 2;
+            const col = first_col + chunk_idx * 8;
+            if (row < m and col < n) {
+                var vals: [8]f32 = @splat(0);
+                inline for (0..warps) |w| {
+                    inline for (0..8) |e| {
+                        vals[e] += partials[w][row][chunk_idx * 8 + e];
+                    }
+                }
+                if (residual != 0) {
+                    if (e8m0 & 8 != 0) {
+                        const res_f32: [*]addrspace(.global) const f32 = @ptrFromInt(residual);
+                        const base = @as(u64, row) * residual_stride + col;
+                        inline for (0..8) |e| vals[e] += res_f32[base + e];
+                    } else {
+                        const res_chunks: [*]addrspace(.global) const Chunk = @ptrFromInt(residual);
+                        const r = bf16.unpackChunk(res_chunks[(@as(u64, row) * residual_stride + col) / 8]);
+                        inline for (0..8) |e| vals[e] += r[e];
+                    }
+                }
+                if (bias != 0) {
+                    const bias_chunks: [*]addrspace(.global) const Chunk = @ptrFromInt(bias);
+                    const bv = bf16.unpackChunk(bias_chunks[col / 8]);
+                    inline for (0..8) |e| vals[e] += bv[e];
+                }
+                storeChunk(out, (@as(u64, row) * out_stride + col) / 8, bf16.packChunk(vals));
+            }
+        }
+    }
+};

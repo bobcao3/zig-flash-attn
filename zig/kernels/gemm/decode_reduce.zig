@@ -86,7 +86,7 @@ pub fn Reduce(comptime recipe: Recipe, comptime epilogue: Epilogue) type {
                 sum = mulRounded(mulRounded(sum, @splat(scale_a[row])), column_scales);
             }
             if (epilogue == .residual) {
-                sum = addRounded(sum, unpack(residual[(row * padded_n + column) / columns_per_thread]));
+                sum = addRounded(sum, unpack(residual[(row * n + column) / columns_per_thread]));
             }
             if (epilogue == .bias) sum = addRounded(sum, unpack(bias[column / columns_per_thread]));
             y[(row * n + column) / columns_per_thread] = .{

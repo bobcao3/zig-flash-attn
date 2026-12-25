@@ -28,6 +28,7 @@ const row_chunks = block_k / 16;
 const k_steps = block_k / 32;
 const weight_bytes = weight_rows * block_k;
 const zero: mma.Accumulator = @splat(0);
+const unit_e8m0_scale: u32 = 0x7f7f_7f7f;
 
 extern var storage: [0]u8 align(16) addrspace(.shared);
 
@@ -199,6 +200,14 @@ pub fn Decode(comptime tokens: u32) type {
                             b[j * 2 + 1] = .{ pair[2], pair[3] };
                         }
                         inline for (0..n_tiles) |j| {
+                            // Plain `QMMA.16832.F32` (`kind::f8f6f4`) is throttled to 0.5x
+                            // FP32-accum throughput on consumer Blackwell (`sm_120`, GeForce RTX
+                            // 5090), while `QMMA.SF.16832.F32`
+                            // (`kind::mxf8f6f4.block_scale.scale_vec::1X.ue8m0`, PTX ISA
+                            // 9.7.14.5.14; Blackwell `sm_120` microbenchmark analysis / CUTLASS
+                            // `SM120` block-scaled MMA) runs at full unthrottled rate. Unit
+                            // `ue8m0` scale `0x7f` (= 1.0) in all bytes (`0x7f7f_7f7f`, selectors
+                            // 0) preserves exact unscaled products for outer FP32 scaling.
                             target[j] = switch (recipe) {
                                 .mxfp8, .fp8_b128_e8m0 => mma.mmaBlockScaled(
                                     .{
@@ -213,7 +222,19 @@ pub fn Decode(comptime tokens: u32) type {
                                     scales.w,
                                     scales.x[j / 4],
                                 ),
-                                .fp8_b128_fp32, .fp8_rowwise => mma.mma(a, b[j], target[j]),
+                                .fp8_b128_fp32, .fp8_rowwise => mma.mmaBlockScaled(
+                                    .{
+                                        .a_byte = 0,
+                                        .a_thread = 0,
+                                        .b_byte = 0,
+                                        .b_thread = 0,
+                                    },
+                                    a,
+                                    b[j],
+                                    target[j],
+                                    unit_e8m0_scale,
+                                    unit_e8m0_scale,
+                                ),
                             };
                         }
                     }
@@ -262,7 +283,7 @@ pub fn Decode(comptime tokens: u32) type {
                                     }
                                     const token64: u64 = token;
                                     if (p.residual != 0) {
-                                        x += bf16.toF32(residual[token64 * p.padded_n + column]);
+                                        x += bf16.toF32(residual[token64 * p.n + column]);
                                     }
                                     if (p.bias != 0) x += bias_term;
                                     out[token64 * p.n + column] = bf16.fromF32(x);

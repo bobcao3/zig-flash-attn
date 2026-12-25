@@ -491,7 +491,7 @@ pub fn selectGluBwd(
         return .{
             .kernel_id = gluBwdKernelId(mode, act),
             .launch = .{
-                .grid = .{ try toGridDim(padded / atom_rows), try toGridDim(scale_rows / mxfp8_block), 1 },
+                .grid = .{ try toGridDim(types.ceilDiv(padded, 2 * atom_rows)), try toGridDim(scale_rows / mxfp8_block), 1 },
                 .block = .{ glu_bwd_operands_threads, 1, 1 },
             },
         };

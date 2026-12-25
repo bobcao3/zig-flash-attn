@@ -34,4 +34,17 @@ comptime {
             }
         }
     }
+    for ([_]configurations.Scaling{ .block128, .rowwise }) |scaling| {
+        @export(&fp8_gemm.decode.DecodeContiguous(scaling).storeKernel, .{
+            .name = configurations.decodeContigName(scaling),
+        });
+        for (configurations.decode_max_ms) |max_m| {
+            @export(&fp8_gemm.decode.Decode(scaling, max_m, configurations.decode_k_warps).storeKernel, .{
+                .name = configurations.decodeName(scaling, max_m),
+            });
+        }
+    }
+    @export(&fp8_gemm.FewRowsMxfp8.storeKernel, .{
+        .name = configurations.mxfp8_few_rows_name,
+    });
 }

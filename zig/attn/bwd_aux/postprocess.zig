@@ -140,6 +140,8 @@ fn packBf16Row(values: Row) Chunk {
 pub fn FlashAttnBwdPostprocessConvertDq(comptime options: flash_bwd_preprocess.Options) type {
     const head_dim = options.head_dim;
     const row_chunks = options.rowChunks();
+    const dq_accum_row_chunks = options.dqAccumRowChunks();
+    const stage_pitch = row_chunks + (if (row_chunks % 2 == 0) @as(u32, 1) else 0);
     return struct {
         var tile_keys: [postprocess_rows]i32 addrspace(.shared) = undefined;
         const warp_rows = if (nvptx.warp_size % row_chunks == 0)
@@ -149,6 +151,10 @@ pub fn FlashAttnBwdPostprocessConvertDq(comptime options: flash_bwd_preprocess.O
         const group_rows = if (warp_rows > 0) warp_rows else postprocess_rows;
         var tile_gradients: [postprocess_rows * row_chunks][2]Accumulator addrspace(.shared) =
             undefined;
+        var dq_stage: if (options.fragment_ordered_dq_accum)
+            [postprocess_rows * stage_pitch]Chunk
+        else
+            [0]Chunk addrspace(.shared) = undefined;
 
         /// Converts the rows of `dq_accum` to `dq`. The main pass leaves out the dS of the pivot
         /// key of a row, which equals the negated `pivot_sum` of the row divided by
@@ -224,67 +230,168 @@ pub fn FlashAttnBwdPostprocessConvertDq(comptime options: flash_bwd_preprocess.O
             const kv_head = head / qhead_per_kvhead;
             const key_head_offset = kv_head * dk_accum_head_stride;
             const scatters = pivot_sum != 0;
-            var has_pivots = false;
-            var item: u32 = thread.id();
-            while (item < postprocess_rows * row_chunks) : (item += auxiliary_threads) {
-                const row = block * postprocess_rows + item / row_chunks;
-                const column = item % row_chunks;
-                if (scatters and column == 0) tile_keys[item / row_chunks] = -1;
-                if (row < sequence.seqlen_q) {
-                    const index =
-                        batch * lse_batch_stride + head * lse_head_stride + sequence.offset_q + row;
-                    const row_offset = batch * dq_accum_batch_stride +
-                        (if (fragment_order) flash_bwd_preprocess.accumulatorRow(
-                            options,
-                            cu_seqlens_q,
-                            num_batch,
-                            sequence,
-                            batch,
-                            row,
-                        ) else sequence.offset_q + row) * dq_accum_row_stride;
-                    const head_offset = head * dq_accum_head_stride;
-                    var values =
-                        loadAccumulatorRow(head_dim, fragment_order, input, head_offset, row_offset, column);
-                    const key: i32 = if (pivot_sum != 0) keys[index] else -1;
-                    if (key >= 0) {
-                        const key_row: u64 = @intCast(key);
-                        const pivot_ds = sums[index] * (-1.0 / BackwardParams.pivot_sum_scale);
-                        const key_values = unpackBf16Row(key_words[
-                            (batch * k_batch_stride + key_row * k_row_stride +
-                                kv_head * k_head_stride) / chunk_elements + column
-                        ]);
-                        const query_values = unpackBf16Row(query_words[
-                            (batch * q_batch_stride + (sequence.offset_q + row) * q_row_stride +
-                                head * q_head_stride) / chunk_elements + column
-                        ]);
-                        const scaled_ds = pivot_ds * softmax_scale;
-                        var key_gradient: Row = undefined;
-                        inline for (&values, &key_gradient, key_values, query_values) |
-                            *value,
-                            *gradient,
-                            key_value,
-                            query_value,
-                        | {
-                            value.* = @mulAdd(f32, pivot_ds, key_value, value.*);
-                            gradient.* = scaled_ds * query_value;
+            const tid = thread.id();
+            const lse_base = batch * lse_batch_stride + head * lse_head_stride + sequence.offset_q;
+
+            var has_any_pivot = false;
+            if (scatters) {
+                var row_key: i32 = -1;
+                if (tid < postprocess_rows) {
+                    const r = block * postprocess_rows + tid;
+                    if (r < sequence.seqlen_q) row_key = keys[lse_base + r];
+                    tile_keys[tid] = row_key;
+                }
+                has_any_pivot = nvptx.barrierRedAligned(.@"or", .work_group, null, row_key >= 0);
+            }
+
+            const batch_offset = batch * dq_accum_batch_stride;
+            const coalesced_fragment = fragment_order and
+                cu_seqlens_q == 0 and
+                dq_accum_row_stride == head_dim and
+                (seqlen_q % 8 == 0 or num_batch == 1) and
+                batch_offset % (8 * head_dim) == 0;
+
+            if (coalesced_fragment) {
+                const head_offset = head * dq_accum_head_stride;
+                const block_row = block * postprocess_rows;
+                const group_base_chunk =
+                    (head_offset + batch_offset + @as(u64, block_row) * head_dim) /
+                    accumulator_elements;
+                const sub_row = tid % 8;
+                const total_slots = (postprocess_rows / 8) * row_chunks;
+                var slot: u32 = tid / 8;
+                while (slot < total_slots) : (slot += auxiliary_threads / 8) {
+                    const row_group = slot / row_chunks;
+                    const column = slot % row_chunks;
+                    const tile_row = row_group * 8 + sub_row;
+                    const row = block_row + tile_row;
+                    if (row < sequence.seqlen_q) {
+                        const even_idx = group_base_chunk +
+                            @as(u64, row_group) * 8 * dq_accum_row_chunks +
+                            @as(u64, column) * 16 + sub_row;
+                        const low = input[even_idx];
+                        const high = input[even_idx + 8];
+                        var values: Row = .{
+                            low[0], high[0], low[1], high[1],
+                            low[2], high[2], low[3], high[3],
+                        };
+                        if (has_any_pivot) {
+                            const key = tile_keys[tile_row];
+                            if (key >= 0) {
+                                const index = lse_base + row;
+                                const key_row: u64 = @intCast(key);
+                                const pivot_ds = sums[index] * (-1.0 / BackwardParams.pivot_sum_scale);
+                                const key_values = unpackBf16Row(key_words[
+                                    (batch * k_batch_stride + key_row * k_row_stride +
+                                        kv_head * k_head_stride) / chunk_elements + column
+                                ]);
+                                const query_values = unpackBf16Row(query_words[
+                                    (batch * q_batch_stride + (sequence.offset_q + row) * q_row_stride +
+                                        head * q_head_stride) / chunk_elements + column
+                                ]);
+                                const scaled_ds = pivot_ds * softmax_scale;
+                                var key_gradient: Row = undefined;
+                                inline for (&values, &key_gradient, key_values, query_values) |
+                                    *value,
+                                    *gradient,
+                                    key_value,
+                                    query_value,
+                                | {
+                                    value.* = @mulAdd(f32, pivot_ds, key_value, value.*);
+                                    gradient.* = scaled_ds * query_value;
+                                }
+                                tile_gradients[tile_row * row_chunks + column] = .{
+                                    key_gradient[0..4].*,
+                                    key_gradient[4..8].*,
+                                };
+                            }
                         }
-                        tile_gradients[item] = .{ key_gradient[0..4].*, key_gradient[4..8].* };
-                        if (column == 0) tile_keys[item / row_chunks] = key;
-                        has_pivots = true;
+                        inline for (&values) |*value| value.* *= softmax_scale;
+                        dq_stage[tile_row * stage_pitch + column] = packBf16Row(values);
                     }
-                    inline for (&values) |*value| value.* *= softmax_scale;
-                    const destination =
-                        (batch * dq_batch_stride + (sequence.offset_q + row) * dq_row_stride +
-                            head * dq_head_stride) / chunk_elements + column;
-                    output[destination] = packBf16Row(values);
+                }
+                nvptx.barrierSyncAligned(.work_group, null);
+                var item: u32 = tid;
+                while (item < postprocess_rows * row_chunks) : (item += auxiliary_threads) {
+                    const tile_row = item / row_chunks;
+                    const column = item % row_chunks;
+                    const row = block_row + tile_row;
+                    if (row < sequence.seqlen_q) {
+                        const destination =
+                            (batch * dq_batch_stride + (sequence.offset_q + row) * dq_row_stride +
+                                head * dq_head_stride) / chunk_elements + column;
+                        output[destination] = dq_stage[tile_row * stage_pitch + column];
+                    }
+                }
+                if (!has_any_pivot) return;
+            } else {
+                var item: u32 = tid;
+                while (item < postprocess_rows * row_chunks) : (item += auxiliary_threads) {
+                    const tile_row = item / row_chunks;
+                    const row = block * postprocess_rows + tile_row;
+                    const column = item % row_chunks;
+                    if (row < sequence.seqlen_q) {
+                        const index = lse_base + row;
+                        const row_offset = batch_offset +
+                            (if (fragment_order) flash_bwd_preprocess.accumulatorRow(
+                                options,
+                                cu_seqlens_q,
+                                num_batch,
+                                sequence,
+                                batch,
+                                row,
+                            ) else sequence.offset_q + row) * dq_accum_row_stride;
+                        const head_offset = head * dq_accum_head_stride;
+                        var values =
+                            loadAccumulatorRow(head_dim, fragment_order, input, head_offset, row_offset, column);
+                        if (has_any_pivot) {
+                            const key = tile_keys[tile_row];
+                            if (key >= 0) {
+                                const key_row: u64 = @intCast(key);
+                                const pivot_ds = sums[index] * (-1.0 / BackwardParams.pivot_sum_scale);
+                                const key_values = unpackBf16Row(key_words[
+                                    (batch * k_batch_stride + key_row * k_row_stride +
+                                        kv_head * k_head_stride) / chunk_elements + column
+                                ]);
+                                const query_values = unpackBf16Row(query_words[
+                                    (batch * q_batch_stride + (sequence.offset_q + row) * q_row_stride +
+                                        head * q_head_stride) / chunk_elements + column
+                                ]);
+                                const scaled_ds = pivot_ds * softmax_scale;
+                                var key_gradient: Row = undefined;
+                                inline for (&values, &key_gradient, key_values, query_values) |
+                                    *value,
+                                    *gradient,
+                                    key_value,
+                                    query_value,
+                                | {
+                                    value.* = @mulAdd(f32, pivot_ds, key_value, value.*);
+                                    gradient.* = scaled_ds * query_value;
+                                }
+                                tile_gradients[item] = .{ key_gradient[0..4].*, key_gradient[4..8].* };
+                            }
+                        }
+                        inline for (&values) |*value| value.* *= softmax_scale;
+                        const destination =
+                            (batch * dq_batch_stride + (sequence.offset_q + row) * dq_row_stride +
+                                head * dq_head_stride) / chunk_elements + column;
+                        output[destination] = packBf16Row(values);
+                    }
+                }
+                if (!has_any_pivot) return;
+                if (warp_rows > 0) {
+                    nvptx.barWarpSync(.all);
+                } else {
+                    nvptx.barrierSyncAligned(.work_group, null);
                 }
             }
-            if (!scatters) return;
-            if (warp_rows > 0) {
-                if (!nvptx.voteSync(.any, has_pivots, .all)) return;
-                nvptx.barWarpSync(.all);
-            } else if (!nvptx.barrierRedAligned(.@"or", .work_group, null, has_pivots)) return;
-            item = thread.id();
+
+            if (dk_states != 0 and tid == 0) {
+                const accum_rows_k = dk_accum_head_stride / head_dim;
+                const flag_idx = (accum_rows_k - 1) * row_chunks + (row_chunks - 1);
+                key_states[flag_idx] = 1;
+            }
+            var item: u32 = tid;
             while (item < postprocess_rows * row_chunks) : (item += auxiliary_threads) {
                 const tile_row = item / row_chunks;
                 const column = item % row_chunks;
@@ -374,17 +481,20 @@ pub fn FlashAttnBwdFixDk(comptime options: flash_bwd_preprocess.Options) type {
             .required_work_group_size = .{ .x = auxiliary_threads },
         } }) void {
             if (options.pdl) nvptx.griddepcontrol(.wait);
-            const input: [*]addrspace(.global) const Accumulator = @ptrFromInt(dk_accum);
             const states: [*]addrspace(.global) const u32 = @ptrFromInt(dk_states);
+            const flag_idx: u64 = (@as(u64, accumulator_rows) - 1) * row_chunks + (row_chunks - 1);
+            if (states[flag_idx] == 0) return;
+            const input: [*]addrspace(.global) const Accumulator = @ptrFromInt(dk_accum);
             const output: [*]addrspace(.global) Chunk = @ptrFromInt(dk);
             const stride = nvptx.nctaid(0) * auxiliary_threads;
-            var item = @workGroupId(0) * auxiliary_threads + thread.id();
-            while (item < rows * row_chunks) : (item += stride) {
-                if (states[item] != 0) {
-                    const flat_row = item / row_chunks;
+            var item: u64 = @workGroupId(0) * auxiliary_threads + thread.id();
+            const total: u64 = @as(u64, rows) * row_chunks;
+            while (item < total) : (item += stride) {
+                if (item != flag_idx and states[item] != 0) {
+                    const flat_row: u32 = @intCast(item / row_chunks);
                     const head = flat_row / accumulator_rows;
                     const row = flat_row % accumulator_rows;
-                    const column = item % row_chunks;
+                    const column: u32 = @intCast(item % row_chunks);
                     const corrections = loadAccumulatorRow(
                         head_dim,
                         options.fragment_ordered_dq_accum,

@@ -127,6 +127,15 @@ pub const mxfp8_tilings: []const Tiling = &.{
     .{ .tile_m = 32, .tile_n = 32, .tile_k = 256, .stages = 5, .warp_m = 32, .warp_n = 32, .k_warps = 8 },
 };
 
+pub const mxfp8_few_rows_warps = 8;
+pub const mxfp8_few_rows_threads = mxfp8_few_rows_warps * 32;
+pub const mxfp8_few_rows_max_m = 16;
+pub const mxfp8_few_rows_b_rows = 16;
+pub const mxfp8_few_rows_partial_stride = 17;
+pub const mxfp8_few_rows_shared_bytes =
+    mxfp8_few_rows_warps * mxfp8_few_rows_max_m * mxfp8_few_rows_partial_stride * @sizeOf(f32);
+pub const mxfp8_few_rows_name = "mxfp8_mm_abt_sm89_m16";
+
 pub fn tilingsOf(comptime variant: Variant) []const Tiling {
     return if (variant.scaling == .mxfp8) mxfp8_tilings else tilings;
 }
@@ -152,6 +161,18 @@ pub fn gemmName(
         tiling.tile_m,
         tiling.tile_n,
     });
+}
+
+pub const decode_max_ms: []const u32 = &.{ 8, 16 };
+pub const decode_k_warps: u32 = 4;
+pub const decode_tile_n: u32 = 8;
+
+pub fn decodeName(comptime scaling: Scaling, comptime max_m: u32) []const u8 {
+    return std.fmt.comptimePrint("fp8_gemm_{s}_store_m{d}", .{ @tagName(scaling), max_m });
+}
+
+pub fn decodeContigName(comptime scaling: Scaling) []const u8 {
+    return std.fmt.comptimePrint("fp8_gemm_{s}_store_m4", .{@tagName(scaling)});
 }
 
 pub fn lowRankName(comptime tiling: Tiling) []const u8 {
@@ -213,6 +234,46 @@ fn gemmKernels() []const ops.Kernel {
             }
         }
     }
+    for ([_]Scaling{ .block128, .rowwise }) |scaling| {
+        kernels = kernels ++ .{ops.Kernel{
+            .name = decodeContigName(scaling),
+            .launch = .{
+                .threads = 256,
+                .shared_bytes = 0,
+                .tile_m = 4,
+                .tile_n = 8,
+                .tile_k = 2048,
+                .stages = 1,
+                .warp_m = 4,
+                .warp_n = 1,
+            },
+        }};
+        for (decode_max_ms) |max_m| {
+            kernels = kernels ++ .{ops.Kernel{
+                .name = decodeName(scaling, max_m),
+                .launch = .{
+                    .threads = decode_k_warps * 32,
+                    .shared_bytes = 0,
+                    .tile_m = max_m,
+                    .tile_n = decode_tile_n,
+                    .tile_k = scale_group,
+                    .stages = 1,
+                    .warp_m = max_m,
+                    .warp_n = decode_tile_n,
+                },
+            }};
+        }
+    }
+    kernels = kernels ++ .{ops.Kernel{
+        .name = mxfp8_few_rows_name,
+        .launch = .{
+            .threads = mxfp8_few_rows_threads,
+            .shared_bytes = mxfp8_few_rows_shared_bytes,
+            .tile_m = mxfp8_few_rows_max_m,
+            .tile_n = mxfp8_few_rows_b_rows,
+            .tile_k = mxfp8_atom_k,
+        },
+    }};
     return kernels;
 }
 
