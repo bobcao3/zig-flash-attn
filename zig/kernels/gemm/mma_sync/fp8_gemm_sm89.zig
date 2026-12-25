@@ -75,7 +75,7 @@ pub fn Gemm(comptime variant: Variant, comptime kind: Kind, comptime tiling: Til
         const block_scales = variant.scaling == .block128;
         const atom_scales = variant.scaling == .mxfp8;
         const fast = variant.accumulation == .fast;
-        const halves = if (kind == .store or kind == .qkv_prep) 1 else 2;
+        const halves = if (kind == .store or kind == .qk_rms_norm_rope) 1 else 2;
         const threads = tiling.threads();
         const tile_m = tiling.tile_m;
         const tile_n = tiling.tile_n;
@@ -152,8 +152,8 @@ pub fn Gemm(comptime variant: Variant, comptime kind: Kind, comptime tiling: Til
                 @compileError("the warps of a row of warp tiles hold one scale block of h");
             }
             const qkv_tile = atom_scales and k_warps == 1 and tile_n == 256 and warp_n == 64;
-            if (kind == .qkv_prep and !qkv_tile) {
-                @compileError("qkv_prep tiles hold two 128-column attention heads across four column warps");
+            if (kind == .qk_rms_norm_rope and !qkv_tile) {
+                @compileError("qk_rms_norm_rope tiles hold two 128-column attention heads across four column warps");
             }
         }
 
@@ -292,7 +292,7 @@ pub fn Gemm(comptime variant: Variant, comptime kind: Kind, comptime tiling: Til
                     .m_offset = row_tile * tile_m,
                     .column_offset = first_row,
                     .b_rows = switch (kind) {
-                        .store, .qkv_prep => .{ first_row, first_row + half_rows },
+                        .store, .qk_rms_norm_rope => .{ first_row, first_row + half_rows },
                         .gated, .glu => .{ first_row, first_row },
                     },
                 };
@@ -724,7 +724,7 @@ pub fn Gemm(comptime variant: Variant, comptime kind: Kind, comptime tiling: Til
         /// Fused MXFP8 QKV projection + head_dim=128 Q/K RMSNorm + interleaved-pair RoPE + split
         /// into `q` `[m, attn_dim]` and `kv` `[m, 2*attn_dim]` (plus optional raw BF16 `z`).
         /// Assumes `attn_dim % 256 == 0`, `k % 128 == 0`, and `panel > 0`.
-        pub fn qkvPrepKernel(
+        pub fn qkRmsNormRopeKernel(
             a: [*]addrspace(.global) const u8,
             b: [*]addrspace(.global) const u8,
             scale_a: u64,
@@ -1110,7 +1110,7 @@ pub fn Gemm(comptime variant: Variant, comptime kind: Kind, comptime tiling: Til
                     const half = index % 2;
                     const block = first_block + index / 2;
                     const b_row = switch (kind) {
-                        .store, .qkv_prep => copier.tile_col_offset + half * half_rows,
+                        .store, .qk_rms_norm_rope => copier.tile_col_offset + half * half_rows,
                         .gated, .glu => copier.tile_col_offset,
                     };
                     copyScale(
@@ -1312,7 +1312,7 @@ pub fn Gemm(comptime variant: Variant, comptime kind: Kind, comptime tiling: Til
                     const half = index % 2;
                     const block = first_block + index / 2;
                     const b_row = switch (kind) {
-                        .store, .qkv_prep => copier.tile_col_offset + half * half_rows,
+                        .store, .qk_rms_norm_rope => copier.tile_col_offset + half * half_rows,
                         .gated, .glu => copier.tile_col_offset,
                     };
                     copyScale(
@@ -1397,7 +1397,7 @@ pub fn Gemm(comptime variant: Variant, comptime kind: Kind, comptime tiling: Til
 
         inline fn bRow(warp_column: u32, comptime j: u32) u32 {
             return switch (kind) {
-                .store, .qkv_prep => warp_column * warp_n + j * 16,
+                .store, .qk_rms_norm_rope => warp_column * warp_n + j * 16,
                 .gated, .glu => half_rows * (j / (warp_n / 32)) + warp_column * (warp_n / 2) +
                     (j % (warp_n / 32)) * 16,
             };
@@ -2126,8 +2126,8 @@ pub fn Gemm(comptime variant: Variant, comptime kind: Kind, comptime tiling: Til
                 sums: *Accumulators,
             ) void {
                 if (variant.scaling == .rowwise) warp.applyScales(problem, tile, sums);
-                if (kind == .qkv_prep) {
-                    storeQkvPrep(output.qkv, problem, warp, tile, sums);
+                if (kind == .qk_rms_norm_rope) {
+                    storeQkRmsNormRope(output.qkv, problem, warp, tile, sums);
                     return;
                 }
                 if (kind == .glu and variant.scaling == .rowwise) {
@@ -2233,13 +2233,13 @@ pub fn Gemm(comptime variant: Variant, comptime kind: Kind, comptime tiling: Til
         /// The values of `h` are BF16 values, so the upper 16 bits of an amax hold all of its bits.
         var glu_amax: [if (kind == .glu and block_scales) tile_m else 0][warps_n]u16 addrspace(.shared) = undefined;
         /// Per-warp sum of squares for fusing head_dim=128 Q/K RMSNorm across warp pairs (0,1) and (2,3).
-        var qkv_sq: [if (kind == .qkv_prep) tile_m / warp_m else 0][2][8][warps_n]f32 addrspace(.shared) = undefined;
+        var qkv_sq: [if (kind == .qk_rms_norm_rope) tile_m / warp_m else 0][2][8][warps_n]f32 addrspace(.shared) = undefined;
 
         /// Fused head_dim=128 Q/K RMSNorm + interleaved-pair RoPE + split to `q` / `kv` (and
         /// optional raw `z`). Assumes `attn_dim % 256 == 0`, so all 256 columns of a tile lie in
         /// one plane (`0=Q`, `1=K`, `2=V`) and form two complete 128-column heads across warp
-        /// pairs `(0, 1)` and `(2, 3)`. Exact rounding matches `zig/kernels/quant/qkv_prep.zig`.
-        inline fn storeQkvPrep(
+        /// pairs `(0, 1)` and `(2, 3)`. Exact rounding matches `zig/kernels/quant/qk_rms_norm_rope.zig`.
+        inline fn storeQkRmsNormRope(
             qkv: QkvOutput,
             problem: Problem,
             warp: Warp,
@@ -2590,7 +2590,7 @@ pub fn Gemm(comptime variant: Variant, comptime kind: Kind, comptime tiling: Til
                                         v[h * 2 + 1] + c[1] + bias[1],
                                     );
                                 } else bf16.pack(v[h * 2] + bias[0], v[h * 2 + 1] + bias[1]),
-                                .glu, .qkv_prep => unreachable,
+                                .glu, .qk_rms_norm_rope => unreachable,
                                 .gated => blk: {
                                     const g = row_fragments[j + half_fragments];
                                     const gate_bias = biasPair(output.bias[1], column, problem.columns);

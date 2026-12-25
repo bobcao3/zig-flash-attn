@@ -103,7 +103,7 @@ inline fn shuffleIndex(x: u32, source: u32) u32 {
     return nvptx.shflSync(.idx, u32, x, source, .{ .clamp = 31, .segment_mask = 0 }, .all);
 }
 
-/// The rotation of `qkv_prep.zig`: `(y0 c - y1 s, y0 s + y1 c)` without fused multiply-adds.
+/// The rotation of `qk_rms_norm_rope.zig`: `(y0 c - y1 s, y0 s + y1 c)` without fused multiply-adds.
 inline fn rotate(y: [2]f32, turn: @Vector(2, f32)) [2]f32 {
     return .{
         bf16.round(math.subF32(
@@ -482,7 +482,7 @@ pub fn Gemm(comptime tile: Tile, comptime epilogue: Epilogue) type {
                     if (epilogue == .low_rank) addLowRank(p, row0, column0, lane, &sums);
                     if (glu) {
                         storeGlu(p, base, row0, column0, warp, lane, &sums);
-                    } else if (epilogue == .qkv_prep) {
+                    } else if (epilogue == .qk_rms_norm_rope) {
                         storeQkv(p, base, row0, column0, warp, lane, &sums);
                     } else if (split_k and p.partials != 0) {
                         storePartial(p, row0, column0, lane, &sums);
@@ -492,7 +492,7 @@ pub fn Gemm(comptime tile: Tile, comptime epilogue: Epilogue) type {
                 }
 
                 /// Writes the q, k and v columns of `Z` that start at `column0` to `Q` and `KV`
-                /// with the order of `qkv_prep.zig`: chunks of 8 columns summed from the lowest
+                /// with the order of `qk_rms_norm_rope.zig`: chunks of 8 columns summed from the lowest
                 /// column up, then a pairwise tree over the 16 chunks of a head. The four work
                 /// items of a row hold one chunk, and warps `w` and `w ^ 1` hold one head.
                 inline fn storeQkv(

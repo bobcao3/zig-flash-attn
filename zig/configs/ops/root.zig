@@ -10,7 +10,7 @@ pub const rms_norm = @import("rms_norm.zig");
 pub const fp8_pack = @import("fp8_pack.zig");
 pub const glu_quant = @import("glu_quant.zig");
 pub const glu_bwd = @import("glu_bwd.zig");
-pub const qkv_prep = @import("qkv_prep.zig");
+pub const qk_rms_norm_rope = @import("qk_rms_norm_rope.zig");
 pub const decode_reduce = @import("decode_reduce.zig");
 pub const mm_sm90 = @import("mm_sm90.zig");
 pub const decode_sm90 = @import("decode_sm90.zig");
@@ -67,7 +67,7 @@ pub const Module = struct {
 
 pub const modules: []const Module = axpby.modules ++ randn.modules ++ gemm.modules ++ fp8_gemm.modules ++
     rms_norm.modules ++ fp8_pack.modules ++ mm_sm90.modules ++ mm_sm120.modules ++
-    mm_sm100.modules ++ glu_quant.modules ++ qkv_prep.modules ++ decode_sm90.modules ++
+    mm_sm100.modules ++ glu_quant.modules ++ qk_rms_norm_rope.modules ++ decode_sm90.modules ++
     decode_sm120.modules ++ decode_sm100.modules ++ decode_reduce.modules ++ glu_bwd.modules;
 
 pub fn ptxTarget(comptime arch: u32) []const u8 {

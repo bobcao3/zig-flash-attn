@@ -840,13 +840,13 @@ pub const gemm_glu_quantize_cases: []const KernelCase(gemm_launch.GemmGluQuantiz
     gluMxfp8GroupCase("gemm_glu_mxfp8_fast_accum_m4196", 4196, true, true),
 };
 
-fn mxfp8QkvPrepCase(comptime id: []const u8, comptime m: u64, comptime fast_accum: bool, comptime bench: bool) KernelCase(gemm_launch.GemmMxfp8QkRmsNormRopeParams) {
+fn gemmMxfp8QkRmsNormRopeCase(comptime id: []const u8, comptime m: u64, comptime fast_accum: bool, comptime bench: bool) KernelCase(gemm_launch.GemmMxfp8QkRmsNormRopeParams) {
     const m_axis = Axis.dynamic("m", m, dyn_m_128);
     const a_pair = ib.mxfp8Block32("a", .{ m_axis, Axis.fixed(4096) }, 0.125);
     const b_pair = ib.mxfp8Block32("b", .{ Axis.fixed(12288), Axis.fixed(4096) }, 0.125);
     return .{
         .id = id,
-        .dynamic_group = if (fast_accum) "gemm_mxfp8_qkv_prep_fast_accum" else "gemm_mxfp8_qkv_prep",
+        .dynamic_group = if (fast_accum) "gemm_mxfp8_qk_rms_norm_rope_fast_accum" else "gemm_mxfp8_qk_rms_norm_rope",
         .benchmark = bench,
         .min_sm_arch = 89,
         .inputs = .{
@@ -896,10 +896,10 @@ pub const gemm_mxfp8_qk_rms_norm_rope_cases: []const KernelCase(gemm_launch.Gemm
             },
         };
     },
-    mxfp8QkvPrepCase("gemm_mxfp8_qkv_prep_m128", 128, false, false),
-    mxfp8QkvPrepCase("gemm_mxfp8_qkv_prep_m1024", 1024, false, true),
-    mxfp8QkvPrepCase("gemm_mxfp8_qkv_prep_m4096", 4096, false, true),
-    mxfp8QkvPrepCase("gemm_mxfp8_qkv_prep_fast_accum_m128", 128, true, false),
-    mxfp8QkvPrepCase("gemm_mxfp8_qkv_prep_fast_accum_m1024", 1024, true, true),
-    mxfp8QkvPrepCase("gemm_mxfp8_qkv_prep_fast_accum_m4096", 4096, true, true),
+    gemmMxfp8QkRmsNormRopeCase("gemm_mxfp8_qk_rms_norm_rope_m128", 128, false, false),
+    gemmMxfp8QkRmsNormRopeCase("gemm_mxfp8_qk_rms_norm_rope_m1024", 1024, false, true),
+    gemmMxfp8QkRmsNormRopeCase("gemm_mxfp8_qk_rms_norm_rope_m4096", 4096, false, true),
+    gemmMxfp8QkRmsNormRopeCase("gemm_mxfp8_qk_rms_norm_rope_fast_accum_m128", 128, true, false),
+    gemmMxfp8QkRmsNormRopeCase("gemm_mxfp8_qk_rms_norm_rope_fast_accum_m1024", 1024, true, true),
+    gemmMxfp8QkRmsNormRopeCase("gemm_mxfp8_qk_rms_norm_rope_fast_accum_m4096", 4096, true, true),
 };

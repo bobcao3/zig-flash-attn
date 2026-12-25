@@ -28,9 +28,9 @@ comptime {
                     .name = configurations.gemmName(variant, .glu, tiling),
                 });
             }
-            if (configurations.hasQkvPrep(variant, tiling)) {
-                @export(&fp8_gemm.Gemm(variant, .qkv_prep, tiling).qkvPrepKernel, .{
-                    .name = configurations.gemmName(variant, .qkv_prep, tiling),
+            if (configurations.hasQkRmsNormRope(variant, tiling)) {
+                @export(&fp8_gemm.Gemm(variant, .qk_rms_norm_rope, tiling).qkRmsNormRopeKernel, .{
+                    .name = configurations.gemmName(variant, .qk_rms_norm_rope, tiling),
                 });
             }
         }

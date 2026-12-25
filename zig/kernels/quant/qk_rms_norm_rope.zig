@@ -9,7 +9,7 @@ const math = nvptx.math;
 const configs = @import("configs");
 const hw_base = @import("hw_base");
 const bf16 = hw_base.bf16;
-const configurations = configs.ops.qkv_prep;
+const configurations = configs.ops.qk_rms_norm_rope;
 
 const Words = bf16.Chunk;
 const F32x4 = @Vector(4, f32);
@@ -69,7 +69,7 @@ inline fn applyRopePair(y0: f32, y1: f32, cos_v: f32, sin_v: f32) [2]f32 {
     };
 }
 
-pub fn QkvPrep(comptime head_dim: u32) type {
+pub fn QkRmsNormRope(comptime head_dim: u32) type {
     return struct {
         const lanes = head_dim / chunk_values;
         const inverse_head_dim: f32 = 1.0 / @as(f32, @floatFromInt(head_dim));

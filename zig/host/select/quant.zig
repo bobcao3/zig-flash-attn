@@ -257,9 +257,9 @@ fn gluBwdKernelId(mode: GluBwdMode, act: GluAct) u16 {
 
 fn qkRmsNormRopeKernelId(head_dim: i64) !u16 {
     return switch (head_dim) {
-        64 => types.opsKernelId("mxfp8_qkv_prep_d64"),
-        128 => types.opsKernelId("mxfp8_qkv_prep_d128"),
-        256 => types.opsKernelId("mxfp8_qkv_prep_d256"),
+        64 => types.opsKernelId("qk_rms_norm_rope_d64"),
+        128 => types.opsKernelId("qk_rms_norm_rope_d128"),
+        256 => types.opsKernelId("qk_rms_norm_rope_d256"),
         else => error.UnsupportedHeadDim,
     };
 }

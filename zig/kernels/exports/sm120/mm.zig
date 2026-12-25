@@ -27,7 +27,7 @@ comptime {
             .name = configurations.lowRankKernelName(tile),
         });
         if (!configurations.hasGlu(tile)) continue;
-        @export(&mm.Gemm(tile, .qkv_prep).Kernel(.mxfp8).kernelQkv, .{
+        @export(&mm.Gemm(tile, .qk_rms_norm_rope).Kernel(.mxfp8).kernelQkv, .{
             .name = configurations.qkvKernelName(tile),
         });
         for (std.enums.values(Recipe)) |recipe| {

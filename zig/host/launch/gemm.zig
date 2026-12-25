@@ -656,7 +656,7 @@ pub const gemm_mxfp8_qk_rms_norm_rope = struct {
                 return error.InvalidShape;
             }
             if (w.head_dim <= 0 or w.head_dim > std.math.maxInt(u32)) return error.UnsupportedHeadDim;
-            return sel.fp8MmQkvPrepWorkspaceBytes(
+            return sel.fp8MmQkRmsNormRopeWorkspaceBytes(
                 dev,
                 @intCast(w.m),
                 @intCast(w.attn_dim),
@@ -742,7 +742,7 @@ pub const gemm_mxfp8_qk_rms_norm_rope = struct {
         const attn_dim = lastDim(p.q_out.dl);
         if (m == 0 or attn_dim == 0 or k == 0 or p.head_dim <= 0) return false;
         const head_dim: u32 = @intCast(p.head_dim);
-        const plan = sel.selectFp8MmQkvPrep(dev, m, attn_dim, k, head_dim, p.z_out != null, p.fast_accum) catch return false;
+        const plan = sel.selectFp8MmQkRmsNormRope(dev, m, attn_dim, k, head_dim, p.z_out != null, p.fast_accum) catch return false;
         if (plan.sm89_plan) |sp| return sp.data_parallel_tiles < sp.tiles_m * sp.tiles_n;
         return if (plan.mm_plan) |mp| fp8MmPlanIsSplitK(mp) else false;
     }
@@ -2009,7 +2009,7 @@ pub fn launchGemmMxfp8QkRmsNormRope(p: GemmMxfp8QkRmsNormRopeParams, stream: bin
     const scales_bf16: u32 = @intFromBool(p.qk_scales.dl.isBf16());
     const eps_f32: f32 = @floatCast(p.eps);
 
-    const plan = try sel.selectFp8MmQkvPrep(dev, m, attn_dim, k, head_dim, p.z_out != null, p.fast_accum);
+    const plan = try sel.selectFp8MmQkRmsNormRope(dev, m, attn_dim, k, head_dim, p.z_out != null, p.fast_accum);
     const ws_addr = try requireWorkspace(p.workspace, plan.total_workspace_bytes);
 
     if (plan.fused) {

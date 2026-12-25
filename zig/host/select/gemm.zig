@@ -126,7 +126,7 @@ pub const Fp8MmGluPlan = struct {
     total_workspace_bytes: u64,
 };
 
-pub const Fp8MmQkvPrepPlan = struct {
+pub const Fp8MmQkRmsNormRopePlan = struct {
     fused: bool,
     kernel_id: u16,
     prep_kernel_id: u16,
@@ -2013,16 +2013,16 @@ pub fn fp8MmGluWorkspaceBytes(
     return plan.total_workspace_bytes;
 }
 
-fn qkvPrepKernelId(head_dim: u32) !u16 {
+fn qkRmsNormRopeKernelId(head_dim: u32) !u16 {
     return switch (head_dim) {
-        64 => types.opsKernelId("mxfp8_qkv_prep_d64"),
-        128 => types.opsKernelId("mxfp8_qkv_prep_d128"),
-        256 => types.opsKernelId("mxfp8_qkv_prep_d256"),
+        64 => types.opsKernelId("qk_rms_norm_rope_d64"),
+        128 => types.opsKernelId("qk_rms_norm_rope_d128"),
+        256 => types.opsKernelId("qk_rms_norm_rope_d256"),
         else => error.UnsupportedHeadDim,
     };
 }
 
-pub fn selectFp8MmQkvPrep(
+pub fn selectFp8MmQkRmsNormRope(
     dev: types.DeviceInfo,
     m: u32,
     attn_dim: u32,
@@ -2030,13 +2030,13 @@ pub fn selectFp8MmQkvPrep(
     head_dim: u32,
     has_saved_qkv: bool,
     fast_accum: bool,
-) !Fp8MmQkvPrepPlan {
-    const prep_id = try qkvPrepKernelId(head_dim);
+) !Fp8MmQkRmsNormRopePlan {
+    const prep_id = try qkRmsNormRopeKernelId(head_dim);
     if (dev.cc_major == 8 and head_dim == 128 and m > 0 and attn_dim % 256 == 0 and k % 128 == 0) {
         const kid = if (fast_accum)
-            types.opsKernelId("mxfp8_mm_qkv_prep_d128_sm89_fast_128x256")
+            types.opsKernelId("mxfp8_mm_qk_rms_norm_rope_d128_sm89_fast_128x256")
         else
-            types.opsKernelId("mxfp8_mm_qkv_prep_d128_sm89_128x256");
+            types.opsKernelId("mxfp8_mm_qk_rms_norm_rope_d128_sm89_128x256");
         const kl = types.ops_kernels[kid].launch;
         const sms = @max(@as(u32, 1), dev.sm_count);
         const tm = types.ceilDiv(m, kl.tile_m);
@@ -2093,7 +2093,7 @@ pub fn selectFp8MmQkvPrep(
         };
     }
     if (dev.cc_major == 12 and head_dim == 128 and m > 0 and attn_dim % 256 == 0) {
-        const kid = types.opsKernelId("mxfp8_mm_qkv_prep_d128_sm120_128x256x128");
+        const kid = types.opsKernelId("mxfp8_mm_qk_rms_norm_rope_d128_sm120_128x256x128");
         const kl = types.ops_kernels[kid].launch;
         return .{
             .fused = true,
@@ -2156,7 +2156,7 @@ pub fn selectFp8MmQkvPrep(
     };
 }
 
-pub fn fp8MmQkvPrepWorkspaceBytes(
+pub fn fp8MmQkRmsNormRopeWorkspaceBytes(
     dev: types.DeviceInfo,
     m: u32,
     attn_dim: u32,
@@ -2165,6 +2165,6 @@ pub fn fp8MmQkvPrepWorkspaceBytes(
     has_saved_qkv: bool,
     fast_accum: bool,
 ) u64 {
-    const plan = selectFp8MmQkvPrep(dev, m, attn_dim, k, head_dim, has_saved_qkv, fast_accum) catch return 0;
+    const plan = selectFp8MmQkRmsNormRope(dev, m, attn_dim, k, head_dim, has_saved_qkv, fast_accum) catch return 0;
     return plan.total_workspace_bytes;
 }

@@ -52,7 +52,7 @@ pub inline fn preshiftE4m3x4(x: u32, comptime d: u4) u32 {
     const mask_lo7 = keep_bits -% (keep_bits >> 7);
     return (x & keep_bits) | (shifted & mask_lo7);
 }
-pub const Kind = enum { store, gated, glu, qkv_prep };
+pub const Kind = enum { store, gated, glu, qk_rms_norm_rope };
 pub const GluActivation = enum(u32) { swiglu, geglu_tanh };
 pub const Element = enum { bf16, f32 };
 pub const Quantizer = enum { rows, tiles, tensorwise, amax };
@@ -180,8 +180,8 @@ pub fn gemmName(
 ) []const u8 {
     const fast_suffix = if (variant.accumulation == .fast) "_fast" else "";
     if (variant.scaling == .mxfp8) {
-        if (kind == .qkv_prep) {
-            return std.fmt.comptimePrint("mxfp8_mm_qkv_prep_d128_sm89{s}_{d}x{d}", .{ fast_suffix, tiling.tile_m, tiling.tile_n });
+        if (kind == .qk_rms_norm_rope) {
+            return std.fmt.comptimePrint("mxfp8_mm_qk_rms_norm_rope_d128_sm89{s}_{d}x{d}", .{ fast_suffix, tiling.tile_m, tiling.tile_n });
         }
         const operation = if (kind == .glu) "glu" else "abt";
         return std.fmt.comptimePrint("mxfp8_mm_{s}_sm89{s}_{d}x{d}", .{ operation, fast_suffix, tiling.tile_m, tiling.tile_n });
@@ -247,7 +247,7 @@ fn gemmKernels() []const ops.Kernel {
     for (variants) |variant| {
         for (tilingsOf(variant)) |tiling| {
             const glu: []const Kind = if (hasGlu(variant, tiling)) &.{.glu} else &.{};
-            const qkv: []const Kind = if (hasQkvPrep(variant, tiling)) &.{.qkv_prep} else &.{};
+            const qkv: []const Kind = if (hasQkRmsNormRope(variant, tiling)) &.{.qk_rms_norm_rope} else &.{};
             const low_rank: []const []const u8 = if (variant.scaling == .mxfp8) &.{lowRankName(variant, tiling)} else &.{};
             var names: []const []const u8 = low_rank;
             for (kinds(variant) ++ glu ++ qkv) |kind| names = names ++ .{gemmName(variant, kind, tiling)};
@@ -323,7 +323,7 @@ pub fn hasGlu(comptime variant: Variant, comptime tiling: Tiling) bool {
     };
 }
 
-pub fn hasQkvPrep(comptime variant: Variant, comptime tiling: Tiling) bool {
+pub fn hasQkRmsNormRope(comptime variant: Variant, comptime tiling: Tiling) bool {
     return variant.scaling == .mxfp8 and std.meta.eql(tiling, mxfp8_tilings[0]);
 }
 

@@ -3,7 +3,7 @@ const ops = @import("root.zig");
 
 pub const Recipe = enum { mxfp8, fp8_b128_e8m0, fp8_b128_fp32, fp8_rowwise };
 
-pub const Epilogue = enum { store, low_rank, swiglu, geglu_tanh, qkv_prep, split };
+pub const Epilogue = enum { store, low_rank, swiglu, geglu_tanh, qk_rms_norm_rope, split };
 pub const qkv_head_dim = 128;
 
 pub const Tile = struct {
@@ -86,7 +86,7 @@ pub fn hasGlu(comptime tile: Tile) bool {
 }
 
 pub fn qkvKernelName(comptime tile: Tile) []const u8 {
-    return std.fmt.comptimePrint("mxfp8_mm_qkv_prep_d{d}_sm120_{d}x{d}x{d}", .{
+    return std.fmt.comptimePrint("mxfp8_mm_qk_rms_norm_rope_d{d}_sm120_{d}x{d}x{d}", .{
         qkv_head_dim,
         tile.m,
         tile.n,
