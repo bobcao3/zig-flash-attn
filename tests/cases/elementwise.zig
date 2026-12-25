@@ -12,7 +12,7 @@ const rows_dyn_bounds: kc.DynamicBounds = .{ .min = 1, .max = 8192 };
 
 pub const axpby_cases: []const kc.KernelCase(launch.AxpbyParams) = &.{
     .{
-        .id = "axpby_bf16_small_1d",
+        .id = "axpby_bf16_128",
         .inputs = .{
             .x = ib.gaussian(.{kc.Axis.fixed(128)}, .bf16, 1.0),
             .y = ib.gaussian(.{kc.Axis.fixed(128)}, .bf16, 1.0),
@@ -22,7 +22,7 @@ pub const axpby_cases: []const kc.KernelCase(launch.AxpbyParams) = &.{
         .tolerances = .{ .out = ulp1 },
     },
     .{
-        .id = "axpby_bf16_small_odd",
+        .id = "axpby_bf16_137",
         .inputs = .{
             .x = ib.gaussian(.{kc.Axis.fixed(137)}, .bf16, 1.0),
             .y = ib.gaussian(.{kc.Axis.fixed(137)}, .bf16, 1.0),
@@ -32,7 +32,7 @@ pub const axpby_cases: []const kc.KernelCase(launch.AxpbyParams) = &.{
         .tolerances = .{ .out = ulp1 },
     },
     .{
-        .id = "axpby_f32_small_1d",
+        .id = "axpby_f32_256",
         .inputs = .{
             .x = ib.gaussian(.{kc.Axis.fixed(256)}, .f32, 1.0),
             .y = ib.gaussian(.{kc.Axis.fixed(256)}, .f32, 1.0),
@@ -42,7 +42,7 @@ pub const axpby_cases: []const kc.KernelCase(launch.AxpbyParams) = &.{
         .tolerances = .{ .out = ulp1 },
     },
     .{
-        .id = "axpby_f32_small_odd",
+        .id = "axpby_f32_131",
         .inputs = .{
             .x = ib.gaussian(.{kc.Axis.fixed(131)}, .f32, 1.0),
             .y = ib.gaussian(.{kc.Axis.fixed(131)}, .f32, 1.0),
@@ -52,7 +52,7 @@ pub const axpby_cases: []const kc.KernelCase(launch.AxpbyParams) = &.{
         .tolerances = .{ .out = ulp1 },
     },
     .{
-        .id = "axpby_bf16_zero_alpha",
+        .id = "axpby_bf16_zero_alpha_64x128",
         .inputs = .{
             .x = ib.gaussian(.{ kc.Axis.fixed(64), kc.Axis.fixed(128) }, .bf16, 1.0),
             .y = ib.gaussian(.{ kc.Axis.fixed(64), kc.Axis.fixed(128) }, .bf16, 1.0),
@@ -62,7 +62,7 @@ pub const axpby_cases: []const kc.KernelCase(launch.AxpbyParams) = &.{
         .tolerances = .{ .out = ulp1 },
     },
     .{
-        .id = "axpby_bf16_zero_beta",
+        .id = "axpby_bf16_zero_beta_64x128",
         .inputs = .{
             .x = ib.gaussian(.{ kc.Axis.fixed(64), kc.Axis.fixed(128) }, .bf16, 1.0),
             .y = ib.gaussian(.{ kc.Axis.fixed(64), kc.Axis.fixed(128) }, .bf16, 1.0),
@@ -72,7 +72,7 @@ pub const axpby_cases: []const kc.KernelCase(launch.AxpbyParams) = &.{
         .tolerances = .{ .out = ulp1 },
     },
     .{
-        .id = "axpby_f32_zero_alpha",
+        .id = "axpby_f32_zero_alpha_64x128",
         .inputs = .{
             .x = ib.gaussian(.{ kc.Axis.fixed(64), kc.Axis.fixed(128) }, .f32, 1.0),
             .y = ib.gaussian(.{ kc.Axis.fixed(64), kc.Axis.fixed(128) }, .f32, 1.0),
@@ -82,7 +82,7 @@ pub const axpby_cases: []const kc.KernelCase(launch.AxpbyParams) = &.{
         .tolerances = .{ .out = ulp1 },
     },
     .{
-        .id = "axpby_f32_zero_beta",
+        .id = "axpby_f32_zero_beta_64x128",
         .inputs = .{
             .x = ib.gaussian(.{ kc.Axis.fixed(64), kc.Axis.fixed(128) }, .f32, 1.0),
             .y = ib.gaussian(.{ kc.Axis.fixed(64), kc.Axis.fixed(128) }, .f32, 1.0),
@@ -92,7 +92,7 @@ pub const axpby_cases: []const kc.KernelCase(launch.AxpbyParams) = &.{
         .tolerances = .{ .out = ulp1 },
     },
     .{
-        .id = "axpby_bf16_both_zero",
+        .id = "axpby_bf16_both_zero_32x64",
         .inputs = .{
             .x = ib.gaussian(.{ kc.Axis.fixed(32), kc.Axis.fixed(64) }, .bf16, 1.0),
             .y = ib.gaussian(.{ kc.Axis.fixed(32), kc.Axis.fixed(64) }, .bf16, 1.0),
@@ -102,7 +102,7 @@ pub const axpby_cases: []const kc.KernelCase(launch.AxpbyParams) = &.{
         .tolerances = .{ .out = ulp1 },
     },
     .{
-        .id = "axpby_bf16_3d",
+        .id = "axpby_bf16_4x32x128",
         .inputs = .{
             .x = ib.gaussian(.{ kc.Axis.fixed(4), kc.Axis.fixed(32), kc.Axis.fixed(128) }, .bf16, 1.0),
             .y = ib.gaussian(.{ kc.Axis.fixed(4), kc.Axis.fixed(32), kc.Axis.fixed(128) }, .bf16, 1.0),
@@ -112,7 +112,7 @@ pub const axpby_cases: []const kc.KernelCase(launch.AxpbyParams) = &.{
         .tolerances = .{ .out = ulp1 },
     },
     .{
-        .id = "axpby_f32_3d",
+        .id = "axpby_f32_4x32x128",
         .inputs = .{
             .x = ib.gaussian(.{ kc.Axis.fixed(4), kc.Axis.fixed(32), kc.Axis.fixed(128) }, .f32, 1.0),
             .y = ib.gaussian(.{ kc.Axis.fixed(4), kc.Axis.fixed(32), kc.Axis.fixed(128) }, .f32, 1.0),
@@ -122,8 +122,8 @@ pub const axpby_cases: []const kc.KernelCase(launch.AxpbyParams) = &.{
         .tolerances = .{ .out = ulp1 },
     },
     .{
-        .id = "axpby_bf16_dyn_256x4096",
-        .dynamic_group = "axpby_bf16",
+        .id = "axpby_bf16_256x4096",
+        .dynamic_group = "axpby_bf16_d4096",
         .benchmark = true,
         .inputs = .{
             .x = ib.gaussian(.{ kc.Axis.dynamic("rows", 256, rows_dyn_bounds), kc.Axis.fixed(4096) }, .bf16, 1.0),
@@ -134,8 +134,8 @@ pub const axpby_cases: []const kc.KernelCase(launch.AxpbyParams) = &.{
         .tolerances = .{ .out = ulp1 },
     },
     .{
-        .id = "axpby_bf16_dyn_1024x4096",
-        .dynamic_group = "axpby_bf16",
+        .id = "axpby_bf16_1024x4096",
+        .dynamic_group = "axpby_bf16_d4096",
         .benchmark = true,
         .inputs = .{
             .x = ib.gaussian(.{ kc.Axis.dynamic("rows", 1024, rows_dyn_bounds), kc.Axis.fixed(4096) }, .bf16, 1.0),
@@ -146,8 +146,8 @@ pub const axpby_cases: []const kc.KernelCase(launch.AxpbyParams) = &.{
         .tolerances = .{ .out = ulp1 },
     },
     .{
-        .id = "axpby_bf16_dyn_4096x4096",
-        .dynamic_group = "axpby_bf16",
+        .id = "axpby_bf16_4096x4096",
+        .dynamic_group = "axpby_bf16_d4096",
         .benchmark = true,
         .inputs = .{
             .x = ib.gaussian(.{ kc.Axis.dynamic("rows", 4096, rows_dyn_bounds), kc.Axis.fixed(4096) }, .bf16, 1.0),
@@ -158,8 +158,8 @@ pub const axpby_cases: []const kc.KernelCase(launch.AxpbyParams) = &.{
         .tolerances = .{ .out = ulp1 },
     },
     .{
-        .id = "axpby_f32_dyn_256x4096",
-        .dynamic_group = "axpby_f32",
+        .id = "axpby_f32_256x4096",
+        .dynamic_group = "axpby_f32_d4096",
         .benchmark = true,
         .inputs = .{
             .x = ib.gaussian(.{ kc.Axis.dynamic("rows", 256, rows_dyn_bounds), kc.Axis.fixed(4096) }, .f32, 1.0),
@@ -170,8 +170,8 @@ pub const axpby_cases: []const kc.KernelCase(launch.AxpbyParams) = &.{
         .tolerances = .{ .out = ulp1 },
     },
     .{
-        .id = "axpby_f32_dyn_1024x4096",
-        .dynamic_group = "axpby_f32",
+        .id = "axpby_f32_1024x4096",
+        .dynamic_group = "axpby_f32_d4096",
         .benchmark = true,
         .inputs = .{
             .x = ib.gaussian(.{ kc.Axis.dynamic("rows", 1024, rows_dyn_bounds), kc.Axis.fixed(4096) }, .f32, 1.0),
@@ -182,8 +182,8 @@ pub const axpby_cases: []const kc.KernelCase(launch.AxpbyParams) = &.{
         .tolerances = .{ .out = ulp1 },
     },
     .{
-        .id = "axpby_f32_dyn_4096x4096",
-        .dynamic_group = "axpby_f32",
+        .id = "axpby_f32_4096x4096",
+        .dynamic_group = "axpby_f32_d4096",
         .benchmark = true,
         .inputs = .{
             .x = ib.gaussian(.{ kc.Axis.dynamic("rows", 4096, rows_dyn_bounds), kc.Axis.fixed(4096) }, .f32, 1.0),
@@ -194,8 +194,8 @@ pub const axpby_cases: []const kc.KernelCase(launch.AxpbyParams) = &.{
         .tolerances = .{ .out = ulp1 },
     },
     .{
-        .id = "axpby_bf16_3d_dyn_4x256x1024",
-        .dynamic_group = "axpby_bf16_3d",
+        .id = "axpby_bf16_4x256x1024",
+        .dynamic_group = "axpby_bf16_4xd1024",
         .inputs = .{
             .x = ib.gaussian(.{ kc.Axis.fixed(4), kc.Axis.dynamic("seq", 256, rows_dyn_bounds), kc.Axis.fixed(1024) }, .bf16, 1.0),
             .y = ib.gaussian(.{ kc.Axis.fixed(4), kc.Axis.dynamic("seq", 256, rows_dyn_bounds), kc.Axis.fixed(1024) }, .bf16, 1.0),
@@ -205,8 +205,8 @@ pub const axpby_cases: []const kc.KernelCase(launch.AxpbyParams) = &.{
         .tolerances = .{ .out = ulp1 },
     },
     .{
-        .id = "axpby_bf16_3d_dyn_4x1024x1024",
-        .dynamic_group = "axpby_bf16_3d",
+        .id = "axpby_bf16_4x1024x1024",
+        .dynamic_group = "axpby_bf16_4xd1024",
         .benchmark = true,
         .inputs = .{
             .x = ib.gaussian(.{ kc.Axis.fixed(4), kc.Axis.dynamic("seq", 1024, rows_dyn_bounds), kc.Axis.fixed(1024) }, .bf16, 1.0),
@@ -220,7 +220,7 @@ pub const axpby_cases: []const kc.KernelCase(launch.AxpbyParams) = &.{
 
 pub const randn_cases: []const kc.KernelCase(launch.RandnParams) = &.{
     .{
-        .id = "randn_bf16_small",
+        .id = "randn_bf16_64x128",
         .min_sm_arch = 80,
         .inputs = .{
             .key = 1,
@@ -237,7 +237,7 @@ pub const randn_cases: []const kc.KernelCase(launch.RandnParams) = &.{
         .tolerances = .{ .out = bitwise },
     },
     .{
-        .id = "randn_bf16_odd",
+        .id = "randn_bf16_17x19",
         .min_sm_arch = 80,
         .inputs = .{
             .key = 42,
@@ -254,7 +254,7 @@ pub const randn_cases: []const kc.KernelCase(launch.RandnParams) = &.{
         .tolerances = .{ .out = bitwise },
     },
     .{
-        .id = "randn_f32_small",
+        .id = "randn_f32_64x128",
         .min_sm_arch = 80,
         .inputs = .{
             .key = 2,
@@ -271,7 +271,7 @@ pub const randn_cases: []const kc.KernelCase(launch.RandnParams) = &.{
         .tolerances = .{ .out = bitwise },
     },
     .{
-        .id = "randn_f32_odd_1d",
+        .id = "randn_f32_137",
         .min_sm_arch = 80,
         .inputs = .{
             .key = 99,
@@ -288,7 +288,7 @@ pub const randn_cases: []const kc.KernelCase(launch.RandnParams) = &.{
         .tolerances = .{ .out = bitwise },
     },
     .{
-        .id = "randn_f16_small",
+        .id = "randn_f16_64x128",
         .min_sm_arch = 80,
         .inputs = .{
             .key = 3,
@@ -305,7 +305,7 @@ pub const randn_cases: []const kc.KernelCase(launch.RandnParams) = &.{
         .tolerances = .{ .out = bitwise },
     },
     .{
-        .id = "randn_fp8_e4m3_small",
+        .id = "randn_fp8_e4m3_64x128",
         .min_sm_arch = 80,
         .inputs = .{
             .key = 4,
@@ -322,7 +322,7 @@ pub const randn_cases: []const kc.KernelCase(launch.RandnParams) = &.{
         .tolerances = .{ .out = bitwise },
     },
     .{
-        .id = "randn_fp8_e5m2_small",
+        .id = "randn_fp8_e5m2_64x128",
         .min_sm_arch = 80,
         .inputs = .{
             .key = 5,

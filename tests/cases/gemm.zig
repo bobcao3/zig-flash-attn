@@ -1,5 +1,5 @@
 //! Declarative correctness and benchmark cases for BF16, FP8, MXFP8, fused-GLU, and
-//! fused-QKV-prep GEMM operators.
+//! fused-QK-RMSNorm-RoPE GEMM operators.
 
 const std = @import("std");
 const host = @import("host");
@@ -41,23 +41,25 @@ const tol_glu_scale_f32: OutputTolerance = .{
     .on_split_k = .{ .atol_rtol = .{ .atol = 1e-2, .rtol = 8e-2 } },
 };
 
+// `qk_scales / rms` (~4x) + RoPE near-cancellation can amplify a 1-ULP BF16 tie-break in `Z`
+// (`0.0078..0.031`) into `~0.06..0.13` abs diff on a near-zero rotated output.
 const tol_qkv_out: OutputTolerance = .{
-    .default = .{ .atol_rtol = .{ .atol = 5e-2, .rtol = 2e-2 } },
-    .on_split_k = .{ .atol_rtol = .{ .atol = 1e-1, .rtol = 3e-2 } },
+    .default = .{ .atol_rtol = .{ .atol = 1e-1, .rtol = 2e-2 } },
+    .on_split_k = .{ .atol_rtol = .{ .atol = 1.5e-1, .rtol = 3e-2 } },
 };
 
 const tol_qkv_out_fast_accum: OutputTolerance = .{
-    .default = .{ .atol_rtol = .{ .atol = 1e-1, .rtol = 3e-2 } },
-    .on_split_k = .{ .atol_rtol = .{ .atol = 1.5e-1, .rtol = 4e-2 } },
+    .default = .{ .atol_rtol = .{ .atol = 1.5e-1, .rtol = 3e-2 } },
+    .on_split_k = .{ .atol_rtol = .{ .atol = 2e-1, .rtol = 4e-2 } },
 };
 
 const dyn_m_any: kc.DynamicBounds = .{ .min = 1, .max = 16384, .multiple_of = 1 };
 const dyn_m_128: kc.DynamicBounds = .{ .min = 128, .max = 16384, .multiple_of = 128 };
 
-fn bf16QkvCase(comptime id: []const u8, comptime m: u64, comptime bench: bool) KernelCase(gemm_launch.GemmBf16Params) {
+fn gemmBf16Case(comptime id: []const u8, comptime m: u64, comptime bench: bool) KernelCase(gemm_launch.GemmBf16Params) {
     return .{
         .id = id,
-        .dynamic_group = "gemm_bf16_qkv",
+        .dynamic_group = "gemm_bf16_6144x6144",
         .benchmark = bench,
         .min_sm_arch = 80,
         .inputs = .{
@@ -75,7 +77,7 @@ fn bf16QkvCase(comptime id: []const u8, comptime m: u64, comptime bench: bool) K
 
 pub const gemm_bf16_cases: []const KernelCase(gemm_launch.GemmBf16Params) = &.{
     .{
-        .id = "gemm_bf16_store_few_rows_bias_res_act",
+        .id = "gemm_bf16_bias_residual_gelu_tanh_13x768x512",
         .min_sm_arch = 80,
         .inputs = .{
             .a = ib.gaussian(.{ Axis.fixed(13), Axis.fixed(512) }, .bf16, 0.25),
@@ -89,7 +91,7 @@ pub const gemm_bf16_cases: []const KernelCase(gemm_launch.GemmBf16Params) = &.{
         .tolerances = .{ .out = tol_gemm_bf16, .workspace = null },
     },
     .{
-        .id = "gemm_bf16_store_3d_batched",
+        .id = "gemm_bf16_bias_silu_2x65x512x512",
         .min_sm_arch = 80,
         .inputs = .{
             .a = ib.gaussian(.{ Axis.fixed(2), Axis.fixed(65), Axis.fixed(512) }, .bf16, 0.25),
@@ -103,7 +105,7 @@ pub const gemm_bf16_cases: []const KernelCase(gemm_launch.GemmBf16Params) = &.{
         .tolerances = .{ .out = tol_gemm_bf16, .workspace = null },
     },
     .{
-        .id = "gemm_bf16_store_f32_out",
+        .id = "gemm_bf16_f32_out_bias_130x512x512",
         .min_sm_arch = 80,
         .inputs = .{
             .a = ib.gaussian(.{ Axis.fixed(130), Axis.fixed(512) }, .bf16, 0.25),
@@ -118,7 +120,7 @@ pub const gemm_bf16_cases: []const KernelCase(gemm_launch.GemmBf16Params) = &.{
         .tolerances = .{ .out = tol_gemm_f32, .workspace = null },
     },
     .{
-        .id = "gemm_bf16_gated_silu",
+        .id = "gemm_bf16_gated_silu_bias_residual_130x512x512",
         .min_sm_arch = 80,
         .inputs = .{
             .a = ib.gaussian(.{ Axis.fixed(130), Axis.fixed(512) }, .bf16, 0.20),
@@ -131,18 +133,18 @@ pub const gemm_bf16_cases: []const KernelCase(gemm_launch.GemmBf16Params) = &.{
         },
         .tolerances = .{ .out = tol_gemm_bf16, .workspace = null },
     },
-    bf16QkvCase("gemm_bf16_qkv_m16", 16, false),
-    bf16QkvCase("gemm_bf16_qkv_m1124", 1124, true),
-    bf16QkvCase("gemm_bf16_qkv_m4196", 4196, true),
-    bf16QkvCase("gemm_bf16_qkv_m8392", 8392, true),
+    gemmBf16Case("gemm_bf16_16x6144x6144", 16, false),
+    gemmBf16Case("gemm_bf16_1124x6144x6144", 1124, true),
+    gemmBf16Case("gemm_bf16_4196x6144x6144", 4196, true),
+    gemmBf16Case("gemm_bf16_8392x6144x6144", 8392, true),
 };
 
-fn fp8Qwen21QkvCase(comptime id: []const u8, comptime m: u64, comptime bench: bool) KernelCase(gemm_launch.GemmFp8Params) {
+fn gemmFp8Block128E8m0Case(comptime id: []const u8, comptime m: u64, comptime bench: bool) KernelCase(gemm_launch.GemmFp8Params) {
     const a_pair = ib.fp8RowBlock128("a", .{ Axis.dynamic("m", m, dyn_m_any), Axis.fixed(4096) }, 0.125, .e8m0, true);
     const b_pair = ib.fp8Tile128x128("b", .{ Axis.fixed(12288), Axis.fixed(4096) }, 0.125, .e8m0, true);
     return .{
         .id = id,
-        .dynamic_group = "qwen21_qkv_fp8",
+        .dynamic_group = "gemm_fp8_block128_swizzled_e8m0_12288x4096",
         .benchmark = bench,
         .min_sm_arch = 89,
         .inputs = .{
@@ -167,7 +169,7 @@ pub const gemm_fp8_cases: []const KernelCase(gemm_launch.GemmFp8Params) = &.{
         const a_pair = ib.fp8Rowwise("a", .{ Axis.fixed(130), Axis.fixed(512) }, 0.25);
         const b_pair = ib.fp8Rowwise("b", .{ Axis.fixed(768), Axis.fixed(512) }, 0.25);
         break :blk .{
-            .id = "gemm_fp8_rowwise_bias",
+            .id = "gemm_fp8_rowwise_bias_130x768x512",
             .min_sm_arch = 89,
             .inputs = .{
                 .a = a_pair.data,
@@ -189,7 +191,7 @@ pub const gemm_fp8_cases: []const KernelCase(gemm_launch.GemmFp8Params) = &.{
         const a_pair = ib.fp8Rowwise("a", .{ Axis.fixed(256), Axis.fixed(1024) }, 0.20);
         const b_pair = ib.fp8Rowwise("b", .{ Axis.fixed(1024), Axis.fixed(1024) }, 0.20);
         break :blk .{
-            .id = "gemm_fp8_rowwise_fast_accum",
+            .id = "gemm_fp8_fast_accum_rowwise_256x1024x1024",
             .min_sm_arch = 89,
             .inputs = .{
                 .a = a_pair.data,
@@ -211,7 +213,7 @@ pub const gemm_fp8_cases: []const KernelCase(gemm_launch.GemmFp8Params) = &.{
         const a_pair = ib.fp8RowBlock128("a", .{ Axis.fixed(256), Axis.fixed(1024) }, 0.20, .e8m0, true);
         const b_pair = ib.fp8Tile128x128("b", .{ Axis.fixed(1024), Axis.fixed(1024) }, 0.20, .e8m0, true);
         break :blk .{
-            .id = "gemm_fp8_b128_swizzled_e8m0_unpadded_n",
+            .id = "gemm_fp8_block128_swizzled_e8m0_unpadded_n_256x1024x1024",
             .min_sm_arch = 89,
             .inputs = .{
                 .a = a_pair.data,
@@ -234,7 +236,7 @@ pub const gemm_fp8_cases: []const KernelCase(gemm_launch.GemmFp8Params) = &.{
         const a_pair = ib.fp8RowBlock128("a", .{ Axis.fixed(256), Axis.fixed(1024) }, 0.20, .f32, true);
         const b_pair = ib.fp8Tile128x128("b", .{ Axis.fixed(1024), Axis.fixed(1024) }, 0.20, .f32, true);
         break :blk .{
-            .id = "gemm_fp8_b128_swizzled_f32",
+            .id = "gemm_fp8_block128_swizzled_f32_256x1024x1024",
             .min_sm_arch = 89,
             .inputs = .{
                 .a = a_pair.data,
@@ -256,7 +258,7 @@ pub const gemm_fp8_cases: []const KernelCase(gemm_launch.GemmFp8Params) = &.{
         const a_pair = ib.fp8RowBlock128("a", .{ Axis.fixed(130), Axis.fixed(512) }, 0.25, .f32, false);
         const b_pair = ib.fp8Tile128x128("b", .{ Axis.fixed(512), Axis.fixed(512) }, 0.25, .f32, false);
         break :blk .{
-            .id = "gemm_fp8_b128_linear_f32",
+            .id = "gemm_fp8_block128_linear_f32_bias_residual_130x512x512",
             .min_sm_arch = 89,
             .inputs = .{
                 .a = a_pair.data,
@@ -278,7 +280,7 @@ pub const gemm_fp8_cases: []const KernelCase(gemm_launch.GemmFp8Params) = &.{
         const a_pair = ib.fp8Tensorwise("a", .{ Axis.fixed(128), Axis.fixed(512) }, 0.25);
         const b_pair = ib.fp8Tensorwise("b", .{ Axis.fixed(512), Axis.fixed(512) }, 0.25);
         break :blk .{
-            .id = "gemm_fp8_tensorwise_gelu",
+            .id = "gemm_fp8_tensorwise_bias_gelu_tanh_128x512x512",
             .min_sm_arch = 89,
             .inputs = .{
                 .a = a_pair.data,
@@ -301,7 +303,7 @@ pub const gemm_fp8_cases: []const KernelCase(gemm_launch.GemmFp8Params) = &.{
         const b_pair = ib.fp8Rowwise("b", .{ Axis.fixed(512), Axis.fixed(512) }, 0.20);
         const up_pair = ib.fp8Rowwise("b_up", .{ Axis.fixed(512), Axis.fixed(512) }, 0.20);
         break :blk .{
-            .id = "gemm_fp8_gated_silu",
+            .id = "gemm_fp8_gated_rowwise_silu_130x512x512",
             .min_sm_arch = 89,
             .inputs = .{
                 .a = a_pair.data,
@@ -319,16 +321,16 @@ pub const gemm_fp8_cases: []const KernelCase(gemm_launch.GemmFp8Params) = &.{
             .tolerances = .{ .out = tol_gemm_fp8, .workspace = null },
         };
     },
-    fp8Qwen21QkvCase("qwen21_qkv_fp8_m4", 4, true),
-    fp8Qwen21QkvCase("qwen21_qkv_fp8_m1024", 1024, false),
-    fp8Qwen21QkvCase("qwen21_qkv_fp8_m4096", 4096, true),
-    fp8Qwen21QkvCase("qwen21_qkv_fp8_m4136", 4136, true),
-    fp8Qwen21QkvCase("qwen21_qkv_fp8_m8232", 8232, true),
+    gemmFp8Block128E8m0Case("gemm_fp8_block128_swizzled_e8m0_4x12288x4096", 4, true),
+    gemmFp8Block128E8m0Case("gemm_fp8_block128_swizzled_e8m0_1024x12288x4096", 1024, false),
+    gemmFp8Block128E8m0Case("gemm_fp8_block128_swizzled_e8m0_4096x12288x4096", 4096, true),
+    gemmFp8Block128E8m0Case("gemm_fp8_block128_swizzled_e8m0_4136x12288x4096", 4136, true),
+    gemmFp8Block128E8m0Case("gemm_fp8_block128_swizzled_e8m0_8232x12288x4096", 8232, true),
     blk: {
         const a_pair = ib.fp8RowBlock128("a", .{ Axis.fixed(256), Axis.fixed(1024) }, 0.20, .e8m0, true);
         const b_pair = ib.fp8Tile128x128("b", .{ Axis.fixed(1024), Axis.fixed(1024) }, 0.20, .e8m0, true);
         break :blk .{
-            .id = "gemm_fp8_b128_swizzled_e8m0_fast_accum",
+            .id = "gemm_fp8_fast_accum_block128_swizzled_e8m0_256x1024x1024",
             .min_sm_arch = 89,
             .inputs = .{
                 .a = a_pair.data,
@@ -351,7 +353,7 @@ pub const gemm_fp8_cases: []const KernelCase(gemm_launch.GemmFp8Params) = &.{
         const b_pair = ib.fp8Rowwise("b", .{ Axis.fixed(512), Axis.fixed(512) }, 0.20);
         const up_pair = ib.fp8Rowwise("b_up", .{ Axis.fixed(512), Axis.fixed(512) }, 0.20);
         break :blk .{
-            .id = "gemm_fp8_gated_silu_fast_accum",
+            .id = "gemm_fp8_gated_fast_accum_rowwise_silu_130x512x512",
             .min_sm_arch = 89,
             .inputs = .{
                 .a = a_pair.data,
@@ -370,7 +372,7 @@ pub const gemm_fp8_cases: []const KernelCase(gemm_launch.GemmFp8Params) = &.{
         };
     },
     .{
-        .id = "gemm_fp8_rowwise_fast_accum_max448_stress",
+        .id = "gemm_fp8_fast_accum_rowwise_max448_stress_128x256x512",
         .min_sm_arch = 89,
         .inputs = .{
             .a = ib.adversarial(.{ Axis.fixed(128), Axis.fixed(512) }, .fp8_e4m3, .near_fp8_max),
@@ -391,7 +393,7 @@ pub const gemm_fp8_cases: []const KernelCase(gemm_launch.GemmFp8Params) = &.{
         const a_pair = ib.fp8RowBlock128("a", .{ Axis.fixed(4096), Axis.fixed(4096) }, 0.125, .e8m0, true);
         const b_pair = ib.fp8Tile128x128("b", .{ Axis.fixed(12288), Axis.fixed(4096) }, 0.125, .e8m0, true);
         break :blk .{
-            .id = "qwen21_qkv_fp8_fast_accum_m4096",
+            .id = "gemm_fp8_fast_accum_block128_swizzled_e8m0_4096x12288x4096",
             .benchmark = true,
             .min_sm_arch = 89,
             .inputs = .{
@@ -412,12 +414,12 @@ pub const gemm_fp8_cases: []const KernelCase(gemm_launch.GemmFp8Params) = &.{
     },
 };
 
-fn mxfp8ProjCase(comptime id: []const u8, comptime m: u64, comptime fast_accum: bool, comptime bench: bool) KernelCase(gemm_launch.GemmMxfp8Params) {
+fn gemmMxfp8Case(comptime id: []const u8, comptime m: u64, comptime fast_accum: bool, comptime bench: bool) KernelCase(gemm_launch.GemmMxfp8Params) {
     const a_pair = ib.mxfp8Block32("a", .{ Axis.dynamic("m", m, dyn_m_any), Axis.fixed(4096) }, 0.125);
     const b_pair = ib.mxfp8Block32("b", .{ Axis.fixed(4096), Axis.fixed(4096) }, 0.125);
     return .{
         .id = id,
-        .dynamic_group = if (fast_accum) "gemm_mxfp8_proj_fast_accum" else "gemm_mxfp8_proj",
+        .dynamic_group = if (fast_accum) "gemm_mxfp8_fast_accum_4096x4096" else "gemm_mxfp8_4096x4096",
         .benchmark = bench,
         .min_sm_arch = 89,
         .inputs = .{
@@ -441,7 +443,7 @@ pub const gemm_mxfp8_cases: []const KernelCase(gemm_launch.GemmMxfp8Params) = &.
         const a_pair = ib.mxfp8Block32("a", .{ Axis.fixed(130), Axis.fixed(512) }, 0.25);
         const b_pair = ib.mxfp8Block32("b", .{ Axis.fixed(768), Axis.fixed(512) }, 0.25);
         break :blk .{
-            .id = "gemm_mxfp8_bias_residual",
+            .id = "gemm_mxfp8_bias_residual_130x768x512",
             .min_sm_arch = 89,
             .inputs = .{
                 .a = a_pair.data,
@@ -462,7 +464,7 @@ pub const gemm_mxfp8_cases: []const KernelCase(gemm_launch.GemmMxfp8Params) = &.
         const a_pair = ib.mxfp8Block32("a", .{ Axis.fixed(130), Axis.fixed(512) }, 0.25);
         const b_pair = ib.mxfp8Block32("b", .{ Axis.fixed(768), Axis.fixed(512) }, 0.25);
         break :blk .{
-            .id = "gemm_mxfp8_fast_accum_bias_residual",
+            .id = "gemm_mxfp8_fast_accum_bias_residual_130x768x512",
             .min_sm_arch = 89,
             .inputs = .{
                 .a = a_pair.data,
@@ -483,7 +485,7 @@ pub const gemm_mxfp8_cases: []const KernelCase(gemm_launch.GemmMxfp8Params) = &.
         const a_pair = ib.mxfp8Block32("a", .{ Axis.fixed(256), Axis.fixed(1024) }, 0.20);
         const b_pair = ib.mxfp8Block32("b", .{ Axis.fixed(1024), Axis.fixed(1024) }, 0.20);
         break :blk .{
-            .id = "gemm_mxfp8_unpadded_n",
+            .id = "gemm_mxfp8_unpadded_n_256x1024x1024",
             .min_sm_arch = 89,
             .inputs = .{
                 .a = a_pair.data,
@@ -505,7 +507,7 @@ pub const gemm_mxfp8_cases: []const KernelCase(gemm_launch.GemmMxfp8Params) = &.
         const a_pair = ib.mxfp8Block32("a", .{ Axis.fixed(256), Axis.fixed(512) }, 0.25);
         const b_pair = ib.mxfp8Block32("b", .{ Axis.fixed(512), Axis.fixed(512) }, 0.25);
         break :blk .{
-            .id = "gemm_mxfp8_low_rank",
+            .id = "gemm_mxfp8_low_rank_256x512x512",
             .min_sm_arch = 89,
             .inputs = .{
                 .a = a_pair.data,
@@ -526,7 +528,7 @@ pub const gemm_mxfp8_cases: []const KernelCase(gemm_launch.GemmMxfp8Params) = &.
         const a_pair = ib.mxfp8Block32("a", .{ Axis.fixed(256), Axis.fixed(512) }, 0.25);
         const b_pair = ib.mxfp8Block32("b", .{ Axis.fixed(512), Axis.fixed(512) }, 0.25);
         break :blk .{
-            .id = "gemm_mxfp8_fast_accum_low_rank",
+            .id = "gemm_mxfp8_fast_accum_low_rank_256x512x512",
             .min_sm_arch = 89,
             .inputs = .{
                 .a = a_pair.data,
@@ -544,7 +546,7 @@ pub const gemm_mxfp8_cases: []const KernelCase(gemm_launch.GemmMxfp8Params) = &.
         };
     },
     .{
-        .id = "gemm_mxfp8_fast_accum_max448_stress",
+        .id = "gemm_mxfp8_fast_accum_max448_stress_128x256x512",
         .min_sm_arch = 89,
         .inputs = .{
             .a = ib.adversarial(.{ Axis.fixed(128), Axis.fixed(512) }, .fp8_e4m3, .near_fp8_max),
@@ -564,7 +566,7 @@ pub const gemm_mxfp8_cases: []const KernelCase(gemm_launch.GemmMxfp8Params) = &.
         const a_pair = ib.mxfp8Block32Axis("a", .{ Axis.fixed(1024), Axis.fixed(512) }, .col, 0.20);
         const b_pair = ib.mxfp8Block32Axis("b", .{ Axis.fixed(1024), Axis.fixed(512) }, .col, 0.20);
         break :blk .{
-            .id = "gemm_mxfp8_transpose_a_sm100",
+            .id = "gemm_mxfp8_tn_1024x1024x512",
             .min_sm_arch = 100,
             .max_sm_arch = 109,
             .inputs = .{
@@ -582,22 +584,22 @@ pub const gemm_mxfp8_cases: []const KernelCase(gemm_launch.GemmMxfp8Params) = &.
             .tolerances = .{ .out = tol_gemm_fp8, .workspace = null },
         };
     },
-    mxfp8ProjCase("gemm_mxfp8_proj_m16", 16, false, true),
-    mxfp8ProjCase("gemm_mxfp8_proj_m1024", 1024, false, false),
-    mxfp8ProjCase("gemm_mxfp8_proj_m4096", 4096, false, true),
-    mxfp8ProjCase("gemm_mxfp8_proj_m8192", 8192, false, true),
-    mxfp8ProjCase("gemm_mxfp8_proj_fast_accum_m1024", 1024, true, false),
-    mxfp8ProjCase("gemm_mxfp8_proj_fast_accum_m4096", 4096, true, true),
-    mxfp8ProjCase("gemm_mxfp8_proj_fast_accum_m8192", 8192, true, true),
+    gemmMxfp8Case("gemm_mxfp8_16x4096x4096", 16, false, true),
+    gemmMxfp8Case("gemm_mxfp8_1024x4096x4096", 1024, false, false),
+    gemmMxfp8Case("gemm_mxfp8_4096x4096x4096", 4096, false, true),
+    gemmMxfp8Case("gemm_mxfp8_8192x4096x4096", 8192, false, true),
+    gemmMxfp8Case("gemm_mxfp8_fast_accum_1024x4096x4096", 1024, true, false),
+    gemmMxfp8Case("gemm_mxfp8_fast_accum_4096x4096x4096", 4096, true, true),
+    gemmMxfp8Case("gemm_mxfp8_fast_accum_8192x4096x4096", 8192, true, true),
 };
 
-fn gluMxfp8GroupCase(comptime id: []const u8, comptime m: u64, comptime fast_accum: bool, comptime bench: bool) KernelCase(gemm_launch.GemmGluQuantizeParams) {
+fn gemmMxfp8GluQuantizeCase(comptime id: []const u8, comptime m: u64, comptime fast_accum: bool, comptime bench: bool) KernelCase(gemm_launch.GemmGluQuantizeParams) {
     const dyn_m_ge256: kc.DynamicBounds = .{ .min = 256, .max = 16384 };
     const a_pair = ib.mxfp8Block32("a", .{ Axis.dynamic("m", m, dyn_m_ge256), Axis.fixed(6144) }, 0.125);
     const w1_pair = ib.mxfp8Block32("w1", .{ Axis.fixed(16384), Axis.fixed(6144) }, 0.125);
     return .{
         .id = id,
-        .dynamic_group = if (fast_accum) "gemm_glu_quantize_mxfp8_fast_accum" else "gemm_glu_quantize_mxfp8",
+        .dynamic_group = if (fast_accum) "gemm_mxfp8_glu_quantize_fast_accum_swiglu_16384x6144" else "gemm_mxfp8_glu_quantize_swiglu_16384x6144",
         .benchmark = bench,
         .min_sm_arch = 89,
         .inputs = .{
@@ -626,7 +628,7 @@ pub const gemm_glu_quantize_cases: []const KernelCase(gemm_launch.GemmGluQuantiz
         const a_pair = ib.mxfp8Block32("a", .{ Axis.fixed(130), Axis.fixed(512) }, 0.20);
         const w1_pair = ib.mxfp8Block32("w1", .{ Axis.fixed(1024), Axis.fixed(512) }, 0.20);
         break :blk .{
-            .id = "gemm_glu_mxfp8_swiglu_with_z",
+            .id = "gemm_mxfp8_glu_quantize_swiglu_with_z_130x1024x512",
             .min_sm_arch = 89,
             .inputs = .{
                 .a = a_pair.data,
@@ -653,7 +655,7 @@ pub const gemm_glu_quantize_cases: []const KernelCase(gemm_launch.GemmGluQuantiz
         const a_pair = ib.mxfp8Block32("a", .{ Axis.fixed(256), Axis.fixed(512) }, 0.20);
         const w1_pair = ib.mxfp8Block32("w1", .{ Axis.fixed(1024), Axis.fixed(512) }, 0.20);
         break :blk .{
-            .id = "gemm_glu_mxfp8_geglu",
+            .id = "gemm_mxfp8_glu_quantize_geglu_tanh_256x1024x512",
             .min_sm_arch = 89,
             .inputs = .{
                 .a = a_pair.data,
@@ -679,7 +681,7 @@ pub const gemm_glu_quantize_cases: []const KernelCase(gemm_launch.GemmGluQuantiz
         const a_pair = ib.fp8RowBlock128("a", .{ Axis.fixed(256), Axis.fixed(512) }, 0.20, .e8m0, true);
         const w1_pair = ib.fp8Tile128x128("w1", .{ Axis.fixed(1024), Axis.fixed(512) }, 0.20, .e8m0, true);
         break :blk .{
-            .id = "gemm_glu_b128_e8m0_swiglu_with_z",
+            .id = "gemm_fp8_glu_quantize_block128_e8m0_swiglu_with_z_256x1024x512",
             .min_sm_arch = 89,
             .inputs = .{
                 .a = a_pair.data,
@@ -706,7 +708,7 @@ pub const gemm_glu_quantize_cases: []const KernelCase(gemm_launch.GemmGluQuantiz
         const a_pair = ib.fp8RowBlock128("a", .{ Axis.fixed(256), Axis.fixed(512) }, 0.20, .f32, true);
         const w1_pair = ib.fp8Tile128x128("w1", .{ Axis.fixed(1024), Axis.fixed(512) }, 0.20, .f32, true);
         break :blk .{
-            .id = "gemm_glu_b128_fp32_geglu",
+            .id = "gemm_fp8_glu_quantize_block128_f32_geglu_tanh_256x1024x512",
             .min_sm_arch = 89,
             .inputs = .{
                 .a = a_pair.data,
@@ -732,7 +734,7 @@ pub const gemm_glu_quantize_cases: []const KernelCase(gemm_launch.GemmGluQuantiz
         const a_pair = ib.fp8Rowwise("a", .{ Axis.fixed(256), Axis.fixed(512) }, 0.20);
         const w1_pair = ib.fp8Rowwise("w1", .{ Axis.fixed(1024), Axis.fixed(512) }, 0.20);
         break :blk .{
-            .id = "gemm_glu_rowwise_swiglu",
+            .id = "gemm_fp8_glu_quantize_rowwise_swiglu_256x1024x512",
             .min_sm_arch = 89,
             .inputs = .{
                 .a = a_pair.data,
@@ -758,7 +760,7 @@ pub const gemm_glu_quantize_cases: []const KernelCase(gemm_launch.GemmGluQuantiz
         const a_pair = ib.fp8Rowwise("a", .{ Axis.fixed(130), Axis.fixed(512) }, 0.20);
         const w1_pair = ib.fp8Rowwise("w1", .{ Axis.fixed(1024), Axis.fixed(512) }, 0.20);
         break :blk .{
-            .id = "gemm_glu_rowwise_geglu_with_z",
+            .id = "gemm_fp8_glu_quantize_rowwise_geglu_tanh_with_z_130x1024x512",
             .min_sm_arch = 89,
             .inputs = .{
                 .a = a_pair.data,
@@ -785,7 +787,7 @@ pub const gemm_glu_quantize_cases: []const KernelCase(gemm_launch.GemmGluQuantiz
         const a_pair = ib.fp8RowBlock128("a", .{ Axis.fixed(256), Axis.fixed(512) }, 0.20, .e8m0, true);
         const w1_pair = ib.fp8Tile128x128("w1", .{ Axis.fixed(1024), Axis.fixed(512) }, 0.20, .e8m0, true);
         break :blk .{
-            .id = "gemm_glu_b128_e8m0_fast_accum_swiglu",
+            .id = "gemm_fp8_glu_quantize_fast_accum_block128_e8m0_swiglu_256x1024x512",
             .min_sm_arch = 89,
             .inputs = .{
                 .a = a_pair.data,
@@ -811,7 +813,7 @@ pub const gemm_glu_quantize_cases: []const KernelCase(gemm_launch.GemmGluQuantiz
         const a_pair = ib.fp8Rowwise("a", .{ Axis.fixed(256), Axis.fixed(512) }, 0.20);
         const w1_pair = ib.fp8Rowwise("w1", .{ Axis.fixed(1024), Axis.fixed(512) }, 0.20);
         break :blk .{
-            .id = "gemm_glu_rowwise_fast_accum_swiglu",
+            .id = "gemm_fp8_glu_quantize_fast_accum_rowwise_swiglu_256x1024x512",
             .min_sm_arch = 89,
             .inputs = .{
                 .a = a_pair.data,
@@ -833,11 +835,11 @@ pub const gemm_glu_quantize_cases: []const KernelCase(gemm_launch.GemmGluQuantiz
             },
         };
     },
-    gluMxfp8GroupCase("gemm_glu_mxfp8_m256", 256, false, false),
-    gluMxfp8GroupCase("gemm_glu_mxfp8_m1124", 1124, false, true),
-    gluMxfp8GroupCase("gemm_glu_mxfp8_m4196", 4196, false, true),
-    gluMxfp8GroupCase("gemm_glu_mxfp8_fast_accum_m256", 256, true, false),
-    gluMxfp8GroupCase("gemm_glu_mxfp8_fast_accum_m4196", 4196, true, true),
+    gemmMxfp8GluQuantizeCase("gemm_mxfp8_glu_quantize_swiglu_256x16384x6144", 256, false, false),
+    gemmMxfp8GluQuantizeCase("gemm_mxfp8_glu_quantize_swiglu_1124x16384x6144", 1124, false, true),
+    gemmMxfp8GluQuantizeCase("gemm_mxfp8_glu_quantize_swiglu_4196x16384x6144", 4196, false, true),
+    gemmMxfp8GluQuantizeCase("gemm_mxfp8_glu_quantize_fast_accum_swiglu_256x16384x6144", 256, true, false),
+    gemmMxfp8GluQuantizeCase("gemm_mxfp8_glu_quantize_fast_accum_swiglu_4196x16384x6144", 4196, true, true),
 };
 
 fn gemmMxfp8QkRmsNormRopeCase(comptime id: []const u8, comptime m: u64, comptime fast_accum: bool, comptime bench: bool) KernelCase(gemm_launch.GemmMxfp8QkRmsNormRopeParams) {
@@ -846,7 +848,7 @@ fn gemmMxfp8QkRmsNormRopeCase(comptime id: []const u8, comptime m: u64, comptime
     const b_pair = ib.mxfp8Block32("b", .{ Axis.fixed(12288), Axis.fixed(4096) }, 0.125);
     return .{
         .id = id,
-        .dynamic_group = if (fast_accum) "gemm_mxfp8_qk_rms_norm_rope_fast_accum" else "gemm_mxfp8_qk_rms_norm_rope",
+        .dynamic_group = if (fast_accum) "gemm_mxfp8_qk_rms_norm_rope_fast_accum_d128_12288x4096" else "gemm_mxfp8_qk_rms_norm_rope_d128_12288x4096",
         .benchmark = bench,
         .min_sm_arch = 89,
         .inputs = .{
@@ -874,7 +876,7 @@ pub const gemm_mxfp8_qk_rms_norm_rope_cases: []const KernelCase(gemm_launch.Gemm
         const a_pair = ib.mxfp8Block32("a", .{ Axis.fixed(130), Axis.fixed(512) }, 0.25);
         const b_pair = ib.mxfp8Block32("b", .{ Axis.fixed(3072), Axis.fixed(512) }, 0.25);
         break :blk .{
-            .id = "gemm_mxfp8_qkv_d128_f32_scales_with_z",
+            .id = "gemm_mxfp8_qk_rms_norm_rope_d128_f32_scales_with_z_130x3072x512",
             .min_sm_arch = 89,
             .inputs = .{
                 .a = a_pair.data,
@@ -896,10 +898,10 @@ pub const gemm_mxfp8_qk_rms_norm_rope_cases: []const KernelCase(gemm_launch.Gemm
             },
         };
     },
-    gemmMxfp8QkRmsNormRopeCase("gemm_mxfp8_qk_rms_norm_rope_m128", 128, false, false),
-    gemmMxfp8QkRmsNormRopeCase("gemm_mxfp8_qk_rms_norm_rope_m1024", 1024, false, true),
-    gemmMxfp8QkRmsNormRopeCase("gemm_mxfp8_qk_rms_norm_rope_m4096", 4096, false, true),
-    gemmMxfp8QkRmsNormRopeCase("gemm_mxfp8_qk_rms_norm_rope_fast_accum_m128", 128, true, false),
-    gemmMxfp8QkRmsNormRopeCase("gemm_mxfp8_qk_rms_norm_rope_fast_accum_m1024", 1024, true, true),
-    gemmMxfp8QkRmsNormRopeCase("gemm_mxfp8_qk_rms_norm_rope_fast_accum_m4096", 4096, true, true),
+    gemmMxfp8QkRmsNormRopeCase("gemm_mxfp8_qk_rms_norm_rope_d128_128x12288x4096", 128, false, false),
+    gemmMxfp8QkRmsNormRopeCase("gemm_mxfp8_qk_rms_norm_rope_d128_1024x12288x4096", 1024, false, true),
+    gemmMxfp8QkRmsNormRopeCase("gemm_mxfp8_qk_rms_norm_rope_d128_4096x12288x4096", 4096, false, true),
+    gemmMxfp8QkRmsNormRopeCase("gemm_mxfp8_qk_rms_norm_rope_fast_accum_d128_128x12288x4096", 128, true, false),
+    gemmMxfp8QkRmsNormRopeCase("gemm_mxfp8_qk_rms_norm_rope_fast_accum_d128_1024x12288x4096", 1024, true, true),
+    gemmMxfp8QkRmsNormRopeCase("gemm_mxfp8_qk_rms_norm_rope_fast_accum_d128_4096x12288x4096", 4096, true, true),
 };

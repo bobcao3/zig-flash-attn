@@ -866,7 +866,7 @@ pub fn selectFp8GemmSm89(
             .work_groups = wg,
             .data_parallel_tiles = dp_tiles,
             .panel = raster.panel,
-            .along_m = if (effective_scaling == .mxfp8) raster.by_columns else (if (raster.by_columns == 0) 1 else 0),
+            .along_m = raster.by_columns,
             .launch = .{
                 .grid = .{ wg, 1, 1 },
                 .block = .{ kl.threads, 1, 1 },

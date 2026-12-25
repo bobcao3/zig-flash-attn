@@ -79,10 +79,59 @@ test "preshiftE4m3x4 exhaustive bit-exactness across all 256 byte values, 4 lane
     }
 }
 
+fn canonicalCasePrefixes(comptime op_name: []const u8) []const []const u8 {
+    if (std.mem.eql(u8, op_name, "gemm_glu_quantize")) {
+        return &.{ "gemm_fp8_glu_quantize_", "gemm_mxfp8_glu_quantize_" };
+    }
+    if (std.mem.eql(u8, op_name, "glu_quantize")) {
+        return &.{ "glu_quantize_fp8_", "glu_quantize_mxfp8_" };
+    }
+    return &.{op_name ++ "_"};
+}
+
+fn hasAllowedPrefix(id: []const u8, prefixes: []const []const u8) bool {
+    for (prefixes) |prefix| {
+        if (std.mem.startsWith(u8, id, prefix)) return true;
+    }
+    return false;
+}
+
 test "all 20 ops have cases and valid BindOp contracts" {
+    const alloc = std.testing.allocator;
+    var seen_ids: std.StringHashMapUnmanaged(void) = .empty;
+    defer seen_ids.deinit(alloc);
+
+    const forbidden_substrings = [_][]const u8{
+        "bench",
+        "qkv_prep",
+        "qwen",
+        "glu_quant_",
+        "qk_rope_",
+        "_fp32_",
+        "_b128_",
+        "_dyn_",
+    };
+
     inline for (host.ops_table.all_ops) |entry| {
         const op_cases = cases.casesForOp(entry.name);
         try std.testing.expect(op_cases.len > 0);
+        const prefixes = comptime canonicalCasePrefixes(entry.name);
+        for (op_cases) |c| {
+            // Globally unique across all 20 ops (prevents JSONL / table key collisions).
+            const gop = try seen_ids.getOrPut(alloc, c.id);
+            try std.testing.expect(!gop.found_existing);
+            // Canonical <canonical_op>[_<variant>...][_<shape>] prefix.
+            try std.testing.expect(hasAllowedPrefix(c.id, prefixes));
+            if (c.dynamic_group) |dg| {
+                try std.testing.expect(hasAllowedPrefix(dg, prefixes));
+            }
+            for (forbidden_substrings) |bad| {
+                try std.testing.expect(std.mem.indexOf(u8, c.id, bad) == null);
+                if (c.dynamic_group) |dg| {
+                    try std.testing.expect(std.mem.indexOf(u8, dg, bad) == null);
+                }
+            }
+        }
         comptime {
             if (!@hasDecl(entry.Op, "Params")) @compileError("missing Params");
             if (!@hasDecl(entry.Op, "outputLayouts")) @compileError("missing outputLayouts");

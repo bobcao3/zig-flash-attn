@@ -62,7 +62,7 @@ fn rmsNormBenchCase(
 
 pub const rms_norm_cases: []const kc.KernelCase(launch.RmsNormParams) = &.{
     .{
-        .id = "bf16_w_bf16_a1",
+        .id = "rms_norm_bf16_weight_bf16_a1_32x256",
         .min_sm_arch = 80,
         .inputs = .{
             .x = ib.gaussian(.{ Axis.fixed(32), Axis.fixed(256) }, .bf16, 1.0),
@@ -75,7 +75,7 @@ pub const rms_norm_cases: []const kc.KernelCase(launch.RmsNormParams) = &.{
         .tolerances = .{ .out = bf16_tol },
     },
     .{
-        .id = "bf16_w_f32_a0",
+        .id = "rms_norm_bf16_weight_f32_a0_64x512",
         .min_sm_arch = 80,
         .inputs = .{
             .x = ib.gaussian(.{ Axis.fixed(64), Axis.fixed(512) }, .bf16, 1.0),
@@ -88,7 +88,7 @@ pub const rms_norm_cases: []const kc.KernelCase(launch.RmsNormParams) = &.{
         .tolerances = .{ .out = bf16_tol },
     },
     .{
-        .id = "bf16_no_weight",
+        .id = "rms_norm_bf16_no_weight_16x256",
         .min_sm_arch = 80,
         .inputs = .{
             .x = ib.gaussian(.{ Axis.fixed(16), Axis.fixed(256) }, .bf16, 1.0),
@@ -101,7 +101,7 @@ pub const rms_norm_cases: []const kc.KernelCase(launch.RmsNormParams) = &.{
         .tolerances = .{ .out = bf16_tol },
     },
     .{
-        .id = "f32_w_f32_a1",
+        .id = "rms_norm_f32_weight_f32_a1_32x256",
         .min_sm_arch = 80,
         .inputs = .{
             .x = ib.gaussian(.{ Axis.fixed(32), Axis.fixed(256) }, .f32, 1.0),
@@ -114,7 +114,7 @@ pub const rms_norm_cases: []const kc.KernelCase(launch.RmsNormParams) = &.{
         .tolerances = .{ .out = f32_tol },
     },
     .{
-        .id = "f32_no_weight",
+        .id = "rms_norm_f32_no_weight_16x256",
         .min_sm_arch = 80,
         .inputs = .{
             .x = ib.gaussian(.{ Axis.fixed(16), Axis.fixed(256) }, .f32, 1.0),
@@ -127,7 +127,7 @@ pub const rms_norm_cases: []const kc.KernelCase(launch.RmsNormParams) = &.{
         .tolerances = .{ .out = f32_tol },
     },
     .{
-        .id = "bf16_adaptive_3d",
+        .id = "rms_norm_bf16_adaptive_4x16x256",
         .min_sm_arch = 80,
         .inputs = .{
             .x = ib.gaussian(.{ Axis.fixed(4), Axis.fixed(16), Axis.fixed(256) }, .bf16, 1.0),
@@ -140,7 +140,7 @@ pub const rms_norm_cases: []const kc.KernelCase(launch.RmsNormParams) = &.{
         .tolerances = .{ .out = bf16_tol },
     },
     .{
-        .id = "fp8_tensorwise",
+        .id = "rms_norm_quantize_fp8_tensorwise_32x512",
         .min_sm_arch = 89,
         .inputs = .{
             .x = ib.gaussian(.{ Axis.fixed(32), Axis.fixed(512) }, .bf16, 1.0),
@@ -153,7 +153,7 @@ pub const rms_norm_cases: []const kc.KernelCase(launch.RmsNormParams) = &.{
         .tolerances = .{ .out = fp8_tol },
     },
     .{
-        .id = "fp8_rowwise",
+        .id = "rms_norm_quantize_fp8_rowwise_32x512",
         .min_sm_arch = 89,
         .inputs = .{
             .x = ib.gaussian(.{ Axis.fixed(32), Axis.fixed(512) }, .bf16, 1.0),
@@ -169,7 +169,7 @@ pub const rms_norm_cases: []const kc.KernelCase(launch.RmsNormParams) = &.{
         },
     },
     .{
-        .id = "fp8_block128_f32",
+        .id = "rms_norm_quantize_fp8_block128_f32_32x512",
         .min_sm_arch = 89,
         .inputs = .{
             .x = ib.gaussian(.{ Axis.fixed(32), Axis.fixed(512) }, .bf16, 1.0),
@@ -185,7 +185,7 @@ pub const rms_norm_cases: []const kc.KernelCase(launch.RmsNormParams) = &.{
         },
     },
     .{
-        .id = "fp8_block128_e8m0",
+        .id = "rms_norm_quantize_fp8_block128_e8m0_32x512",
         .min_sm_arch = 89,
         .inputs = .{
             .x = ib.gaussian(.{ Axis.fixed(32), Axis.fixed(512) }, .bf16, 1.0),
@@ -201,14 +201,14 @@ pub const rms_norm_cases: []const kc.KernelCase(launch.RmsNormParams) = &.{
         },
     },
     // Benchmark shapes (DiT / encoder widths)
-    rmsNormBenchCase("bench_bf16_1088x4096", "rms_norm_bf16_d4096", 1088, 4096, .none),
-    rmsNormBenchCase("bench_bf16_4196x4096", "rms_norm_bf16_d4096", 4196, 4096, .none),
-    rmsNormBenchCase("bench_bf16_8392x4096", "rms_norm_bf16_d4096", 8392, 4096, .none),
-    rmsNormBenchCase("bench_bf16_4196x3840", "rms_norm_bf16_d3840", 4196, 3840, .none),
-    rmsNormBenchCase("bench_bf16_4196x6144", "rms_norm_bf16_d6144", 4196, 6144, .none),
-    rmsNormBenchCase("bench_fp8_b128_1088x4096", "rms_norm_fp8_b128_d4096", 1088, 4096, .block128_f32),
-    rmsNormBenchCase("bench_fp8_b128_4196x4096", "rms_norm_fp8_b128_d4096", 4196, 4096, .block128_f32),
-    rmsNormBenchCase("bench_fp8_b128_8392x4096", "rms_norm_fp8_b128_d4096", 8392, 4096, .block128_f32),
+    rmsNormBenchCase("rms_norm_bf16_1088x4096", "rms_norm_bf16_d4096", 1088, 4096, .none),
+    rmsNormBenchCase("rms_norm_bf16_4196x4096", "rms_norm_bf16_d4096", 4196, 4096, .none),
+    rmsNormBenchCase("rms_norm_bf16_8392x4096", "rms_norm_bf16_d4096", 8392, 4096, .none),
+    rmsNormBenchCase("rms_norm_bf16_4196x3840", "rms_norm_bf16_d3840", 4196, 3840, .none),
+    rmsNormBenchCase("rms_norm_bf16_4196x6144", "rms_norm_bf16_d6144", 4196, 6144, .none),
+    rmsNormBenchCase("rms_norm_quantize_fp8_block128_f32_1088x4096", "rms_norm_quantize_fp8_block128_f32_d4096", 1088, 4096, .block128_f32),
+    rmsNormBenchCase("rms_norm_quantize_fp8_block128_f32_4196x4096", "rms_norm_quantize_fp8_block128_f32_d4096", 4196, 4096, .block128_f32),
+    rmsNormBenchCase("rms_norm_quantize_fp8_block128_f32_8392x4096", "rms_norm_quantize_fp8_block128_f32_d4096", 8392, 4096, .block128_f32),
 };
 
 fn rmsNormResidualBenchCase(
@@ -237,7 +237,7 @@ fn rmsNormResidualBenchCase(
 
 pub const rms_norm_residual_cases: []const kc.KernelCase(launch.RmsNormResidualParams) = &.{
     .{
-        .id = "bf16_res_w_bf16_a1",
+        .id = "rms_norm_residual_bf16_weight_bf16_a1_32x256",
         .min_sm_arch = 80,
         .inputs = .{
             .x = ib.gaussian(.{ Axis.fixed(32), Axis.fixed(256) }, .bf16, 1.0),
@@ -251,7 +251,7 @@ pub const rms_norm_residual_cases: []const kc.KernelCase(launch.RmsNormResidualP
         .tolerances = .{ .out = bf16_tol },
     },
     .{
-        .id = "bf16_res_no_weight",
+        .id = "rms_norm_residual_bf16_no_weight_16x256",
         .min_sm_arch = 80,
         .inputs = .{
             .x = ib.gaussian(.{ Axis.fixed(16), Axis.fixed(256) }, .bf16, 1.0),
@@ -265,7 +265,7 @@ pub const rms_norm_residual_cases: []const kc.KernelCase(launch.RmsNormResidualP
         .tolerances = .{ .out = bf16_tol },
     },
     .{
-        .id = "f32_res_w_f32_a0",
+        .id = "rms_norm_residual_f32_weight_f32_a0_32x256",
         .min_sm_arch = 80,
         .inputs = .{
             .x = ib.gaussian(.{ Axis.fixed(32), Axis.fixed(256) }, .f32, 1.0),
@@ -279,7 +279,7 @@ pub const rms_norm_residual_cases: []const kc.KernelCase(launch.RmsNormResidualP
         .tolerances = .{ .out = f32_tol },
     },
     .{
-        .id = "bf16_res_adaptive_3d",
+        .id = "rms_norm_residual_bf16_adaptive_4x16x256",
         .min_sm_arch = 80,
         .inputs = .{
             .x = ib.gaussian(.{ Axis.fixed(4), Axis.fixed(16), Axis.fixed(256) }, .bf16, 1.0),
@@ -293,7 +293,7 @@ pub const rms_norm_residual_cases: []const kc.KernelCase(launch.RmsNormResidualP
         .tolerances = .{ .out = bf16_tol },
     },
     .{
-        .id = "fp8_res_tensorwise",
+        .id = "rms_norm_residual_quantize_fp8_tensorwise_32x512",
         .min_sm_arch = 89,
         .inputs = .{
             .x = ib.gaussian(.{ Axis.fixed(32), Axis.fixed(512) }, .bf16, 1.0),
@@ -307,7 +307,7 @@ pub const rms_norm_residual_cases: []const kc.KernelCase(launch.RmsNormResidualP
         .tolerances = .{ .out = fp8_tol },
     },
     .{
-        .id = "fp8_res_rowwise",
+        .id = "rms_norm_residual_quantize_fp8_rowwise_32x512",
         .min_sm_arch = 89,
         .inputs = .{
             .x = ib.gaussian(.{ Axis.fixed(32), Axis.fixed(512) }, .bf16, 1.0),
@@ -324,7 +324,7 @@ pub const rms_norm_residual_cases: []const kc.KernelCase(launch.RmsNormResidualP
         },
     },
     .{
-        .id = "fp8_res_block128_f32",
+        .id = "rms_norm_residual_quantize_fp8_block128_f32_32x512",
         .min_sm_arch = 89,
         .inputs = .{
             .x = ib.gaussian(.{ Axis.fixed(32), Axis.fixed(512) }, .bf16, 1.0),
@@ -341,7 +341,7 @@ pub const rms_norm_residual_cases: []const kc.KernelCase(launch.RmsNormResidualP
         },
     },
     .{
-        .id = "fp8_res_block128_e8m0",
+        .id = "rms_norm_residual_quantize_fp8_block128_e8m0_32x512",
         .min_sm_arch = 89,
         .inputs = .{
             .x = ib.gaussian(.{ Axis.fixed(32), Axis.fixed(512) }, .bf16, 1.0),
@@ -358,7 +358,7 @@ pub const rms_norm_residual_cases: []const kc.KernelCase(launch.RmsNormResidualP
         },
     },
     // Benchmark shapes
-    rmsNormResidualBenchCase("bench_bf16_1088x4096", "rms_norm_residual_bf16_d4096", 1088, 4096),
-    rmsNormResidualBenchCase("bench_bf16_4196x4096", "rms_norm_residual_bf16_d4096", 4196, 4096),
-    rmsNormResidualBenchCase("bench_bf16_8392x4096", "rms_norm_residual_bf16_d4096", 8392, 4096),
+    rmsNormResidualBenchCase("rms_norm_residual_bf16_1088x4096", "rms_norm_residual_bf16_d4096", 1088, 4096),
+    rmsNormResidualBenchCase("rms_norm_residual_bf16_4196x4096", "rms_norm_residual_bf16_d4096", 4196, 4096),
+    rmsNormResidualBenchCase("rms_norm_residual_bf16_8392x4096", "rms_norm_residual_bf16_d4096", 8392, 4096),
 };

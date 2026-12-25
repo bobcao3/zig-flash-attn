@@ -30,7 +30,7 @@ const dyn_rows_1: kc.DynamicBounds = .{ .min = 1, .max = 8192, .multiple_of = 1 
 
 pub const qk_rms_norm_rope_cases: []const KernelCase(quant_launch.QkRmsNormRopeParams) = &.{
     .{
-        .id = "qk_rope_d64_edge",
+        .id = "qk_rms_norm_rope_d64_bf16_16x768",
         .min_sm_arch = 89,
         .inputs = .{
             .z = ib.gaussian(.{ Axis.fixed(16), Axis.fixed(768) }, .bf16, 1.0),
@@ -42,7 +42,7 @@ pub const qk_rms_norm_rope_cases: []const KernelCase(quant_launch.QkRmsNormRopeP
         .tolerances = .{ .q_out = tol_qk_rope, .kv_out = tol_qk_rope },
     },
     .{
-        .id = "qk_rope_d128_f32_scales",
+        .id = "qk_rms_norm_rope_d128_f32_scales_33x3072",
         .min_sm_arch = 89,
         .inputs = .{
             .z = ib.gaussian(.{ Axis.fixed(33), Axis.fixed(3072) }, .bf16, 1.0),
@@ -54,8 +54,8 @@ pub const qk_rms_norm_rope_cases: []const KernelCase(quant_launch.QkRmsNormRopeP
         .tolerances = .{ .q_out = tol_qk_rope, .kv_out = tol_qk_rope },
     },
     .{
-        .id = "qk_rope_d128_3d_bench_m1024",
-        .dynamic_group = "qk_rope_d128_h16",
+        .id = "qk_rms_norm_rope_d128_bf16_1024x6144",
+        .dynamic_group = "qk_rms_norm_rope_d128_bf16_d6144",
         .benchmark = true,
         .min_sm_arch = 89,
         .inputs = .{
@@ -68,8 +68,8 @@ pub const qk_rms_norm_rope_cases: []const KernelCase(quant_launch.QkRmsNormRopeP
         .tolerances = .{ .q_out = tol_qk_rope, .kv_out = tol_qk_rope },
     },
     .{
-        .id = "qk_rope_d128_3d_bench_m4096",
-        .dynamic_group = "qk_rope_d128_h16",
+        .id = "qk_rms_norm_rope_d128_bf16_4096x6144",
+        .dynamic_group = "qk_rms_norm_rope_d128_bf16_d6144",
         .benchmark = true,
         .min_sm_arch = 89,
         .inputs = .{
@@ -85,7 +85,7 @@ pub const qk_rms_norm_rope_cases: []const KernelCase(quant_launch.QkRmsNormRopeP
 
 pub const quantize_fp8_cases: []const KernelCase(quant_launch.QuantizeFp8Params) = &.{
     .{
-        .id = "fp8_tensorwise_dynamic",
+        .id = "quantize_fp8_tensorwise_dynamic_bf16_128x512",
         .min_sm_arch = 89,
         .inputs = .{
             .x = ib.gaussian(.{ Axis.fixed(128), Axis.fixed(512) }, .bf16, 1.0),
@@ -96,7 +96,7 @@ pub const quantize_fp8_cases: []const KernelCase(quant_launch.QuantizeFp8Params)
         .tolerances = .{ .q_out = tol_ulp1, .scale_out = tol_scale_f32, .amax_scratch = null },
     },
     .{
-        .id = "fp8_tensorwise_static",
+        .id = "quantize_fp8_tensorwise_static_bf16_128x512",
         .min_sm_arch = 89,
         .inputs = .{
             .x = ib.gaussian(.{ Axis.fixed(128), Axis.fixed(512) }, .bf16, 1.0),
@@ -107,7 +107,7 @@ pub const quantize_fp8_cases: []const KernelCase(quant_launch.QuantizeFp8Params)
         .tolerances = .{ .q_out = tol_ulp1, .scale_out = null, .amax_scratch = null },
     },
     .{
-        .id = "fp8_rowwise_bf16_held",
+        .id = "quantize_fp8_rowwise_bf16_65x1024",
         .min_sm_arch = 89,
         .inputs = .{
             .x = ib.gaussian(.{ Axis.fixed(65), Axis.fixed(1024) }, .bf16, 1.0),
@@ -118,8 +118,8 @@ pub const quantize_fp8_cases: []const KernelCase(quant_launch.QuantizeFp8Params)
         .tolerances = .{ .q_out = tol_ulp1, .scale_out = tol_scale_f32, .amax_scratch = null },
     },
     .{
-        .id = "fp8_rowwise_f32_bench_m4096",
-        .dynamic_group = "fp8_rowwise_k2048",
+        .id = "quantize_fp8_rowwise_f32_4096x2048",
+        .dynamic_group = "quantize_fp8_rowwise_f32_k2048",
         .benchmark = true,
         .min_sm_arch = 89,
         .inputs = .{
@@ -131,7 +131,7 @@ pub const quantize_fp8_cases: []const KernelCase(quant_launch.QuantizeFp8Params)
         .tolerances = .{ .q_out = tol_ulp1, .scale_out = tol_scale_f32, .amax_scratch = null },
     },
     .{
-        .id = "fp8_block128_linear_f32",
+        .id = "quantize_fp8_block128_linear_f32_bf16_130x512",
         .min_sm_arch = 89,
         .inputs = .{
             .x = ib.gaussian(.{ Axis.fixed(130), Axis.fixed(512) }, .bf16, 1.0),
@@ -143,7 +143,7 @@ pub const quantize_fp8_cases: []const KernelCase(quant_launch.QuantizeFp8Params)
         .tolerances = .{ .q_out = tol_ulp1, .scale_out = tol_scale_f32, .amax_scratch = null },
     },
     .{
-        .id = "fp8_block128_linear_e8m0",
+        .id = "quantize_fp8_block128_linear_e8m0_bf16_130x512",
         .min_sm_arch = 89,
         .inputs = .{
             .x = ib.gaussian(.{ Axis.fixed(130), Axis.fixed(512) }, .bf16, 1.0),
@@ -155,8 +155,8 @@ pub const quantize_fp8_cases: []const KernelCase(quant_launch.QuantizeFp8Params)
         .tolerances = .{ .q_out = tol_bitwise, .scale_out = tol_bitwise, .amax_scratch = null },
     },
     .{
-        .id = "fp8_block128_swizzled_e8m0_bench",
-        .dynamic_group = "fp8_b128_swz_e8m0_k2048",
+        .id = "quantize_fp8_block128_swizzled_e8m0_bf16_4096x2048",
+        .dynamic_group = "quantize_fp8_block128_swizzled_e8m0_bf16_k2048",
         .benchmark = true,
         .min_sm_arch = 89,
         .inputs = .{
@@ -169,7 +169,7 @@ pub const quantize_fp8_cases: []const KernelCase(quant_launch.QuantizeFp8Params)
         .tolerances = .{ .q_out = tol_bitwise, .scale_out = tol_bitwise, .amax_scratch = null },
     },
     .{
-        .id = "fp8_block128_swizzled_f32",
+        .id = "quantize_fp8_block128_swizzled_f32_bf16_256x1024",
         .min_sm_arch = 89,
         .inputs = .{
             .x = ib.gaussian(.{ Axis.fixed(256), Axis.fixed(1024) }, .bf16, 1.0),
@@ -181,7 +181,7 @@ pub const quantize_fp8_cases: []const KernelCase(quant_launch.QuantizeFp8Params)
         .tolerances = .{ .q_out = tol_ulp1, .scale_out = tol_scale_f32, .amax_scratch = null },
     },
     .{
-        .id = "fp8_tile128_linear_f32",
+        .id = "quantize_fp8_tile128_linear_f32_bf16_256x512",
         .min_sm_arch = 89,
         .inputs = .{
             .x = ib.gaussian(.{ Axis.fixed(256), Axis.fixed(512) }, .bf16, 1.0),
@@ -193,7 +193,7 @@ pub const quantize_fp8_cases: []const KernelCase(quant_launch.QuantizeFp8Params)
         .tolerances = .{ .q_out = tol_ulp1, .scale_out = tol_scale_f32, .amax_scratch = null },
     },
     .{
-        .id = "fp8_tile128_swizzled_e8m0",
+        .id = "quantize_fp8_tile128_swizzled_e8m0_bf16_256x1024",
         .min_sm_arch = 89,
         .inputs = .{
             .x = ib.gaussian(.{ Axis.fixed(256), Axis.fixed(1024) }, .bf16, 1.0),
@@ -205,7 +205,7 @@ pub const quantize_fp8_cases: []const KernelCase(quant_launch.QuantizeFp8Params)
         .tolerances = .{ .q_out = tol_bitwise, .scale_out = tol_bitwise, .amax_scratch = null },
     },
     .{
-        .id = "fp8_tile128_swizzled_f32",
+        .id = "quantize_fp8_tile128_swizzled_f32_f32_256x1024",
         .min_sm_arch = 89,
         .inputs = .{
             .x = ib.gaussian(.{ Axis.fixed(256), Axis.fixed(1024) }, .f32, 1.0),
@@ -220,7 +220,7 @@ pub const quantize_fp8_cases: []const KernelCase(quant_launch.QuantizeFp8Params)
 
 pub const quantize_mxfp8_cases: []const KernelCase(quant_launch.QuantizeMxfp8Params) = &.{
     .{
-        .id = "mxfp8_row_2d_bf16",
+        .id = "quantize_mxfp8_bf16_130x512",
         .min_sm_arch = 89,
         .inputs = .{
             .x = ib.gaussian(.{ Axis.fixed(130), Axis.fixed(512) }, .bf16, 1.0),
@@ -229,7 +229,7 @@ pub const quantize_mxfp8_cases: []const KernelCase(quant_launch.QuantizeMxfp8Par
         .tolerances = .{ .q_out = tol_bitwise, .scale_out = tol_bitwise, .col_q_out = null, .col_scale_out = null },
     },
     .{
-        .id = "mxfp8_row_3d_bf16",
+        .id = "quantize_mxfp8_bf16_2x130x256",
         .min_sm_arch = 89,
         .inputs = .{
             .x = ib.gaussian(.{ Axis.fixed(2), Axis.fixed(130), Axis.fixed(256) }, .bf16, 1.0),
@@ -238,8 +238,8 @@ pub const quantize_mxfp8_cases: []const KernelCase(quant_launch.QuantizeMxfp8Par
         .tolerances = .{ .q_out = tol_bitwise, .scale_out = tol_bitwise, .col_q_out = null, .col_scale_out = null },
     },
     .{
-        .id = "mxfp8_row_2d_bench_m4096",
-        .dynamic_group = "mxfp8_row_k2048",
+        .id = "quantize_mxfp8_bf16_4096x2048",
+        .dynamic_group = "quantize_mxfp8_bf16_k2048",
         .benchmark = true,
         .min_sm_arch = 89,
         .inputs = .{
@@ -249,7 +249,7 @@ pub const quantize_mxfp8_cases: []const KernelCase(quant_launch.QuantizeMxfp8Par
         .tolerances = .{ .q_out = tol_bitwise, .scale_out = tol_bitwise, .col_q_out = null, .col_scale_out = null },
     },
     .{
-        .id = "mxfp8_col_2d_f32",
+        .id = "quantize_mxfp8_col_f32_160x256",
         .min_sm_arch = 89,
         .inputs = .{
             .x = ib.gaussian(.{ Axis.fixed(160), Axis.fixed(256) }, .f32, 1.0),
@@ -258,8 +258,8 @@ pub const quantize_mxfp8_cases: []const KernelCase(quant_launch.QuantizeMxfp8Par
         .tolerances = .{ .q_out = tol_bitwise, .scale_out = tol_bitwise, .col_q_out = null, .col_scale_out = null },
     },
     .{
-        .id = "mxfp8_dual_2d_bf16_bench",
-        .dynamic_group = "mxfp8_dual_k2048",
+        .id = "quantize_mxfp8_dual_bf16_2048x2048",
+        .dynamic_group = "quantize_mxfp8_dual_bf16_k2048",
         .benchmark = true,
         .min_sm_arch = 89,
         .inputs = .{
@@ -277,7 +277,7 @@ pub const quantize_mxfp8_cases: []const KernelCase(quant_launch.QuantizeMxfp8Par
 
 pub const glu_quantize_cases: []const KernelCase(quant_launch.GluQuantizeParams) = &.{
     .{
-        .id = "glu_quant_mxfp8_swiglu",
+        .id = "glu_quantize_mxfp8_swiglu_130x1024",
         .min_sm_arch = 89,
         .inputs = .{
             .z = ib.gaussian(.{ Axis.fixed(130), Axis.fixed(1024) }, .bf16, 1.0),
@@ -290,8 +290,8 @@ pub const glu_quantize_cases: []const KernelCase(quant_launch.GluQuantizeParams)
         .tolerances = .{ .h_out = tol_fp8_approx, .h_scale_out = tol_bitwise, .workspace = null },
     },
     .{
-        .id = "glu_quant_mxfp8_geglu_bench",
-        .dynamic_group = "glu_mxfp8_geglu_h2048",
+        .id = "glu_quantize_mxfp8_geglu_tanh_4096x4096",
+        .dynamic_group = "glu_quantize_mxfp8_geglu_tanh_h2048",
         .benchmark = true,
         .min_sm_arch = 89,
         .inputs = .{
@@ -305,7 +305,7 @@ pub const glu_quantize_cases: []const KernelCase(quant_launch.GluQuantizeParams)
         .tolerances = .{ .h_out = tol_fp8_approx, .h_scale_out = tol_bitwise, .workspace = null },
     },
     .{
-        .id = "glu_quant_b128_e8m0_swiglu",
+        .id = "glu_quantize_fp8_block128_e8m0_swiglu_128x1024",
         .min_sm_arch = 89,
         .inputs = .{
             .z = ib.gaussian(.{ Axis.fixed(128), Axis.fixed(1024) }, .bf16, 1.0),
@@ -318,7 +318,7 @@ pub const glu_quantize_cases: []const KernelCase(quant_launch.GluQuantizeParams)
         .tolerances = .{ .h_out = tol_fp8_approx, .h_scale_out = tol_bitwise, .workspace = null },
     },
     .{
-        .id = "glu_quant_b128_fp32_geglu",
+        .id = "glu_quantize_fp8_block128_f32_geglu_tanh_128x1024",
         .min_sm_arch = 89,
         .inputs = .{
             .z = ib.gaussian(.{ Axis.fixed(128), Axis.fixed(1024) }, .bf16, 1.0),
@@ -331,8 +331,8 @@ pub const glu_quantize_cases: []const KernelCase(quant_launch.GluQuantizeParams)
         .tolerances = .{ .h_out = tol_fp8_approx, .h_scale_out = tol_scale_f32, .workspace = null },
     },
     .{
-        .id = "glu_quant_rowwise_swiglu_bench",
-        .dynamic_group = "glu_rowwise_swiglu_h2048",
+        .id = "glu_quantize_fp8_rowwise_swiglu_4096x4096",
+        .dynamic_group = "glu_quantize_fp8_rowwise_swiglu_h2048",
         .benchmark = true,
         .min_sm_arch = 89,
         .inputs = .{
@@ -346,7 +346,7 @@ pub const glu_quantize_cases: []const KernelCase(quant_launch.GluQuantizeParams)
         .tolerances = .{ .h_out = tol_fp8_approx, .h_scale_out = tol_scale_f32, .workspace = null },
     },
     .{
-        .id = "glu_quant_rowwise_geglu_two_pass",
+        .id = "glu_quantize_fp8_rowwise_geglu_tanh_128x1024",
         .min_sm_arch = 89,
         .inputs = .{
             .z = ib.gaussian(.{ Axis.fixed(128), Axis.fixed(1024) }, .bf16, 1.0),
@@ -362,7 +362,7 @@ pub const glu_quantize_cases: []const KernelCase(quant_launch.GluQuantizeParams)
 
 pub const glu_bwd_cases: []const KernelCase(quant_launch.GluBwdParams) = &.{
     .{
-        .id = "glu_bwd_swiglu_dz_only",
+        .id = "glu_bwd_swiglu_130x512",
         .min_sm_arch = 89,
         .inputs = .{
             .dh = ib.gaussian(.{ Axis.fixed(130), Axis.fixed(512) }, .bf16, 1.0),
@@ -374,7 +374,7 @@ pub const glu_bwd_cases: []const KernelCase(quant_launch.GluBwdParams) = &.{
         .tolerances = .{ .dz = tol_bf16_approx, .out_dz_fp8 = null, .out_dz_scale = null, .out_h = null },
     },
     .{
-        .id = "glu_bwd_geglu_with_optional_outputs",
+        .id = "glu_bwd_geglu_tanh_with_fp8_h_130x512",
         .min_sm_arch = 89,
         .inputs = .{
             .dh = ib.gaussian(.{ Axis.fixed(130), Axis.fixed(512) }, .bf16, 1.0),
@@ -399,8 +399,8 @@ pub const glu_bwd_cases: []const KernelCase(quant_launch.GluBwdParams) = &.{
 
 pub const glu_quantize_mxfp8_bwd_cases: []const KernelCase(quant_launch.GluQuantizeMxfp8BwdParams) = &.{
     .{
-        .id = "glu_quant_mxfp8_bwd_swiglu_bench",
-        .dynamic_group = "glu_mxfp8_bwd_h2048",
+        .id = "glu_quantize_mxfp8_bwd_swiglu_2048x2048",
+        .dynamic_group = "glu_quantize_mxfp8_bwd_swiglu_h2048",
         .benchmark = true,
         .min_sm_arch = 89,
         .inputs = .{
@@ -420,7 +420,7 @@ pub const glu_quantize_mxfp8_bwd_cases: []const KernelCase(quant_launch.GluQuant
         },
     },
     .{
-        .id = "glu_quant_mxfp8_bwd_geglu",
+        .id = "glu_quantize_mxfp8_bwd_geglu_tanh_130x512",
         .min_sm_arch = 89,
         .inputs = .{
             .dh = ib.gaussian(.{ Axis.fixed(130), Axis.fixed(512) }, .bf16, 1.0),
