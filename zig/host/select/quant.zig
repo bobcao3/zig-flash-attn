@@ -45,8 +45,12 @@ pub const GluBwdMode = enum {
 };
 
 pub const swizzled_threads: u32 = 256;
+pub const narrow_row_threads: u32 = 128;
+pub const column_mxfp8_threads: u32 = 512;
 pub const swizzled_chunk_values: u64 = 16;
 pub const row_chunks: u64 = 4;
+pub const held_rowwise_narrow_max_width: u64 = narrow_row_threads * swizzled_chunk_values; // 2048
+pub const held_rowwise_mid_max_width: u64 = swizzled_threads * swizzled_chunk_values; // 4096
 pub const held_rowwise_max_width: u64 = swizzled_threads * row_chunks * swizzled_chunk_values; // 16384
 
 pub const linear_quantize_threads: u32 = 256;
@@ -57,6 +61,7 @@ pub const glu_row_chunks: u64 = 6;
 pub const glu_one_pass_max_hidden: u64 = glu_threads * glu_row_chunks * glu_chunk_values; // 24576
 
 pub const glu_bwd_threads: u32 = 128;
+pub const glu_bwd_operands_threads: u32 = 512;
 pub const qk_rope_threads: u32 = 256;
 
 pub const atom_rows: u64 = 128;
@@ -110,6 +115,34 @@ fn mxfp8KernelId(axis: Mxfp8Axis, elem: Element) u16 {
             .bf16 => types.opsKernelId("mxfp8_quant_dual_bf16"),
             .f32 => types.opsKernelId("mxfp8_quant_dual_f32"),
         },
+    };
+}
+
+fn fp8RowwiseHeldKernelId(elem: Element, width: u64) struct { id: u16, threads: u32 } {
+    if (width <= held_rowwise_narrow_max_width) {
+        return .{
+            .id = switch (elem) {
+                .bf16 => types.opsKernelId("fp8_rowwise_quant_held_narrow_bf16"),
+                .f32 => types.opsKernelId("fp8_rowwise_quant_held_narrow_f32"),
+            },
+            .threads = narrow_row_threads,
+        };
+    }
+    if (width <= held_rowwise_mid_max_width) {
+        return .{
+            .id = switch (elem) {
+                .bf16 => types.opsKernelId("fp8_rowwise_quant_held_mid_bf16"),
+                .f32 => types.opsKernelId("fp8_rowwise_quant_held_mid_f32"),
+            },
+            .threads = swizzled_threads,
+        };
+    }
+    return .{
+        .id = switch (elem) {
+            .bf16 => types.opsKernelId("fp8_rowwise_quant_held_bf16"),
+            .f32 => types.opsKernelId("fp8_rowwise_quant_held_f32"),
+        },
+        .threads = swizzled_threads,
     };
 }
 
@@ -250,15 +283,18 @@ pub fn selectQuantizeMxfp8(
         },
         .col, .dual => blk: {
             const code_width = types.alignUp(width, atom_rows);
-            const gx = types.ceilDiv((scale_rows / mxfp8_block) * (code_width / 2), swizzled_threads);
-            break :blk .{ try toGridDim(gx), 1, 1 };
+            break :blk .{ try toGridDim(code_width / atom_rows), try toGridDim(scale_rows / mxfp8_block), 1 };
         },
+    };
+    const block_threads: u32 = switch (axis) {
+        .row => swizzled_threads,
+        .col, .dual => column_mxfp8_threads,
     };
     return .{
         .kernel_id = kernel_id,
         .launch = .{
             .grid = grid,
-            .block = .{ swizzled_threads, 1, 1 },
+            .block = .{ block_threads, 1, 1 },
         },
     };
 }
@@ -277,14 +313,25 @@ pub fn selectQuantizeFp8(
     switch (granularity) {
         .rowwise => {
             const held = width <= held_rowwise_max_width;
-            const gx = if (held) rows else types.ceilDiv(rows, swizzled_threads / 32);
+            if (held) {
+                const pick = fp8RowwiseHeldKernelId(elem, width);
+                return .{
+                    .kernel_id = pick.id,
+                    .launch = .{
+                        .grid = .{ try toGridDim(rows), 1, 1 },
+                        .block = .{ pick.threads, 1, 1 },
+                    },
+                    .held = true,
+                };
+            }
+            const gx = types.ceilDiv(rows, swizzled_threads / 32);
             return .{
-                .kernel_id = fp8SwizzledKernelId(.rowwise, elem, false, held),
+                .kernel_id = fp8SwizzledKernelId(.rowwise, elem, false, false),
                 .launch = .{
                     .grid = .{ try toGridDim(gx), 1, 1 },
                     .block = .{ swizzled_threads, 1, 1 },
                 },
-                .held = held,
+                .held = false,
             };
         },
         .tensorwise => {
@@ -439,11 +486,17 @@ pub fn selectGluBwd(
 ) !Plan {
     try requireSm89(dev);
     const scale_rows = types.alignUp(rows, atom_rows);
-    const width_arg = switch (mode) {
-        .mxfp8_operands => types.alignUp(hidden, atom_rows),
-        .bf16 => hidden,
-    };
-    const gx = types.ceilDiv((scale_rows / mxfp8_block) * (width_arg / 2), glu_bwd_threads);
+    if (mode == .mxfp8_operands) {
+        const padded = types.alignUp(hidden, atom_rows);
+        return .{
+            .kernel_id = gluBwdKernelId(mode, act),
+            .launch = .{
+                .grid = .{ try toGridDim(padded / atom_rows), try toGridDim(scale_rows / mxfp8_block), 1 },
+                .block = .{ glu_bwd_operands_threads, 1, 1 },
+            },
+        };
+    }
+    const gx = types.ceilDiv((scale_rows / mxfp8_block) * (hidden / 2), glu_bwd_threads);
     return .{
         .kernel_id = gluBwdKernelId(mode, act),
         .launch = .{

@@ -306,6 +306,7 @@ pub fn SharedStorage(
             }
 
             pub fn restart(load: *Load, work: anytype) void {
+                nvptx.barrierSyncAligned(.work_group, null);
                 load.* = .init(load.params, .{}, work);
                 load.copyQuery(work, 0);
                 cp_async.commitGroup();
@@ -313,7 +314,8 @@ pub fn SharedStorage(
                 nvptx.barrierSyncAligned(.work_group, null);
             }
 
-            pub fn finish(_: *const Load, _: u32, _: u32, _: anytype) void {
+            pub fn finish(_: *const Load, iteration: u32, count: u32, _: anytype) void {
+                if (iteration + 1 >= count) return;
                 cp_async.waitGroup(0);
                 bwd_steps.loopBarrier(schedule);
             }
@@ -857,17 +859,39 @@ pub fn FlashAttnBwdSm80(
         /// parts after the products of each step.
         pub fn accumulateDkv(
             accumulators: *DkvAccumulators,
-            _: *const Storage.Load,
+            load: *const Storage.Load,
             iteration: u32,
             operands: *const Operands,
             query_gradient: anytype,
             rows: u32,
         ) void {
+            accumulateDkvRange(
+                accumulators,
+                load,
+                iteration,
+                operands,
+                query_gradient,
+                rows,
+                0,
+                block_m / 16,
+            );
+        }
+
+        pub fn accumulateDkvRange(
+            accumulators: *DkvAccumulators,
+            _: *const Storage.Load,
+            iteration: u32,
+            operands: *const Operands,
+            query_gradient: anytype,
+            rows: u32,
+            comptime k_begin: u32,
+            comptime k_end: u32,
+        ) void {
             @setEvalBranchQuota(100_000);
             const buffer = iteration % stages;
-            const k_steps_kv = block_m / 16;
+            const k_steps_range = k_end - k_begin;
             const interleaved = @TypeOf(query_gradient) != void;
-            inline for (0..k_steps_kv) |k_step| {
+            inline for (k_begin..k_end) |k_step| {
                 const skips = tiling.skips_padding_rows and !interleaved and k_step > 0;
                 if (!skips or k_step * 16 < rows) {
                     var dv_a: [row_tiles]@Vector(4, u32) = undefined;
@@ -889,8 +913,8 @@ pub fn FlashAttnBwdSm80(
                 }
                 if (@TypeOf(query_gradient) != void) {
                     const reductions = @TypeOf(query_gradient.*).reductions;
-                    const part = (reductions + k_steps_kv - 1) / k_steps_kv;
-                    query_gradient.add(k_step * part, part);
+                    const part = (reductions + k_steps_range - 1) / k_steps_range;
+                    query_gradient.add((k_step - k_begin) * part, part);
                 }
             }
         }

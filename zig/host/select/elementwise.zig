@@ -36,8 +36,9 @@ pub fn selectRandn(dev: types.DeviceInfo, dtype: RandnDtype, count: u64) !RandnP
         };
     }
 
-    const quads = types.ceilDiv(count, @as(u64, 4));
-    const grid_x_u64 = types.ceilDiv(quads, @as(u64, threads));
+    const elems_per_thread: u64 = 4 * @as(u64, configs.ops.randn.quadsPerThread(dtype));
+    const groups = types.ceilDiv(count, elems_per_thread);
+    const grid_x_u64 = types.ceilDiv(groups, @as(u64, threads));
     if (grid_x_u64 > std.math.maxInt(u32)) return error.GridTooLarge;
 
     return .{
@@ -110,7 +111,7 @@ pub fn selectAxpby(
     const total_bytes: u64 = active_tensors *| count *| elem_bytes;
 
     var shared_bytes: u32 = 0;
-    if (active_reads > 0 and dev.max_shared_mem_per_sm > 0 and total_bytes > dev.l2_cache_bytes) {
+    if (active_reads > 0 and dev.max_shared_mem_per_sm > 0 and total_bytes >= dev.l2_cache_bytes / 2) {
         const target_ctas: u32 = if (active_reads == 1) 4 else 1;
         const raw_smem: u32 = dev.max_shared_mem_per_sm / (target_ctas + 1) + 1;
         const aligned_smem: u32 = types.alignUp(raw_smem, @as(u32, 1024));

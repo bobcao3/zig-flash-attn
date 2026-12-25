@@ -94,7 +94,7 @@ pub fn RmsNorm(comptime options: Options, comptime size: Size) type {
                     factors.weights = loadRow(weight_element, position, factors.w);
                 }
                 if (options.residual != .none) {
-                    factors.residuals = loadRow(residual_element, position, factors.r);
+                    factors.residuals = loadRowStreaming(residual_element, position, factors.r);
                 }
             }
 
@@ -104,7 +104,7 @@ pub fn RmsNorm(comptime options: Options, comptime size: Size) type {
                 comptime slot: u32,
             ) Packed(weight_element) {
                 if (options.weight == .none) return std.mem.zeroes(Packed(weight_element));
-                return bitsOf(weight_element, factors.weights, factors.w, position, slot);
+                return bitsOf(weight_element, false, factors.weights, factors.w, position, slot);
             }
 
             inline fn residualBits(
@@ -113,17 +113,22 @@ pub fn RmsNorm(comptime options: Options, comptime size: Size) type {
                 comptime slot: u32,
             ) Packed(residual_element) {
                 if (options.residual == .none) return std.mem.zeroes(Packed(residual_element));
-                return bitsOf(residual_element, factors.residuals, factors.r, position, slot);
+                return bitsOf(residual_element, true, factors.residuals, factors.r, position, slot);
             }
 
             inline fn bitsOf(
                 comptime element: Element,
+                comptime streaming: bool,
                 row: Row(element),
                 base: OptionalInput,
                 position: anytype,
                 comptime slot: u32,
             ) Packed(element) {
-                return if (preloaded) row[slot] else load(element, base, position.chunk(slot));
+                if (preloaded) return row[slot];
+                return if (streaming)
+                    loadStreaming(element, base, position.chunk(slot))
+                else
+                    load(element, base, position.chunk(slot));
             }
         };
 
@@ -255,6 +260,7 @@ pub fn RmsNorm(comptime options: Options, comptime size: Size) type {
 
         inline fn processRow(position: anytype, inputs: Inputs, operands: Operands) void {
             const row = position.row;
+            const loaded_x = loadRowStreaming(options.x, position, rowOf(options.x, inputs.x, row, inputs.x_stride));
             var factors: Factors = .{
                 .w = if (options.weight != .none)
                     broadcastRow(weight_element, inputs.w, row, inputs.w_stride, inputs.w_group_rows)
@@ -266,8 +272,7 @@ pub fn RmsNorm(comptime options: Options, comptime size: Size) type {
                     inputs.r,
             };
             factors.preload(position);
-            const loaded_x = loadRow(options.x, position, rowOf(options.x, inputs.x, row, inputs.x_stride));
-            finish(operands, position, factors, loaded_x);
+            finish(false, operands, position, factors, loaded_x);
         }
 
         pub fn Bulk(comptime bulk: type) type {
@@ -370,7 +375,7 @@ pub fn RmsNorm(comptime options: Options, comptime size: Size) type {
                         if (issuer and k + stages < count) {
                             loader.issue(tile + stages * step, buffer, &full[stage]);
                         }
-                        finish(.{
+                        finish(true, .{
                             .y = y,
                             .y_stride = y_stride,
                             .y_scales = y_scales,
@@ -400,6 +405,7 @@ pub fn RmsNorm(comptime options: Options, comptime size: Size) type {
 
         /// Normalizes `x`, applies `(a + w)` and optional `+ r`, and stores the results of a row.
         inline fn finish(
+            comptime reuse_partials: bool,
             operands: Operands,
             position: anytype,
             factors: Factors,
@@ -414,11 +420,12 @@ pub fn RmsNorm(comptime options: Options, comptime size: Size) type {
             const y_stride = operands.y_stride;
             const y_scales = operands.y_scales;
             const y_scale_stride = operands.y_scale_stride;
-            const inv_rms = reciprocalRoot(options.x, position, loaded_x, width, epsilon);
+            const need_post_barrier = reuse_partials or options.output == .fp8_rowwise;
+            const inv_rms = reciprocalRoot(options.x, need_post_barrier, position, loaded_x, width, epsilon);
             if (options.output == .fp8_rowwise) {
                 const row_scale = y_scales + @as(u64, row) * y_scale_stride;
                 const codes = fp8Row(y, row, y_stride);
-                return quantizeRow(position, loaded_x, inv_rms, a, factors, codes, row_scale, row < rows);
+                return quantizeRow(reuse_partials, position, loaded_x, inv_rms, a, factors, codes, row_scale, row < rows);
             }
             const codes = fp8Row(y, row, y_stride);
             if ((options.output == .fp8_blockwise or options.output == .fp8_blockwise_e8m0) and slots >= 2) {
@@ -502,35 +509,65 @@ pub fn RmsNorm(comptime options: Options, comptime size: Size) type {
                     own_amax = if (slot % 2 == 0) word << 16 else word & 0xffff_0000;
                 }
             }
+            const own_amax_f32: f32 = @bitCast(own_amax & 0x7fff_ffff);
             const own_scale = if (scale_format == .e8m0)
-                fp8.e8m0OfBf16Amax(@bitCast(own_amax & 0x7fff_ffff))
-            else
-                fp8.scaleOf(.f32, @bitCast(own_amax & 0x7fff_ffff));
-            const own_shared = Quantizer.sharedPart(own_scale);
-            const warp_lane = (@workItemId(1) * @workGroupSize(0) + @workItemId(0)) % 32;
-            const group_first = warp_lane - warp_lane % scale_block;
-            var quantizers: [slots]Quantizer = undefined;
-            inline for (&quantizers, 0..) |*quantizer, slot| {
-                const source = group_first + @as(u32, slot);
-                const shared = shuffleIndex(u32, own_shared, source);
-                const scale: fp8.Scale(scale_format) = if (scale_format == .f32)
-                    shuffleIndex(f32, own_scale, source)
-                else
-                    0;
-                quantizer.* = .fromShared(scale, shared);
-            }
-            storeCodes(Quantizer, position, codes, quantizers, words);
+                fp8.e8m0OfBf16Amax(own_amax_f32)
+            else blk: {
+                const q = own_amax_f32 * (1.0 / @as(f32, fp8.e4m3_max));
+                break :blk if (q == 0) @as(f32, 1.0) else q;
+            };
             const group_lane = position.lane % chunks_per_scale_group;
             const first_chunk = position.lane - group_lane + group_lane * position.threads_per_row;
             if (group_lane < slots and first_chunk < position.chunks) {
                 const scale_group_index: u64 = first_chunk / chunks_per_scale_group;
                 y_scales[scale_group_index * y_scale_stride + position.row] = own_scale;
             }
+            const warp_lane = (@workItemId(1) * @workGroupSize(0) + @workItemId(0)) % 32;
+            const group_first = warp_lane - warp_lane % scale_block;
+            if (scale_format == .f32) {
+                if (nvptx.voteSync(.all, !(own_scale < 0x1p-64), .all)) {
+                    const own_inv = nvptx.math.rcpApproxF32(true, own_scale);
+                    var inv_scales: [slots]f32 = undefined;
+                    inline for (&inv_scales, 0..) |*inv, slot| {
+                        inv.* = shuffleIndex(f32, own_inv, group_first + @as(u32, slot));
+                    }
+                    inline for (inv_scales, words, 0..) |inv, word, slot| {
+                        if (position.holds(slot)) {
+                            codes[position.chunk(slot)] = quantizeMulCodes(false, word, inv, 1.0);
+                        }
+                    }
+                } else {
+                    const prescale: f32 = if (own_scale < 0x1p-64) 0x1p100 else 1.0;
+                    const own_inv = nvptx.math.rcpApproxF32(false, own_scale * prescale);
+                    var inv_scales: [slots]f32 = undefined;
+                    var prescales: [slots]f32 = undefined;
+                    inline for (&inv_scales, &prescales, 0..) |*inv, *ps, slot| {
+                        const source = group_first + @as(u32, slot);
+                        inv.* = shuffleIndex(f32, own_inv, source);
+                        ps.* = shuffleIndex(f32, prescale, source);
+                    }
+                    inline for (inv_scales, prescales, words, 0..) |inv, ps, word, slot| {
+                        if (position.holds(slot)) {
+                            codes[position.chunk(slot)] = quantizeMulCodes(true, word, inv, ps);
+                        }
+                    }
+                }
+            } else {
+                const own_shared = Quantizer.sharedPart(own_scale);
+                var quantizers: [slots]Quantizer = undefined;
+                inline for (&quantizers, 0..) |*quantizer, slot| {
+                    const source = group_first + @as(u32, slot);
+                    const shared = shuffleIndex(u32, own_shared, source);
+                    quantizer.* = .fromShared(0, shared);
+                }
+                storeCodes(Quantizer, position, codes, quantizers, words);
+            }
         }
 
         /// Every work item of a row needs the scale of the whole row. Each work item therefore
         /// keeps its results in registers until `overRow` returns the row maximum.
         inline fn quantizeRow(
+            comptime need_post_barrier: bool,
             position: anytype,
             loaded_x: Row(options.x),
             inv_rms: f32,
@@ -547,7 +584,7 @@ pub fn RmsNorm(comptime options: Options, comptime size: Size) type {
                 if (position.holds(slot)) result.* = outputBf16(x_bits, inv_rms, a, factors, position, slot);
                 amax = fp8.maxNan(amax, fp8.amaxOfBf16(result.*));
             }
-            const scale = fp8.scaleOf(.f32, overRow(fp8.maxNan, position, amax));
+            const scale = fp8.scaleOf(.f32, overRow(fp8.maxNan, need_post_barrier, position, amax));
             if (in_rows and position.lane == 0) row_scale[0] = scale;
             const Quantizer = fp8.Quantizer(.f32);
             storeCodes(Quantizer, position, codes, @splat(.init(scale)), results);
@@ -613,6 +650,28 @@ pub fn RmsNorm(comptime options: Options, comptime size: Size) type {
             }
         }
 
+        inline fn quantizeMulCodes(
+            comptime with_prescale: bool,
+            words: bf16.Chunk,
+            inv_scale: f32,
+            prescale: f32,
+        ) fp8.Codes {
+            const inv_pair = pair.splat(inv_scale);
+            const ps_pair = pair.splat(prescale);
+            var quotients: [4]Pair = undefined;
+            inline for (&quotients, 0..) |*q, word| {
+                const vals = bf16.unpack(words[word]);
+                q.* = pair.mul(if (with_prescale) pair.mul(vals, ps_pair) else vals, inv_pair);
+            }
+            var result: fp8.Codes = undefined;
+            inline for (0..2) |half| {
+                const low = quotients[2 * half];
+                const high = quotients[2 * half + 1];
+                result[half] = @backingInt(nvptx.E4m3x4.fromF32(low[0], low[1], high[0], high[1]));
+            }
+            return result;
+        }
+
         inline fn loadRow(
             comptime element: Element,
             position: anytype,
@@ -625,9 +684,22 @@ pub fn RmsNorm(comptime options: Options, comptime size: Size) type {
             return row;
         }
 
+        inline fn loadRowStreaming(
+            comptime element: Element,
+            position: anytype,
+            start: anytype,
+        ) Row(element) {
+            var row: Row(element) = undefined;
+            inline for (&row, 0..) |*bits, slot| {
+                if (position.holds(slot)) bits.* = loadStreaming(element, start, position.chunk(slot));
+            }
+            return row;
+        }
+
         /// Returns `rsqrt(mean(v * v) + epsilon)` over the values `v` of the row.
         inline fn reciprocalRoot(
             comptime element: Element,
+            comptime need_post_barrier: bool,
             position: anytype,
             row: Row(element),
             width: u32,
@@ -646,8 +718,9 @@ pub fn RmsNorm(comptime options: Options, comptime size: Size) type {
                     }
                 }
             }
-            const sum = overRow(add, position, squares[0] + squares[1]);
-            return nvptx.math.rsqrtApproxF32(false, sum / @as(f32, @floatFromInt(width)) + epsilon);
+            const sum = overRow(add, need_post_barrier, position, squares[0] + squares[1]);
+            const inv_width = nvptx.math.rcpApproxF32(true, @as(f32, @floatFromInt(width)));
+            return nvptx.math.rsqrtApproxF32(false, sum * inv_width + epsilon);
         }
 
         /// Combines the values of the work items of a row with `combine`. Rows of whole warps
@@ -656,6 +729,7 @@ pub fn RmsNorm(comptime options: Options, comptime size: Size) type {
         /// finish reading (PTX ISA 9.7.15.1).
         inline fn overRow(
             comptime combine: fn (f32, f32) callconv(.@"inline") f32,
+            comptime need_post_barrier: bool,
             position: anytype,
             value: f32,
         ) f32 {
@@ -672,7 +746,7 @@ pub fn RmsNorm(comptime options: Options, comptime size: Size) type {
             nvptx.barrierSyncAligned(.work_group, null);
             const lane = position.lane % 32;
             const partial = if (lane < warps_per_row) partials[first_warp + lane] else 0;
-            nvptx.barrierSyncAligned(.work_group, null);
+            if (need_post_barrier) nvptx.barrierSyncAligned(.work_group, null);
             return overWarp(combine, partial);
         }
 
@@ -702,7 +776,7 @@ pub fn RmsNorm(comptime options: Options, comptime size: Size) type {
         ) SlotPairs {
             const x_values = unpack(options.x, x_bits);
             const inv_rms_pair = pair.splat(inv_rms);
-            const a_pair = pair.splat(a);
+            const a_inv_rms_pair = pair.splat(a * inv_rms);
             const w_values: SlotPairs = if (options.weight == .none)
                 undefined
             else
@@ -713,12 +787,34 @@ pub fn RmsNorm(comptime options: Options, comptime size: Size) type {
                 unpack(residual_element, factors.residualBits(position, slot));
             var results: SlotPairs = undefined;
             inline for (&results, x_values, 0..) |*result, x_pair, index| {
-                const normed = pair.mul(x_pair, inv_rms_pair);
-                const scale = if (options.weight == .none) a_pair else pair.add(a_pair, w_values[index]);
-                const scaled = pair.mul(normed, scale);
-                result.* = if (options.residual == .none) scaled else pair.add(scaled, r_values[index]);
+                const scale = if (options.weight == .none)
+                    a_inv_rms_pair
+                else
+                    pair.fma(w_values[index], inv_rms_pair, a_inv_rms_pair);
+                result.* = if (options.residual == .none)
+                    pair.mul(x_pair, scale)
+                else
+                    pair.fma(x_pair, scale, r_values[index]);
             }
             return results;
+        }
+
+        /// Loads the values of chunk `chunk` from a row of `element` values at `start`, bypassing
+        /// L1 (`L1::no_allocate`) and marking L2 `evict_first` (PTX ISA 9.7.8.8) so read-once
+        /// inputs do not evict reusable weights from L1 or output scale lines from L2.
+        inline fn loadStreaming(comptime element: Element, start: anytype, chunk: u32) Packed(element) {
+            const evict_first = nvptx.cache.createpolicy(.evict_first, null, 1.0);
+            switch (Packed(element)) {
+                HalfChunk => {
+                    const halves: [*]allowzero addrspace(.global) const HalfChunk = @ptrCast(start);
+                    return nvptx.cache.loadWithPolicy(.{ .l1_eviction_priority = .no_allocate }, &halves[chunk], evict_first);
+                },
+                Chunk => return nvptx.cache.loadWithPolicy(.{ .l1_eviction_priority = .no_allocate }, &start[chunk], evict_first),
+                else => return .{
+                    nvptx.cache.loadWithPolicy(.{ .l1_eviction_priority = .no_allocate }, &start[2 * chunk], evict_first),
+                    nvptx.cache.loadWithPolicy(.{ .l1_eviction_priority = .no_allocate }, &start[2 * chunk + 1], evict_first),
+                },
+            }
         }
 
         /// Loads the values of chunk `chunk` from a row of `element` values at `start`.

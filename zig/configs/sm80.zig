@@ -33,7 +33,12 @@ pub const Sm80BwdSchedule = struct {
                 .key_block_major = true,
                 .decode_work_twice = true,
             },
-            128 => .{ .interleaved_dq_reduction = true, .decode_work_twice = true },
+            128 => .{
+                .interleaved_dq_reduction = true,
+                .dq_column_splits = 4,
+                .plain_loop_barriers = true,
+                .decode_work_twice = true,
+            },
             256 => .{ .dq_column_splits = 2 },
             else => .{},
         };
@@ -200,9 +205,10 @@ fn forwardSm80Short(head_dim: u32) Sm80FwdTiling {
     var tiling = forwardSm80(head_dim);
     tiling.block_m = 64;
     tiling.block_n = 64;
-    tiling.stages = 1;
+    tiling.stages = 3;
+    tiling.prefetch_stages = 2;
     tiling.q_in_regs = true;
-    tiling.separate_v_empty = true;
+    tiling.separate_v_empty = false;
     return tiling;
 }
 

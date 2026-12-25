@@ -87,9 +87,31 @@ pub fn Steps(
             iteration: u32,
             operands: *const Operands,
         ) void {
+            const rows = step.block_info.row_count;
+            const splits = schedule.dq_column_splits;
+            const split_tiles = tiles_dq / splits;
+            const k_steps_kv = block_m / 16;
+            if (splits > 1 and k_steps_kv % splits == 0) {
+                const k_per_split = k_steps_kv / splits;
+                inline for (0..splits) |split| {
+                    const dq = queryGradientGemm(operands, {}, split_tiles, split * split_tiles);
+                    const gradient: QueryGradient(split_tiles) =
+                        .init(params, work, step, dq, split * split_tiles);
+                    Backward.accumulateDkvRange(
+                        accumulators,
+                        load,
+                        iteration,
+                        operands,
+                        &gradient,
+                        rows,
+                        split * k_per_split,
+                        (split + 1) * k_per_split,
+                    );
+                }
+                return;
+            }
             const dq = queryGradientGemm(operands, {}, tiles_dq, 0);
             const gradient: QueryGradient(tiles_dq) = .init(params, work, step, dq, 0);
-            const rows = step.block_info.row_count;
             Backward.accumulateDkv(accumulators, load, iteration, operands, &gradient, rows);
         }
 

@@ -2,8 +2,8 @@ const ops = @import("root.zig");
 
 pub const Element = enum { bf16, f32 };
 
-pub const threads = 128;
-pub const chunks_per_thread = 1;
+pub const threads = 64;
+pub const chunks_per_thread = 4;
 
 pub fn kernelName(comptime element: Element) []const u8 {
     return "axpby_" ++ @tagName(element);

@@ -21,7 +21,7 @@ pub const variants: []const Variant = &.{
     .{ .scaling = .block128 },
     .{ .scaling = .mxfp8 },
 };
-pub const Kind = enum { store, gated, glu };
+pub const Kind = enum { store, gated, glu, qkv_prep };
 pub const GluActivation = enum(u32) { swiglu, geglu_tanh };
 pub const Element = enum { bf16, f32 };
 pub const Quantizer = enum { rows, tiles, tensorwise, amax };
@@ -50,15 +50,10 @@ pub const Tiling = struct {
     pub fn sharedBytes(tiling: Tiling, scaling: Scaling) u32 {
         const operands = (tiling.tile_m + tiling.tile_n) * tiling.tile_k;
         const scales = switch (scaling) {
-            .rowwise => 0,
+            .rowwise, .mxfp8 => 0,
             .block128 => @max(1, tiling.tile_k / scale_group) * (tiling.tile_m + 4) * @sizeOf(f32),
-            .mxfp8 => tiling.tile_k / mxfp8_atom_k * (tiling.tile_m + tiling.tile_n) * @sizeOf(u32),
         };
-        const warp_scales = switch (scaling) {
-            .mxfp8 => tiling.threads() / 32 * (tiling.tile_k / 32 / tiling.k_warps) *
-                (tiling.warp_m + tiling.warp_n) * @sizeOf(f32),
-            else => 0,
-        };
+        const warp_scales = 0;
         return tiling.stages * (operands + scales) + warp_scales;
     }
 };
@@ -122,12 +117,14 @@ pub const tilings: []const Tiling = &.{
     tiling_128x64x256,
 };
 
-/// The scale atoms of `mxfp8` kernels leave room for fewer operand stages in the shared memory
-/// of a work group (99 KiB on sm_89).
+/// `mxfp8` kernels load 512-byte scale atoms directly through L1 cache, leaving the full 99 KiB
+/// shared memory budget for operand stages.
 pub const mxfp8_tilings: []const Tiling = &.{
-    .{ .tile_m = 128, .tile_n = 128, .tile_k = 128, .stages = 2, .warp_m = 64, .warp_n = 64, .k_warps = 1 },
+    .{ .tile_m = 128, .tile_n = 256, .tile_k = 128, .stages = 2, .warp_m = 64, .warp_n = 64, .k_warps = 1 },
+    .{ .tile_m = 128, .tile_n = 128, .tile_k = 128, .stages = 3, .warp_m = 32, .warp_n = 64, .k_warps = 1 },
     .{ .tile_m = 64, .tile_n = 128, .tile_k = 128, .stages = 3, .warp_m = 32, .warp_n = 64, .k_warps = 2 },
     .{ .tile_m = 32, .tile_n = 64, .tile_k = 256, .stages = 3, .warp_m = 32, .warp_n = 32, .k_warps = 4 },
+    .{ .tile_m = 32, .tile_n = 32, .tile_k = 256, .stages = 5, .warp_m = 32, .warp_n = 32, .k_warps = 8 },
 };
 
 pub fn tilingsOf(comptime variant: Variant) []const Tiling {
@@ -142,6 +139,9 @@ pub fn gemmName(
     comptime tiling: Tiling,
 ) []const u8 {
     if (variant.scaling == .mxfp8) {
+        if (kind == .qkv_prep) {
+            return std.fmt.comptimePrint("mxfp8_mm_qkv_prep_d128_sm89_{d}x{d}", .{ tiling.tile_m, tiling.tile_n });
+        }
         const operation = if (kind == .glu) "glu" else "abt";
         return std.fmt.comptimePrint("mxfp8_mm_{s}_sm89_{d}x{d}", .{ operation, tiling.tile_m, tiling.tile_n });
     }
@@ -192,9 +192,10 @@ fn gemmKernels() []const ops.Kernel {
     for (variants) |variant| {
         for (tilingsOf(variant)) |tiling| {
             const glu: []const Kind = if (hasGlu(variant, tiling)) &.{.glu} else &.{};
+            const qkv: []const Kind = if (hasQkvPrep(variant, tiling)) &.{.qkv_prep} else &.{};
             const low_rank: []const []const u8 = if (variant.scaling == .mxfp8) &.{lowRankName(tiling)} else &.{};
             var names: []const []const u8 = low_rank;
-            for (kinds(variant) ++ glu) |kind| names = names ++ .{gemmName(variant, kind, tiling)};
+            for (kinds(variant) ++ glu ++ qkv) |kind| names = names ++ .{gemmName(variant, kind, tiling)};
             for (names) |name| {
                 kernels = kernels ++ .{ops.Kernel{
                     .name = name,
@@ -225,6 +226,10 @@ pub fn hasGlu(comptime variant: Variant, comptime tiling: Tiling) bool {
         .mxfp8 => std.meta.eql(tiling, mxfp8_tilings[0]),
         .rowwise => variant.accumulation == .chains and std.meta.eql(tiling, tiling_128x256x128),
     };
+}
+
+pub fn hasQkvPrep(comptime variant: Variant, comptime tiling: Tiling) bool {
+    return variant.scaling == .mxfp8 and std.meta.eql(tiling, mxfp8_tilings[0]);
 }
 
 fn quantizerKernels() []const ops.Kernel {

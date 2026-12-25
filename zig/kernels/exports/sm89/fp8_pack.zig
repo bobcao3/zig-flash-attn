@@ -21,8 +21,14 @@ comptime {
         @export(&fp8_pack.RowQuantizer(element).kernel, .{
             .name = configurations.kernelName(.rowwise, element, .f32),
         });
-        @export(&fp8_pack.HeldRowQuantizer(element).kernel, .{
+        @export(&fp8_pack.HeldRowQuantizer(element, configurations.threads, configurations.row_chunks).kernel, .{
             .name = configurations.kernelName(.rowwise_held, element, .f32),
+        });
+        @export(&fp8_pack.HeldRowQuantizer(element, configurations.narrow_row_threads, 1).kernel, .{
+            .name = configurations.kernelName(.rowwise_held_narrow, element, .f32),
+        });
+        @export(&fp8_pack.HeldRowQuantizer(element, configurations.threads, 1).kernel, .{
+            .name = configurations.kernelName(.rowwise_held_mid, element, .f32),
         });
         @export(&fp8_pack.ColumnQuantizer(element, false).kernel, .{
             .name = configurations.kernelName(.columnwise, element, .e8m0),

@@ -36,13 +36,15 @@ pub fn Axpby(comptime element: Element) type {
         } }) void {
             const chunks = count / values_per_chunk;
             const first = @as(u64, @workGroupId(0)) * threads * chunks_per_thread + @workItemId(0);
+            const evict_first = nvptx.cache.createpolicy(.evict_first, null, 1.0);
             var xs: [chunks_per_thread]Chunk = @splat(@splat(0));
             var ys: [chunks_per_thread]Chunk = @splat(@splat(0));
             inline for (&xs, &ys, 0..) |*x_chunk, *y_chunk, i| {
                 const index = first + i * threads;
                 if (index < chunks) {
-                    if (alpha != 0) x_chunk.* = x[index];
-                    if (beta != 0) y_chunk.* = y[index];
+                    // PTX ISA 9.7.8.8: bypass L1 and mark L2 evict-first for read-once inputs.
+                    if (alpha != 0) x_chunk.* = nvptx.cache.loadWithPolicy(.{ .l1_eviction_priority = .no_allocate }, &x[index], evict_first);
+                    if (beta != 0) y_chunk.* = nvptx.cache.loadWithPolicy(.{ .l1_eviction_priority = .no_allocate }, &y[index], evict_first);
                 }
             }
             inline for (xs, ys, 0..) |x_chunk, y_chunk, i| {

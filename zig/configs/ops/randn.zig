@@ -12,6 +12,14 @@ pub const Dtype = enum(u8) {
 pub const threads: u32 = 256;
 pub const quads_per_thread: u32 = 1;
 
+pub fn quadsPerThread(dtype: Dtype) u32 {
+    return switch (dtype) {
+        .f32 => 1,
+        .bf16, .f16 => 2,
+        .fp8_e4m3, .fp8_e5m2 => 4,
+    };
+}
+
 pub fn kernelName(comptime dtype: Dtype) []const u8 {
     return "randn_" ++ @tagName(dtype);
 }
@@ -23,15 +31,13 @@ pub const modules: []const ops.Module = &.{.{
     .family = .elementwise,
     .arch = 80,
     .kernels = &.{
-        .{ .name = kernelName(.f32), .launch = launch },
-        .{ .name = kernelName(.bf16), .launch = launch },
-        .{ .name = kernelName(.f16), .launch = launch },
-        .{ .name = kernelName(.fp8_e4m3), .launch = launch },
-        .{ .name = kernelName(.fp8_e5m2), .launch = launch },
+        .{ .name = kernelName(.f32), .launch = .{ .threads = threads, .chunks_per_thread = quadsPerThread(.f32) } },
+        .{ .name = kernelName(.bf16), .launch = .{ .threads = threads, .chunks_per_thread = quadsPerThread(.bf16) } },
+        .{ .name = kernelName(.f16), .launch = .{ .threads = threads, .chunks_per_thread = quadsPerThread(.f16) } },
+        .{ .name = kernelName(.fp8_e4m3), .launch = .{ .threads = threads, .chunks_per_thread = quadsPerThread(.fp8_e4m3) } },
+        .{ .name = kernelName(.fp8_e5m2), .launch = .{ .threads = threads, .chunks_per_thread = quadsPerThread(.fp8_e5m2) } },
     },
 }};
-
-const launch: ops.Launch = .{ .threads = threads, .chunks_per_thread = quads_per_thread };
 
 pub const Seed = struct {
     k0: u32,
@@ -134,7 +140,6 @@ pub fn Gaussian(comptime Math: type) type {
             const clamped = if (neg_two_ln <= 0.0) @as(f32, 0.0) else neg_two_ln;
             const radius = Math.sqrt(clamped);
 
-            const quadrant: u32 = r1 >> 30;
             const low: u32 = r1 & 0x3FFF_FFFF;
             const mirror = low >= 0x2000_0000;
             const m: u32 = if (mirror) 0x4000_0000 - low else low;
@@ -155,28 +160,14 @@ pub fn Gaussian(comptime Math: type) type {
             cp = Math.fma(t2, cp, -0.5);
             const cos_t = Math.fma(t2, cp, 1.0);
 
-            const sq = if (mirror) cos_t else sin_t;
-            const cq = if (mirror) sin_t else cos_t;
-            var cos_v: f32 = undefined;
-            var sin_v: f32 = undefined;
-            switch (quadrant) {
-                0 => {
-                    cos_v = cq;
-                    sin_v = sq;
-                },
-                1 => {
-                    cos_v = -sq;
-                    sin_v = cq;
-                },
-                2 => {
-                    cos_v = -cq;
-                    sin_v = -sq;
-                },
-                else => {
-                    cos_v = sq;
-                    sin_v = -cq;
-                },
-            }
+            // Bit 31: quadrant MSB (sin sign); bit 30: quadrant LSB; bit 29: mirror.
+            // Swap sin/cos when (quadrant_lsb ^ mirror) != 0; flip cos sign when (msb ^ lsb) != 0.
+            const r1_xor = r1 ^ (r1 << 1);
+            const swap = (r1_xor & 0x4000_0000) != 0;
+            const c0 = if (swap) sin_t else cos_t;
+            const s0 = if (swap) cos_t else sin_t;
+            const cos_v: f32 = @bitCast(@as(u32, @bitCast(c0)) ^ (r1_xor & 0x8000_0000));
+            const sin_v: f32 = @bitCast(@as(u32, @bitCast(s0)) ^ (r1 & 0x8000_0000));
 
             return .{
                 Math.fma(Math.mul(radius, cos_v), std_dev, mean),

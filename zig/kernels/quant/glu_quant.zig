@@ -31,11 +31,42 @@ const kernel_convention: std.builtin.CallingConvention = .{ .nvptx_kernel = .{
     .required_work_group_size = .{ .x = threads },
 } };
 
+inline fn loadWordsCs(ptr: [*]addrspace(.global) const Words, index: u64) Words {
+    var r0: u32 = undefined;
+    var r1: u32 = undefined;
+    var r2: u32 = undefined;
+    var r3: u32 = undefined;
+    asm volatile ("ld.global.cs.v4.u32 {%[r0], %[r1], %[r2], %[r3]}, [%[p]];"
+        : [r0] "=r" (r0),
+          [r1] "=r" (r1),
+          [r2] "=r" (r2),
+          [r3] "=r" (r3),
+        : [p] "l" (ptr + index),
+        : .{ .memory = true });
+    return .{ r0, r1, r2, r3 };
+}
+
+inline fn shuffleXorU32(x: u32, mask: u32) u32 {
+    const clamp: nvptx.ShuffleClamp = .{ .clamp = 31, .segment_mask = 0 };
+    return nvptx.shflSync(.bfly, u32, x, mask, clamp, .all);
+}
+
 inline fn load(input: [*]addrspace(.global) const Words, first: u64) Values {
     var values: Values = undefined;
     inline for (0..2) |half| {
         const eight = bf16.unpackChunk(input[first / 8 + half]);
         inline for (0..8) |i| values[half * 8 + i] = eight[i];
+    }
+    return values;
+}
+
+inline fn loadCs(input: [*]addrspace(.global) const Words, first: u64) Values {
+    var values: Values = undefined;
+    const e0 = bf16.unpackChunk(loadWordsCs(input, first / 8));
+    const e1 = bf16.unpackChunk(loadWordsCs(input, first / 8 + 1));
+    inline for (0..8) |i| {
+        values[i] = e0[i];
+        values[8 + i] = e1[i];
     }
     return values;
 }
@@ -74,19 +105,18 @@ const Glu = struct {
     gate_first: bool,
     limit: f32,
 
-    inline fn products(glu: Glu, comptime activation: Activation, row: u32, column: u32) Values {
+    inline fn products(glu: Glu, comptime activation: Activation, comptime streaming: bool, row: u32, column: u32) Values {
         const row_first = @as(u64, row) * 2 * glu.padded;
-        const lo = load(glu.z, row_first + column);
-        const hi = load(glu.z, row_first + glu.padded + column);
+        const lo = if (streaming) loadCs(glu.z, row_first + column) else load(glu.z, row_first + column);
+        const hi = if (streaming) loadCs(glu.z, row_first + glu.padded + column) else load(glu.z, row_first + glu.padded + column);
         const up = if (glu.gate_first) hi else lo;
         const gate = if (glu.gate_first) lo else hi;
         var h: Values = undefined;
-        inline for (&h, up, gate, 0..) |*value, u, g, j| {
-            const product = switch (activation) {
+        inline for (&h, up, gate) |*value, u, g| {
+            value.* = switch (activation) {
                 .swiglu => swiglu(u, g, glu.limit),
                 .geglu_tanh => gegluTanh(u, g),
             };
-            value.* = if (column + j < glu.hidden) product else 0;
         }
         return h;
     }
@@ -130,22 +160,37 @@ pub fn BlockGlu(
                 .gate_first = gate_first != 0,
                 .limit = limit,
             };
-            if (inside) values = glu.products(activation, row, column);
+            if (inside) values = glu.products(activation, true, row, column);
             const amax = fp8.maxNanOverLanes(fp8.amaxOf(values), lanes);
             const scaling: fp8_pack.Scaling(format) = .init(amax);
             if (row < rows and column < code_width) {
                 const index = (@as(u64, row) * code_width + column) / chunk_values;
                 codes[index] = fp8_pack.scaledCodes(values, scaling.factor);
             }
-            if (row >= scale_rows or i % lanes != 0) return;
             const blocks_per_row = scale_width / block;
-            const block_index = column / block;
-            const atoms_per_row = blocks_per_row / atom_blocks;
-            const atom = (row / atom_rows) * atoms_per_row + block_index / atom_blocks;
-            const offset = atom * atom_bytes + (row % 32) * 16 +
-                (row % atom_rows) / 32 * atom_blocks + block_index % atom_blocks;
             const padding = !(row < rows and column < code_width);
-            scales[offset] = if (fill_padding and padding) 0 else scaling.scale;
+            if (format == .e8m0) {
+                // Pack 4 contiguous E8M0 scales (one row of an atom) into one aligned u32 store.
+                const byte: u32 = if (fill_padding and padding) 0 else scaling.scale;
+                const s01 = byte | (shuffleXorU32(byte, lanes) << 8);
+                const s0123 = s01 | (shuffleXorU32(s01, 2 * lanes) << 16);
+                if (row >= scale_rows or i % (atom_blocks * lanes) != 0) return;
+                const block_index = column / block;
+                const atoms_per_row = blocks_per_row / atom_blocks;
+                const atom = (row / atom_rows) * atoms_per_row + block_index / atom_blocks;
+                const offset = atom * atom_bytes + (row % 32) * 16 +
+                    (row % atom_rows) / 32 * atom_blocks + block_index % atom_blocks;
+                const scales_u32: [*]addrspace(.global) u32 = @ptrCast(@alignCast(scales));
+                scales_u32[offset / 4] = s0123;
+            } else {
+                if (row >= scale_rows or i % lanes != 0) return;
+                const block_index = column / block;
+                const atoms_per_row = blocks_per_row / atom_blocks;
+                const atom = (row / atom_rows) * atoms_per_row + block_index / atom_blocks;
+                const offset = atom * atom_bytes + (row % 32) * 16 +
+                    (row % atom_rows) / 32 * atom_blocks + block_index % atom_blocks;
+                scales[offset] = if (fill_padding and padding) 0 else scaling.scale;
+            }
         }
     };
 }
@@ -173,7 +218,7 @@ pub fn RowGlu(comptime activation: Activation) type {
                 .gate_first = gate_first != 0,
                 .limit = limit,
             };
-            const values = glu.products(activation, row, column);
+            const values = glu.products(activation, false, row, column);
             const first = (@as(u64, row) * hidden + column) / 8;
             h[first] = bf16.packChunk(values[0..8].*);
             h[first + 1] = bf16.packChunk(values[8..16].*);
@@ -212,7 +257,7 @@ pub fn RowGluQuant(comptime activation: Activation) type {
             inline for (&h, 0..) |*packed_h, j| {
                 const chunk = tid + @as(u32, j * threads);
                 if (chunk < chunks) {
-                    const values = glu.products(activation, row, chunk * chunk_values);
+                    const values = glu.products(activation, false, row, chunk * chunk_values);
                     amax = fp8.maxNan(amax, fp8.amaxOf(values));
                     packed_h[0] = bf16.packChunk(values[0..8].*);
                     packed_h[1] = bf16.packChunk(values[8..16].*);

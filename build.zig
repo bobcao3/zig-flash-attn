@@ -144,6 +144,9 @@ pub fn build(b: *std.Build) void {
         host_artifacts.lib,
         kit_mod,
     );
+    const gpu_runner_step = b.step("gpu-runner", "Build gpu_runner and libzigfa.so without rebuilding cubins");
+    gpu_runner_step.dependOn(host_step);
+    gpu_runner_step.dependOn(&b.addInstallArtifact(gpu_runner_exe, .{}).step);
 
     // Pure-CPU host unit & multi-arch property tests (zero GPU required)
     const test_host_step = b.step("test-host", "Run pure-CPU layout, multi-arch workspace bound, and TUI unit tests");

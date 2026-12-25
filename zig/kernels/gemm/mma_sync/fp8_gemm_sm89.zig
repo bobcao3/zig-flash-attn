@@ -46,7 +46,7 @@ pub fn Gemm(comptime variant: Variant, comptime kind: Kind, comptime tiling: Til
         const block_scales = variant.scaling == .block128;
         const atom_scales = variant.scaling == .mxfp8;
         const fast = variant.accumulation == .fast;
-        const halves = if (kind == .store) 1 else 2;
+        const halves = if (kind == .store or kind == .qkv_prep) 1 else 2;
         const threads = tiling.threads();
         const tile_m = tiling.tile_m;
         const tile_n = tiling.tile_n;
@@ -107,6 +107,10 @@ pub fn Gemm(comptime variant: Variant, comptime kind: Kind, comptime tiling: Til
             if (kind == .glu and !glu_tile) {
                 @compileError("the warps of a row of warp tiles hold one scale block of h");
             }
+            const qkv_tile = atom_scales and k_warps == 1 and tile_n == 256 and warp_n == 64;
+            if (kind == .qkv_prep and !qkv_tile) {
+                @compileError("qkv_prep tiles hold two 128-column attention heads across four column warps");
+            }
         }
 
         const kernel_convention: std.builtin.CallingConvention = .{ .nvptx_kernel = .{
@@ -122,8 +126,6 @@ pub fn Gemm(comptime variant: Variant, comptime kind: Kind, comptime tiling: Til
             stages: [stages]Stage,
             a_scales: if (block_scales) [stages][blocks_per_stage][tile_m]f32 else void,
             b_scales: if (block_scales) [stages][blocks_per_stage][4]f32 else void,
-            atoms: if (atom_scales) [stages][tile_k / mxfp8_atom_k][tile_m + tile_n]f32 else void,
-            warp_scales: if (atom_scales) [warps][k_steps][warp_m + warp_n]f32 else void,
         };
         const pass_rows = passRows();
         const WarpSums = [k_warps - 1][pass_rows * b_fragments * spatial_threads]@Vector(4, f32);
@@ -151,6 +153,23 @@ pub fn Gemm(comptime variant: Variant, comptime kind: Kind, comptime tiling: Til
         const Accumulators = [a_fragments][b_fragments]@Vector(4, f32);
         const Partial = [b_fragments]@Vector(4, f32);
         const BlockFactors = if (block_scales) [a_fragments][halves][2]f32 else void;
+        const a_scale_words = @max(1, warp_m / 32);
+        const b_scale_words = @max(1, warp_n / 32);
+        const AtomWords = if (atom_scales) struct {
+            a: [a_scale_words]u32,
+            b: [b_scale_words]u32,
+        } else void;
+        const AtomScalePtrs = if (atom_scales) struct {
+            a: [*]addrspace(.global) const u8,
+            b: [halves][*]addrspace(.global) const u8,
+            b_valid: bool,
+
+            inline fn advance(self: *@This()) void {
+                const stride = (tile_k / mxfp8_atom_k) * 512;
+                self.a += stride;
+                inline for (&self.b) |*ptr| ptr.* += stride;
+            }
+        } else void;
 
         /// Row `r` of A has the scale with index `r * a_rows + j * a_blocks` in scale group `j`, or
         /// `atomIndex(r, j, a_blocks)` with `a_atoms`.
@@ -193,29 +212,40 @@ pub fn Gemm(comptime variant: Variant, comptime kind: Kind, comptime tiling: Til
                 return p.tiles_m * p.tiles_n;
             }
 
-            /// The raster order visits panels of `panel` tile rows, or tile columns with `along_m`.
+            /// The raster order visits panels of `panel` tile rows, or tile columns with `along_m`,
+            /// using serpentine (snake) traversal across consecutive panels for non-MXFP8 L2 reuse.
             inline fn tileAt(p: Problem, index: u32) Tile {
                 var row_tile: u32 = undefined;
                 var column_tile: u32 = undefined;
                 if (!p.raster.along_m) {
-                    const first = index / (p.raster.panel * p.tiles_n) * p.raster.panel;
+                    const panel_idx = index / (p.raster.panel * p.tiles_n);
+                    const first = panel_idx * p.raster.panel;
                     const height = @min(p.raster.panel, p.tiles_m - first);
                     const within = index - first * p.tiles_n;
                     row_tile = first + within % height;
-                    column_tile = within / height;
+                    const raw_col = within / height;
+                    column_tile = if (!atom_scales and (panel_idx & 1) == 1)
+                        p.tiles_n - 1 - raw_col
+                    else
+                        raw_col;
                 } else {
-                    const first = index / (p.raster.panel * p.tiles_m) * p.raster.panel;
+                    const panel_idx = index / (p.raster.panel * p.tiles_m);
+                    const first = panel_idx * p.raster.panel;
                     const width = @min(p.raster.panel, p.tiles_n - first);
                     const within = index - first * p.tiles_m;
                     column_tile = first + within % width;
-                    row_tile = within / width;
+                    const raw_row = within / width;
+                    row_tile = if (!atom_scales and (panel_idx & 1) == 1)
+                        p.tiles_m - 1 - raw_row
+                    else
+                        raw_row;
                 }
                 const first_row = column_tile * block_columns;
                 return .{
                     .m_offset = row_tile * tile_m,
                     .column_offset = first_row,
                     .b_rows = switch (kind) {
-                        .store => .{ first_row, first_row + half_rows },
+                        .store, .qkv_prep => .{ first_row, first_row + half_rows },
                         .gated, .glu => .{ first_row, first_row },
                     },
                 };
@@ -243,7 +273,20 @@ pub fn Gemm(comptime variant: Variant, comptime kind: Kind, comptime tiling: Til
             residual_f32: bool = false,
             activation: u32,
             glu: GluOutput = undefined,
+            qkv: QkvOutput = undefined,
             low_rank: LowRank = undefined,
+        };
+
+        const QkvOutput = struct {
+            q: u64,
+            kv: u64,
+            z: u64,
+            qk_scales: u64,
+            rope: u64,
+            scales_bf16: bool,
+            attn_dim: u32,
+            rope_width: u32,
+            eps: f32,
         };
 
         /// `low` holds `m` rows and `up` holds `n` rows of `rank` BF16 values each.
@@ -631,6 +674,64 @@ pub fn Gemm(comptime variant: Variant, comptime kind: Kind, comptime tiling: Til
             }, false);
         }
 
+        /// Fused MXFP8 QKV projection + head_dim=128 Q/K RMSNorm + interleaved-pair RoPE + split
+        /// into `q` `[m, attn_dim]` and `kv` `[m, 2*attn_dim]` (plus optional raw BF16 `z`).
+        /// Assumes `attn_dim % 256 == 0`, `k % 128 == 0`, and `panel > 0`.
+        pub fn qkvPrepKernel(
+            a: [*]addrspace(.global) const u8,
+            b: [*]addrspace(.global) const u8,
+            scale_a: u64,
+            scale_b: u64,
+            q_out: u64,
+            kv_out: u64,
+            z_out: u64,
+            qk_scales: u64,
+            rope: u64,
+            a_stride: u32,
+            b_stride: u32,
+            scales_bf16: u32,
+            m: u32,
+            attn_dim: u32,
+            k: u32,
+            rope_width: u32,
+            eps: f32,
+            panel: u32,
+            along_m: u32,
+            data_parallel_tiles: u32,
+        ) callconv(kernel_convention) void {
+            const problem = problemOf(a, .{ b, b }, a_stride, b_stride, .{
+                .a = scale_a,
+                .b = .{ scale_b, scale_b },
+                .a_rows = 0,
+                .a_blocks = 0,
+                .b_rows = .{ 0, 0 },
+                .b_blocks = .{ 0, 0 },
+                .a_e8m0 = true,
+                .a_atoms = false,
+                .b_e8m0 = .{ true, true },
+                .a_vectors = undefined,
+            }, m, 3 * attn_dim, k, panel, along_m);
+            run(problem, .init(problem, data_parallel_tiles, 0, 0), .{
+                .out = undefined,
+                .out_stride = 0,
+                .bias = .{0},
+                .residual = 0,
+                .residual_stride = 0,
+                .activation = 0,
+                .qkv = .{
+                    .q = q_out,
+                    .kv = kv_out,
+                    .z = z_out,
+                    .qk_scales = qk_scales,
+                    .rope = rope,
+                    .scales_bf16 = scales_bf16 != 0,
+                    .attn_dim = attn_dim,
+                    .rope_width = rope_width,
+                    .eps = eps,
+                },
+            }, false);
+        }
+
         /// FP32 activation scales of four rows arrive with one 16-byte copy when the rows lie next
         /// to each other at a multiple of 16 bytes (PTX ISA 9.7.10.28.3.1, 6.4.1).
         inline fn problemOf(
@@ -676,6 +777,54 @@ pub fn Gemm(comptime variant: Variant, comptime kind: Kind, comptime tiling: Til
             @setEvalBranchQuota(20_000);
             const steps = schedule.steps();
             if (steps == 0) return;
+            if (comptime !atom_scales) {
+                var copier: Copier = .init(schedule);
+                inline for (0..prefetch) |s| {
+                    if (s < steps) copier.copy(problem, schedule, s);
+                    cp_async.commitGroup();
+                }
+                const warp: Warp = .init();
+                var cursor: Cursor = .init(schedule);
+                var tile = problem.tileAt(cursor.tile);
+                var active = warp.activeFragments(problem, tile);
+                var sums: Accumulators = @splat(@splat(@splat(0)));
+                var stage: u32 = 0;
+                var refill_stage: u32 = prefetch;
+                var step: u32 = 0;
+                while (step < steps) : (step += 1) {
+                    const current = stage;
+                    cp_async.waitGroup(prefetch - 1);
+                    nvptx.barrierSyncAligned(.work_group, null);
+                    if (step + prefetch < steps) copier.copy(problem, schedule, refill_stage);
+                    cp_async.commitGroup();
+                    const factors: BlockFactors = if (block_scales)
+                        warp.tileFactors(problem, tile, cursor, stage)
+                    else {};
+                    inline for (0..chains) |chain| {
+                        const b = loadB(stage, chain, warp.lanes);
+                        warp.multiplyRows(&sums, b, undefined, {}, factors, stage, chain, 0, active);
+                        warp.multiplyRows(&sums, b, undefined, {}, factors, stage, chain, 1, active);
+                    }
+                    stage = if (stage == stages - 1) 0 else stage + 1;
+                    refill_stage = if (refill_stage == stages - 1) 0 else refill_stage + 1;
+                    if (cursor.k_tile + 1 == cursor.k_end) {
+                        warp.addWarpSums(&sums, current);
+                        const whole = cursor.whole(schedule) or
+                            warp.addParts(problem, schedule, cursor, tile, &sums);
+                        if (whole) {
+                            warp.finish(problem, output, tile, &sums);
+                        }
+                        sums = @splat(@splat(@splat(0)));
+                    }
+                    cursor.next(schedule);
+                    if (cursor.k_tile == cursor.k_begin and step + 1 < steps) {
+                        tile = problem.tileAt(cursor.tile);
+                        active = warp.activeFragments(problem, tile);
+                    }
+                }
+                cp_async.waitAll();
+                return;
+            }
             if (@workItemId(0) == 0) {
                 inline for (&full, &empty) |*full_stage, *empty_stage| {
                     full_stage.init(threads);
@@ -694,14 +843,17 @@ pub fn Gemm(comptime variant: Variant, comptime kind: Kind, comptime tiling: Til
             var cursor: Cursor = .init(schedule);
             var tile = problem.tileAt(cursor.tile);
             var active = warp.activeFragments(problem, tile);
+            var scale_ptrs: AtomScalePtrs = if (atom_scales) warp.initAtomScalePtrs(problem, tile, cursor) else {};
             var sums: Accumulators = @splat(@splat(@splat(0)));
             var stage: u32 = 0;
             var refill_stage: u32 = prefetch;
             var step: u32 = 0;
             while (step < steps) : (step += 1) {
                 const current = stage;
+                const atom_words: AtomWords = if (atom_scales)
+                    warp.loadAtomWords(problem, cursor, scale_ptrs)
+                else {};
                 while (!full[stage].testWaitParity(@truncate(step / stages))) {}
-                if (atom_scales) warp.decodeAtoms(stage);
                 const factors: BlockFactors = if (block_scales)
                     warp.tileFactors(problem, tile, cursor, stage)
                 else {};
@@ -711,15 +863,15 @@ pub fn Gemm(comptime variant: Variant, comptime kind: Kind, comptime tiling: Til
                 inline for (0..chains) |chain| {
                     const b = loadB(stage, chain, warp.lanes);
                     const columns: [b_fragments][2]f32 = if (atom_scales)
-                        warp.atomColumnScales(chain)
+                        warp.atomColumnScales(atom_words, chain)
                     else
                         undefined;
-                    warp.multiplyRows(&sums, b, columns, factors, stage, chain, 0, active);
+                    warp.multiplyRows(&sums, b, columns, atom_words, factors, stage, chain, 0, active);
                     if (chain == 0) {
                         early = refill and empty[refill_stage].testWaitParity(round ^ 1);
                         if (early) copier.refill(problem, schedule, refill_stage);
                     }
-                    warp.multiplyRows(&sums, b, columns, factors, stage, chain, 1, active);
+                    warp.multiplyRows(&sums, b, columns, atom_words, factors, stage, chain, 1, active);
                 }
                 nvptx.barWarpSync(.all);
                 if (warp.lane == 0) _ = empty[stage].arrive();
@@ -740,9 +892,14 @@ pub fn Gemm(comptime variant: Variant, comptime kind: Kind, comptime tiling: Til
                     sums = @splat(@splat(@splat(0)));
                 }
                 cursor.next(schedule);
-                if (cursor.k_tile == cursor.k_begin and step + 1 < steps) {
-                    tile = problem.tileAt(cursor.tile);
-                    active = warp.activeFragments(problem, tile);
+                if (step + 1 < steps) {
+                    if (cursor.k_tile == cursor.k_begin) {
+                        tile = problem.tileAt(cursor.tile);
+                        active = warp.activeFragments(problem, tile);
+                        if (atom_scales) scale_ptrs = warp.initAtomScalePtrs(problem, tile, cursor);
+                    } else if (atom_scales) {
+                        scale_ptrs.advance();
+                    }
                 }
             }
         }
@@ -821,7 +978,6 @@ pub fn Gemm(comptime variant: Variant, comptime kind: Kind, comptime tiling: Til
                     );
                 }
                 if (block_scales) copier.copyScales(problem, stage);
-                if (atom_scales) copier.copyAtoms(problem, stage);
                 copier.cursor.next(schedule);
             }
 
@@ -960,7 +1116,7 @@ pub fn Gemm(comptime variant: Variant, comptime kind: Kind, comptime tiling: Til
 
         inline fn bRow(warp_column: u32, comptime j: u32) u32 {
             return switch (kind) {
-                .store => warp_column * warp_n + j * 16,
+                .store, .qkv_prep => warp_column * warp_n + j * 16,
                 .gated, .glu => half_rows * (j / (warp_n / 32)) + warp_column * (warp_n / 2) +
                     (j % (warp_n / 32)) * 16,
             };
@@ -1187,68 +1343,147 @@ pub fn Gemm(comptime variant: Variant, comptime kind: Kind, comptime tiling: Til
                 return factors;
             }
 
-            inline fn atomBlock(warp: Warp, comptime chain: u32) u32 {
-                return if (k_warps == 1) chain else warp.k_index * k_steps + chain;
+            inline fn shuffleIdx(x: f32, src_lane: u32) f32 {
+                const clamp: nvptx.ShuffleClamp = .{ .clamp = 31, .segment_mask = 0 };
+                return nvptx.shflSync(.idx, f32, x, src_lane, clamp, .all);
             }
 
-            inline fn warpScales() *addrspace(.shared) [k_steps][warp_m + warp_n]f32 {
-                return &layout.warp_scales[@workItemId(0) / 32];
+            /// Fast branchless E8M0-to-F32 decode: shifts `b << 23` and sets bit 22 (`0x0040_0000`)
+            /// for both special cases `b == 0` (`2^-127` subnormal) and `b == 255` (quiet NaN).
+            inline fn e8m0ToF32Fast(byte: u8) f32 {
+                const b: u32 = byte;
+                const shifted = b << 23;
+                const bits: u32 = if (b -% 1 >= 254) shifted | 0x0040_0000 else shifted;
+                return @bitCast(bits);
             }
 
-            /// Decodes the E8M0 scales of the warp's rows and columns in the stage. The
-            /// `bar.warp.sync` orders the stores before the loads of the warp (PTX ISA 9.7.15.2).
-            inline fn decodeAtoms(warp: Warp, stage: u32) void {
-                const scales = warpScales();
-                inline for (0..(warp_m + warp_n) / 32) |pass| {
-                    const row = pass * 32 + warp.lane;
-                    const tile_row = if (pass * 32 < warp_m) warp.m + row else tile_row: {
-                        const j = (pass * 32 - warp_m) / 16;
-                        const rows: [2]u32 = .{ bRow(warp.n, j), bRow(warp.n, j + 1) };
-                        break :tile_row tile_m + pick(u32, rows, warp.lane / 16) + warp.lane % 16;
-                    };
-                    inline for (0..k_steps) |chain| {
-                        const block = warp.atomBlock(chain);
-                        scales[chain][row] = decodeByte(layout.atoms[stage][block / 4][tile_row], block);
+            inline fn localKWord(warp: Warp) u32 {
+                return if (k_warps == 1) 0 else (warp.k_index * k_steps) / 4;
+            }
+
+            inline fn localKByte0(warp: Warp) u32 {
+                return if (k_warps == 1) 0 else (warp.k_index * k_steps) % 4;
+            }
+
+            /// Computes per-tile warp-cooperative pointers into the 512-byte MXFP8 scale atoms.
+            /// Lane `l` (`0..31`) owns rows `l` (and `l + 32` when `warp_m == 64`) of A and columns
+            /// `l` (and `l + 32` when `warp_n == 64`, or `up`/`gate` col `l` for `.glu`) of B.
+            /// Rows `l` and `l + 32` are adjacent 32-bit words in the 512-byte atom layout, so
+            /// each lane loads its scales for all 4 chains with one coalesced 64-bit load.
+            inline fn initAtomScalePtrs(
+                warp: Warp,
+                problem: Problem,
+                tile: Tile,
+                cursor: Cursor,
+            ) AtomScalePtrs {
+                const row_atoms = (problem.k + mxfp8_atom_k - 1) / mxfp8_atom_k;
+                const k_word = cursor.k_tile * (tile_k / mxfp8_atom_k) + warp.localKWord();
+                const a_atom_row = tile.m_offset / 128;
+                const m32 = ((tile.m_offset % 128) + warp.m) / 32;
+                const a_lane_base = warp.lane * 16 + m32 * 4;
+                const a_addr = problem.scales.a + (@as(u64, a_atom_row) * row_atoms + k_word) * 512 + a_lane_base;
+
+                const col_start = tile.column_offset + warp.n * (warp_n / halves);
+                const b_valid = col_start < problem.columns;
+                const safe_col = @min(col_start, problem.columns - 1);
+                const b_atom_row = safe_col / 128;
+                const n32 = (safe_col % 128) / 32;
+                const b_lane_base = warp.lane * 16 + n32 * 4;
+                const b_off = (@as(u64, b_atom_row) * row_atoms + k_word) * 512 + b_lane_base;
+                var b_ptrs: [halves][*]addrspace(.global) const u8 = undefined;
+                inline for (&b_ptrs, 0..) |*ptr, h| {
+                    ptr.* = @ptrFromInt(problem.scales.b[h] + b_off);
+                }
+                return .{
+                    .a = @ptrFromInt(a_addr),
+                    .b = b_ptrs,
+                    .b_valid = b_valid,
+                };
+            }
+
+            /// Preloads the 4-chain E8M0 scale words of A and B cooperatively across the 32 lanes
+            /// once per K-tile (before waiting on `full[stage]`). Only 2 global loads per lane per
+            /// K-tile (1x `LDG.64` for A, 1x `LDG.64` or 2x `LDG.32` for B), zero SMEM.
+            inline fn loadAtomWords(
+                warp: Warp,
+                problem: Problem,
+                cursor: Cursor,
+                ptrs: AtomScalePtrs,
+            ) AtomWords {
+                if (tile_k > mxfp8_atom_k) {
+                    const row_atoms = (problem.k + mxfp8_atom_k - 1) / mxfp8_atom_k;
+                    const k_word = cursor.k_tile * (tile_k / mxfp8_atom_k) + warp.localKWord();
+                    if (k_word >= row_atoms) return .{ .a = @splat(0), .b = @splat(0) };
+                }
+                var a_words: [a_scale_words]u32 = undefined;
+                if (a_scale_words == 2) {
+                    const pair_ptr: *addrspace(.global) const @Vector(2, u32) = @ptrCast(@alignCast(ptrs.a));
+                    const pair = pair_ptr.*;
+                    a_words = .{ pair[0], pair[1] };
+                } else {
+                    const word_ptr: *addrspace(.global) const u32 = @ptrCast(@alignCast(ptrs.a));
+                    a_words = .{word_ptr.*};
+                }
+                var b_words: [b_scale_words]u32 = @splat(0);
+                if (ptrs.b_valid) {
+                    if (kind == .glu) {
+                        const p0: *addrspace(.global) const u32 = @ptrCast(@alignCast(ptrs.b[0]));
+                        const p1: *addrspace(.global) const u32 = @ptrCast(@alignCast(ptrs.b[1]));
+                        b_words = .{ p0.*, p1.* };
+                    } else if (b_scale_words == 2) {
+                        const pair_ptr: *addrspace(.global) const @Vector(2, u32) = @ptrCast(@alignCast(ptrs.b[0]));
+                        const pair = pair_ptr.*;
+                        b_words = .{ pair[0], pair[1] };
+                    } else {
+                        const word_ptr: *addrspace(.global) const u32 = @ptrCast(@alignCast(ptrs.b[0]));
+                        b_words = .{word_ptr.*};
                     }
                 }
-                nvptx.barWarpSync(.all);
+                return .{ .a = a_words, .b = b_words };
             }
 
-            /// Returns the scales of the two columns of each B fragment of this lane in the chain
-            /// `chain`.
-            inline fn atomColumnScales(warp: Warp, comptime chain: u32) [b_fragments][2]f32 {
-                const chain_scales = &warpScales()[chain];
+            /// Decodes only 1-2 E8M0 B column scales per lane and broadcasts the warp's B column
+            /// scales via `shfl.sync.idx`, keeping INT32/LSU Datapath 0 free for FP32 FMA.
+            inline fn atomColumnScales(
+                warp: Warp,
+                atoms: AtomWords,
+                comptime chain: u32,
+            ) [b_fragments][2]f32 {
+                const shift: u5 = @intCast((warp.localKByte0() + chain) * 8);
+                var sb: [b_scale_words]f32 = undefined;
+                inline for (&sb, atoms.b) |*dst, word| {
+                    dst.* = e8m0ToF32Fast(@truncate(word >> shift));
+                }
                 var scales: [b_fragments][2]f32 = undefined;
-                inline for (&scales, 0..) |*pair, j| {
-                    const column = warp_m + j * 8 + (warp.lane % 4) * 2;
-                    const two: *addrspace(.shared) const @Vector(2, f32) =
-                        @ptrCast(@alignCast(&chain_scales[column]));
-                    pair.* = two.*;
+                const quad_col = (warp.lane % 4) * 2;
+                inline for (0..b_fragments) |j| {
+                    const src = sb[j / 4];
+                    const base: u32 = @as(u32, (j % 4) * 8) + quad_col;
+                    scales[j][0] = shuffleIdx(src, base);
+                    scales[j][1] = shuffleIdx(src, base + 1);
                 }
                 return scales;
             }
 
-            /// Returns the products of the E8M0 scales of the rows of A fragment row `i` and of
-            /// the columns `columns` in the chain `chain`.
-            inline fn atomFactors(
+            inline fn atomPartRowScales(
                 warp: Warp,
+                atoms: AtomWords,
                 comptime chain: u32,
-                comptime i: u32,
-                columns: [b_fragments][2]f32,
-            ) Partial {
-                const chain_scales = &warpScales()[chain];
-                var scale_a: [2]f32 = undefined;
-                inline for (&scale_a, 0..) |*scale, h| scale.* = chain_scales[fragmentRow(i, h, warp.lane)];
-                var factors: Partial = undefined;
-                inline for (&factors, columns) |*factor, pair| {
-                    factor.* = .{
-                        scale_a[0] * pair[0],
-                        scale_a[0] * pair[1],
-                        scale_a[1] * pair[0],
-                        scale_a[1] * pair[1],
-                    };
+                comptime part: u32,
+            ) [@max(1, a_fragments / 2)][2]f32 {
+                const shift: u5 = @intCast((warp.localKByte0() + chain) * 8);
+                const word_idx = if (a_scale_words == 2) part else 0;
+                const sa = e8m0ToF32Fast(@truncate(atoms.a[word_idx] >> shift));
+                const rows = @max(1, a_fragments / 2);
+                const lane_row = warp.lane / 4;
+                var out: [rows][2]f32 = undefined;
+                inline for (0..rows) |r| {
+                    const i = part * rows + r;
+                    const base: u32 = @as(u32, (i % 2) * 16) + lane_row;
+                    out[r][0] = shuffleIdx(sa, base);
+                    out[r][1] = shuffleIdx(sa, base + 8);
                 }
-                return factors;
+                return out;
             }
 
             inline fn multiplyRows(
@@ -1256,14 +1491,18 @@ pub fn Gemm(comptime variant: Variant, comptime kind: Kind, comptime tiling: Til
                 sums: *Accumulators,
                 b: ChainB,
                 columns: [b_fragments][2]f32,
+                atom_words: AtomWords,
                 block_factors: BlockFactors,
                 stage: u32,
                 comptime chain: u32,
                 comptime part: u32,
                 active: u32,
             ) void {
-                const rows = a_fragments / 2;
-                inline for (sums[part * rows ..][0..rows], part * rows..) |*row, i| {
+                const rows = @max(1, a_fragments / 2);
+                const part_a_scales: if (atom_scales) [rows][2]f32 else void = if (atom_scales)
+                    warp.atomPartRowScales(atom_words, chain, part)
+                else {};
+                inline for (sums[part * rows ..][0..rows], part * rows.., 0..) |*row, i, r| {
                     if (i < active) {
                         if (fast) {
                             inline for (b, chain * chain_steps..) |b_step, k_step| {
@@ -1281,9 +1520,27 @@ pub fn Gemm(comptime variant: Variant, comptime kind: Kind, comptime tiling: Til
                                 }
                             }
                             if (atom_scales) {
-                                const factors = warp.atomFactors(chain, i, columns);
-                                inline for (row, partial, factors) |*sum, p, factor| {
-                                    sum.* = @mulAdd(@Vector(4, f32), p, factor, sum.*);
+                                const scale_a = part_a_scales[r];
+                                // Software-pipeline factor FMULs one fragment ahead of FFMAs so
+                                // each FMUL latency is hidden behind 4 FFMAs using only 8 regs.
+                                var cur_factor: @Vector(4, f32) = .{
+                                    scale_a[0] * columns[0][0],
+                                    scale_a[0] * columns[0][1],
+                                    scale_a[1] * columns[0][0],
+                                    scale_a[1] * columns[0][1],
+                                };
+                                inline for (0..b_fragments) |j| {
+                                    var next_factor: @Vector(4, f32) = undefined;
+                                    if (j + 1 < b_fragments) {
+                                        next_factor = .{
+                                            scale_a[0] * columns[j + 1][0],
+                                            scale_a[0] * columns[j + 1][1],
+                                            scale_a[1] * columns[j + 1][0],
+                                            scale_a[1] * columns[j + 1][1],
+                                        };
+                                    }
+                                    row[j] = @mulAdd(@Vector(4, f32), partial[j], cur_factor, row[j]);
+                                    if (j + 1 < b_fragments) cur_factor = next_factor;
                                 }
                             } else if (!block_scales) {
                                 inline for (row, partial) |*sum, p| sum.* += p;
@@ -1440,6 +1697,10 @@ pub fn Gemm(comptime variant: Variant, comptime kind: Kind, comptime tiling: Til
                 sums: *Accumulators,
             ) void {
                 if (variant.scaling == .rowwise) warp.applyScales(problem, tile, sums);
+                if (kind == .qkv_prep) {
+                    storeQkvPrep(output.qkv, problem, warp, tile, sums);
+                    return;
+                }
                 if (kind == .glu and variant.scaling == .rowwise) {
                     switch (output.glu.activation) {
                         inline else => |activation| storeRowGlu(activation, output.glu, problem, warp, tile, sums),
@@ -1542,6 +1803,138 @@ pub fn Gemm(comptime variant: Variant, comptime kind: Kind, comptime tiling: Til
 
         /// The values of `h` are BF16 values, so the upper 16 bits of an amax hold all of its bits.
         var glu_amax: [if (kind == .glu and block_scales) tile_m else 0][warps_n]u16 addrspace(.shared) = undefined;
+        /// Per-warp sum of squares for fusing head_dim=128 Q/K RMSNorm across warp pairs (0,1) and (2,3).
+        var qkv_sq: [if (kind == .qkv_prep) tile_m / warp_m else 0][2][8][warps_n]f32 addrspace(.shared) = undefined;
+
+        /// Fused head_dim=128 Q/K RMSNorm + interleaved-pair RoPE + split to `q` / `kv` (and
+        /// optional raw `z`). Assumes `attn_dim % 256 == 0`, so all 256 columns of a tile lie in
+        /// one plane (`0=Q`, `1=K`, `2=V`) and form two complete 128-column heads across warp
+        /// pairs `(0, 1)` and `(2, 3)`. Exact rounding matches `zig/kernels/quant/qkv_prep.zig`.
+        inline fn storeQkvPrep(
+            qkv: QkvOutput,
+            problem: Problem,
+            warp: Warp,
+            tile: Tile,
+            sums: *const Accumulators,
+        ) void {
+            const math = nvptx.math;
+            const quad = warp.lane % 4;
+            const lane_row = warp.lane / 4;
+            const warp_m_idx = warp.m / warp_m;
+            const plane = tile.column_offset / qkv.attn_dim;
+            const col_in_plane_base = tile.column_offset - plane * qkv.attn_dim + warp.n * warp_n + quad * 8;
+            const col_z_base = tile.column_offset + warp.n * warp_n + quad * 8;
+            const q_ptr: [*]addrspace(.global) Chunk = @ptrFromInt(qkv.q);
+            const kv_ptr: [*]addrspace(.global) Chunk = @ptrFromInt(qkv.kv);
+            const f32_scales: [*]addrspace(.global) const f32 = @ptrFromInt(qkv.qk_scales);
+            const bf16_scales: [*]addrspace(.global) const u16 = @ptrFromInt(qkv.qk_scales);
+            const rope_ptr: [*]addrspace(.global) const @Vector(2, f32) = @ptrFromInt(qkv.rope);
+            const attn_chunks: u64 = qkv.attn_dim / 8;
+            const z_row_chunks: u64 = 3 * attn_chunks;
+            const kv_row_chunks: u64 = 2 * attn_chunks;
+
+            inline for (sums, 0..) |row_fragments, i| {
+                var chunks: [2][2]Chunk = undefined;
+                inline for (0..2) |h| {
+                    inline for (0..2) |grp| {
+                        var words: [4]u32 = undefined;
+                        inline for (&words, grp * 4..) |*word, j| {
+                            word.* = zPair(row_fragments[j], h);
+                        }
+                        chunks[h][grp] = transposeQuad(words, quad);
+                    }
+                    const row = tile.m_offset + warp.m + fragmentRow(i, h, warp.lane);
+                    if (row < problem.m and qkv.z != 0) {
+                        const z_ptr: [*]addrspace(.global) Chunk = @ptrFromInt(qkv.z);
+                        const z_base = @as(u64, row) * z_row_chunks + col_z_base / 8;
+                        storeChunk(z_ptr, z_base, chunks[h][0]);
+                        storeChunk(z_ptr, z_base + 4, chunks[h][1]);
+                    }
+                }
+                if (plane == 2) {
+                    inline for (0..2) |h| {
+                        const row = tile.m_offset + warp.m + fragmentRow(i, h, warp.lane);
+                        if (row < problem.m) {
+                            const kv_base = @as(u64, row) * kv_row_chunks + attn_chunks + col_in_plane_base / 8;
+                            storeChunk(kv_ptr, kv_base, chunks[h][0]);
+                            storeChunk(kv_ptr, kv_base + 4, chunks[h][1]);
+                        }
+                    }
+                } else {
+                    inline for (0..2) |h| {
+                        var sq0: f32 = 0;
+                        inline for (bf16.unpackChunk(chunks[h][0])) |v| {
+                            const sq = bf16.round(math.mulF32(.nearest_even, .{}, v, v));
+                            sq0 = math.addF32(.nearest_even, .{}, sq0, sq);
+                        }
+                        var sq1: f32 = 0;
+                        inline for (bf16.unpackChunk(chunks[h][1])) |v| {
+                            const sq = bf16.round(math.mulF32(.nearest_even, .{}, v, v));
+                            sq1 = math.addF32(.nearest_even, .{}, sq1, sq);
+                        }
+                        sq0 = math.addF32(.nearest_even, .{}, sq0, warp_functions.shuffleXor(sq0, 1));
+                        sq0 = math.addF32(.nearest_even, .{}, sq0, warp_functions.shuffleXor(sq0, 2));
+                        sq1 = math.addF32(.nearest_even, .{}, sq1, warp_functions.shuffleXor(sq1, 1));
+                        sq1 = math.addF32(.nearest_even, .{}, sq1, warp_functions.shuffleXor(sq1, 2));
+                        const warp_sq = math.addF32(.nearest_even, .{}, sq0, sq1);
+                        if (quad == 0) qkv_sq[warp_m_idx][h][lane_row][warp.n] = warp_sq;
+                    }
+                    nvptx.barrierSyncAligned(.work_group, null);
+                    const head = col_in_plane_base / 128;
+                    const scale = if (qkv.scales_bf16) bf16.toF32(bf16_scales[head]) else f32_scales[head];
+                    const pair_base = warp.n & ~@as(u32, 1);
+                    inline for (0..2) |h| {
+                        const row = tile.m_offset + warp.m + fragmentRow(i, h, warp.lane);
+                        if (row < problem.m) {
+                            const total_sq = math.addF32(
+                                .nearest_even,
+                                .{},
+                                qkv_sq[warp_m_idx][h][lane_row][pair_base],
+                                qkv_sq[warp_m_idx][h][lane_row][pair_base + 1],
+                            );
+                            const mean = math.mulF32(.nearest_even, .{}, total_sq, 1.0 / 128.0);
+                            const root = math.rsqrtApproxF32(true, math.addF32(.nearest_even, .{}, mean, qkv.eps));
+                            const coeff = bf16.round(math.mulF32(.nearest_even, .{}, scale, root));
+                            inline for (0..2) |grp| {
+                                const col_plane = col_in_plane_base + @as(u32, grp) * 32;
+                                const x = bf16.unpackChunk(chunks[h][grp]);
+                                var y: [8]f32 = undefined;
+                                inline for (&y, x) |*dst, input| {
+                                    dst.* = bf16.round(math.mulF32(.nearest_even, .{}, input, coeff));
+                                }
+                                const first = col_plane % 128;
+                                inline for (0..4) |p| {
+                                    if (first + 2 * p + 1 < qkv.rope_width) {
+                                        const turn = rope_ptr[(@as(u64, row) * qkv.rope_width + first) / 2 + p];
+                                        const y0 = y[2 * p];
+                                        const y1 = y[2 * p + 1];
+                                        y[2 * p] = bf16.round(math.subF32(
+                                            .nearest_even,
+                                            .{},
+                                            math.mulF32(.nearest_even, .{}, y0, turn[0]),
+                                            math.mulF32(.nearest_even, .{}, y1, turn[1]),
+                                        ));
+                                        y[2 * p + 1] = bf16.round(math.addF32(
+                                            .nearest_even,
+                                            .{},
+                                            math.mulF32(.nearest_even, .{}, y0, turn[1]),
+                                            math.mulF32(.nearest_even, .{}, y1, turn[0]),
+                                        ));
+                                    }
+                                }
+                                const out_chunk = bf16.packChunk(y);
+                                if (plane == 0) {
+                                    storeChunk(q_ptr, @as(u64, row) * attn_chunks + col_plane / 8, out_chunk);
+                                } else {
+                                    storeChunk(kv_ptr, @as(u64, row) * kv_row_chunks + col_plane / 8, out_chunk);
+                                }
+                            }
+                        }
+                    }
+                    nvptx.barrierSyncAligned(.work_group, null);
+                }
+            }
+        }
 
         /// After `transposeQuad`, work item `q` of a quad holds 8 columns of `up` and `gate`, the
         /// quad holds the 32 columns of the warp tile, and the `warps_n` warp tiles of a row hold
@@ -1768,7 +2161,7 @@ pub fn Gemm(comptime variant: Variant, comptime kind: Kind, comptime tiling: Til
                                         v[h * 2 + 1] + c[1] + bias[1],
                                     );
                                 } else bf16.pack(v[h * 2] + bias[0], v[h * 2 + 1] + bias[1]),
-                                .glu => unreachable,
+                                .glu, .qkv_prep => unreachable,
                                 .gated => blk: {
                                     const g = row_fragments[j + half_fragments];
                                     const gate_bias = biasPair(output.bias[1], column, problem.columns);

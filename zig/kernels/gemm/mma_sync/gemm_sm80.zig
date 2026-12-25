@@ -39,15 +39,21 @@ pub inline fn rasterPosition(
     tiles_n: u32,
 ) Position {
     if (!by_columns) {
-        const first = tile / (panel * tiles_n) * panel;
+        const panel_idx = tile / (panel * tiles_n);
+        const first = panel_idx * panel;
         const height = @min(panel, tiles_m - first);
         const within = tile - first * tiles_n;
-        return .{ .row_tile = first + within % height, .column_tile = within / height };
+        const col = within / height;
+        const column_tile = if (panel_idx & 1 == 1) tiles_n - 1 - col else col;
+        return .{ .row_tile = first + within % height, .column_tile = column_tile };
     }
-    const first = tile / (panel * tiles_m) * panel;
+    const panel_idx = tile / (panel * tiles_m);
+    const first = panel_idx * panel;
     const width = @min(panel, tiles_n - first);
     const within = tile - first * tiles_m;
-    return .{ .row_tile = within / width, .column_tile = first + within % width };
+    const row = within / width;
+    const row_tile = if (panel_idx & 1 == 1) tiles_m - 1 - row else row;
+    return .{ .row_tile = row_tile, .column_tile = first + within % width };
 }
 
 const Operands = struct {
@@ -65,6 +71,7 @@ const Problem = struct {
     panel: u32,
     by_columns: u32,
     splits: u32,
+    dp_tiles: u32,
     partials: u64,
     counters: u64,
 };
@@ -114,6 +121,7 @@ pub fn Entry(comptime kind: Kind, comptime Body: type) type {
             panel: u32,
             by_columns: u32,
             splits: u32,
+            dp_tiles: u32,
             activation: u32,
         ) callconv(convention) void {
             Body.run(
@@ -125,6 +133,7 @@ pub fn Entry(comptime kind: Kind, comptime Body: type) type {
                     .panel = panel,
                     .by_columns = by_columns,
                     .splits = splits,
+                    .dp_tiles = dp_tiles,
                     .partials = partials,
                     .counters = counters,
                 },
@@ -157,6 +166,7 @@ pub fn Entry(comptime kind: Kind, comptime Body: type) type {
             panel: u32,
             by_columns: u32,
             splits: u32,
+            dp_tiles: u32,
         ) callconv(convention) void {
             Body.run(
                 .{ .a = a, .b_up = b, .b_gate = b, .a_stride = a_stride, .b_stride = b_stride },
@@ -167,6 +177,7 @@ pub fn Entry(comptime kind: Kind, comptime Body: type) type {
                     .panel = panel,
                     .by_columns = by_columns,
                     .splits = splits,
+                    .dp_tiles = dp_tiles,
                     .partials = partials,
                     .counters = counters,
                 },
@@ -195,6 +206,7 @@ pub fn Entry(comptime kind: Kind, comptime Body: type) type {
             panel: u32,
             by_columns: u32,
             splits: u32,
+            dp_tiles: u32,
             activation: u32,
         ) callconv(convention) void {
             Body.run(
@@ -212,6 +224,7 @@ pub fn Entry(comptime kind: Kind, comptime Body: type) type {
                     .panel = panel,
                     .by_columns = by_columns,
                     .splits = splits,
+                    .dp_tiles = dp_tiles,
                     .partials = partials,
                     .counters = counters,
                 },
@@ -307,107 +320,239 @@ pub fn Tiled(comptime kind: Kind, comptime tiling: Tiling) type {
 
         pub inline fn run(operands: Operands, problem: Problem, output: Output) void {
             @setEvalBranchQuota(100_000);
-            const tid = @workItemId(0);
-            const lane = tid % 32;
-            const warp = tid / 32;
-            const m = problem.m;
-            const columns = problem.columns;
-            const split = @workGroupId(0) % problem.splits;
-            const position = tileOf(problem);
-            const column_tile = position.column_tile;
-            const m_offset = position.row_tile * tiling.tile_m;
-            const all_k_tiles = (problem.k + tiling.tile_k - 1) / tiling.tile_k;
-            // The parts of k interleave their k tiles, so that the work groups of a tile read
-            // neighboring bytes of each row of B at about the same time.
-            const k_tiles = (all_k_tiles -| split + problem.splits - 1) / problem.splits;
+            var u: u32 = blk: {
+                const wg0 = @workGroupId(0);
+                if (problem.splits == 1 and wg0 >= problem.dp_tiles) {
+                    const tm = (problem.m + tiling.tile_m - 1) / tiling.tile_m;
+                    const tn = (problem.columns + block_columns - 1) / block_columns;
+                    const ak = (problem.k + tiling.tile_k - 1) / tiling.tile_k;
+                    const sc = nvptx.nctaid(0) - problem.dp_tiles;
+                    const tu = (tm * tn - problem.dp_tiles) * ak;
+                    break :blk @intCast((@as(u64, wg0 - problem.dp_tiles) * tu) / sc);
+                }
+                break :blk 0;
+            };
 
-            var copy: Copy = undefined;
-            const chunk = tid % row_chunks;
-            copy.column = split * tiling.tile_k + chunk * 8;
-            copy.stride = problem.splits * tiling.tile_k;
-            copy.slot = swizzle(tid / row_chunks, chunk, (tid / row_chunks) % 8);
-            copy.k = problem.k;
-            inline for (0..a_passes) |pass| {
-                const row = m_offset + tid / row_chunks + @as(u32, pass) * copy_rows;
-                copy.a_valid[pass] = row < m;
-                copy.a_rows[pass] = operands.a + @as(u64, @min(row, m - 1)) * operands.a_stride;
-            }
-            inline for (0..b_passes) |pass| {
-                const tile_row = tid / row_chunks + @as(u32, pass) * copy_rows;
-                const row = bRow(column_tile, tile_row);
-                const b = if ((pass + 1) * copy_rows <= half)
-                    operands.b_up
-                else if (pass * copy_rows >= half)
-                    operands.b_gate
-                else if (tile_row < half) operands.b_up else operands.b_gate;
-                copy.b_valid[pass] = row < columns;
-                copy.b_rows[pass] = b + @as(u64, @min(row, columns - 1)) * operands.b_stride;
-            }
+            while (true) {
+                var accumulators: Accumulators = @splat(@splat(@splat(0)));
+                var totals: if (kind == .store_f32) Accumulators else void =
+                    if (kind == .store_f32) @splat(@splat(@splat(0))) else {};
+                {
+                    const tid = @workItemId(0);
+                    const lane = tid % 32;
+                    const warp = tid / 32;
+                    const warp_row = warp / warps_n;
+                    const warp_n = (warp % warps_n) * tiling.warp_n;
+                    const warp_tile: WarpTile = .{
+                        .a_slot = swizzle(warp_row * 16 + lane % 16, lane / 16, lane % 8),
+                        .b_slot = swizzle(warp_n + lane % 8 + (lane / 16) * 8, (lane / 8) % 2, lane % 8),
+                    };
+                    const m = problem.m;
+                    const columns = problem.columns;
+                    const tiles_m = (m + tiling.tile_m - 1) / tiling.tile_m;
+                    const tiles_n = (columns + block_columns - 1) / block_columns;
+                    const all_k_tiles = (problem.k + tiling.tile_k - 1) / tiling.tile_k;
+                    const wg = @workGroupId(0);
+                    const is_sk = (problem.splits == 1) and (wg >= problem.dp_tiles);
+                    const sk_ctas: u32 = if (is_sk) nvptx.nctaid(0) - problem.dp_tiles else 1;
+                    const total_sk_units: u32 = if (is_sk) (tiles_m * tiles_n - problem.dp_tiles) * all_k_tiles else 1;
+                    const u_end: u32 = if (is_sk)
+                        @intCast((@as(u64, wg - problem.dp_tiles + 1) * total_sk_units) / sk_ctas)
+                    else
+                        1;
+                    if (u >= u_end) break;
+                    const local_tile = if (is_sk) u / all_k_tiles else 0;
+                    const tile_idx = if (is_sk) problem.dp_tiles + local_tile else wg / problem.splits;
+                    const split = if (is_sk) 0 else wg % problem.splits;
+                    const position = rasterPosition(
+                        problem.panel,
+                        problem.by_columns != 0,
+                        tile_idx,
+                        tiles_m,
+                        tiles_n,
+                    );
+                    const column_tile = position.column_tile;
+                    const m_offset = position.row_tile * tiling.tile_m;
+                    const k_begin = if (is_sk) u % all_k_tiles else split;
+                    const next_u = if (is_sk) @min(u_end, (local_tile + 1) * all_k_tiles) else u_end;
+                    const k_tiles = if (is_sk)
+                        next_u - u
+                    else
+                        (all_k_tiles -| split + problem.splits - 1) / problem.splits;
+                    const k_stride = if (is_sk) tiling.tile_k else problem.splits * tiling.tile_k;
 
-            inline for (0..tiling.stages - 1) |stage| {
-                if (stage < k_tiles) copy.tile(stage);
-                cp_async.commitGroup();
+                    const chunk = tid % row_chunks;
+                    const copy_slot = swizzle(tid / row_chunks, chunk, (tid / row_chunks) % 8);
+                    const initial_col = k_begin * tiling.tile_k + chunk * 8;
+
+                    var copy: Copy = undefined;
+                    copy.column = initial_col;
+                    copy.stride = k_stride;
+                    copy.slot = copy_slot;
+                    copy.k = problem.k;
+                    var a_valid_mask: u32 = 0;
+                    inline for (0..a_passes) |pass| {
+                        const row = m_offset + tid / row_chunks + @as(u32, pass) * copy_rows;
+                        if (row < m) a_valid_mask |= @as(u32, 1) << pass;
+                        copy.a_rows[pass] = operands.a + @as(u64, @min(row, m - 1)) * operands.a_stride;
+                    }
+                    var b_valid_mask: u32 = 0;
+                    inline for (0..b_passes) |pass| {
+                        const tile_row = tid / row_chunks + @as(u32, pass) * copy_rows;
+                        const row = bRow(column_tile, tile_row);
+                        const b = if ((pass + 1) * copy_rows <= half)
+                            operands.b_up
+                        else if (pass * copy_rows >= half)
+                            operands.b_gate
+                        else if (tile_row < half) operands.b_up else operands.b_gate;
+                        if (row < columns) b_valid_mask |= @as(u32, 1) << pass;
+                        copy.b_rows[pass] = b + @as(u64, @min(row, columns - 1)) * operands.b_stride;
+                    }
+                    copy.a_valid_mask = a_valid_mask;
+                    copy.b_valid_mask = b_valid_mask;
+
+                    const full_tile = (m_offset + tiling.tile_m <= m) and
+                        ((column_tile + 1) * block_columns <= columns) and
+                        (problem.k % tiling.tile_k == 0) and
+                        (k_tiles > 0);
+
+                    if (full_tile) {
+                        var fast_copy: FastCopy = .{
+                            .stride = k_stride,
+                            .slot = copy_slot,
+                            .a_rows = undefined,
+                            .b_rows = undefined,
+                        };
+                        inline for (0..a_passes) |pass| fast_copy.a_rows[pass] = copy.a_rows[pass] + initial_col;
+                        inline for (0..b_passes) |pass| fast_copy.b_rows[pass] = copy.b_rows[pass] + initial_col;
+                        inline for (0..tiling.stages - 1) |stage| {
+                            if (stage < k_tiles) fast_copy.tile(stage);
+                            cp_async.commitGroup();
+                        }
+                        cp_async.waitGroup(tiling.stages - 2);
+                        nvptx.barrierSyncAligned(.work_group, null);
+                        multiplyTiles(FastCopy, &fast_copy, warp_tile, k_tiles, &accumulators, &totals);
+                    } else if (k_tiles > 0) {
+                        inline for (0..tiling.stages - 1) |stage| {
+                            if (stage < k_tiles) copy.tile(stage);
+                            cp_async.commitGroup();
+                        }
+                        cp_async.waitGroup(tiling.stages - 2);
+                        nvptx.barrierSyncAligned(.work_group, null);
+                        multiplyTiles(Copy, &copy, warp_tile, k_tiles, &accumulators, &totals);
+                    }
+                    cp_async.waitAll();
+                    if (kind == .store_f32 and k_tiles % run_tiles != 0) addRun(&totals, &accumulators);
+                }
+
+                // Recompute epilogue/Stream-K metadata from `problem`, `wg`, and `u` so only
+                // `accumulators` and `u` stay live across `multiplyTiles` (zero register spills).
+                const tid = @workItemId(0);
+                const lane = tid % 32;
+                const warp = tid / 32;
+                const warp_row = warp / warps_n;
+                const warp_n = (warp % warps_n) * tiling.warp_n;
+                const m = problem.m;
+                const columns = problem.columns;
+                const tiles_m = (m + tiling.tile_m - 1) / tiling.tile_m;
+                const tiles_n = (columns + block_columns - 1) / block_columns;
+                const all_k_tiles = (problem.k + tiling.tile_k - 1) / tiling.tile_k;
+                const wg = @workGroupId(0);
+                const is_sk = (problem.splits == 1) and (wg >= problem.dp_tiles);
+                const sk_ctas: u32 = if (is_sk) nvptx.nctaid(0) - problem.dp_tiles else 1;
+                const total_sk_units: u32 = if (is_sk) (tiles_m * tiles_n - problem.dp_tiles) * all_k_tiles else 1;
+                const sk_id: u32 = if (is_sk) wg - problem.dp_tiles else 0;
+                const u_end: u32 = if (is_sk) @intCast((@as(u64, sk_id + 1) * total_sk_units) / sk_ctas) else 1;
+                const local_tile = if (is_sk) u / all_k_tiles else 0;
+                const next_u = if (is_sk) @min(u_end, (local_tile + 1) * all_k_tiles) else u_end;
+                const tile_idx = if (is_sk) problem.dp_tiles + local_tile else wg / problem.splits;
+                const split = if (is_sk) 0 else wg % problem.splits;
+                const position = rasterPosition(
+                    problem.panel,
+                    problem.by_columns != 0,
+                    tile_idx,
+                    tiles_m,
+                    tiles_n,
+                );
+                const m_offset = position.row_tile * tiling.tile_m;
+                const live = liveFragments(m - m_offset, warp_row);
+                const sums = if (kind == .store_f32) &totals else &accumulators;
+
+                const do_finish = if (is_sk) blk: {
+                    const tile_first_u = local_tile * all_k_tiles;
+                    const first_sk: u32 = @intCast(((@as(u64, tile_first_u) + 1) * sk_ctas - 1) / total_sk_units);
+                    const last_sk: u32 = @intCast(((@as(u64, tile_first_u + all_k_tiles)) * sk_ctas - 1) / total_sk_units);
+                    break :blk (first_sk == last_sk) or addStreamKPart(
+                        problem,
+                        local_tile,
+                        tile_first_u,
+                        sk_id,
+                        first_sk,
+                        last_sk,
+                        sk_ctas,
+                        total_sk_units,
+                        tid,
+                        live,
+                        sums,
+                    );
+                } else (problem.splits == 1 or addSplits(problem, split, tid, live, sums));
+
+                if (do_finish) {
+                    finish(output, m, columns, m_offset, position.column_tile, warp_row, warp_n, lane, live, sums);
+                }
+                if (!is_sk or next_u >= u_end) break;
+                u = next_u;
+                nvptx.barrierSyncAligned(.work_group, null);
             }
-            const warp_row = warp / warps_n;
-            const warp_n = (warp % warps_n) * tiling.warp_n;
-            const live = liveFragments(m - m_offset, warp_row);
-            var accumulators: Accumulators = @splat(@splat(@splat(0)));
-            var totals: Accumulators = @splat(@splat(@splat(0)));
-            cp_async.waitGroup(tiling.stages - 2);
-            nvptx.barrierSyncAligned(.work_group, null);
-            const warp_tile: WarpTile = .{ .row = warp_row, .column = warp_n, .lane = lane };
-            switch (live) {
-                inline 0...tiling.warp_m / 16 => |count| {
-                    multiplyTiles(count, &copy, warp_tile, k_tiles, &accumulators, &totals);
-                },
-                else => unreachable,
-            }
-            cp_async.waitAll();
-            if (kind == .store_f32 and k_tiles % run_tiles != 0) addRun(&totals, &accumulators);
-            const sums = if (kind == .store_f32) &totals else &accumulators;
-            if (problem.splits > 1 and !addSplits(problem, split, tid, live, sums)) return;
-            const tile = tileOf(problem);
-            const row_offset = tile.row_tile * tiling.tile_m;
-            finish(output, m, columns, row_offset, tile.column_tile, warp_row, warp_n, lane, live, sums);
         }
 
         const WarpTile = struct {
-            row: u32,
-            column: u32,
-            lane: u32,
+            a_slot: u32,
+            b_slot: u32,
         };
 
-        /// Multiplies the `k_tiles` k tiles of the work group. The warp multiplies only its first
-        /// `live` fragments of A, so that the code has no branches between `mma` instructions.
+        const BFragments = [tiling.warp_n / 8]@Vector(2, u32);
+        const max_live = tiling.warp_m / 16;
+
+        /// Pipelined inner loop used for both full tiles (`FastCopy`) and edge/tail tiles (`Copy`,
+        /// which zero-fills out-of-bounds rows/columns in SMEM). Keeps a single A-fragment buffer
+        /// (overwriting each `a[i]` in place with the next k-step's fragment right after row `i`
+        /// finishes its MMAs) and a double-buffered B-fragment array, eliminating register spills
+        /// on 192x192 while keeping tail waves fully pipelined.
         inline fn multiplyTiles(
-            comptime live: u32,
-            copy: *Copy,
+            comptime Copier: type,
+            copy: *Copier,
             warp_tile: WarpTile,
             k_tiles: u32,
             accumulators: *Accumulators,
-            totals: *Accumulators,
+            totals: *(if (kind == .store_f32) Accumulators else void),
         ) void {
-            // The warps load the fragments of each k step one step ahead. The loop body takes one k
-            // tile of each stage, so that the stages are constants.
-            var fragments: [2]Fragments = undefined;
-            fragments[0] = loadFragments(live, 0, 0, warp_tile);
+            var b_frags: [2]BFragments = undefined;
+            var a_frags: [max_live]@Vector(4, u32) = undefined;
+            b_frags[0] = loadB(0, 0, warp_tile);
+            inline for (0..max_live) |i| a_frags[i] = loadA(0, 0, i, warp_tile);
             var k_tile: u32 = 0;
             tiles: while (true) {
                 inline for (0..tiling.stages) |stage| {
                     if (k_tile == k_tiles) break :tiles;
                     inline for (0..k_steps) |k_step| {
+                        const cur_b = k_step % 2;
+                        const nxt_b = (k_step + 1) % 2;
+                        const next_step = (k_step + 1) % k_steps;
+                        const next_stage = if (next_step == 0) (stage + 1) % tiling.stages else stage;
                         if (k_step == k_steps - 1) {
                             cp_async.waitGroup(tiling.stages - 2);
                             nvptx.barrierSyncAligned(.work_group, null);
                         }
-                        const next = (k_step + 1) % k_steps;
-                        const next_stage = if (next == 0) (stage + 1) % tiling.stages else stage;
-                        fragments[next % 2] = loadFragments(live, next_stage, next, warp_tile);
-                        multiply(live, accumulators, fragments[k_step % 2]);
-                        if (k_step == 0) {
-                            const refill_stage = (stage + tiling.stages - 1) % tiling.stages;
-                            if (k_tile + tiling.stages - 1 < k_tiles) copy.tile(refill_stage);
-                            cp_async.commitGroup();
+                        b_frags[nxt_b] = loadB(next_stage, next_step, warp_tile);
+                        inline for (0..max_live) |i| {
+                            multiplyRow(0, i % 2 == 1, &accumulators[i], a_frags[i], b_frags[cur_b]);
+                            a_frags[i] = loadA(next_stage, next_step, i, warp_tile);
+                            if (k_step == 0 and i == max_live / 2 - 1) {
+                                const refill_stage = (stage + tiling.stages - 1) % tiling.stages;
+                                if (k_tile + tiling.stages - 1 < k_tiles) copy.tile(refill_stage);
+                                cp_async.commitGroup();
+                            }
                         }
                     }
                     if (kind == .store_f32 and (k_tile + 1) % run_tiles == 0) {
@@ -484,33 +629,84 @@ pub fn Tiled(comptime kind: Kind, comptime tiling: Tiling) type {
             }
             nvptx.barrierSyncAligned(.work_group, null);
             if (last.* == 0) return false;
-            switch (problem.splits) {
-                inline 2...configurations.max_splits => |parts| {
-                    addParts(parts, problem, tile_base + tid, live, sums);
-                },
-                else => unreachable,
+            addParts(problem, tile_base + tid, live, sums);
+            return true;
+        }
+
+        /// Stores this Stream-K CTA's partial sums for `local_tile` into its unique slot
+        /// (`2 * sk_id + (w_begin < tile_first_u)`). The last arriving CTA sums `[first_sk, last_sk]`
+        /// in k order and returns true.
+        inline fn addStreamKPart(
+            problem: Problem,
+            local_tile: u32,
+            tile_first_u: u32,
+            sk_id: u32,
+            first_sk: u32,
+            last_sk: u32,
+            sk_ctas: u32,
+            total_sk_units: u32,
+            tid: u32,
+            live: u32,
+            sums: *Accumulators,
+        ) bool {
+            const partials: [*]addrspace(.global) Sums = @ptrFromInt(problem.partials);
+            const counters: [*]addrspace(.global) u32 = @ptrFromInt(problem.counters);
+            const slot_stride: u64 = @as(u64, fragment_count) * threads;
+            const own_begin: u32 = @intCast((@as(u64, sk_id) * total_sk_units) / sk_ctas);
+            const own_slot: u32 = 2 * sk_id + @intFromBool(own_begin < tile_first_u);
+            const own_base = @as(u64, own_slot) * slot_stride + tid;
+            inline for (0..fragment_count) |f| {
+                if (isLive(f, live)) partials[own_base + f * threads] = fragmentAt(sums, f).*;
+            }
+            nvptx.barrierSyncAligned(.work_group, null);
+            const last: *addrspace(.shared) u32 = @ptrCast(@alignCast(&shared_storage));
+            const parts = last_sk - first_sk + 1;
+            if (tid == 0) {
+                const arrived = nvptx.atom(.gpu, .acq_rel, .add, &counters[local_tile], 1);
+                last.* = @intFromBool(arrived == parts - 1);
+                if (arrived == parts - 1) counters[local_tile] = 0;
+            }
+            nvptx.barrierSyncAligned(.work_group, null);
+            if (last.* == 0) return false;
+            var w = first_sk;
+            while (w <= last_sk) : (w += 1) {
+                const w_begin: u32 = @intCast((@as(u64, w) * total_sk_units) / sk_ctas);
+                const w_slot: u32 = 2 * w + @intFromBool(w_begin < tile_first_u);
+                const w_base = @as(u64, w_slot) * slot_stride + tid;
+                inline for (0..fragment_count) |f| {
+                    if (isLive(f, live)) {
+                        const value = nvptx.cache.load(
+                            .{ .operator = .cache_global_level },
+                            &partials[w_base + f * threads],
+                        );
+                        const dst = fragmentAt(sums, f);
+                        dst.* = if (w == first_sk) value else dst.* + value;
+                    }
+                }
             }
             return true;
         }
 
-        /// Replaces `sums` with the `parts` partial sums of the tile, added in their order.
+        /// Replaces `sums` with the `problem.splits` partial sums of the tile, added in their order.
         inline fn addParts(
-            comptime parts: u32,
             problem: Problem,
             base: u64,
             live: u32,
             sums: *Accumulators,
         ) void {
             const partials: [*]addrspace(.global) Sums = @ptrFromInt(problem.partials);
-            inline for (0..fragment_count) |f| {
-                if (isLive(f, live)) {
-                    var total: Sums = undefined;
-                    inline for (0..parts) |part| {
-                        const partial = &partials[base + (part * fragment_count + f) * threads];
-                        const value = nvptx.cache.load(.{ .operator = .cache_global_level }, partial);
-                        total = if (part == 0) value else total + value;
+            var part: u32 = 0;
+            while (part < problem.splits) : (part += 1) {
+                const part_base = base + @as(u64, part) * fragment_count * threads;
+                inline for (0..fragment_count) |f| {
+                    if (isLive(f, live)) {
+                        const value = nvptx.cache.load(
+                            .{ .operator = .cache_global_level },
+                            &partials[part_base + f * threads],
+                        );
+                        const dst = fragmentAt(sums, f);
+                        dst.* = if (part == 0) value else dst.* + value;
                     }
-                    fragmentAt(sums, f).* = total;
                 }
             }
         }
@@ -528,14 +724,49 @@ pub fn Tiled(comptime kind: Kind, comptime tiling: Tiling) type {
             return column_tile * half + row % half;
         }
 
+        /// Emits `cp.async.cg.shared.global.L2::128B` (PTX ISA 9.7.10.28.3.1) for full-tile copies,
+        /// preserving 128-byte L2 cache line prefetch promotion on sm_80+.
+        inline fn cpAsyncCg128B(
+            dst: *addrspace(.shared) Chunk,
+            src: *addrspace(.global) const Chunk,
+        ) void {
+            asm volatile ("cp.async.cg.shared.global.L2::128B [%[dst]], [%[src]], 16;"
+                :
+                : [dst] "r" (dst),
+                  [src] "l" (src),
+                : .{ .memory = true });
+        }
+
+        const FastCopy = struct {
+            stride: u32,
+            slot: u32,
+            a_rows: [a_passes]Global,
+            b_rows: [b_passes]Global,
+
+            inline fn tile(copy: *FastCopy, comptime stage: u32) void {
+                inline for (0..a_passes) |pass| {
+                    const slot = copy.slot + pass * copy_rows * row_chunks;
+                    const source: *addrspace(.global) const Chunk = @ptrCast(@alignCast(copy.a_rows[pass]));
+                    cpAsyncCg128B(&tiles.a[stage][slot], source);
+                    copy.a_rows[pass] += copy.stride;
+                }
+                inline for (0..b_passes) |pass| {
+                    const slot = copy.slot + pass * copy_rows * row_chunks;
+                    const source: *addrspace(.global) const Chunk = @ptrCast(@alignCast(copy.b_rows[pass]));
+                    cpAsyncCg128B(&tiles.b[stage][slot], source);
+                    copy.b_rows[pass] += copy.stride;
+                }
+            }
+        };
+
         const Copy = struct {
             column: u32,
             stride: u32,
             slot: u32,
             k: u32,
-            a_valid: [a_passes]bool,
+            a_valid_mask: u32,
+            b_valid_mask: u32,
             a_rows: [a_passes]Global,
-            b_valid: [b_passes]bool,
             b_rows: [b_passes]Global,
 
             /// Copies the next k tile into `stage`. A copy of source size 0 writes 16 zero bytes
@@ -543,14 +774,15 @@ pub fn Tiled(comptime kind: Kind, comptime tiling: Tiling) type {
             inline fn tile(copy: *Copy, comptime stage: u32) void {
                 const column = copy.column;
                 copy.column += copy.stride;
+                const in_k = column < copy.k;
                 inline for (0..a_passes) |pass| {
                     const slot = copy.slot + pass * copy_rows * row_chunks;
-                    const valid = copy.a_valid[pass] and column < copy.k;
+                    const valid = ((copy.a_valid_mask >> pass) & 1 != 0) and in_k;
                     issue(&tiles.a[stage][slot], copy.a_rows[pass], column, valid);
                 }
                 inline for (0..b_passes) |pass| {
                     const slot = copy.slot + pass * copy_rows * row_chunks;
-                    const valid = copy.b_valid[pass] and column < copy.k;
+                    const valid = ((copy.b_valid_mask >> pass) & 1 != 0) and in_k;
                     issue(&tiles.b[stage][slot], copy.b_rows[pass], column, valid);
                 }
             }
@@ -573,50 +805,44 @@ pub fn Tiled(comptime kind: Kind, comptime tiling: Tiling) type {
             return row * row_chunks + (column ^ ((phase * row_chunks) / 8));
         }
 
-        const Fragments = struct {
-            a: [tiling.warp_m / 16]@Vector(4, u32),
-            b: [tiling.warp_n / 8]@Vector(2, u32),
-        };
-
         // PTX ISA 9.7.16.5.8 and 9.7.16.5.15 give the `mma` and `ldmatrix` layouts.
-        inline fn loadFragments(
-            comptime live: u32,
+        inline fn loadA(
+            comptime stage: u32,
+            comptime k_step: u32,
+            comptime i: u32,
+            warp_tile: WarpTile,
+        ) @Vector(4, u32) {
+            const slot = (warp_tile.a_slot ^ (k_step * 2)) + i * warps_m * 16 * row_chunks;
+            return nvptx.ldmatrix(.x4, false, &tiles.a[stage][slot]);
+        }
+
+        inline fn loadB(
             comptime stage: u32,
             comptime k_step: u32,
             warp_tile: WarpTile,
-        ) Fragments {
-            const lane = warp_tile.lane;
-            var fragments: Fragments = undefined;
-            if (live == 0) return fragments;
-            inline for (fragments.a[0..live], 0..) |*fragment, i| {
-                const row = fragmentRow(warp_tile.row, i) + lane % 16;
-                const slot = swizzle(row, k_step * 2 + lane / 16, lane % 8);
-                fragment.* = nvptx.ldmatrix(.x4, false, &tiles.a[stage][slot]);
-            }
+        ) BFragments {
+            var fragments: BFragments = undefined;
             // One `ldmatrix.x4` loads the two k halves of n rows 0-7, then of n rows 8-15.
             inline for (0..tiling.warp_n / 16) |j| {
-                const pair = nvptx.ldmatrix(.x4, false, &tiles.b[stage][
-                    swizzle(
-                        warp_tile.column + @as(u32, j) * 16 + lane % 8 + lane / 16 * 8,
-                        k_step * 2 + (lane / 8) % 2,
-                        lane % 8,
-                    )
-                ]);
-                fragments.b[j * 2] = .{ pair[0], pair[1] };
-                fragments.b[j * 2 + 1] = .{ pair[2], pair[3] };
+                const slot = (warp_tile.b_slot ^ (k_step * 2)) + @as(u32, j) * 16 * row_chunks;
+                const pair = nvptx.ldmatrix(.x4, false, &tiles.b[stage][slot]);
+                fragments[j * 2] = .{ pair[0], pair[1] };
+                fragments[j * 2 + 1] = .{ pair[2], pair[3] };
             }
             return fragments;
         }
 
-        inline fn multiply(
-            comptime live: u32,
-            accumulators: *Accumulators,
-            fragments: Fragments,
+        inline fn multiplyRow(
+            comptime j_start: u32,
+            comptime reverse: bool,
+            row: *[tiling.warp_n / 8]Sums,
+            a_fragment: @Vector(4, u32),
+            b_fragments: BFragments,
         ) void {
-            inline for (accumulators[0..live], fragments.a[0..live]) |*row, a_fragment| {
-                inline for (row, fragments.b) |*fragment, b_fragment| {
-                    fragment.* = nvptx.mmaSync(mma_options, a_fragment, b_fragment, fragment.*);
-                }
+            const cols = tiling.warp_n / 8;
+            inline for (j_start..cols) |idx| {
+                const j = if (reverse) cols - 1 - idx else idx;
+                row[j] = nvptx.mmaSync(mma_options, a_fragment, b_fragments[j], row[j]);
             }
         }
 
@@ -701,18 +927,7 @@ pub fn Tiled(comptime kind: Kind, comptime tiling: Tiling) type {
             comptime std.debug.assert(passes * threads == tiling.tile_m * chunk_columns);
             const tid = @workItemId(0);
             const out: [*]addrspace(.global) Chunk = @ptrFromInt(output.out);
-            var residual_chunks: [passes]Chunk = undefined;
-            if (output.residual != 0) {
-                const residual: [*]addrspace(.global) const Chunk = @ptrFromInt(output.residual);
-                inline for (&residual_chunks, 0..) |*residual_chunk, pass| {
-                    const index = tid + @as(u32, pass) * threads;
-                    const row = tile_row + index / chunk_columns;
-                    const column = tile_column + (index % chunk_columns) * 8;
-                    if (row < m and column < columns) residual_chunk.* =
-                        residual[(@as(u64, row) * output.residual_stride + column) / 8];
-                }
-            }
-            inline for (residual_chunks, 0..) |residual_chunk, pass| {
+            inline for (0..passes) |pass| {
                 const index = tid + @as(u32, pass) * threads;
                 const local_row = index / chunk_columns;
                 const local_column = (index % chunk_columns) * 8;
@@ -725,7 +940,11 @@ pub fn Tiled(comptime kind: Kind, comptime tiling: Tiling) type {
                         chunkAt(staged, local_row, half + local_column),
                         chunk,
                     ) else epilogue.activateChunk(activation, chunk);
-                    if (output.residual != 0) chunk = epilogue.addChunk(chunk, residual_chunk);
+                    if (output.residual != 0) {
+                        const residual: [*]addrspace(.global) const Chunk = @ptrFromInt(output.residual);
+                        const res_chunk = residual[(@as(u64, row) * output.residual_stride + column) / 8];
+                        chunk = epilogue.addChunk(chunk, res_chunk);
+                    }
                     out[(@as(u64, row) * output.out_stride + column) / 8] = chunk;
                 }
             }

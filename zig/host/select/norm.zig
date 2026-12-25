@@ -114,7 +114,7 @@ pub fn preferredChunks(sm_arch: u32, opts: Options, width: u32) ?u32 {
         if (sm_arch >= 100 and width >= 128 and width < 256) return 2;
         return null;
     }
-    if (sm_arch < 90) return null;
+    if (sm_arch < 89) return null;
     if (opts.residual != .none) return 4;
 
     const chunks = width / rms_norm.values_per_chunk;

@@ -5,6 +5,8 @@
 const std = @import("std");
 const nvptx = std.nvptx;
 const configs = @import("configs");
+const hw_base = @import("hw_base");
+const bf16 = hw_base.bf16;
 const configurations = configs.ops.randn;
 
 const Dtype = configurations.Dtype;
@@ -40,7 +42,12 @@ pub fn Randn(comptime dtype: Dtype) type {
             .bf16, .f16 => u16,
             .fp8_e4m3, .fp8_e5m2 => u8,
         };
-        const vec_bytes: usize = 4 * @sizeOf(Elem);
+        const quads_per_thread: usize = configurations.quadsPerThread(dtype);
+        const elems_per_thread: usize = 4 * quads_per_thread;
+
+        comptime {
+            std.debug.assert(elems_per_thread * @sizeOf(Elem) == 16);
+        }
 
         pub fn kernel(
             out: [*]addrspace(.global) Elem,
@@ -54,73 +61,61 @@ pub fn Randn(comptime dtype: Dtype) type {
         ) callconv(.{ .nvptx_kernel = .{
             .required_work_group_size = .{ .x = threads },
         } }) void {
-            const q: u64 = @as(u64, @workGroupId(0)) * threads + @workItemId(0);
-            const base: u64 = q * 4;
+            const tid: u64 = @as(u64, @workGroupId(0)) * threads + @workItemId(0);
+            const base: u64 = tid * elems_per_thread;
             if (base >= count) return;
 
-            const r = configurations.philox4x32(
-                .{ @truncate(q), @truncate(q >> 32), n0, n1 },
-                .{ k0, k1 },
-            );
-            const z = Gen.quad(r, mean, std_dev);
-
-            if (base + 4 <= count and (@intFromPtr(out) & (vec_bytes - 1)) == 0) {
+            const q0: u64 = tid * quads_per_thread;
+            var words: @Vector(4, u32) = undefined;
+            inline for (0..quads_per_thread) |qi| {
+                const q = q0 + qi;
+                const r = configurations.philox4x32(
+                    .{ @truncate(q), @truncate(q >> 32), n0, n1 },
+                    .{ k0, k1 },
+                );
+                const z = Gen.quad(r, mean, std_dev);
                 switch (dtype) {
                     .f32 => {
-                        const vec_out: [*]addrspace(.global) @Vector(4, u32) = @ptrCast(@alignCast(out));
-                        vec_out[q] = .{ @bitCast(z[0]), @bitCast(z[1]), @bitCast(z[2]), @bitCast(z[3]) };
+                        words = .{ @bitCast(z[0]), @bitCast(z[1]), @bitCast(z[2]), @bitCast(z[3]) };
                     },
                     .bf16 => {
-                        const p0: u32 = @as(u32, configurations.f32ToBf16(z[0])) |
-                            (@as(u32, configurations.f32ToBf16(z[1])) << 16);
-                        const p1: u32 = @as(u32, configurations.f32ToBf16(z[2])) |
-                            (@as(u32, configurations.f32ToBf16(z[3])) << 16);
-                        const vec_out: [*]addrspace(.global) @Vector(2, u32) = @ptrCast(@alignCast(out));
-                        vec_out[q] = .{ p0, p1 };
+                        // PTX ISA 9.7.10.24: `cvt.rn.bf16x2.f32` matches `configurations.f32ToBf16` bitwise.
+                        words[2 * qi] = bf16.pack(z[0], z[1]);
+                        words[2 * qi + 1] = bf16.pack(z[2], z[3]);
                     },
                     .f16 => {
-                        const p0: u32 = @as(u32, configurations.f32ToF16(z[0])) |
+                        words[2 * qi] = @as(u32, configurations.f32ToF16(z[0])) |
                             (@as(u32, configurations.f32ToF16(z[1])) << 16);
-                        const p1: u32 = @as(u32, configurations.f32ToF16(z[2])) |
+                        words[2 * qi + 1] = @as(u32, configurations.f32ToF16(z[2])) |
                             (@as(u32, configurations.f32ToF16(z[3])) << 16);
-                        const vec_out: [*]addrspace(.global) @Vector(2, u32) = @ptrCast(@alignCast(out));
-                        vec_out[q] = .{ p0, p1 };
                     },
                     .fp8_e4m3 => {
-                        const word: u32 = @as(u32, configurations.f32ToFp8E4m3(z[0])) |
+                        words[qi] = @as(u32, configurations.f32ToFp8E4m3(z[0])) |
                             (@as(u32, configurations.f32ToFp8E4m3(z[1])) << 8) |
                             (@as(u32, configurations.f32ToFp8E4m3(z[2])) << 16) |
                             (@as(u32, configurations.f32ToFp8E4m3(z[3])) << 24);
-                        const vec_out: [*]addrspace(.global) u32 = @ptrCast(@alignCast(out));
-                        vec_out[q] = word;
                     },
                     .fp8_e5m2 => {
-                        const word: u32 = @as(u32, configurations.f32ToFp8E5m2(z[0])) |
+                        words[qi] = @as(u32, configurations.f32ToFp8E5m2(z[0])) |
                             (@as(u32, configurations.f32ToFp8E5m2(z[1])) << 8) |
                             (@as(u32, configurations.f32ToFp8E5m2(z[2])) << 16) |
                             (@as(u32, configurations.f32ToFp8E5m2(z[3])) << 24);
-                        const vec_out: [*]addrspace(.global) u32 = @ptrCast(@alignCast(out));
-                        vec_out[q] = word;
                     },
                 }
+            }
+
+            if (base + elems_per_thread <= count and (@intFromPtr(out) & 15) == 0) {
+                const vec_out: [*]addrspace(.global) @Vector(4, u32) = @ptrCast(@alignCast(out));
+                vec_out[tid] = words;
                 return;
             }
 
+            const elems: [elems_per_thread]Elem = @bitCast(words);
             const rem = count - base;
-            const n = if (rem < 4) rem else 4;
-            inline for (0..4) |i| {
-                if (i < n) out[base + i] = encodeElem(z[i]);
+            const n = if (rem < elems_per_thread) rem else elems_per_thread;
+            inline for (0..elems_per_thread) |i| {
+                if (i < n) out[base + i] = elems[i];
             }
-        }
-
-        inline fn encodeElem(v: f32) Elem {
-            return switch (dtype) {
-                .f32 => v,
-                .bf16 => configurations.f32ToBf16(v),
-                .f16 => configurations.f32ToF16(v),
-                .fp8_e4m3 => configurations.f32ToFp8E4m3(v),
-                .fp8_e5m2 => configurations.f32ToFp8E5m2(v),
-            };
         }
     };
 }

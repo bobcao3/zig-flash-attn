@@ -216,7 +216,8 @@ pub const gemm_bf16 = struct {
             .store_f32
         else
             .store_bf16;
-        return sel.selectGemmSm80(dev, kind, m, n, k).splits > 1;
+        const plan = sel.selectGemmSm80(dev, kind, m, n, k);
+        return plan.splits > 1 or plan.dp_tiles < plan.tiles_m * plan.tiles_n;
     }
 
     pub const launch = launchGemmBf16;
@@ -876,12 +877,18 @@ pub fn launchGemmBf16(p: GemmBf16Params, stream: bind.CUstream) !void {
         .store_bf16;
 
     const plan = sel.selectGemmSm80(dev, kind, m, n, k);
+    const total_tiles = plan.tiles_m * plan.tiles_n;
+    const is_sk = plan.splits == 1 and plan.dp_tiles < total_tiles;
+    const uses_ws = plan.splits > 1 or is_sk;
     const ws_addr = try requireWorkspace(p.workspace, plan.total_workspace_bytes);
-    const partials_addr: u64 = if (plan.splits > 1) ws_addr else 0;
-    const counters_addr: u64 = if (plan.splits > 1) ws_addr + plan.counters_offset else 0;
+    const partials_addr: u64 = if (uses_ws) ws_addr else 0;
+    const counters_addr: u64 = if (uses_ws) ws_addr + plan.counters_offset else 0;
 
-    if (plan.splits > 1) {
-        const num_counters: usize = @as(usize, plan.tiles_m) * @as(usize, plan.tiles_n);
+    if (uses_ws) {
+        const num_counters: usize = if (is_sk)
+            @as(usize, total_tiles - plan.dp_tiles)
+        else
+            @as(usize, total_tiles);
         try driver.memsetD32Async(counters_addr, 0, num_counters, stream);
     }
 
@@ -903,22 +910,23 @@ pub fn launchGemmBf16(p: GemmBf16Params, stream: bind.CUstream) !void {
     var p_panel = plan.panel;
     var p_by_col = plan.by_columns;
     var p_splits = plan.splits;
+    var p_dp_tiles = plan.dp_tiles;
     var p_act: u32 = @intCast(@backingInt(p.activation));
 
     switch (kind) {
         .store_bf16 => {
             var args = [_]?*anyopaque{
-                &p_a,     &p_b,      &p_out,    &p_bias, &p_res, &p_partials, &p_counters,
-                &p_as,    &p_bs,     &p_os,     &p_rs,   &p_m,   &p_n,        &p_k,
-                &p_panel, &p_by_col, &p_splits, &p_act,
+                &p_a,     &p_b,      &p_out,    &p_bias,     &p_res, &p_partials, &p_counters,
+                &p_as,    &p_bs,     &p_os,     &p_rs,       &p_m,   &p_n,        &p_k,
+                &p_panel, &p_by_col, &p_splits, &p_dp_tiles, &p_act,
             };
             try driver.launch(func, plan.launch, &args, stream);
         },
         .store_f32 => {
             var args = [_]?*anyopaque{
-                &p_a,     &p_b,      &p_out,    &p_bias, &p_partials, &p_counters,
-                &p_as,    &p_bs,     &p_os,     &p_m,    &p_n,        &p_k,
-                &p_panel, &p_by_col, &p_splits,
+                &p_a,     &p_b,      &p_out,    &p_bias,     &p_partials, &p_counters,
+                &p_as,    &p_bs,     &p_os,     &p_m,        &p_n,        &p_k,
+                &p_panel, &p_by_col, &p_splits, &p_dp_tiles,
             };
             try driver.launch(func, plan.launch, &args, stream);
         },
@@ -926,9 +934,9 @@ pub fn launchGemmBf16(p: GemmBf16Params, stream: bind.CUstream) !void {
             var p_up = p.b_up.?.dl.addr();
             var p_bup = optAddr(p.bias_up);
             var args = [_]?*anyopaque{
-                &p_a,        &p_b,        &p_up,    &p_out,    &p_bias,   &p_bup, &p_res,
-                &p_partials, &p_counters, &p_as,    &p_bs,     &p_os,     &p_rs,  &p_m,
-                &p_n,        &p_k,        &p_panel, &p_by_col, &p_splits, &p_act,
+                &p_a,        &p_b,        &p_up,    &p_out,    &p_bias,   &p_bup,      &p_res,
+                &p_partials, &p_counters, &p_as,    &p_bs,     &p_os,     &p_rs,       &p_m,
+                &p_n,        &p_k,        &p_panel, &p_by_col, &p_splits, &p_dp_tiles, &p_act,
             };
             try driver.launch(func, plan.launch, &args, stream);
         },
@@ -998,8 +1006,9 @@ fn launchFp8GemmSm89Store(
     var p_e8 = e8m0;
     var p_os = rowStrideElems(out.dl);
     var p_rs: u32 = if (residual) |r| rowStrideElems(r.dl) else 0;
+    const body_n: u32 = n - plan.tail_n;
     var p_m = m;
-    var p_n = n;
+    var p_n = body_n;
     var p_k = k;
     var p_act = activation;
     var p_panel = plan.panel;
@@ -1025,6 +1034,35 @@ fn launchFp8GemmSm89Store(
             &p_act, &p_panel, &p_along_m, &p_dp,
         };
         try driver.launch(func, plan.launch, &args, stream);
+
+        if (plan.tail_n > 0) {
+            const tail_func = try registry.getOpsFunction(dev_id, plan.tail_kernel_id);
+            const sb_elem_bytes: u64 = if (scale_b.dl.isE8m0()) 1 else 4;
+            const sb_off: u64 = if (scale_b.dl.numel() == 1)
+                0
+            else if (is_block)
+                @as(u64, body_n / 128) * sb_rc.rows * sb_elem_bytes
+            else
+                @as(u64, body_n) * sb_rc.rows * sb_elem_bytes;
+            var t_b = p_b + @as(u64, body_n) * p_bs;
+            var t_sb = p_sb + sb_off;
+            var t_out = p_out + @as(u64, body_n) * 2;
+            var t_bias: u64 = if (bias != null) p_bias + @as(u64, body_n) * 2 else 0;
+            var t_res: u64 = if (residual != null) p_res + @as(u64, body_n) * 2 else 0;
+            var t_ws: u64 = 0;
+            var t_cnt: u64 = 0;
+            var t_n = plan.tail_n;
+            var t_panel = plan.tail_panel;
+            var t_along_m = plan.tail_along_m;
+            var t_dp = plan.tail_tiles_m * plan.tail_tiles_n;
+            var t_args = [_]?*anyopaque{
+                &p_a,   &t_b,     &p_sa,      &t_sb, &t_out, &t_bias, &t_res,
+                &t_ws,  &t_cnt,   &p_as,      &p_bs, &p_sar, &p_sab,  &p_sbr,
+                &p_sbb, &p_e8,    &p_os,      &p_rs, &p_m,   &t_n,    &p_k,
+                &p_act, &t_panel, &t_along_m, &t_dp,
+            };
+            try driver.launch(tail_func, plan.tail_launch, &t_args, stream);
+        }
     }
 }
 
@@ -1938,6 +1976,37 @@ pub fn launchGemmMxfp8QkRmsNormRope(p: GemmMxfp8QkRmsNormRopeParams, stream: bin
     const ws_addr = try requireWorkspace(p.workspace, plan.total_workspace_bytes);
 
     if (plan.fused) {
+        if (dev.cc_major == 8) {
+            const sp = plan.sm89_plan.?;
+            const func = try registry.getOpsFunction(dev_id, plan.kernel_id);
+            var p_a = p.a.dl.addr();
+            var p_b = p.b.dl.addr();
+            var p_sa = p.a_scale.dl.addr();
+            var p_sb = p.b_scale.dl.addr();
+            var p_q = p.q_out.dl.addr();
+            var p_kv = p.kv_out.dl.addr();
+            var p_z = optMutAddr(p.z_out);
+            var p_qks = p.qk_scales.dl.addr();
+            var p_rope = p.rope.dl.addr();
+            var p_as = rowStrideElems(p.a.dl);
+            var p_bs = rowStrideElems(p.b.dl);
+            var p_sbf16 = scales_bf16;
+            var p_m = m;
+            var p_ad = attn_dim;
+            var p_k = k;
+            var p_rw = rope_width;
+            var p_eps = eps_f32;
+            var p_panel = sp.panel;
+            var p_along_m = sp.along_m;
+            var p_dp = sp.data_parallel_tiles;
+            var args = [_]?*anyopaque{
+                &p_a,   &p_b,    &p_sa,  &p_sb,    &p_q,       &p_kv, &p_z,
+                &p_qks, &p_rope, &p_as,  &p_bs,    &p_sbf16,   &p_m,  &p_ad,
+                &p_k,   &p_rw,   &p_eps, &p_panel, &p_along_m, &p_dp,
+            };
+            try driver.launch(func, plan.launch, &args, stream);
+            return;
+        }
         const func = try registry.getOpsFunction(dev_id, plan.kernel_id);
         const map_a = try tma.encode2D(tma.DATA_TYPE_UINT8, p.a.dl.addr(), m, k, k, 128, 128, tma.SWIZZLE_128B);
         const map_b = try tma.encode2D(tma.DATA_TYPE_UINT8, p.b.dl.addr(), 3 * attn_dim, k, k, 256, 128, tma.SWIZZLE_128B);

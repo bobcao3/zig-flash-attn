@@ -4,6 +4,7 @@ const ops = @import("root.zig");
 pub const Activation = @import("glu_quant.zig").Activation;
 
 pub const threads = 128;
+pub const operands_threads = 512;
 
 /// `operands` writes the three MXFP8 packs of the gradient products, and `bf16` writes the BF16
 /// gradient with an optional BF16 `h` and rowwise pack of the gradient.
@@ -33,7 +34,7 @@ fn kernels() []const ops.Kernel {
         for (std.enums.values(Activation)) |activation| {
             list = list ++ .{ops.Kernel{
                 .name = kernelName(outputs, activation),
-                .launch = .{ .threads = threads },
+                .launch = .{ .threads = if (outputs == .operands) operands_threads else threads },
             }};
         }
     }

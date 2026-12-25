@@ -5,12 +5,32 @@ pub const ScaleFormat = ops.ScaleFormat;
 
 pub const Element = enum { bf16, f32 };
 
-pub const Quantizer = enum { mxfp8, groups, weight, rowwise, rowwise_held, columnwise, dual };
+pub const Quantizer = enum {
+    mxfp8,
+    groups,
+    weight,
+    rowwise,
+    rowwise_held,
+    rowwise_held_narrow,
+    rowwise_held_mid,
+    columnwise,
+    dual,
+};
 
 pub const threads = 256;
+pub const narrow_row_threads = 128;
+pub const column_threads = 512;
 pub const chunk_values = 16;
 pub const tile = 128;
 pub const row_chunks = 4;
+
+pub fn threadsOf(comptime quantizer: Quantizer) u32 {
+    return switch (quantizer) {
+        .rowwise_held_narrow => narrow_row_threads,
+        .columnwise, .dual => column_threads,
+        else => threads,
+    };
+}
 
 pub fn kernelName(
     comptime quantizer: Quantizer,
@@ -23,11 +43,13 @@ pub fn kernelName(
         .weight => "fp8_b128_quant_weight_",
         .rowwise => "fp8_rowwise_quant_",
         .rowwise_held => "fp8_rowwise_quant_held_",
+        .rowwise_held_narrow => "fp8_rowwise_quant_held_narrow_",
+        .rowwise_held_mid => "fp8_rowwise_quant_held_mid_",
         .columnwise => "mxfp8_quant_columnwise_",
         .dual => "mxfp8_quant_dual_",
     };
     const suffix = switch (quantizer) {
-        .mxfp8, .rowwise, .rowwise_held, .columnwise, .dual => "",
+        .mxfp8, .rowwise, .rowwise_held, .rowwise_held_narrow, .rowwise_held_mid, .columnwise, .dual => "",
         .groups, .weight => "_" ++ @tagName(format),
     };
     return prefix ++ @tagName(element) ++ suffix;
@@ -36,7 +58,7 @@ pub fn kernelName(
 pub fn formatsOf(comptime quantizer: Quantizer) []const ScaleFormat {
     return switch (quantizer) {
         .mxfp8, .columnwise, .dual => &.{.e8m0},
-        .rowwise, .rowwise_held => &.{.f32},
+        .rowwise, .rowwise_held, .rowwise_held_narrow, .rowwise_held_mid => &.{.f32},
         .groups, .weight => &.{ .e8m0, .f32 },
     };
 }
@@ -59,7 +81,7 @@ fn kernels() []const ops.Kernel {
                 list = list ++ .{ops.Kernel{
                     .name = kernelName(quantizer, element, format),
                     .launch = .{
-                        .threads = threads,
+                        .threads = threadsOf(quantizer),
                         .tile_m = if (quantizer == .weight) tile else 0,
                     },
                 }};
