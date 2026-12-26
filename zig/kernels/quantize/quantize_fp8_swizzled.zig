@@ -7,15 +7,16 @@ const math = nvptx.math;
 const configs = @import("configs");
 const hw_base = @import("hw_base");
 const bf16 = hw_base.bf16;
+const cache = hw_base.cache;
 const fp8 = hw_base.fp8;
 const fp8_swizzled = hw_base.fp8.swizzled;
-const pair = hw_base.pair;
+const warp = hw_base.warp;
 const configurations = configs.ops.quantize_fp8_swizzled;
 
 const Element = configurations.Element;
 const ScaleFormat = configurations.ScaleFormat;
 const Words = @Vector(4, u32);
-const Codes8 = @Vector(2, u32);
+const Codes8 = fp8.Codes;
 const F32x4 = @Vector(4, f32);
 const Values = [chunk_values]f32;
 const chunk_values = configurations.chunk_values;
@@ -23,10 +24,9 @@ const threads = configurations.threads;
 const column_threads = configurations.column_threads;
 const warps = threads / 32;
 const tile = configurations.tile;
-const atom_rows = 128;
+const atom_rows = fp8_swizzled.atom_rows;
 const mxfp8_block = 32;
-const atom_blocks = 4;
-const atom_bytes = 512;
+const atom_blocks = fp8_swizzled.atom_blocks;
 const kernel_convention: std.builtin.CallingConvention = .{ .nvptx_kernel = .{
     .required_work_group_size = .{ .x = threads },
 } };
@@ -35,42 +35,8 @@ const column_convention: std.builtin.CallingConvention = .{ .nvptx_kernel = .{
     .min_work_groups_per_sm = 3,
 } };
 
-inline fn maxMagnitudesBf16x2(a: u32, b: u32) u32 {
-    nvptx.require("max.NaN.xorsign.abs.bf16x2", .{ .ptx = 72, .sm = .{ .base = 86 }, .threads = .thread });
-    return asm ("max.NaN.xorsign.abs.bf16x2 %[d], %[a], %[b];"
-        : [d] "=r" (-> u32),
-        : [a] "r" (a),
-          [b] "r" (b),
-    );
-}
-
-inline fn loadWordsCs(ptr: [*]addrspace(.global) const Words, index: u64) Words {
-    var r0: u32 = undefined;
-    var r1: u32 = undefined;
-    var r2: u32 = undefined;
-    var r3: u32 = undefined;
-    asm volatile ("ld.global.cs.v4.u32 {%[r0], %[r1], %[r2], %[r3]}, [%[p]];"
-        : [r0] "=r" (r0),
-          [r1] "=r" (r1),
-          [r2] "=r" (r2),
-          [r3] "=r" (r3),
-        : [p] "l" (ptr + index),
-        : .{ .memory = true });
-    return .{ r0, r1, r2, r3 };
-}
-
 inline fn barWarpSync() void {
     asm volatile ("bar.warp.sync 0xffffffff;" ::: .{ .memory = true });
-}
-
-inline fn shuffleXorU32(x: u32, mask: u32) u32 {
-    const clamp: nvptx.ShuffleClamp = .{ .clamp = 31, .segment_mask = 0 };
-    return nvptx.shflSync(.bfly, u32, x, mask, clamp, .all);
-}
-
-inline fn shuffleXorF32(x: f32, mask: u32) f32 {
-    const clamp: nvptx.ShuffleClamp = .{ .clamp = 31, .segment_mask = 0 };
-    return nvptx.shflSync(.bfly, f32, x, mask, clamp, .all);
 }
 
 inline fn load(
@@ -92,31 +58,7 @@ inline fn load(
     return values;
 }
 
-inline fn amaxOfTwoBf16Chunks(w0: Words, w1: Words) f32 {
-    const m0 = maxMagnitudesBf16x2(maxMagnitudesBf16x2(w0[0], w0[1]), maxMagnitudesBf16x2(w0[2], w0[3]));
-    const m1 = maxMagnitudesBf16x2(maxMagnitudesBf16x2(w1[0], w1[1]), maxMagnitudesBf16x2(w1[2], w1[3]));
-    var m = maxMagnitudesBf16x2(m0, m1);
-    m = maxMagnitudesBf16x2(m, (m >> 16) | (m << 16));
-    return @bitCast(m & 0x7fff_0000);
-}
-
-/// Divides values whose magnitudes are bounded by `448 * scale` with exact rounding, avoiding
-/// the per-element unbounded overflow check.
-inline fn dividedCodesBounded(divisor: fp8.Divisor, values: Values) Words {
-    var pairs: [chunk_values / 2]pair.Pair = undefined;
-    inline for (&pairs, 0..) |*p, index| p.* = .{ values[2 * index], values[2 * index + 1] };
-    const quotients = divisor.divideAll(chunk_values / 2, pairs);
-    var flat: Values = undefined;
-    inline for (quotients, 0..) |q, index| {
-        flat[2 * index] = q[0];
-        flat[2 * index + 1] = q[1];
-    }
-    return codesOf(flat);
-}
-
-const codesOf = fp8_swizzled.codesOf;
 const scaledCodes = fp8_swizzled.scaledCodes;
-const e8m0Of = fp8_swizzled.e8m0Of;
 const Scaling = fp8_swizzled.Scaling;
 const rowScale = fp8_swizzled.rowScale;
 
@@ -157,7 +99,7 @@ pub fn BlockQuantizer(
                     .bf16 => {
                         const w0 = input[first / 8];
                         const w1 = input[first / 8 + 1];
-                        local_amax = amaxOfTwoBf16Chunks(w0, w1);
+                        local_amax = fp8.amaxOfTwoBf16Chunks(w0, w1);
                         const e0 = bf16.unpackChunk(w0);
                         const e1 = bf16.unpackChunk(w1);
                         inline for (0..8) |k| {
@@ -178,25 +120,17 @@ pub fn BlockQuantizer(
                     scaledCodes(values, scaling.factor);
             }
             const blocks_per_row = scale_width / block;
+            const atoms_per_row = blocks_per_row / atom_blocks;
             if (format == .e8m0) {
-                const byte: u32 = if (fill_padding and !inside) 0 else scaling.scale;
-                const s01 = byte | (shuffleXorU32(byte, lanes) << 8);
-                const s0123 = s01 | (shuffleXorU32(s01, 2 * lanes) << 16);
+                const byte: u8 = if (fill_padding and !inside) 0 else scaling.scale;
+                const s0123 = fp8_swizzled.packE8m0Quad(byte, lanes);
                 if (row >= scale_rows or i % (atom_blocks * lanes) != 0) return;
-                const block_index = column / block;
-                const atom = (row / atom_rows) * (blocks_per_row / atom_blocks) +
-                    block_index / atom_blocks;
-                const offset = atom * atom_bytes + (row % 32) * 16 +
-                    (row % atom_rows) / 32 * atom_blocks + block_index % atom_blocks;
+                const offset = fp8_swizzled.atomIndex(row, column / block, atoms_per_row);
                 const scales_u32: [*]addrspace(.global) u32 = @ptrCast(@alignCast(scales));
                 scales_u32[(matrix * scale_rows * blocks_per_row + offset) / 4] = s0123;
             } else {
                 if (row >= scale_rows or i % lanes != 0) return;
-                const block_index = column / block;
-                const atom = (row / atom_rows) * (blocks_per_row / atom_blocks) +
-                    block_index / atom_blocks;
-                const offset = atom * atom_bytes + (row % 32) * 16 +
-                    (row % atom_rows) / 32 * atom_blocks + block_index % atom_blocks;
+                const offset = fp8_swizzled.atomIndex(row, column / block, atoms_per_row);
                 scales[matrix * scale_rows * blocks_per_row + offset] =
                     if (fill_padding and !inside) 0 else scaling.scale;
             }
@@ -212,6 +146,14 @@ pub fn TileQuantizer(comptime element: Element, comptime format: ScaleFormat) ty
         const rows_per_pass = threads / chunks_per_row;
         const passes = tile / rows_per_pass;
         var partials: [warps]f32 addrspace(.shared) = undefined;
+
+        inline fn tileScaling(tid: u32, local_amax: f32) Scaling(format) {
+            var amax = fp8.maxNanOverLanes(local_amax, 32);
+            if (tid % 32 == 0) partials[tid / 32] = amax;
+            nvptx.barrierSyncAligned(.work_group, null);
+            inline for (0..warps) |w| amax = fp8.maxNan(amax, partials[w]);
+            return .init(amax);
+        }
 
         pub fn kernel(
             input: [*]addrspace(.global) const Words,
@@ -230,24 +172,42 @@ pub fn TileQuantizer(comptime element: Element, comptime format: ScaleFormat) ty
             }
             const first_row = tile_row * tile + tid / chunks_per_row;
             const column = tile_column * tile + (tid % chunks_per_row) * chunk_values;
-            var values: [passes]Values = undefined;
             var amax: f32 = 0;
-            inline for (&values, 0..) |*pass_values, pass| {
-                const row = first_row + pass * rows_per_pass;
-                pass_values.* = load(element, input, @as(u64, row) * width + column);
-                amax = fp8.maxNan(amax, fp8.amaxOf(pass_values.*));
+            switch (element) {
+                .bf16 => {
+                    var held: [passes][2]Words = undefined;
+                    inline for (&held, 0..) |*slot, pass| {
+                        const row = first_row + pass * rows_per_pass;
+                        const base = (@as(u64, row) * width + column) / 8;
+                        slot[0] = input[base];
+                        slot[1] = input[base + 1];
+                        amax = fp8.maxNan(amax, fp8.amaxOfTwoBf16Chunks(slot[0], slot[1]));
+                    }
+                    const scaling = tileScaling(tid, amax);
+                    inline for (held, 0..) |slot, pass| {
+                        const row = first_row + pass * rows_per_pass;
+                        const c0 = fp8_swizzled.scaledCodes8(bf16.unpackChunk(slot[0]), scaling.factor);
+                        const c1 = fp8_swizzled.scaledCodes8(bf16.unpackChunk(slot[1]), scaling.factor);
+                        codes[(@as(u64, row) * width + column) / chunk_values] = .{ c0[0], c0[1], c1[0], c1[1] };
+                    }
+                    if (tid == 0) scales[scale_index] = scaling.scale;
+                },
+                .f32 => {
+                    var values: [passes]Values = undefined;
+                    inline for (&values, 0..) |*pass_values, pass| {
+                        const row = first_row + pass * rows_per_pass;
+                        pass_values.* = load(.f32, input, @as(u64, row) * width + column);
+                        amax = fp8.maxNan(amax, fp8.amaxOf(pass_values.*));
+                    }
+                    const scaling = tileScaling(tid, amax);
+                    inline for (values, 0..) |pass_values, pass| {
+                        const row = first_row + pass * rows_per_pass;
+                        codes[(@as(u64, row) * width + column) / chunk_values] =
+                            scaledCodes(pass_values, scaling.factor);
+                    }
+                    if (tid == 0) scales[scale_index] = scaling.scale;
+                },
             }
-            amax = fp8.maxNanOverLanes(amax, 32);
-            if (tid % 32 == 0) partials[tid / 32] = amax;
-            nvptx.barrierSyncAligned(.work_group, null);
-            inline for (0..warps) |w| amax = fp8.maxNan(amax, partials[w]);
-            const scaling: Scaling(format) = .init(amax);
-            inline for (values, 0..) |pass_values, pass| {
-                const row = first_row + pass * rows_per_pass;
-                codes[(@as(u64, row) * width + column) / chunk_values] =
-                    scaledCodes(pass_values, scaling.factor);
-            }
-            if (tid == 0) scales[scale_index] = scaling.scale;
         }
     };
 }
@@ -270,11 +230,27 @@ pub fn RowQuantizer(comptime element: Element) type {
             const first = @as(u64, row) * width;
             var amax: f32 = 0;
             var chunk = lane;
-            while (chunk < chunks) : (chunk += 32) {
-                amax = fp8.maxNan(
-                    amax,
-                    fp8.amaxOf(load(element, input, first + chunk * chunk_values)),
-                );
+            switch (element) {
+                .bf16 => {
+                    var max_words: Words = @splat(0);
+                    while (chunk < chunks) : (chunk += 32) {
+                        const base = (first + chunk * chunk_values) / 8;
+                        const w0 = input[base];
+                        const w1 = input[base + 1];
+                        inline for (0..4) |k| {
+                            max_words[k] = fp8.maxMagnitudes(max_words[k], fp8.maxMagnitudes(w0[k], w1[k]));
+                        }
+                    }
+                    amax = fp8.amaxOfBf16(max_words);
+                },
+                .f32 => {
+                    while (chunk < chunks) : (chunk += 32) {
+                        amax = fp8.maxNan(
+                            amax,
+                            fp8.amaxOf(load(.f32, input, first + chunk * chunk_values)),
+                        );
+                    }
+                },
             }
             amax = fp8.maxNanOverLanes(amax, 32);
             const scale = rowScale(element, amax);
@@ -282,7 +258,7 @@ pub fn RowQuantizer(comptime element: Element) type {
             chunk = lane;
             while (chunk < chunks) : (chunk += 32) {
                 const values = load(element, input, first + chunk * chunk_values);
-                codes[first / chunk_values + chunk] = dividedCodesBounded(divisor, values);
+                codes[first / chunk_values + chunk] = fp8_swizzled.dividedCodesBounded(divisor, values);
             }
             if (lane == 0) scales[row] = scale;
         }
@@ -327,7 +303,7 @@ pub fn HeldRowQuantizer(
                         var held: [4]Words = undefined;
                         if (active) {
                             const row_v4 = @as(u64, row) * (width / 4) + local_warp * 128 + lane;
-                            inline for (0..4) |q| held[q] = loadWordsCs(input, row_v4 + q * 32);
+                            inline for (0..4) |q| held[q] = cache.loadWordsCs(input, row_v4 + q * 32);
                             inline for (0..4) |q| {
                                 const f0: f32 = @bitCast(held[q][0]);
                                 const f1: f32 = @bitCast(held[q][1]);
@@ -369,9 +345,9 @@ pub fn HeldRowQuantizer(
                         var held: [2]Words = undefined;
                         if (active) {
                             const row_v4 = @as(u64, row) * (width / 8) + local_warp * 64 + lane;
-                            held[0] = loadWordsCs(input, row_v4);
-                            held[1] = loadWordsCs(input, row_v4 + 32);
-                            amax = amaxOfTwoBf16Chunks(held[0], held[1]);
+                            held[0] = cache.loadWordsCs(input, row_v4);
+                            held[1] = cache.loadWordsCs(input, row_v4 + 32);
+                            amax = fp8.amaxOfTwoBf16Chunks(held[0], held[1]);
                         }
                         amax = fp8.maxNanOverLanes(amax, 32);
                         if (lane == 0) partials[local_warp] = amax;
@@ -381,8 +357,8 @@ pub fn HeldRowQuantizer(
                         const inv_scale = math.rcpF32(.nearest_even, false, scale);
                         if (active) {
                             const smem_v2: *addrspace(.shared) [local_warps][64]Codes8 = @ptrCast(@alignCast(&smem_codes));
-                            smem_v2[local_warp][lane] = pack8UniformF32(bf16.unpackChunk(held[0]), inv_scale);
-                            smem_v2[local_warp][32 + lane] = pack8UniformF32(bf16.unpackChunk(held[1]), inv_scale);
+                            smem_v2[local_warp][lane] = fp8_swizzled.scaledCodes8(bf16.unpackChunk(held[0]), inv_scale);
+                            smem_v2[local_warp][32 + lane] = fp8_swizzled.scaledCodes8(bf16.unpackChunk(held[1]), inv_scale);
                             barWarpSync();
                             codes[@as(u64, row) * (width / 16) + local_warp * 32 + lane] =
                                 smem_codes[local_warp][lane];
@@ -406,7 +382,7 @@ pub fn HeldRowQuantizer(
                             const base = (first + chunk * chunk_values) / 8;
                             slot[0] = input[base];
                             slot[1] = input[base + 1];
-                            amax = fp8.maxNan(amax, amaxOfTwoBf16Chunks(slot[0], slot[1]));
+                            amax = fp8.maxNan(amax, fp8.amaxOfTwoBf16Chunks(slot[0], slot[1]));
                         }
                     }
                     amax = fp8.maxNanOverLanes(amax, 32);
@@ -418,14 +394,9 @@ pub fn HeldRowQuantizer(
                     inline for (held, 0..) |slot, k| {
                         const chunk = tid + k * thread_count;
                         if (chunk < chunks) {
-                            var values: Values = undefined;
-                            const e0 = bf16.unpackChunk(slot[0]);
-                            const e1 = bf16.unpackChunk(slot[1]);
-                            inline for (0..8) |i| {
-                                values[i] = e0[i];
-                                values[8 + i] = e1[i];
-                            }
-                            codes[first / chunk_values + chunk] = scaledCodes(values, inv_scale);
+                            const c0 = fp8_swizzled.scaledCodes8(bf16.unpackChunk(slot[0]), inv_scale);
+                            const c1 = fp8_swizzled.scaledCodes8(bf16.unpackChunk(slot[1]), inv_scale);
+                            codes[first / chunk_values + chunk] = .{ c0[0], c0[1], c1[0], c1[1] };
                         }
                     }
                     if (tid == 0) scales[row] = scale;
@@ -497,23 +468,6 @@ inline fn mul(a: f32, b: f32) f32 {
     return math.mulF32(.nearest_even, .{}, a, b);
 }
 
-inline fn pack8UniformF32(vals: [8]f32, factor: f32) Codes8 {
-    return .{
-        @backingInt(nvptx.E4m3x4.fromF32(
-            mul(vals[0], factor),
-            mul(vals[1], factor),
-            mul(vals[2], factor),
-            mul(vals[3], factor),
-        )),
-        @backingInt(nvptx.E4m3x4.fromF32(
-            mul(vals[4], factor),
-            mul(vals[5], factor),
-            mul(vals[6], factor),
-            mul(vals[7], factor),
-        )),
-    };
-}
-
 inline fn pack8PerColF32(vals: [8]f32, f_lo: F32x4, f_hi: F32x4) Codes8 {
     return .{
         @backingInt(nvptx.E4m3x4.fromF32(
@@ -535,14 +489,9 @@ inline fn warpReduceCol2Bf16(chunk: Words) Words {
     var out: Words = undefined;
     inline for (0..4) |w| {
         const v = chunk[w];
-        out[w] = maxMagnitudesBf16x2(v, shuffleXorU32(v, 16));
+        out[w] = fp8.maxMagnitudes(v, warp.shuffleXor(v, 16));
     }
     return out;
-}
-
-inline fn atomOffset(atom: u64, row: u32, block_index: u32) u64 {
-    return atom * atom_bytes + (row % 32) * 16 + (row % atom_rows) / 32 * atom_blocks +
-        block_index % atom_blocks;
 }
 
 /// CTA `(col_atom, row_block)` quantizes a 32x128 tile with 512 threads (8 cols/thread, 16
@@ -571,7 +520,7 @@ pub fn ColumnQuantizer(comptime element: Element, comptime rowwise: bool) type {
             const row_block = @workGroupId(1);
             const first_row = row_block * mxfp8_block;
             const tid = @workItemId(0);
-            const warp = tid / 32;
+            const warp_id = tid / 32;
             const lane = tid % 32;
             const r = tid / 16;
             const c8 = tid % 16;
@@ -582,15 +531,13 @@ pub fn ColumnQuantizer(comptime element: Element, comptime rowwise: bool) type {
             if (first_row >= rows) {
                 if (rowwise and c8 == 0) {
                     const row_scales_u32: [*]addrspace(.global) u32 = @ptrCast(@alignCast(row_scales));
-                    const b0 = col_base / mxfp8_block;
-                    const atom = @as(u64, row / atom_rows) * atoms_per_row + b0 / atom_blocks;
-                    row_scales_u32[atomOffset(atom, row, b0) / 4] = 0x7f7f_7f7f;
+                    row_scales_u32[fp8_swizzled.atomIndex(row, col_base / mxfp8_block, atoms_per_row) / 4] = 0x7f7f_7f7f;
                 }
                 if (tid < 64) {
                     const c = col_base + tid * 2;
                     const atom = @as(u64, row_block / atom_blocks) * atoms_per_row + c / atom_rows;
-                    column_scales[atomOffset(atom, c, row_block)] = 127;
-                    column_scales[atomOffset(atom, c + 1, row_block)] = 127;
+                    column_scales[fp8_swizzled.atomOffset(atom, c, row_block)] = 127;
+                    column_scales[fp8_swizzled.atomOffset(atom, c + 1, row_block)] = 127;
                 }
                 return;
             }
@@ -604,37 +551,33 @@ pub fn ColumnQuantizer(comptime element: Element, comptime rowwise: bool) type {
                 .bf16 => {
                     var chunk: Words = @splat(0);
                     if (row < rows and col < width) {
-                        chunk = loadWordsCs(input_v4, (@as(u64, row) * width + col) / 8);
+                        chunk = cache.loadWordsCs(input_v4, (@as(u64, row) * width + col) / 8);
                     }
                     if (rowwise) {
                         const r_amax = fp8.maxNanOverLanes(fp8.amaxOfBf16(chunk), 4);
                         const r_scaling: Scaling(.e8m0) = .init(r_amax);
                         if (row < rows) {
                             row_codes_v2[(@as(u64, row) * code_width + col) / 8] =
-                                pack8UniformF32(bf16.unpackChunk(chunk), r_scaling.factor);
+                                fp8_swizzled.scaledCodes8(bf16.unpackChunk(chunk), r_scaling.factor);
                         }
-                        const s0: u32 = r_scaling.scale;
-                        const s01 = s0 | (shuffleXorU32(s0, 4) << 8);
-                        const s0123 = s01 | (shuffleXorU32(s01, 8) << 16);
+                        const s0123 = fp8_swizzled.packE8m0Quad(r_scaling.scale, 4);
                         if (c8 == 0) {
                             const row_scales_u32: [*]addrspace(.global) u32 = @ptrCast(@alignCast(row_scales));
-                            const b0 = col_base / mxfp8_block;
-                            const atom = @as(u64, row / atom_rows) * atoms_per_row + b0 / atom_blocks;
-                            row_scales_u32[atomOffset(atom, row, b0) / 4] = s0123;
+                            row_scales_u32[fp8_swizzled.atomIndex(row, col_base / mxfp8_block, atoms_per_row) / 4] = s0123;
                         }
                     }
 
                     const warp_amax = warpReduceCol2Bf16(chunk);
                     if (lane < 16) {
                         const amax_v4: *addrspace(.shared) [16][16]Words = @ptrCast(@alignCast(&smem_bf16_amax));
-                        amax_v4[warp][lane] = warp_amax;
+                        amax_v4[warp_id][lane] = warp_amax;
                     }
                     nvptx.barrierSyncAligned(.work_group, null);
 
                     if (tid < 64) {
                         var m = smem_bf16_amax[0][tid];
                         inline for (1..16) |g| {
-                            m = maxMagnitudesBf16x2(m, smem_bf16_amax[g][tid]);
+                            m = fp8.maxMagnitudes(m, smem_bf16_amax[g][tid]);
                         }
                         const a0: f32 = @bitCast((m << 16) & 0x7fff_0000);
                         const a1: f32 = @bitCast(m & 0x7fff_0000);
@@ -644,8 +587,8 @@ pub fn ColumnQuantizer(comptime element: Element, comptime rowwise: bool) type {
                         smem_col_factor[tid * 2 + 1] = s1.factor;
                         const c = col_base + tid * 2;
                         const atom = @as(u64, row_block / atom_blocks) * atoms_per_row + c / atom_rows;
-                        column_scales[atomOffset(atom, c, row_block)] = s0.scale;
-                        column_scales[atomOffset(atom, c + 1, row_block)] = s1.scale;
+                        column_scales[fp8_swizzled.atomOffset(atom, c, row_block)] = s0.scale;
+                        column_scales[fp8_swizzled.atomOffset(atom, c + 1, row_block)] = s1.scale;
                     }
                     nvptx.barrierSyncAligned(.work_group, null);
 
@@ -658,8 +601,8 @@ pub fn ColumnQuantizer(comptime element: Element, comptime rowwise: bool) type {
                     var vals: [8]f32 = @splat(0);
                     if (row < rows and col < width) {
                         const base = (@as(u64, row) * width + col) / 4;
-                        const w0 = loadWordsCs(input_v4, base);
-                        const w1 = loadWordsCs(input_v4, base + 1);
+                        const w0 = cache.loadWordsCs(input_v4, base);
+                        const w1 = cache.loadWordsCs(input_v4, base + 1);
                         inline for (0..4) |k| {
                             vals[k] = @bitCast(w0[k]);
                             vals[4 + k] = @bitCast(w1[k]);
@@ -670,28 +613,24 @@ pub fn ColumnQuantizer(comptime element: Element, comptime rowwise: bool) type {
                         const r_scaling: Scaling(.e8m0) = .init(r_amax);
                         if (row < rows) {
                             row_codes_v2[(@as(u64, row) * code_width + col) / 8] =
-                                pack8UniformF32(vals, r_scaling.factor);
+                                fp8_swizzled.scaledCodes8(vals, r_scaling.factor);
                         }
-                        const s0: u32 = r_scaling.scale;
-                        const s01 = s0 | (shuffleXorU32(s0, 4) << 8);
-                        const s0123 = s01 | (shuffleXorU32(s01, 8) << 16);
+                        const s0123 = fp8_swizzled.packE8m0Quad(r_scaling.scale, 4);
                         if (c8 == 0) {
                             const row_scales_u32: [*]addrspace(.global) u32 = @ptrCast(@alignCast(row_scales));
-                            const b0 = col_base / mxfp8_block;
-                            const atom = @as(u64, row / atom_rows) * atoms_per_row + b0 / atom_blocks;
-                            row_scales_u32[atomOffset(atom, row, b0) / 4] = s0123;
+                            row_scales_u32[fp8_swizzled.atomIndex(row, col_base / mxfp8_block, atoms_per_row) / 4] = s0123;
                         }
                     }
 
                     var amax8: [8]f32 = undefined;
                     inline for (&amax8, vals) |*dst, v| {
                         const av = @abs(v);
-                        dst.* = fp8.maxNan(av, shuffleXorF32(av, 16));
+                        dst.* = fp8.maxNan(av, warp.shuffleXor(av, 16));
                     }
                     if (lane < 16) {
                         const amax_v4: *addrspace(.shared) [16][32]F32x4 = @ptrCast(@alignCast(&smem_f32_amax));
-                        amax_v4[warp][lane * 2] = .{ amax8[0], amax8[1], amax8[2], amax8[3] };
-                        amax_v4[warp][lane * 2 + 1] = .{ amax8[4], amax8[5], amax8[6], amax8[7] };
+                        amax_v4[warp_id][lane * 2] = .{ amax8[0], amax8[1], amax8[2], amax8[3] };
+                        amax_v4[warp_id][lane * 2 + 1] = .{ amax8[4], amax8[5], amax8[6], amax8[7] };
                     }
                     nvptx.barrierSyncAligned(.work_group, null);
 
@@ -704,7 +643,7 @@ pub fn ColumnQuantizer(comptime element: Element, comptime rowwise: bool) type {
                         smem_col_factor[tid] = s.factor;
                         const c = col_base + tid;
                         const atom = @as(u64, row_block / atom_blocks) * atoms_per_row + c / atom_rows;
-                        column_scales[atomOffset(atom, c, row_block)] = s.scale;
+                        column_scales[fp8_swizzled.atomOffset(atom, c, row_block)] = s.scale;
                     }
                     nvptx.barrierSyncAligned(.work_group, null);
 

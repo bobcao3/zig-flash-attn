@@ -1,9 +1,9 @@
 const std = @import("std");
 const configs = @import("configs");
-const glu = @import("glu");
+const activations = @import("activations");
 
 const configurations = configs.ops.glu_quantize;
-const glu_quantize = glu.glu_quantize;
+const glu_quantize = activations.glu_quantize;
 
 comptime {
     for (std.enums.values(configurations.Activation)) |activation| {

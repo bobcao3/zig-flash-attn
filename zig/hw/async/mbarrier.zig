@@ -55,6 +55,21 @@ pub fn waitBackoff(
     while (!barrier.tryWaitParity(@truncate(phase))) nvptx.nanosleep(nanoseconds);
 }
 
+/// Fast-path non-blocking probe before reading `%globaltimer`; traps if `barrier` does not reach
+/// `phase` within `timeout_ns` nanoseconds.
+pub inline fn waitPhaseBounded(
+    barrier: *addrspace(.shared) Mbarrier,
+    phase: u32,
+    comptime order: ?nvptx.mbarrier.WaitOrder,
+    comptime timeout_ns: u64,
+) void {
+    if (barrier.tryWaitPhase(phase, order, null)) return;
+    const start = nvptx.globaltimer();
+    while (!barrier.tryWaitPhase(phase, order, null)) {
+        if (nvptx.globaltimer() -% start > timeout_ns) @trap();
+    }
+}
+
 pub fn arrive(comptime arrival: Arrival, barrier: *addrspace(.shared) Mbarrier) void {
     switch (arrival) {
         .thread => _ = barrier.arrive(),

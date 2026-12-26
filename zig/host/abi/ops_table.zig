@@ -6,7 +6,7 @@ const std = @import("std");
 const elementwise = @import("../launch/elementwise.zig");
 const norm = @import("../launch/norm.zig");
 const quantize = @import("../launch/quantize.zig");
-const glu = @import("../launch/glu.zig");
+const activations = @import("../launch/activations.zig");
 const gemm = @import("../launch/gemm.zig");
 const attn = @import("../launch/attn.zig");
 
@@ -26,10 +26,10 @@ pub const all_ops = [_]Entry{
     // Quantization
     .{ .name = "quantize_fp8", .Op = quantize.quantize_fp8 },
     .{ .name = "quantize_mxfp8", .Op = quantize.quantize_mxfp8 },
-    // GLU
-    .{ .name = "glu_quantize", .Op = glu.glu_quantize },
-    .{ .name = "glu_bwd", .Op = glu.glu_bwd },
-    .{ .name = "glu_quantize_mxfp8_bwd", .Op = glu.glu_quantize_mxfp8_bwd },
+    // Activations
+    .{ .name = "glu_quantize", .Op = activations.glu_quantize },
+    .{ .name = "glu_bwd", .Op = activations.glu_bwd },
+    .{ .name = "glu_quantize_mxfp8_bwd", .Op = activations.glu_quantize_mxfp8_bwd },
     // GEMM & fused epilogues
     .{ .name = "gemm_bf16", .Op = gemm.gemm_bf16 },
     .{ .name = "gemm_fp8", .Op = gemm.gemm_fp8 },

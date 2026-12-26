@@ -137,7 +137,7 @@ Every non-attention operator name is strictly verb-first and suffix-composed. Do
 | `rms_norm_residual_quantize_fp8(x, residual, weight=None, *, a=None, granularity="rowwise", scale_dtype=float32, static_scale=None, eps=1e-6, out=None, scale_out=None)` | `(y_fp8, scale)` | `rms_norm_residual` | `Y = rms_norm(X) * (a + W) + R` fused with FP8 quantization (`x` and multi-row `weight`/`residual` in `bf16`, 1D vector `weight`/`residual` in `bf16` or `f32`) |
 | `qk_rms_norm_rope(z, qk_scales, rope, *, head_dim, eps=1e-6)` | `(q, kv)` | `qk_rms_norm_rope` | Standalone Q/K RMSNorm + interleaved RoPE + V passthrough |
 
-### GLU
+### Activations (standalone GLU)
 
 | Python API | Return | Zig C ABI op | Notes |
 | --- | --- | --- | --- |

@@ -21,10 +21,10 @@ const registered_ops = [_]OpBuildInfo{
     // Quantization
     .{ .name = "quantize_fp8", .family = "quantize" },
     .{ .name = "quantize_mxfp8", .family = "quantize" },
-    // GLU
-    .{ .name = "glu_quantize", .family = "glu" },
-    .{ .name = "glu_bwd", .family = "glu" },
-    .{ .name = "glu_quantize_mxfp8_bwd", .family = "glu" },
+    // Activations
+    .{ .name = "glu_quantize", .family = "activations" },
+    .{ .name = "glu_bwd", .family = "activations" },
+    .{ .name = "glu_quantize_mxfp8_bwd", .family = "activations" },
     // GEMM & fused epilogues
     .{ .name = "gemm_bf16", .family = "gemm" },
     .{ .name = "gemm_fp8", .family = "gemm" },
@@ -248,9 +248,9 @@ pub fn build(b: *std.Build) void {
         ref_run.addFileInput(b.path(b.fmt("tests/torch/reference/{s}.py", .{op.family})));
         if (std.mem.eql(u8, op.family, "gemm")) {
             ref_run.addFileInput(b.path("tests/torch/reference/quantize.py"));
-            ref_run.addFileInput(b.path("tests/torch/reference/glu.py"));
+            ref_run.addFileInput(b.path("tests/torch/reference/activations.py"));
             ref_run.addFileInput(b.path("tests/torch/reference/norm.py"));
-        } else if (std.mem.eql(u8, op.family, "glu")) {
+        } else if (std.mem.eql(u8, op.family, "activations")) {
             ref_run.addFileInput(b.path("tests/torch/reference/quantize.py"));
         }
 
@@ -269,9 +269,9 @@ pub fn build(b: *std.Build) void {
                 bref.addFileInput(b.path(b.fmt("tests/torch/reference/{s}.py", .{op.family})));
                 if (std.mem.eql(u8, op.family, "gemm")) {
                     bref.addFileInput(b.path("tests/torch/reference/quantize.py"));
-                    bref.addFileInput(b.path("tests/torch/reference/glu.py"));
+                    bref.addFileInput(b.path("tests/torch/reference/activations.py"));
                     bref.addFileInput(b.path("tests/torch/reference/norm.py"));
-                } else if (std.mem.eql(u8, op.family, "glu")) {
+                } else if (std.mem.eql(u8, op.family, "activations")) {
                     bref.addFileInput(b.path("tests/torch/reference/quantize.py"));
                 }
                 break :blk bdir;
@@ -367,14 +367,14 @@ fn opNeedsCubin(op: OpBuildInfo, entry: CubinEntry) bool {
     if (std.mem.eql(u8, op.family, "quantize")) {
         return entry.ops_family == .quantize;
     }
-    if (std.mem.eql(u8, op.family, "glu")) {
-        return entry.ops_family == .glu or entry.ops_family == .quantize;
+    if (std.mem.eql(u8, op.family, "activations")) {
+        return entry.ops_family == .activations or entry.ops_family == .quantize;
     }
     if (std.mem.eql(u8, op.family, "gemm")) {
         const fam = entry.ops_family orelse return false;
         return fam == .gemm_mma_sync or fam == .gemm_wgmma or fam == .gemm_tcgen05 or
             fam == .gemm_sm120 or fam == .gemm_decode_reduce or fam == .quantize or
-            fam == .glu or fam == .norm;
+            fam == .activations or fam == .norm;
     }
     if (std.mem.eql(u8, op.family, "attn")) {
         return entry.is_attn;
@@ -1006,6 +1006,42 @@ fn opsModulePtx(
         .optimize = optimize,
         .imports = &.{.{ .name = "configs", .module = device_configs }},
     });
+    const device_gemm_common = switch (module.family) {
+        .gemm_mma_sync, .gemm_decode_reduce, .gemm_wgmma, .gemm_tcgen05, .gemm_sm120 => b.createModule(.{
+            .root_source_file = b.path("zig/kernels/gemm/common/root.zig"),
+            .target = device_target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "configs", .module = device_configs },
+                .{ .name = "hw_base", .module = device_hw_base },
+            },
+        }),
+        else => {},
+    };
+    const device_activations = switch (module.family) {
+        .gemm_mma_sync, .gemm_wgmma, .gemm_tcgen05, .gemm_sm120 => b.createModule(.{
+            .root_source_file = b.path("zig/kernels/activations/root.zig"),
+            .target = device_target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "configs", .module = device_configs },
+                .{ .name = "hw_base", .module = device_hw_base },
+            },
+        }),
+        else => {},
+    };
+    const device_norm = switch (module.family) {
+        .gemm_mma_sync, .gemm_tcgen05, .gemm_sm120 => b.createModule(.{
+            .root_source_file = b.path("zig/kernels/norm/root.zig"),
+            .target = device_target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "configs", .module = device_configs },
+                .{ .name = "hw_base", .module = device_hw_base },
+            },
+        }),
+        else => {},
+    };
     const root_mod = b.createModule(.{
         .root_source_file = b.path(module.export_path),
         .target = device_target,
@@ -1029,6 +1065,9 @@ fn opsModulePtx(
             .imports = &.{
                 .{ .name = "configs", .module = device_configs },
                 .{ .name = "hw_base", .module = device_hw_base },
+                .{ .name = "gemm_common", .module = device_gemm_common },
+                .{ .name = "activations", .module = device_activations },
+                .{ .name = "norm", .module = device_norm },
             },
         })),
         .norm => {
@@ -1054,8 +1093,8 @@ fn opsModulePtx(
                 .{ .name = "hw_base", .module = device_hw_base },
             },
         })),
-        .glu => root_mod.addImport("glu", b.createModule(.{
-            .root_source_file = b.path("zig/kernels/glu/root.zig"),
+        .activations => root_mod.addImport("activations", b.createModule(.{
+            .root_source_file = b.path("zig/kernels/activations/root.zig"),
             .target = device_target,
             .optimize = optimize,
             .imports = &.{
@@ -1070,6 +1109,7 @@ fn opsModulePtx(
             .imports = &.{
                 .{ .name = "configs", .module = device_configs },
                 .{ .name = "hw_base", .module = device_hw_base },
+                .{ .name = "gemm_common", .module = device_gemm_common },
             },
         })),
         .gemm_wgmma => {
@@ -1096,6 +1136,8 @@ fn opsModulePtx(
                     .{ .name = "hw_base", .module = device_hw_base },
                     .{ .name = "hw_async", .module = device_hw_async },
                     .{ .name = "hw_wgmma", .module = device_hw_wgmma },
+                    .{ .name = "gemm_common", .module = device_gemm_common },
+                    .{ .name = "activations", .module = device_activations },
                 },
             }));
         },
@@ -1127,6 +1169,9 @@ fn opsModulePtx(
                     .{ .name = "hw_base", .module = device_hw_base },
                     .{ .name = "hw_async", .module = device_hw_async },
                     .{ .name = "hw_tcgen05", .module = device_hw_tcgen05 },
+                    .{ .name = "gemm_common", .module = device_gemm_common },
+                    .{ .name = "activations", .module = device_activations },
+                    .{ .name = "norm", .module = device_norm },
                 },
             }));
         },
@@ -1154,6 +1199,9 @@ fn opsModulePtx(
                     .{ .name = "hw_base", .module = device_hw_base },
                     .{ .name = "hw_async", .module = device_hw_async },
                     .{ .name = "hw_mma_sm120", .module = device_hw_mma_sm120 },
+                    .{ .name = "gemm_common", .module = device_gemm_common },
+                    .{ .name = "activations", .module = device_activations },
+                    .{ .name = "norm", .module = device_norm },
                 },
             }));
         },

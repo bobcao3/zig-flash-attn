@@ -1552,6 +1552,7 @@ pub fn selectGemmFp8(
                     .grid = .{ ctas, 1, 1 },
                     .block = .{ kl.threads, 1, 1 },
                     .shared_bytes = kl.shared_bytes,
+                    .pdl = true,
                 },
                 .sm89_plan = null,
                 .partials_bytes = ws,
@@ -2044,6 +2045,35 @@ pub fn selectGemmMxfp8QkRmsNormRope(
             .mm_ws_offset = 0,
             .mm_ws_bytes = total_ws,
             .total_workspace_bytes = total_ws,
+        };
+    }
+    if (dev.cc_major == 10 and head_dim == 128 and m > 0 and attn_dim % 128 == 0 and k % 128 == 0) {
+        const kid = types.opsKernelId("gemm_mxfp8_qk_rms_norm_rope_d128_sm100");
+        const kl = types.ops_kernels[kid].launch;
+        const sms = @max(@as(u32, 1), dev.sm_count);
+        const tiles_m = types.ceilDiv(m, 256);
+        const tiles_n = types.ceilDiv(3 * attn_dim, 256);
+        const slots = @max(@as(u32, 1), sms / 2);
+        const clusters = @max(@as(u32, 1), @min(tiles_m * tiles_n, slots));
+        const raster = chooseRaster(dev.l2_cache_bytes, slots, tiles_m, tiles_n, 256, 256, k, 1, 3, 4, 128);
+        return .{
+            .fused = true,
+            .kernel_id = kid,
+            .prep_kernel_id = prep_id,
+            .panel = raster.panel,
+            .by_columns = raster.by_columns,
+            .launch = .{
+                .grid = .{ 2 * clusters, 1, 1 },
+                .block = .{ kl.threads, 1, 1 },
+                .cluster = .{ 2, 1, 1 },
+                .shared_bytes = kl.shared_bytes,
+            },
+            .mm_plan = null,
+            .z_offset = 0,
+            .z_bytes = 0,
+            .mm_ws_offset = 0,
+            .mm_ws_bytes = 0,
+            .total_workspace_bytes = 0,
         };
     }
     if (dev.cc_major == 12 and head_dim == 128 and m > 0 and attn_dim % 256 == 0) {

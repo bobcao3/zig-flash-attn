@@ -1,5 +1,6 @@
 const std = @import("std");
 const ops = @import("root.zig");
+const raster = @import("raster.zig");
 
 pub const k_block = 128;
 pub const cluster_ctas = 2;
@@ -20,28 +21,8 @@ pub inline fn rasterTile(
     by_columns: bool,
     rank: u32,
 ) Tile {
-    if (!by_columns) {
-        const p = @min(@max(panel, 1), pairs_m);
-        const panel_size = p * tiles_n;
-        const panel_idx = cluster_index / panel_size;
-        const first = panel_idx * p;
-        const height = @min(p, pairs_m - first);
-        const within = cluster_index - first * tiles_n;
-        const col = within / height;
-        const tile_n = if (panel_idx & 1 == 1) tiles_n - 1 - col else col;
-        const pair_row = first + within % height;
-        return .{ .m = 2 * pair_row + rank, .n = tile_n };
-    }
-    const p = @min(@max(panel, 1), tiles_n);
-    const panel_size = p * pairs_m;
-    const panel_idx = cluster_index / panel_size;
-    const first = panel_idx * p;
-    const width = @min(p, tiles_n - first);
-    const within = cluster_index - first * pairs_m;
-    const row = within / width;
-    const pair_row = if (panel_idx & 1 == 1) pairs_m - 1 - row else row;
-    const tile_n = first + within % width;
-    return .{ .m = 2 * pair_row + rank, .n = tile_n };
+    const t = raster.serpentineTile(cluster_index, pairs_m, tiles_n, panel, by_columns);
+    return .{ .m = 2 * t.m + rank, .n = t.n };
 }
 
 pub const Recipe = enum { fp8_block128_e8m0, fp8_block128_f32, fp8_rowwise };

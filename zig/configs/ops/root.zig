@@ -2,6 +2,7 @@
 
 const std = @import("std");
 
+pub const raster = @import("raster.zig");
 pub const axpby = @import("axpby.zig");
 pub const randn = @import("randn.zig");
 pub const rms_norm = @import("rms_norm.zig");
@@ -26,7 +27,7 @@ pub const Family = enum {
     elementwise,
     norm,
     quantize,
-    glu,
+    activations,
     gemm_mma_sync,
     gemm_wgmma,
     gemm_tcgen05,

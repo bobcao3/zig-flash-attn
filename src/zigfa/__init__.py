@@ -30,7 +30,7 @@ from .gemm import (
     gemm_mxfp8_qk_rms_norm_rope_fast_accum,
     gemm_mxfp8_tn,
 )
-from .glu import (
+from .activations import (
     glu_bwd,
     glu_quantize_fp8,
     glu_quantize_mxfp8,

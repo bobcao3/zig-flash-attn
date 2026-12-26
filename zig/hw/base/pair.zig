@@ -14,12 +14,18 @@ pub inline fn splat(x: f32) Pair {
 
 pub inline fn add(a: Pair, b: Pair) Pair {
     if (packed_instructions) return nvptx.math.addF32x2(.nearest_even, false, a, b);
-    return .{ a[0] + b[0], a[1] + b[1] };
+    return .{
+        nvptx.math.addF32(.nearest_even, .{}, a[0], b[0]),
+        nvptx.math.addF32(.nearest_even, .{}, a[1], b[1]),
+    };
 }
 
 pub inline fn mul(a: Pair, b: Pair) Pair {
     if (packed_instructions) return nvptx.math.mulF32x2(.nearest_even, false, a, b);
-    return .{ a[0] * b[0], a[1] * b[1] };
+    return .{
+        nvptx.math.mulF32(.nearest_even, .{}, a[0], b[0]),
+        nvptx.math.mulF32(.nearest_even, .{}, a[1], b[1]),
+    };
 }
 
 /// Returns `a * b + c`, rounded once.

@@ -6,7 +6,7 @@ const driver = @import("../cuda/driver.zig");
 const device = @import("../cuda/device.zig");
 const registry = @import("../cuda/registry.zig");
 const types = @import("../select/types.zig");
-const select = @import("../select/glu.zig");
+const select = @import("../select/activations.zig");
 
 pub const GluQuantizeParams = struct {
     z: bind.Tensor,

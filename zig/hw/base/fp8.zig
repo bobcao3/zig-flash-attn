@@ -39,6 +39,15 @@ pub inline fn maxNan(a: f32, b: f32) f32 {
     );
 }
 
+/// Unlike `@min`, returns NaN for a NaN operand (PTX ISA 9.7.3.11).
+pub inline fn minNan(a: f32, b: f32) f32 {
+    return asm ("min.NaN.f32 %[d], %[a], %[b];"
+        : [d] "=f" (-> f32),
+        : [a] "f" (a),
+          [b] "f" (b),
+    );
+}
+
 pub inline fn maxNanOverLanes(x: f32, comptime lanes: u32) f32 {
     var result = x;
     comptime var mask = lanes / 2;
@@ -91,6 +100,23 @@ pub inline fn e8m0ToF32(byte: u8) f32 {
     return @bitCast(bits);
 }
 
+/// Decodes an E8M0 scale byte to FP32 with a single range check on the common normal path
+/// (`1 <= byte <= 254`), preserving `0 -> 2^-127` and `255 -> NaN`.
+pub inline fn e8m0ToF32Fast(byte: u8) f32 {
+    if (byte -% 1 >= e8m0_max) {
+        return @bitCast(if (byte == 0) smallest_e8m0_bits else canonical_nan_bits);
+    }
+    return @bitCast(@as(u32, byte) << mantissa_bits);
+}
+
+/// Decodes an E8M0 scale byte to BF16 bits (`0 -> 2^-127`, `255 -> NaN`, else `byte << 7`).
+pub inline fn e8m0ToBf16Fast(byte: u8) u16 {
+    if (byte -% 1 >= e8m0_max) {
+        return if (byte == 0) 0x0040 else 0x7fff;
+    }
+    return @as(u16, byte) << 7;
+}
+
 /// The product `x * 2^(127 - byte)` rounds the exact quotient `x / 2^(byte - 127)`, and
 /// `cvt.rn.satfinite.e4m3x2.f32` clamps magnitudes above 448 to 448 (PTX ISA 9.7.10.24).
 pub inline fn quantize(comptime format: ScaleFormat, values: [8]f32, scale: Scale(format)) Codes {
@@ -124,7 +150,7 @@ pub inline fn maxMagnitudesOverLanes(word: u32, comptime lanes: u32) u32 {
     var result = word;
     comptime var mask = lanes / 2;
     inline while (mask > 0) : (mask /= 2) {
-        result = maxMagnitudes(result, @bitCast(warp.shuffleXor(@bitCast(result), mask)));
+        result = maxMagnitudes(result, warp.shuffleXor(result, mask));
     }
     return result;
 }
@@ -137,7 +163,15 @@ pub inline fn amaxOfBf16(words: anytype) f32 {
     return @bitCast(amax & 0x7fff_0000);
 }
 
-inline fn maxMagnitudes(a: u32, b: u32) u32 {
+pub inline fn amaxOfTwoBf16Chunks(w0: bf16.Chunk, w1: bf16.Chunk) f32 {
+    const m0 = maxMagnitudes(maxMagnitudes(w0[0], w0[1]), maxMagnitudes(w0[2], w0[3]));
+    const m1 = maxMagnitudes(maxMagnitudes(w1[0], w1[1]), maxMagnitudes(w1[2], w1[3]));
+    var m = maxMagnitudes(m0, m1);
+    m = maxMagnitudes(m, (m >> 16) | (m << 16));
+    return @bitCast(m & 0x7fff_0000);
+}
+
+pub inline fn maxMagnitudes(a: u32, b: u32) u32 {
     nvptx.require("max.NaN.xorsign.abs.bf16x2", .{ .ptx = 72, .sm = .{ .base = 86 }, .threads = .thread });
     return asm ("max.NaN.xorsign.abs.bf16x2 %[d], %[a], %[b];"
         : [d] "=r" (-> u32),
@@ -385,9 +419,32 @@ pub const swizzled = struct {
     pub const chunk_values = configs.ops.quantize_fp8_swizzled.chunk_values;
     pub const Words = @Vector(4, u32);
     pub const Values = [chunk_values]f32;
+    pub const atom_rows = 128;
+    pub const atom_blocks = 4;
+    pub const atom_bytes = 512;
 
     const inv_448: f32 = @bitCast(@as(u32, 0x3b12_4925));
     const min_group_scale: f32 = @bitCast(@as(u32, 0x0da2_4260));
+
+    /// Byte/element index of `(row, block)` in a `swizzled_128x4` scale tensor whose 128-row
+    /// bands hold `atoms_per_row` 512-element atoms (32x16 layout).
+    pub inline fn atomIndex(row: u32, block: u32, atoms_per_row: u32) u64 {
+        const atom = @as(u64, row / atom_rows) * atoms_per_row + block / atom_blocks;
+        return atomOffset(atom, row, block);
+    }
+
+    pub inline fn atomOffset(atom: u64, row: u32, block_index: u32) u64 {
+        return atom * atom_bytes + (row % 32) * 16 + (row % atom_rows) / 32 * atom_blocks +
+            block_index % atom_blocks;
+    }
+
+    /// Gathers four E8M0 scale bytes held at stride `lane_stride` across a warp into one `u32`
+    /// for coalesced 4-byte writes into a `swizzled_128x4` atom.
+    pub inline fn packE8m0Quad(byte: u8, comptime lane_stride: u32) u32 {
+        const b: u32 = byte;
+        const s01 = b | (warp.shuffleXor(b, lane_stride) << 8);
+        return s01 | (warp.shuffleXor(s01, 2 * lane_stride) << 16);
+    }
 
     /// `cvt.rn.satfinite.e4m3x2.f32` clamps magnitudes above 448 to 448 (PTX ISA 9.7.10.24).
     pub inline fn codesOf(quotients: Values) Words {
@@ -400,11 +457,24 @@ pub const swizzled = struct {
     }
 
     pub inline fn scaledCodes(values: Values, factor: f32) Words {
+        const f = pair.splat(factor);
         var quotients: Values = undefined;
-        inline for (&quotients, values) |*quotient, value| {
-            quotient.* = nvptx.math.mulF32(.nearest_even, .{}, value, factor);
+        inline for (0..chunk_values / 2) |i| {
+            const q = pair.mul(.{ values[2 * i], values[2 * i + 1] }, f);
+            quotients[2 * i] = q[0];
+            quotients[2 * i + 1] = q[1];
         }
         return codesOf(quotients);
+    }
+
+    /// Quantizes 8 FP32 values into 2 `u32` words (8 E4M3 codes) using packed `pair.mul`.
+    pub inline fn scaledCodes8(values: [8]f32, factor: f32) Codes {
+        const f = pair.splat(factor);
+        var quotients: [4]pair.Pair = undefined;
+        inline for (&quotients, 0..) |*q, i| {
+            q.* = pair.mul(.{ values[2 * i], values[2 * i + 1] }, f);
+        }
+        return packCodes(quotients);
     }
 
     /// Returns `e8m0_ceil(amax * fp32(1 / 448))`, or 127 for a zero `amax`.
@@ -447,14 +517,28 @@ pub const swizzled = struct {
             .f32 => 0x2b8c_bccc,
         }));
         const scale = nvptx.math.mulF32(.nearest_even, .{}, maxNan(amax, amax_min), inv_448);
-        return if (element == .bf16) bf16.toF32(@truncate(bf16.pack(scale, scale))) else scale;
+        return if (element == .bf16) bf16.round(scale) else scale;
     }
 
-    /// Divides each value by the scale of `divisor` with correct rounding.
+    /// Divides each value by the scale of `divisor` with correct rounding for any input range.
     pub inline fn dividedCodes(divisor: Divisor, values: Values) Words {
         var pairs: [chunk_values / 2]pair.Pair = undefined;
         inline for (&pairs, 0..) |*p, index| p.* = .{ values[2 * index], values[2 * index + 1] };
         const quotients = divisor.divideAllUnbounded(chunk_values / 2, pairs);
+        var flat: Values = undefined;
+        inline for (quotients, 0..) |q, index| {
+            flat[2 * index] = q[0];
+            flat[2 * index + 1] = q[1];
+        }
+        return codesOf(flat);
+    }
+
+    /// Divides values whose magnitudes are bounded by `448 * scale` with exact rounding, avoiding
+    /// the per-element unbounded overflow check.
+    pub inline fn dividedCodesBounded(divisor: Divisor, values: Values) Words {
+        var pairs: [chunk_values / 2]pair.Pair = undefined;
+        inline for (&pairs, 0..) |*p, index| p.* = .{ values[2 * index], values[2 * index + 1] };
+        const quotients = divisor.divideAll(chunk_values / 2, pairs);
         var flat: Values = undefined;
         inline for (quotients, 0..) |q, index| {
             flat[2 * index] = q[0];

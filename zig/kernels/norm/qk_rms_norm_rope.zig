@@ -9,6 +9,8 @@ const math = nvptx.math;
 const configs = @import("configs");
 const hw_base = @import("hw_base");
 const bf16 = hw_base.bf16;
+const cache = hw_base.cache;
+const warp = hw_base.warp;
 const configurations = configs.ops.qk_rms_norm_rope;
 
 const Words = bf16.Chunk;
@@ -19,40 +21,9 @@ const kernel_convention: std.builtin.CallingConvention = .{ .nvptx_kernel = .{
     .required_work_group_size = .{ .x = threads },
 } };
 
-inline fn loadWordsCs(ptr: [*]addrspace(.global) const Words, index: u64) Words {
-    var r0: u32 = undefined;
-    var r1: u32 = undefined;
-    var r2: u32 = undefined;
-    var r3: u32 = undefined;
-    asm volatile ("ld.global.cs.v4.u32 {%[r0], %[r1], %[r2], %[r3]}, [%[p]];"
-        : [r0] "=r" (r0),
-          [r1] "=r" (r1),
-          [r2] "=r" (r2),
-          [r3] "=r" (r3),
-        : [p] "l" (ptr + index),
-        : .{ .memory = true });
-    return .{ r0, r1, r2, r3 };
-}
-
-inline fn shuffleXor(x: f32, mask: u32) f32 {
-    const clamp: nvptx.ShuffleClamp = .{ .clamp = 31, .segment_mask = 0 };
-    return nvptx.shflSync(.bfly, f32, x, mask, clamp, .all);
-}
-
-inline fn sumOfSquares(comptime lanes: u32, x: [chunk_values]f32) f32 {
-    var sum: f32 = 0;
-    inline for (x) |value| {
-        const square = bf16.round(math.mulF32(.nearest_even, .{}, value, value));
-        sum = math.addF32(.nearest_even, .{}, sum, square);
-    }
-    comptime var mask = 1;
-    inline while (mask < lanes) : (mask *= 2) {
-        sum = math.addF32(.nearest_even, .{}, sum, shuffleXor(sum, mask));
-    }
-    return sum;
-}
-
-inline fn applyRopePair(y0: f32, y1: f32, cos_v: f32, sin_v: f32) [2]f32 {
+/// Interleaved-pair RoPE rotation `(y0 * cos - y1 * sin, y0 * sin + y1 * cos)` without FMA
+/// contraction, rounded to BF16. Shared with fused `gemm_mxfp8_qk_rms_norm_rope` epilogues.
+pub inline fn applyRopePair(y0: f32, y1: f32, cos_v: f32, sin_v: f32) [2]f32 {
     return .{
         bf16.round(math.subF32(
             .nearest_even,
@@ -67,6 +38,21 @@ inline fn applyRopePair(y0: f32, y1: f32, cos_v: f32, sin_v: f32) [2]f32 {
             math.mulF32(.nearest_even, .{}, y1, cos_v),
         )),
     };
+}
+
+/// Sums BF16-rounded squares of 8 values from lowest column up, then butterfly-reduces over
+/// `lanes` lanes (`1, 2, ..., lanes/2`) so every lane of a head holds the exact same sum.
+pub inline fn sumOfSquares(comptime lanes: u32, x: [chunk_values]f32) f32 {
+    var sum: f32 = 0;
+    inline for (x) |value| {
+        const square = bf16.round(math.mulF32(.nearest_even, .{}, value, value));
+        sum = math.addF32(.nearest_even, .{}, sum, square);
+    }
+    comptime var mask = 1;
+    inline while (mask < lanes) : (mask *= 2) {
+        sum = math.addF32(.nearest_even, .{}, sum, warp.shuffleXor(sum, mask));
+    }
+    return sum;
 }
 
 pub fn QkRmsNormRope(comptime head_dim: u32) type {
@@ -94,7 +80,7 @@ pub fn QkRmsNormRope(comptime head_dim: u32) type {
             const chunk = i % (3 * chunks_per_plane);
             const plane = chunk / chunks_per_plane;
             const column = (chunk % chunks_per_plane) * chunk_values;
-            const words = loadWordsCs(z, i);
+            const words = cache.loadWordsCs(z, i);
             const row_words = @as(u64, row) * chunks_per_plane;
             if (plane == 2) {
                 kv[2 * row_words + chunks_per_plane + column / chunk_values] = words;

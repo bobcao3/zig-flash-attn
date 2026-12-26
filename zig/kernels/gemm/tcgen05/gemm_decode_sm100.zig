@@ -11,15 +11,20 @@ const configs = @import("configs");
 const hw_base = @import("hw_base");
 const hw_async = @import("hw_async");
 const hw_tcgen05 = @import("hw_tcgen05");
+const gemm_common = @import("gemm_common");
 const bf16 = hw_base.bf16;
 const configurations = configs.ops.gemm_decode_sm100;
+const decode_schedule = gemm_common.decode_schedule;
+const mbarrier = hw_async.mbarrier;
+const pipeline = hw_async.pipeline;
 const tcgen05 = hw_tcgen05.fp8;
 const tma = hw_async.tma_nd;
 
 const Mbarrier = nvptx.Mbarrier;
 const TensorMap = tma.TensorMap;
 const Recipe = configurations.Recipe;
-const Chunk = bf16.Chunk;
+const Segment = decode_schedule.Segment;
+const UnitRange = decode_schedule.UnitRange;
 const k_block = configurations.k_block;
 const tile_rows = configurations.tile_rows;
 const max_stages = configurations.max_stages;
@@ -44,58 +49,6 @@ const Shared = struct {
     var accumulator_empty: [2]Mbarrier addrspace(.shared) = undefined;
     var tensor_base: u32 addrspace(.shared) = undefined;
     extern var storage: [0]u8 align(16) addrspace(.shared);
-};
-
-/// Traps when the phase does not complete within one second.
-fn waitPhase(barrier: *addrspace(.shared) Mbarrier, phase: u32) void {
-    const start = nvptx.globaltimer();
-    while (!barrier.tryWaitPhase(phase, null, null)) {
-        if (nvptx.globaltimer() - start > wait_limit_ns) @trap();
-    }
-}
-
-/// The K blocks `first` to `last` of the weight tile `tile`, which form one accumulator.
-const Segment = struct {
-    tile: u32,
-    first: u32,
-    last: u32,
-    slot: u32,
-};
-
-const Range = struct {
-    begin: u32,
-    end: u32,
-    k_blocks: u32,
-
-    fn of(k_blocks: u32, tiles: u32) Range {
-        const units: u64 = @as(u64, tiles) * k_blocks;
-        const cta: u64 = @workGroupId(0);
-        const ctas: u64 = nvptx.nctaid(0);
-        return .{
-            .begin = @intCast(cta * units / ctas),
-            .end = @intCast((cta + 1) * units / ctas),
-            .k_blocks = k_blocks,
-        };
-    }
-
-    fn firstTile(range: Range) u32 {
-        return range.begin / range.k_blocks;
-    }
-
-    fn endTile(range: Range) u32 {
-        if (range.end <= range.begin) return range.firstTile();
-        return (range.end - 1) / range.k_blocks + 1;
-    }
-
-    fn segment(range: Range, tile: u32) Segment {
-        const start = tile * range.k_blocks;
-        return .{
-            .tile = tile,
-            .first = @max(range.begin, start) - start,
-            .last = @min(range.end, start + range.k_blocks) - start,
-            .slot = if (tile == range.firstTile()) 0 else 1,
-        };
-    }
 };
 
 fn Layout(comptime tokens: u32) type {
@@ -149,19 +102,6 @@ const Sizes = struct {
     residual_stride: u32,
 };
 
-const Advance = struct {
-    slot: u32 = 0,
-    phase: u32 = 0,
-
-    fn next(position: *Advance, comptime stages: u32) void {
-        position.slot += 1;
-        if (position.slot == stages) {
-            position.slot = 0;
-            position.phase ^= 1;
-        }
-    }
-};
-
 /// The `fp8_block128` weight has one scale byte per unit, four K blocks to a 32-bit word. The warp
 /// writes 32 copies of the word, which a `tcgen05.cp` with `repeated_scale_rows` spreads over the
 /// 128 lanes.
@@ -178,7 +118,7 @@ fn produce(
     comptime recipe: Recipe,
     comptime tokens: u32,
     layout: Layout(tokens),
-    range: Range,
+    range: UnitRange,
     maps: Maps,
     weight_words: [*]addrspace(.global) const u32,
     sizes: Sizes,
@@ -186,13 +126,13 @@ fn produce(
     const stages = Layout(tokens).stages;
     const weight_policy = tma.createPolicy(.evict_first);
     const activation_policy = tma.createPolicy(.evict_last);
-    var position: Advance = .{};
+    var position: pipeline.Position(stages) = .{};
     var unit = range.begin;
     while (unit < range.end) : (unit += 1) {
         const tile = unit / sizes.k_blocks;
         const g = unit % sizes.k_blocks;
-        const slot = position.slot;
-        waitPhase(&Shared.empty[slot], position.phase ^ 1);
+        const slot = position.index;
+        mbarrier.waitPhaseBounded(&Shared.empty[slot], ~position.phase, null, wait_limit_ns);
         if (recipe == .fp8_block128) {
             const index = tile * sizes.scale_blocks + g / 4;
             writeWeightWord(layout.weightScales(slot), weight_words, index);
@@ -220,32 +160,32 @@ fn produce(
                 .fp8_rowwise => {},
             }
         }
-        position.next(stages);
+        position = position.next();
     }
 }
 
-fn issue(comptime recipe: Recipe, comptime tokens: u32, layout: Layout(tokens), tensor: u32, range: Range) void {
+fn issue(comptime recipe: Recipe, comptime tokens: u32, layout: Layout(tokens), tensor: u32, range: UnitRange) void {
     const stages = Layout(tokens).stages;
     const shape: tcgen05.Shape = .{ .cta_group = .one, .m = tile_rows, .n = tokens };
     const offsets = comptime tcgen05.kMajorOffsets(steps, tile_rows, swizzle);
-    var position: Advance = .{};
+    var position: pipeline.Position(stages) = .{};
     var local: u32 = 0;
     var tile = range.firstTile();
     while (tile < range.endTile()) : ({
         tile += 1;
         local += 1;
     }) {
-        const segment = range.segment(tile);
+        const segment: Segment = range.segment(tile);
         const buffer = local % 2;
         if (local >= 2) {
-            waitPhase(&Shared.accumulator_empty[buffer], ((local - 2) / 2) % 2);
+            mbarrier.waitPhaseBounded(&Shared.accumulator_empty[buffer], ((local - 2) / 2) % 2, null, wait_limit_ns);
             tcgen05.fence(.after_thread_sync);
         }
         const target = tensor + buffer * tokens;
         var g = segment.first;
         while (g < segment.last) : (g += 1) {
-            const slot = position.slot;
-            waitPhase(&Shared.full[slot], position.phase);
+            const slot = position.index;
+            mbarrier.waitPhaseBounded(&Shared.full[slot], position.phase, null, wait_limit_ns);
             tcgen05.fence(.after_thread_sync);
             const a = tcgen05.kMajorDescriptor(layout.weight(slot), swizzle);
             const b = tcgen05.kMajorDescriptor(layout.activation(slot), swizzle);
@@ -304,7 +244,7 @@ fn issue(comptime recipe: Recipe, comptime tokens: u32, layout: Layout(tokens), 
                 },
             };
             if (nvptx.electSync(.all)) tcgen05.commit(.one, &Shared.empty[slot]);
-            position.next(stages);
+            position = position.next();
         }
         if (nvptx.electSync(.all)) tcgen05.commit(.one, &Shared.accumulator_full[buffer]);
     }
@@ -325,7 +265,7 @@ fn drain(
     comptime recipe: Recipe,
     comptime tokens: u32,
     tensor: u32,
-    range: Range,
+    range: UnitRange,
     terms: Terms,
     sizes: Sizes,
 ) void {
@@ -338,9 +278,9 @@ fn drain(
         tile += 1;
         local += 1;
     }) {
-        const segment = range.segment(tile);
+        const segment: Segment = range.segment(tile);
         const buffer = local % 2;
-        waitPhase(&Shared.accumulator_full[buffer], (local / 2) % 2);
+        mbarrier.waitPhaseBounded(&Shared.accumulator_full[buffer], (local / 2) % 2, null, wait_limit_ns);
         tcgen05.fence(.after_thread_sync);
         const whole = segment.first == 0 and segment.last == sizes.k_blocks;
         const lane_row = warp * 32 + lane;
@@ -350,7 +290,7 @@ fn drain(
         const column_scale: f32 = if (rowwise) terms.column_scales[column] else 1;
         const has_bias = @intFromPtr(terms.bias) != 0;
         const bias: f32 = if (has_bias and column_in_range) bf16.toF32(terms.bias[column]) else 0;
-        const partial_base = ((2 * @workGroupId(0) + segment.slot) * tokens) * tile_rows + lane_row;
+        const partial_slot: u64 = 2 * @as(u64, @workGroupId(0)) + segment.slot;
         inline for (0..tokens / load_columns) |chunk_index| {
             const chunk: u32 = chunk_index;
             const tensor_column = buffer * tokens + chunk * load_columns;
@@ -367,7 +307,8 @@ fn drain(
                 const token: u32 = chunk * load_columns + @as(u32, index);
                 const stored = token < sizes.m;
                 if (stored and !whole) {
-                    terms.workspace[partial_base + token * tile_rows] = value;
+                    const offset = decode_schedule.partialRowOffset(partial_slot, tokens, token, tile_rows) + lane_row;
+                    terms.workspace[offset] = value;
                 } else if (stored and column_in_range) {
                     var sum = value;
                     if (recipe == .fp8_rowwise) sum = sum * terms.row_scales[token] * column_scale;
@@ -392,7 +333,7 @@ fn mmAbt(
 ) void {
     const thread = @workItemId(0);
     const warp = thread / 32;
-    const range: Range = .of(sizes.k_blocks, sizes.tiles);
+    const range: UnitRange = .of(sizes.k_blocks, sizes.tiles, @workGroupId(0), nvptx.nctaid(0));
     const storage = tma.sharedAddress(&Shared.storage);
     const layout: Layout(tokens) = .{
         .base = std.mem.alignForward(u32, storage, configurations.tile_alignment),

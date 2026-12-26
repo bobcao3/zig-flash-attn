@@ -22,7 +22,7 @@ pub const modules: []const ops.Module = &.{.{
     .name = "glu_bwd_sm89",
     .source = "glu_bwd",
     .export_path = "zig/kernels/exports/sm89/glu_bwd.zig",
-    .family = .glu,
+    .family = .activations,
     .arch = 89,
     .kernels = kernels(),
 }};

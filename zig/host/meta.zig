@@ -15,7 +15,7 @@ pub const launch = struct {
     pub const elementwise = @import("launch/elementwise.zig");
     pub const norm = @import("launch/norm.zig");
     pub const quantize = @import("launch/quantize.zig");
-    pub const glu = @import("launch/glu.zig");
+    pub const activations = @import("launch/activations.zig");
     pub const gemm = @import("launch/gemm.zig");
     pub const attn = @import("launch/attn.zig");
 };

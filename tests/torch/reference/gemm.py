@@ -8,7 +8,7 @@ from torch import Tensor
 
 try:
     from ._common import apply_activation, dequant_fp8_input, dequant_fp8_weight, scale_to_f32
-    from .glu import _glu_forward_bf16
+    from .activations import _glu_forward_bf16
     from .norm import ref_qk_rms_norm_rope
     from .quantize import (
         _E4M3,
@@ -21,7 +21,7 @@ try:
     )
 except ImportError:
     from _common import apply_activation, dequant_fp8_input, dequant_fp8_weight, scale_to_f32
-    from glu import _glu_forward_bf16
+    from activations import _glu_forward_bf16
     from norm import ref_qk_rms_norm_rope
     from quantize import (
         _E4M3,

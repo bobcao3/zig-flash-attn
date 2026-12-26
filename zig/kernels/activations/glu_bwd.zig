@@ -11,6 +11,7 @@ const hw_base = @import("hw_base");
 const bf16 = hw_base.bf16;
 const fp8 = hw_base.fp8;
 const fp8_swizzled = hw_base.fp8.swizzled;
+const glu_activations = @import("glu.zig");
 const configurations = configs.ops.glu_bwd;
 
 const Activation = configurations.Activation;
@@ -19,13 +20,12 @@ const threads = configurations.threads;
 const operands_threads = configurations.operands_threads;
 const block_rows = 32;
 const block_lanes = 16;
-const atom_rows = 128;
-const atom_blocks = 4;
-const atom_bytes = 512;
+const atom_rows = fp8_swizzled.atom_rows;
+const atom_blocks = fp8_swizzled.atom_blocks;
 const flush: math.Modifiers = .{ .ftz = true };
-const negative_log2e: f32 = @bitCast(@as(u32, 0xbfb8_aa3b));
-const gelu_linear: f32 = @bitCast(@as(u32, 0x4013_5761));
-const gelu_cubic: f32 = @bitCast(@as(u32, 0x3dd2_d3e8));
+const negative_log2e = glu_activations.negative_log2e;
+const gelu_linear = glu_activations.gelu_linear;
+const gelu_cubic = glu_activations.gelu_cubic;
 const gelu_slope_constant: f32 = @bitCast(@as(u32, 0x3ecc_422a));
 const gelu_slope_quadratic: f32 = @bitCast(@as(u32, 0x3d5b_33b6));
 const kernel_convention: std.builtin.CallingConvention = .{ .nvptx_kernel = .{
@@ -37,7 +37,7 @@ const operands_convention: std.builtin.CallingConvention = .{ .nvptx_kernel = .{
 } };
 
 const Chunk = @Vector(4, u32);
-const Codes8 = @Vector(2, u32);
+const Codes8 = fp8.Codes;
 const F32x4 = @Vector(4, f32);
 
 const Gradients = struct {
@@ -54,27 +54,13 @@ inline fn fma(a: f32, b: f32, c: f32) f32 {
     return math.fmaF32(.nearest_even, .{}, a, b, c);
 }
 
-inline fn maxMagnitudesBf16x2(a: u32, b: u32) u32 {
-    nvptx.require("max.NaN.xorsign.abs.bf16x2", .{ .ptx = 72, .sm = .{ .base = 86 }, .threads = .thread });
-    return asm ("max.NaN.xorsign.abs.bf16x2 %[d], %[a], %[b];"
-        : [d] "=r" (-> u32),
-        : [a] "r" (a),
-          [b] "r" (b),
-    );
-}
-
-inline fn shuffleXorU32(x: u32, mask: u32) u32 {
-    const clamp: nvptx.ShuffleClamp = .{ .clamp = 31, .segment_mask = 0 };
-    return nvptx.shflSync(.bfly, u32, x, mask, clamp, .all);
-}
-
 inline fn loadChunkStreaming(ptr: [*]addrspace(.global) const Chunk, index: u64, policy: nvptx.cache.CachePolicy) Chunk {
     return nvptx.cache.loadWithPolicy(.{ .l1_eviction_priority = .no_allocate }, &ptr[index], policy);
 }
 
 inline fn swigluBackward(dh: f32, up_raw: f32, gate_raw: f32, limit: f32) Gradients {
-    const gate = @min(gate_raw, limit);
-    const up = @max(@min(up_raw, limit), -limit);
+    const gate = fp8.minNan(gate_raw, limit);
+    const up = fp8.maxNan(fp8.minNan(up_raw, limit), -limit);
     const exponent = math.mulF32(.nearest_even, flush, gate, negative_log2e);
     const power = math.ex2ApproxF32(true, exponent);
     const sigmoid = math.rcpApproxF32(true, math.addF32(.nearest_even, flush, power, 1));
@@ -114,32 +100,9 @@ inline fn gegluBackward(dh: f32, up: f32, gate: f32) Gradients {
     };
 }
 
-inline fn atomOffset(atom: u64, row: u32, block_index: u32) u64 {
-    return atom * atom_bytes + (row % 32) * 16 + (row % atom_rows) / 32 * atom_blocks +
-        block_index % atom_blocks;
-}
-
 inline fn pairCodes(values: [2]f32, factors: [2]f32) u16 {
     const first = mul(values[0], factors[0]);
     return @backingInt(nvptx.E4m3x2.fromF32(first, mul(values[1], factors[1])));
-}
-
-inline fn pack8UniformChunk(words: Chunk, factor: f32) Codes8 {
-    const vals = bf16.unpackChunk(words);
-    return .{
-        @backingInt(nvptx.E4m3x4.fromF32(
-            mul(vals[0], factor),
-            mul(vals[1], factor),
-            mul(vals[2], factor),
-            mul(vals[3], factor),
-        )),
-        @backingInt(nvptx.E4m3x4.fromF32(
-            mul(vals[4], factor),
-            mul(vals[5], factor),
-            mul(vals[6], factor),
-            mul(vals[7], factor),
-        )),
-    };
 }
 
 inline fn pack8PerCol(words: Chunk, f_lo: F32x4, f_hi: F32x4) Codes8 {
@@ -177,8 +140,7 @@ inline fn writeRow(
     }
     if (column % (2 * block_lanes) == 0) {
         const block_index = column / (2 * block_lanes);
-        const atom = @as(u64, row / atom_rows) * (width / atom_rows) + block_index / atom_blocks;
-        scales[atomOffset(atom, row, block_index)] = scaling.scale;
+        scales[fp8_swizzled.atomIndex(row, block_index, width / atom_rows)] = scaling.scale;
     }
 }
 
@@ -279,36 +241,24 @@ pub fn GluBackward(comptime activation: Activation) type {
 
             if (row < rows and inside_col) {
                 const dz_idx = (@as(u64, row) * width + col) / 8;
-                dz_row_v2[dz_idx] = pack8UniformChunk(first_chunk, f_sc.factor);
-                dz_row_v2[dz_idx + hidden / 8] = pack8UniformChunk(second_chunk, s_sc.factor);
+                dz_row_v2[dz_idx] = fp8_swizzled.scaledCodes8(bf16.unpackChunk(first_chunk), f_sc.factor);
+                dz_row_v2[dz_idx + hidden / 8] = fp8_swizzled.scaledCodes8(bf16.unpackChunk(second_chunk), s_sc.factor);
             }
 
-            const fs0: u32 = f_sc.scale;
-            const fs01 = fs0 | (shuffleXorU32(fs0, 4) << 8);
-            const fs0123 = fs01 | (shuffleXorU32(fs01, 8) << 16);
-            const ss0: u32 = s_sc.scale;
-            const ss01 = ss0 | (shuffleXorU32(ss0, 4) << 8);
-            const ss0123 = ss01 | (shuffleXorU32(ss01, 8) << 16);
+            const fs0123 = fp8_swizzled.packE8m0Quad(f_sc.scale, 4);
+            const ss0123 = fp8_swizzled.packE8m0Quad(s_sc.scale, 4);
             if (dz_aligned) {
                 if ((lane % 16) == 0 and inside_col) {
                     const atoms_per_row = width / atom_rows;
                     const dz_row_scales_u32: [*]addrspace(.global) u32 = @ptrCast(@alignCast(dz_row_scales));
-                    const b0 = col / 32;
-                    const atom0 = @as(u64, row / atom_rows) * atoms_per_row + b0 / atom_blocks;
-                    dz_row_scales_u32[atomOffset(atom0, row, b0) / 4] = fs0123;
-                    const b2 = (hidden + col) / 32;
-                    const atom2 = @as(u64, row / atom_rows) * atoms_per_row + b2 / atom_blocks;
-                    dz_row_scales_u32[atomOffset(atom2, row, b2) / 4] = ss0123;
+                    dz_row_scales_u32[fp8_swizzled.atomIndex(row, col / 32, atoms_per_row) / 4] = fs0123;
+                    dz_row_scales_u32[fp8_swizzled.atomIndex(row, (hidden + col) / 32, atoms_per_row) / 4] = ss0123;
                 }
             } else if ((lane % 8) == 0 and inside_col) {
                 const atoms_per_row = width / atom_rows;
                 const dz_row_scales_u16: [*]addrspace(.global) u16 = @ptrCast(@alignCast(dz_row_scales));
-                const b0 = col / 32;
-                const atom0 = @as(u64, row / atom_rows) * atoms_per_row + b0 / atom_blocks;
-                dz_row_scales_u16[atomOffset(atom0, row, b0) / 2] = @intCast(fs01);
-                const b2 = (hidden + col) / 32;
-                const atom2 = @as(u64, row / atom_rows) * atoms_per_row + b2 / atom_blocks;
-                dz_row_scales_u16[atomOffset(atom2, row, b2) / 2] = @intCast(ss01);
+                dz_row_scales_u16[fp8_swizzled.atomIndex(row, col / 32, atoms_per_row) / 2] = @truncate(fs0123);
+                dz_row_scales_u16[fp8_swizzled.atomIndex(row, (hidden + col) / 32, atoms_per_row) / 2] = @truncate(ss0123);
             }
         }
 
@@ -352,41 +302,41 @@ pub fn GluBackward(comptime activation: Activation) type {
                         const dz_row_scales_u32: [*]addrspace(.global) u32 = @ptrCast(@alignCast(dz_row_scales));
                         const b0 = col / 32;
                         const atom0 = @as(u64, row0 / atom_rows) * atoms_per_row + b0 / atom_blocks;
-                        dz_row_scales_u32[atomOffset(atom0, row0, b0) / 4] = 0x7f7f_7f7f;
-                        dz_row_scales_u32[atomOffset(atom0, row1, b0) / 4] = 0x7f7f_7f7f;
+                        dz_row_scales_u32[fp8_swizzled.atomOffset(atom0, row0, b0) / 4] = 0x7f7f_7f7f;
+                        dz_row_scales_u32[fp8_swizzled.atomOffset(atom0, row1, b0) / 4] = 0x7f7f_7f7f;
                         const b2 = (hidden + col) / 32;
                         const atom2 = @as(u64, row0 / atom_rows) * atoms_per_row + b2 / atom_blocks;
-                        dz_row_scales_u32[atomOffset(atom2, row0, b2) / 4] = 0x7f7f_7f7f;
-                        dz_row_scales_u32[atomOffset(atom2, row1, b2) / 4] = 0x7f7f_7f7f;
+                        dz_row_scales_u32[fp8_swizzled.atomOffset(atom2, row0, b2) / 4] = 0x7f7f_7f7f;
+                        dz_row_scales_u32[fp8_swizzled.atomOffset(atom2, row1, b2) / 4] = 0x7f7f_7f7f;
                     }
                 } else if ((lane % 8) == 0 and inside_col) {
                     const atoms_per_row = width / atom_rows;
                     const dz_row_scales_u16: [*]addrspace(.global) u16 = @ptrCast(@alignCast(dz_row_scales));
                     const b0 = col / 32;
                     const atom0 = @as(u64, row0 / atom_rows) * atoms_per_row + b0 / atom_blocks;
-                    dz_row_scales_u16[atomOffset(atom0, row0, b0) / 2] = 0x7f7f;
-                    dz_row_scales_u16[atomOffset(atom0, row1, b0) / 2] = 0x7f7f;
+                    dz_row_scales_u16[fp8_swizzled.atomOffset(atom0, row0, b0) / 2] = 0x7f7f;
+                    dz_row_scales_u16[fp8_swizzled.atomOffset(atom0, row1, b0) / 2] = 0x7f7f;
                     const b2 = (hidden + col) / 32;
                     const atom2 = @as(u64, row0 / atom_rows) * atoms_per_row + b2 / atom_blocks;
-                    dz_row_scales_u16[atomOffset(atom2, row0, b2) / 2] = 0x7f7f;
-                    dz_row_scales_u16[atomOffset(atom2, row1, b2) / 2] = 0x7f7f;
+                    dz_row_scales_u16[fp8_swizzled.atomOffset(atom2, row0, b2) / 2] = 0x7f7f;
+                    dz_row_scales_u16[fp8_swizzled.atomOffset(atom2, row1, b2) / 2] = 0x7f7f;
                 }
                 if (tid < 128) {
                     const c = col_base + tid * 2;
                     if (c < padded) {
                         const h_atom = @as(u64, row_block / atom_blocks) * (padded / atom_rows) + c / atom_rows;
-                        h_scales[atomOffset(h_atom, c, row_block)] = 127;
-                        h_scales[atomOffset(h_atom, c + 1, row_block)] = 127;
+                        h_scales[fp8_swizzled.atomOffset(h_atom, c, row_block)] = 127;
+                        h_scales[fp8_swizzled.atomOffset(h_atom, c + 1, row_block)] = 127;
                     }
                     if (c < hidden) {
                         const dz_atoms = width / atom_rows;
                         const dz_atom0 = @as(u64, row_block / atom_blocks) * dz_atoms + c / atom_rows;
-                        dz_column_scales[atomOffset(dz_atom0, c, row_block)] = 127;
-                        dz_column_scales[atomOffset(dz_atom0, c + 1, row_block)] = 127;
+                        dz_column_scales[fp8_swizzled.atomOffset(dz_atom0, c, row_block)] = 127;
+                        dz_column_scales[fp8_swizzled.atomOffset(dz_atom0, c + 1, row_block)] = 127;
                         const c2 = hidden + c;
                         const dz_atom1 = @as(u64, row_block / atom_blocks) * dz_atoms + c2 / atom_rows;
-                        dz_column_scales[atomOffset(dz_atom1, c2, row_block)] = 127;
-                        dz_column_scales[atomOffset(dz_atom1, c2 + 1, row_block)] = 127;
+                        dz_column_scales[fp8_swizzled.atomOffset(dz_atom1, c2, row_block)] = 127;
+                        dz_column_scales[fp8_swizzled.atomOffset(dz_atom1, c2 + 1, row_block)] = 127;
                     }
                 }
                 return;
@@ -435,9 +385,9 @@ pub fn GluBackward(comptime activation: Activation) type {
             var mf: Chunk = undefined;
             var ms: Chunk = undefined;
             inline for (0..4) |w| {
-                mh[w] = maxMagnitudesBf16x2(h0[w], h1[w]);
-                mf[w] = maxMagnitudesBf16x2(f0[w], f1[w]);
-                ms[w] = maxMagnitudesBf16x2(s0[w], s1[w]);
+                mh[w] = fp8.maxMagnitudes(h0[w], h1[w]);
+                mf[w] = fp8.maxMagnitudes(f0[w], f1[w]);
+                ms[w] = fp8.maxMagnitudes(s0[w], s1[w]);
             }
             amax_v4[0][warp][lane] = mh;
             amax_v4[1][warp][lane] = mf;
@@ -451,7 +401,7 @@ pub fn GluBackward(comptime activation: Activation) type {
                 const col_pair = tid % 128;
                 var m = smem_col_amax[arr][0][col_pair];
                 inline for (1..16) |g| {
-                    m = maxMagnitudesBf16x2(m, smem_col_amax[arr][g][col_pair]);
+                    m = fp8.maxMagnitudes(m, smem_col_amax[arr][g][col_pair]);
                 }
                 const a0: f32 = @bitCast((m << 16) & 0x7fff_0000);
                 const a1: f32 = @bitCast(m & 0x7fff_0000);
@@ -464,14 +414,14 @@ pub fn GluBackward(comptime activation: Activation) type {
                 if (arr == 0) {
                     if (c < padded) {
                         const atom = @as(u64, row_block / atom_blocks) * (padded / atom_rows) + c / atom_rows;
-                        h_scales[atomOffset(atom, c, row_block)] = sc0.scale;
-                        h_scales[atomOffset(atom, c + 1, row_block)] = sc1.scale;
+                        h_scales[fp8_swizzled.atomOffset(atom, c, row_block)] = sc0.scale;
+                        h_scales[fp8_swizzled.atomOffset(atom, c + 1, row_block)] = sc1.scale;
                     }
                 } else if (c < hidden) {
                     const dz_c = if (arr == 1) c else hidden + c;
                     const atom = @as(u64, row_block / atom_blocks) * (width / atom_rows) + dz_c / atom_rows;
-                    dz_column_scales[atomOffset(atom, dz_c, row_block)] = sc0.scale;
-                    dz_column_scales[atomOffset(atom, dz_c + 1, row_block)] = sc1.scale;
+                    dz_column_scales[fp8_swizzled.atomOffset(atom, dz_c, row_block)] = sc0.scale;
+                    dz_column_scales[fp8_swizzled.atomOffset(atom, dz_c + 1, row_block)] = sc1.scale;
                 }
             }
 

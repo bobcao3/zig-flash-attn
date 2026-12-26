@@ -11,69 +11,26 @@ const configs = @import("configs");
 const hw_base = @import("hw_base");
 const hw_async = @import("hw_async");
 const hw_wgmma = @import("hw_wgmma");
+const gemm_common = @import("gemm_common");
 const configurations = configs.ops.gemm_fp8_sm90;
 const bf16 = hw_base.bf16;
 const bulk = hw_async.bulk;
 const cluster = hw_async.cluster;
 const fp8 = hw_base.fp8;
 const fp8_swizzled = hw_base.fp8.swizzled;
+const glu_math = @import("activations").glu;
+const mbarrier = hw_async.mbarrier;
 const pipeline = hw_async.pipeline;
+const quad_store = gemm_common.quad_store;
 const tma = hw_async.tma_nd;
 const wgmma = hw_wgmma.fp8;
-const warp = hw_base.warp;
 
 const Variant = configurations.Variant;
 const k_block = configurations.k_block;
 const ctas = configurations.cluster_ctas;
 const math = nvptx.math;
-const negative_log2e: f32 = @bitCast(@as(u32, 0xbfb8_aa3b));
-const gelu_linear: f32 = @bitCast(@as(u32, 0x4013_5761));
-const gelu_cubic: f32 = @bitCast(@as(u32, 0x3dd2_d3e8));
 
 extern var shared_storage: [0]u8 align(1024) addrspace(.shared);
-
-inline fn waitPhase(barrier: *addrspace(.shared) nvptx.Mbarrier, phase: u1) void {
-    if (barrier.tryWaitPhase(phase, null, null)) return;
-    const start = nvptx.globaltimer();
-    while (!barrier.tryWaitPhase(phase, null, null)) {
-        if (nvptx.globaltimer() -% start > configurations.wait_limit_ns) asm volatile ("trap;");
-    }
-}
-
-inline fn e8m0(byte: u8) f32 {
-    const bits: u32 = if (byte == 0) 0x0040_0000 else @as(u32, byte) << 23;
-    return @bitCast(bits);
-}
-
-/// The GLU functions repeat the instructions of `glu_quantize.zig`, so that the fused epilogue and
-/// the composed chain give the same bits.
-inline fn swiglu(up: f32, gate: f32, limit: f32) f32 {
-    const g = @min(gate, limit);
-    const u = @max(@min(up, limit), -limit);
-    const exponent = math.mulF32(.nearest_even, .{ .ftz = true }, g, negative_log2e);
-    const power = math.ex2ApproxF32(true, exponent);
-    const sigmoid = math.rcpApproxF32(true, math.addF32(.nearest_even, .{ .ftz = true }, power, 1));
-    const silu = bf16.round(math.mulF32(.nearest_even, .{}, g, sigmoid));
-    return bf16.round(math.mulF32(.nearest_even, .{}, u, silu));
-}
-
-inline fn gegluTanh(up: f32, gate: f32) f32 {
-    const square = math.mulF32(.nearest_even, .{}, gate, gate);
-    const inner = math.fmaF32(.nearest_even, .{}, gelu_cubic, square, gelu_linear);
-    const power = math.ex2ApproxF32(true, math.mulF32(.nearest_even, .{}, @abs(gate), inner));
-    const reciprocal = math.rcpApproxF32(true, math.addF32(.nearest_even, .{}, power, 1));
-    const magnitude = math.fmaF32(.nearest_even, .{}, reciprocal, -2, 1);
-    const sign: f32 = if (gate < 0) -0.5 else 0.5;
-    const half = math.fmaF32(.nearest_even, .{}, sign, magnitude, 0.5);
-    const gelu = bf16.round(math.mulF32(.nearest_even, .{}, gate, half));
-    return bf16.round(math.mulF32(.nearest_even, .{}, gelu, up));
-}
-
-/// The byte of `(row, block)` in a 4-D scale tensor whose rows hold `atoms_per_row` atoms.
-inline fn atomIndex(row: u32, block: u32, atoms_per_row: u32) u32 {
-    const atom = row / 128 * atoms_per_row + block / 4;
-    return atom * 512 + (row % 32) * 16 + (row % 128) / 32 * 4 + block % 4;
-}
 
 const Tile = configurations.Tile;
 
@@ -326,7 +283,7 @@ pub fn Kernel(comptime variant: Variant) type {
                 while (block < job.end) : (block += 1) {
                     const current_columns = next_columns;
                     if (shared_scales) next_columns = columns.load(problem, @min(block + 1, job.end - 1));
-                    waitPhase(ring.emptyBarrier(slot), ~slot.phase);
+                    mbarrier.waitPhaseBounded(ring.emptyBarrier(slot), @as(u32, slot.phase) ^ 1, null, configurations.wait_limit_ns);
                     const scale_area = if (shared_scales) tiles + variant.stages * stage_bytes + slot.index * scale_stage_bytes else 0;
                     if (shared_scales) {
                         const pair: *addrspace(.shared) [2]Scale = @ptrFromInt(scale_area + atom_bytes);
@@ -360,14 +317,12 @@ pub fn Kernel(comptime variant: Variant) type {
 
         inline fn rowScale(problem: Problem, row: u32, block: u32) Scale {
             if (row >= problem.m) return 0;
-            const blocks = problem.scale_blocks;
-            const atom = row / 128 * (blocks / 4) + block / 4;
-            const index = atom * 512 + (row % 32) * 16 + (row % 128) / 32 * 4 + block % 4;
+            const index = fp8_swizzled.atomIndex(row, block, problem.scale_blocks / 4);
             return @as([*]addrspace(.global) const Scale, @ptrFromInt(problem.s_a))[index];
         }
 
         inline fn decode(scale: Scale) f32 {
-            return if (Scale == u8) e8m0(scale) else scale;
+            return if (Scale == u8) fp8.e8m0ToF32Fast(scale) else scale;
         }
 
         /// The undecoded scales of the rows `row` and `row + 8` and of the two 128-column scale
@@ -407,7 +362,7 @@ pub fn Kernel(comptime variant: Variant) type {
                 const column_tile = tile_n * n / 128;
                 const high_tile = if (n > 128) @min(column_tile + 1, (problem.n - 1) / 128) else column_tile;
                 return .{
-                    .row = atomIndex(clamped, 0, problem.scale_blocks / 4),
+                    .row = @intCast(fp8_swizzled.atomIndex(clamped, 0, problem.scale_blocks / 4)),
                     .low = column_tile * problem.scale_blocks,
                     .high = high_tile * problem.scale_blocks,
                 };
@@ -510,7 +465,8 @@ pub fn Kernel(comptime variant: Variant) type {
         }
 
         inline fn waitFull(slot: Ring.Slot, ready: bool) void {
-            if (!variant.early or !ready) waitPhase(ring.fullBarrier(slot), slot.phase);
+            if (!variant.early or !ready)
+                mbarrier.waitPhaseBounded(ring.fullBarrier(slot), slot.phase, null, configurations.wait_limit_ns);
         }
 
         inline fn issueFull(
@@ -764,7 +720,7 @@ pub fn Kernel(comptime variant: Variant) type {
             var previous: Ring.Slot = slot.*;
             var block: u32 = 0;
             while (block < problem.k_blocks) : (block += 1) {
-                waitPhase(ring.fullBarrier(slot.*), slot.phase);
+                mbarrier.waitPhaseBounded(ring.fullBarrier(slot.*), slot.phase, null, configurations.wait_limit_ns);
                 const stage = tiles + slot.index * stage_bytes;
                 const a: wgmma.Descriptor = .kMajor(stage + consumer * 64 * k_block, .bytes_128);
                 const b: wgmma.Descriptor = .kMajor(stage + a_bytes, .bytes_128);
@@ -810,7 +766,7 @@ pub fn Kernel(comptime variant: Variant) type {
             var partial: wgmma.Accumulator(part_n) = @splat(0);
             var block: u32 = 0;
             while (block < problem.k_blocks) : (block += 1) {
-                waitPhase(ring.fullBarrier(slot.*), slot.phase);
+                mbarrier.waitPhaseBounded(ring.fullBarrier(slot.*), slot.phase, null, configurations.wait_limit_ns);
                 const stage = tiles + slot.index * stage_bytes;
                 const a: wgmma.Descriptor = .kMajor(stage + consumer * 64 * k_block, .bytes_128);
                 const scales: [2][2]f32 = if (comptime variant.blockScaled())
@@ -850,9 +806,9 @@ pub fn Kernel(comptime variant: Variant) type {
                 const up = if (problem.gate_first) hi[e] else lo[e];
                 const gate = if (problem.gate_first) lo[e] else hi[e];
                 const product = if (variant.epilogue == .swiglu)
-                    swiglu(up, gate, problem.limit)
+                    glu_math.swiglu(up, gate, problem.limit)
                 else
-                    gegluTanh(up, gate);
+                    glu_math.gegluTanh(up, gate);
                 const inside = fragment_row < problem.m and lo_column + e < problem.hidden;
                 values[e] = if (inside) product else 0;
             }
@@ -868,13 +824,13 @@ pub fn Kernel(comptime variant: Variant) type {
             hi: [4]u32,
         ) void {
             if (problem.z == 0) return;
-            const lo_chunk = transposeQuad(lo, quad);
-            const hi_chunk = transposeQuad(hi, quad);
+            const lo_chunk = quad_store.transposeQuad(lo, quad);
+            const hi_chunk = quad_store.transposeQuad(hi, quad);
             if (fragment_row >= problem.m) return;
             const z: [*]addrspace(.global) u32 = @ptrFromInt(problem.z);
             const word = (@as(u64, fragment_row) * 2 * problem.hidden + group_column + 8 * quad) / 2;
-            storeChunk(@intFromPtr(z + word), lo_chunk);
-            storeChunk(@intFromPtr(z + word + problem.hidden / 2), hi_chunk);
+            quad_store.storeChunkCsAddr(@intFromPtr(z + word), lo_chunk);
+            quad_store.storeChunkCsAddr(@intFromPtr(z + word + problem.hidden / 2), hi_chunk);
         }
 
         /// Each word of `words` holds the codes of two steps. Work item `q` of a quad stores the
@@ -888,7 +844,7 @@ pub fn Kernel(comptime variant: Variant) type {
         ) void {
             const codes: [*]addrspace(.global) u32 = @ptrCast(problem.y);
             inline for (0..n / 128) |group| {
-                const pairs = transposeQuad(words[4 * group ..][0..4].*, quad);
+                const pairs = quad_store.transposeQuad(words[4 * group ..][0..4].*, quad);
                 const chunk: bf16.Chunk = .{
                     (pairs[0] & 0xffff) | (pairs[1] << 16),
                     (pairs[2] & 0xffff) | (pairs[3] << 16),
@@ -897,7 +853,7 @@ pub fn Kernel(comptime variant: Variant) type {
                 };
                 if (fragment_row < problem.m) {
                     const byte = @as(u64, fragment_row) * problem.half + tile_column + 64 * group + 16 * quad;
-                    storeChunk(@intFromPtr(codes + byte / 4), chunk);
+                    quad_store.storeChunkCsAddr(@intFromPtr(codes + byte / 4), chunk);
                 }
             }
         }
@@ -955,9 +911,9 @@ pub fn Kernel(comptime variant: Variant) type {
                 if (fragment_row < (problem.m + 127) / 128 * 128) {
                     if (quad == 0) {
                         const scale = if (fragment_row < problem.m) scaling.scale else 0;
-                        scales[atomIndex(fragment_row, block, atoms_per_row)] = scale;
+                        scales[fp8_swizzled.atomIndex(fragment_row, block, atoms_per_row)] = scale;
                     } else if (block + 1 == problem.half / 128 and padding_block < 4 * atoms_per_row) {
-                        scales[atomIndex(fragment_row, padding_block, atoms_per_row)] = 0;
+                        scales[fp8_swizzled.atomIndex(fragment_row, padding_block, atoms_per_row)] = 0;
                     }
                 }
             }
@@ -1021,10 +977,10 @@ pub fn Kernel(comptime variant: Variant) type {
                         h_words[within] = bf16.pack(values[0], values[1]);
                     }
                     storeZ(problem, fragment_row, group_column, quad, lo_words, hi_words);
-                    const h = transposeQuad(h_words, quad);
+                    const h = quad_store.transposeQuad(h_words, quad);
                     if (fragment_row < problem.m) {
                         const word = (@as(u64, fragment_row) * problem.hidden + group_column + 8 * quad) / 2;
-                        storeChunk(@intFromPtr(problem.y + word), h);
+                        quad_store.storeChunkCsAddr(@intFromPtr(problem.y + word), h);
                     }
                 }
             }
@@ -1033,55 +989,40 @@ pub fn Kernel(comptime variant: Variant) type {
         const chunk_steps = @min(n / 8, 8);
 
         /// The column scales and bias terms of `chunk_steps` 8-column steps of a thread.
-        const Chunk = struct { scales: [chunk_steps][2]f32, terms: [chunk_steps]u32 };
+        const Chunk = struct { scales: [chunk_steps]@Vector(2, f32), terms: [chunk_steps]u32 };
 
-        /// The indices are clamped to the last column so that every load issues without a branch.
+        /// The indices are clamped to the last valid pair or column so that every load issues
+        /// without a per-step branch.
         inline fn loadChunk(problem: Problem, column: u32, comptime first_step: u32) Chunk {
             const last_column = problem.n - 1;
-            var loaded: Chunk = .{ .scales = @splat(.{ 1, 1 }), .terms = @splat(0) };
-            inline for (0..chunk_steps) |step| {
-                const fragment_column = column + 8 * (first_step + step);
-                if (!variant.blockScaled()) {
+            var loaded: Chunk = .{ .scales = @splat(@as(@Vector(2, f32), @splat(1))), .terms = @splat(0) };
+            if (!variant.blockScaled()) {
+                const pair_loads = (problem.n & 1) == 0 and (problem.s_b & 7) == 0;
+                const last_pair = last_column / 2;
+                if (pair_loads) {
+                    const s_b_pairs: [*]addrspace(.global) const @Vector(2, f32) = @ptrFromInt(problem.s_b);
+                    inline for (0..chunk_steps) |step| {
+                        const fragment_column = column + 8 * (first_step + step);
+                        loaded.scales[step] = s_b_pairs[@min(fragment_column / 2, last_pair)];
+                    }
+                } else {
                     const s_b: [*]addrspace(.global) const f32 = @ptrFromInt(problem.s_b);
-                    loaded.scales[step] = .{
-                        s_b[@min(fragment_column, last_column)],
-                        s_b[@min(fragment_column + 1, last_column)],
-                    };
+                    inline for (0..chunk_steps) |step| {
+                        const fragment_column = column + 8 * (first_step + step);
+                        loaded.scales[step] = .{
+                            s_b[@min(fragment_column, last_column)],
+                            s_b[@min(fragment_column + 1, last_column)],
+                        };
+                    }
                 }
-                if (variant.epilogue == .bias)
+            }
+            if (variant.epilogue == .bias) {
+                inline for (0..chunk_steps) |step| {
+                    const fragment_column = column + 8 * (first_step + step);
                     loaded.terms[step] = problem.bias[@min(fragment_column, last_column) / 2];
+                }
             }
             return loaded;
-        }
-
-        /// Work item `q` of a quad receives word `q` of each work item of the quad, in their order.
-        inline fn transposeQuad(words: [4]u32, quad: u32) bf16.Chunk {
-            const upper = quad >= 2;
-            var pairs = words;
-            inline for (0..2) |word| {
-                const sent = if (upper) words[word] else words[word + 2];
-                const got: u32 = @bitCast(warp.shuffleXor(@bitCast(sent), 2));
-                if (upper) pairs[word] = got else pairs[word + 2] = got;
-            }
-            const odd = quad % 2 == 1;
-            var result = pairs;
-            inline for (0..2) |pair| {
-                const sent = if (odd) pairs[2 * pair] else pairs[2 * pair + 1];
-                const got: u32 = @bitCast(warp.shuffleXor(@bitCast(sent), 1));
-                if (odd) result[2 * pair] = got else result[2 * pair + 1] = got;
-            }
-            return result;
-        }
-
-        inline fn storeChunk(address: u64, chunk: bf16.Chunk) void {
-            asm volatile ("st.global.v4.u32 [%[p]], {%[x], %[y], %[z], %[w]};"
-                :
-                : [p] "l" (address),
-                  [x] "r" (chunk[0]),
-                  [y] "r" (chunk[1]),
-                  [z] "r" (chunk[2]),
-                  [w] "r" (chunk[3]),
-                : .{ .memory = true });
         }
 
         /// The accumulator fragment layout is that of PTX ISA 9.7.17.5.1.1.3. The next chunk of
@@ -1130,9 +1071,9 @@ pub fn Kernel(comptime variant: Variant) type {
                     inline for (0..chunk_steps / 4) |group| {
                         const step = index * chunk_steps + 4 * group;
                         if (aligned and tile_column + 8 * (step + 4) <= problem.n) {
-                            const chunk = transposeQuad(words[4 * group ..][0..4].*, quad);
+                            const chunk = quad_store.transposeQuad(words[4 * group ..][0..4].*, quad);
                             const word = (row_start + 8 * (step + quad)) / 2;
-                            if (fragment_row < problem.m) storeChunk(@intFromPtr(problem.y + word), chunk);
+                            if (fragment_row < problem.m) quad_store.storeChunkCsAddr(@intFromPtr(problem.y + word), chunk);
                         } else if (fragment_row < problem.m) {
                             inline for (0..4) |within| {
                                 if (column + 8 * (step + within) < problem.n)

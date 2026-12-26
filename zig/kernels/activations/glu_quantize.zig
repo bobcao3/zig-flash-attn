@@ -4,12 +4,13 @@
 
 const std = @import("std");
 const nvptx = std.nvptx;
-const math = nvptx.math;
 const configs = @import("configs");
 const hw_base = @import("hw_base");
 const bf16 = hw_base.bf16;
+const cache = hw_base.cache;
 const fp8 = hw_base.fp8;
 const fp8_swizzled = hw_base.fp8.swizzled;
+const glu_activations = @import("glu.zig");
 const configurations = configs.ops.glu_quantize;
 
 const Activation = configurations.Activation;
@@ -20,35 +21,11 @@ const chunk_values = configurations.chunk_values;
 const threads = configurations.threads;
 const warps = threads / 32;
 const row_chunks = configurations.row_chunks;
-const atom_rows = 128;
-const atom_blocks = 4;
-const atom_bytes = 512;
-const negative_log2e: f32 = @bitCast(@as(u32, 0xbfb8_aa3b));
-const gelu_linear: f32 = @bitCast(@as(u32, 0x4013_5761));
-const gelu_cubic: f32 = @bitCast(@as(u32, 0x3dd2_d3e8));
+const atom_rows = fp8_swizzled.atom_rows;
+const atom_blocks = fp8_swizzled.atom_blocks;
 const kernel_convention: std.builtin.CallingConvention = .{ .nvptx_kernel = .{
     .required_work_group_size = .{ .x = threads },
 } };
-
-inline fn loadWordsCs(ptr: [*]addrspace(.global) const Words, index: u64) Words {
-    var r0: u32 = undefined;
-    var r1: u32 = undefined;
-    var r2: u32 = undefined;
-    var r3: u32 = undefined;
-    asm volatile ("ld.global.cs.v4.u32 {%[r0], %[r1], %[r2], %[r3]}, [%[p]];"
-        : [r0] "=r" (r0),
-          [r1] "=r" (r1),
-          [r2] "=r" (r2),
-          [r3] "=r" (r3),
-        : [p] "l" (ptr + index),
-        : .{ .memory = true });
-    return .{ r0, r1, r2, r3 };
-}
-
-inline fn shuffleXorU32(x: u32, mask: u32) u32 {
-    const clamp: nvptx.ShuffleClamp = .{ .clamp = 31, .segment_mask = 0 };
-    return nvptx.shflSync(.bfly, u32, x, mask, clamp, .all);
-}
 
 inline fn load(input: [*]addrspace(.global) const Words, first: u64) Values {
     var values: Values = undefined;
@@ -61,39 +38,13 @@ inline fn load(input: [*]addrspace(.global) const Words, first: u64) Values {
 
 inline fn loadCs(input: [*]addrspace(.global) const Words, first: u64) Values {
     var values: Values = undefined;
-    const e0 = bf16.unpackChunk(loadWordsCs(input, first / 8));
-    const e1 = bf16.unpackChunk(loadWordsCs(input, first / 8 + 1));
+    const e0 = bf16.unpackChunk(cache.loadWordsCs(input, first / 8));
+    const e1 = bf16.unpackChunk(cache.loadWordsCs(input, first / 8 + 1));
     inline for (0..8) |i| {
         values[i] = e0[i];
         values[8 + i] = e1[i];
     }
     return values;
-}
-
-/// The sigmoid of the clamped gate `g` is `rcp.approx.ftz(1 + ex2.approx.ftz(-log2(e)·g))` as in
-/// `triton_ops/fast_math.py` (PTX ISA 9.7.3.21, 9.7.3.13).
-inline fn swiglu(up: f32, gate: f32, limit: f32) f32 {
-    const g = @min(gate, limit);
-    const u = @max(@min(up, limit), -limit);
-    const exponent = math.mulF32(.nearest_even, .{ .ftz = true }, g, negative_log2e);
-    const power = math.ex2ApproxF32(true, exponent);
-    const sigmoid = math.rcpApproxF32(true, math.addF32(.nearest_even, .{ .ftz = true }, power, 1));
-    const silu = bf16.round(math.mulF32(.nearest_even, .{}, g, sigmoid));
-    return bf16.round(math.mulF32(.nearest_even, .{}, u, silu));
-}
-
-/// The tanh GELU computes `tanh(|t|)` as `1 - 2 / (2^(2·log2(e)·|t|) + 1)` with
-/// `t = sqrt(2/π)·(gate + 0.044715·gate³)`, the formula of `triton_ops/geglu_tanh.py`.
-inline fn gegluTanh(up: f32, gate: f32) f32 {
-    const square = math.mulF32(.nearest_even, .{}, gate, gate);
-    const inner = math.fmaF32(.nearest_even, .{}, gelu_cubic, square, gelu_linear);
-    const power = math.ex2ApproxF32(true, math.mulF32(.nearest_even, .{}, @abs(gate), inner));
-    const reciprocal = math.rcpApproxF32(true, math.addF32(.nearest_even, .{}, power, 1));
-    const magnitude = math.fmaF32(.nearest_even, .{}, reciprocal, -2, 1);
-    const sign: f32 = if (gate < 0) -0.5 else 0.5;
-    const half = math.fmaF32(.nearest_even, .{}, sign, magnitude, 0.5);
-    const gelu = bf16.round(math.mulF32(.nearest_even, .{}, gate, half));
-    return bf16.round(math.mulF32(.nearest_even, .{}, gelu, up));
 }
 
 /// Row `r` of `z` holds the `padded` columns of `lo` and then the `padded` columns of `hi`.
@@ -113,8 +64,8 @@ const Glu = struct {
         var h: Values = undefined;
         inline for (&h, up, gate) |*value, u, g| {
             value.* = switch (activation) {
-                .swiglu => swiglu(u, g, glu.limit),
-                .geglu_tanh => gegluTanh(u, g),
+                .swiglu => glu_activations.swiglu(u, g, glu.limit),
+                .geglu_tanh => glu_activations.gegluTanh(u, g),
             };
         }
         return h;
@@ -167,27 +118,19 @@ pub fn BlockGlu(
                 codes[index] = fp8_swizzled.scaledCodes(values, scaling.factor);
             }
             const blocks_per_row = scale_width / block;
+            const atoms_per_row = blocks_per_row / atom_blocks;
             const padding = !(row < rows and column < code_width);
             if (format == .e8m0) {
                 // Pack 4 contiguous E8M0 scales (one row of an atom) into one aligned u32 store.
-                const byte: u32 = if (fill_padding and padding) 0 else scaling.scale;
-                const s01 = byte | (shuffleXorU32(byte, lanes) << 8);
-                const s0123 = s01 | (shuffleXorU32(s01, 2 * lanes) << 16);
+                const byte: u8 = if (fill_padding and padding) 0 else scaling.scale;
+                const s0123 = fp8_swizzled.packE8m0Quad(byte, lanes);
                 if (row >= scale_rows or i % (atom_blocks * lanes) != 0) return;
-                const block_index = column / block;
-                const atoms_per_row = blocks_per_row / atom_blocks;
-                const atom = (row / atom_rows) * atoms_per_row + block_index / atom_blocks;
-                const offset = atom * atom_bytes + (row % 32) * 16 +
-                    (row % atom_rows) / 32 * atom_blocks + block_index % atom_blocks;
+                const offset = fp8_swizzled.atomIndex(row, column / block, atoms_per_row);
                 const scales_u32: [*]addrspace(.global) u32 = @ptrCast(@alignCast(scales));
                 scales_u32[offset / 4] = s0123;
             } else {
                 if (row >= scale_rows or i % lanes != 0) return;
-                const block_index = column / block;
-                const atoms_per_row = blocks_per_row / atom_blocks;
-                const atom = (row / atom_rows) * atoms_per_row + block_index / atom_blocks;
-                const offset = atom * atom_bytes + (row % 32) * 16 +
-                    (row % atom_rows) / 32 * atom_blocks + block_index % atom_blocks;
+                const offset = fp8_swizzled.atomIndex(row, column / block, atoms_per_row);
                 scales[offset] = if (fill_padding and padding) 0 else scaling.scale;
             }
         }
@@ -252,31 +195,41 @@ pub fn RowGluQuant(comptime activation: Activation) type {
                 .limit = limit,
             };
             var h: [row_chunks][2]Words = undefined;
-            var amax: f32 = 0;
+            var max_words: Words = @splat(0);
             inline for (&h, 0..) |*packed_h, j| {
                 const chunk = tid + @as(u32, j * threads);
                 if (chunk < chunks) {
                     const values = glu.products(activation, false, row, chunk * chunk_values);
-                    amax = fp8.maxNan(amax, fp8.amaxOf(values));
                     packed_h[0] = bf16.packChunk(values[0..8].*);
                     packed_h[1] = bf16.packChunk(values[8..16].*);
+                    inline for (0..4) |k| {
+                        max_words[k] = fp8.maxMagnitudes(max_words[k], fp8.maxMagnitudes(packed_h[0][k], packed_h[1][k]));
+                    }
                 }
             }
-            amax = fp8.maxNanOverLanes(amax, 32);
+            var amax = fp8.maxNanOverLanes(fp8.amaxOfBf16(max_words), 32);
             if (tid % 32 == 0) partials[tid / 32] = amax;
             nvptx.barrierSyncAligned(.work_group, null);
             inline for (0..warps) |w| amax = fp8.maxNan(amax, partials[w]);
             const scale = fp8_swizzled.rowScale(.bf16, amax);
-            const divisor: fp8.Divisor = .init(scale);
-            inline for (h, 0..) |packed_h, j| {
-                const chunk = tid + @as(u32, j * threads);
-                if (chunk < chunks) {
-                    var values: Values = undefined;
-                    inline for (0..2) |half| {
-                        const eight = bf16.unpackChunk(packed_h[half]);
-                        inline for (0..8) |i| values[half * 8 + i] = eight[i];
+            const quantizer = fp8.Quantizer(.f32).init(scale);
+            if (quantizer.isPlain()) {
+                inline for (h, 0..) |packed_h, j| {
+                    const chunk = tid + @as(u32, j * threads);
+                    if (chunk < chunks) {
+                        const c0 = quantizer.plainCodes(packed_h[0]);
+                        const c1 = quantizer.plainCodes(packed_h[1]);
+                        codes[@as(u64, row) * chunks + chunk] = .{ c0[0], c0[1], c1[0], c1[1] };
                     }
-                    codes[@as(u64, row) * chunks + chunk] = fp8_swizzled.dividedCodes(divisor, values);
+                }
+            } else {
+                inline for (h, 0..) |packed_h, j| {
+                    const chunk = tid + @as(u32, j * threads);
+                    if (chunk < chunks) {
+                        const c0 = quantizer.codes(packed_h[0]);
+                        const c1 = quantizer.codes(packed_h[1]);
+                        codes[@as(u64, row) * chunks + chunk] = .{ c0[0], c0[1], c1[0], c1[1] };
+                    }
                 }
             }
             if (tid == 0) scales[row] = scale;

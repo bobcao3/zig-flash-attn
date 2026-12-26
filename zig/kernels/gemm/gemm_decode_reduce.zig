@@ -5,11 +5,14 @@ const std = @import("std");
 const nvptx = std.nvptx;
 const configs = @import("configs");
 const hw_base = @import("hw_base");
+const gemm_common = @import("gemm_common");
 const bf16 = hw_base.bf16;
+const decode_schedule = gemm_common.decode_schedule;
 const configurations = configs.ops.gemm_decode_reduce;
 
 const Recipe = configurations.Recipe;
 const Epilogue = configurations.Epilogue;
+const Schedule = decode_schedule.Schedule;
 const threads = configurations.threads;
 const tile_columns = configurations.tile_columns;
 const rows_per_work_group = configurations.rows_per_work_group;
@@ -19,19 +22,6 @@ const block_depth = 128;
 const partials_per_batch = 8;
 
 const Quad = @Vector(columns_per_thread, f32);
-
-const Schedule = struct {
-    units: u32,
-    ctas: u32,
-
-    fn start(s: Schedule, c: u32) u32 {
-        return c * s.units / s.ctas;
-    }
-
-    fn owner(s: Schedule, unit: u32) u32 {
-        return ((unit + 1) * s.ctas - 1) / s.units;
-    }
-};
 
 pub fn Reduce(comptime recipe: Recipe, comptime epilogue: Epilogue) type {
     return struct {
@@ -69,12 +59,14 @@ pub fn Reduce(comptime recipe: Recipe, comptime epilogue: Epilogue) type {
             const row: u64 = @workGroupId(1) * rows_per_work_group + @workItemId(0) / threads_per_row;
             if (column >= n or row >= m) return;
             const first_slot = 2 * first + @intFromBool(schedule.start(first) < tile * blocks);
-            var sum = partials[partialIndex(first_slot, token_tile, row, quad)];
+            var sum = partials[decode_schedule.partialQuadIndex(first_slot, token_tile, row, quad, threads_per_row)];
             var c = first + 1;
             while (c <= last) : (c += partials_per_batch) {
                 var loaded: [partials_per_batch]Quad = undefined;
                 inline for (&loaded, 0..) |*partial, i| {
-                    if (c + i <= last) partial.* = partials[partialIndex(2 * (c + i), token_tile, row, quad)];
+                    if (c + i <= last) {
+                        partial.* = partials[decode_schedule.partialQuadIndex(2 * (c + i), token_tile, row, quad, threads_per_row)];
+                    }
                 }
                 inline for (loaded, 0..) |partial, i| {
                     if (c + i <= last) sum = addRounded(sum, partial);
@@ -93,10 +85,6 @@ pub fn Reduce(comptime recipe: Recipe, comptime epilogue: Epilogue) type {
                 bf16.pack(sum[0], sum[1]),
                 bf16.pack(sum[2], sum[3]),
             };
-        }
-
-        fn partialIndex(slot: u64, token_tile: u64, row: u64, quad: u64) u64 {
-            return (slot * token_tile + row) * threads_per_row + quad;
         }
 
         inline fn unpack(pairs: [2]u32) Quad {

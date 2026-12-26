@@ -1,9 +1,9 @@
 const std = @import("std");
 const configs = @import("configs");
-const glu = @import("glu");
+const activations = @import("activations");
 
 const configurations = configs.ops.glu_bwd;
-const glu_bwd = glu.glu_bwd;
+const glu_bwd = activations.glu_bwd;
 
 comptime {
     for (std.enums.values(configurations.Activation)) |activation| {

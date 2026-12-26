@@ -12,10 +12,14 @@ const configs = @import("configs");
 const hw_base = @import("hw_base");
 const hw_async = @import("hw_async");
 const hw_wgmma = @import("hw_wgmma");
+const gemm_common = @import("gemm_common");
 const configurations = configs.ops.gemm_decode_sm90;
 const bf16 = hw_base.bf16;
 const bulk = hw_async.bulk;
 const cluster = hw_async.cluster;
+const decode_schedule = gemm_common.decode_schedule;
+const fp8 = hw_base.fp8;
+const mbarrier = hw_async.mbarrier;
 const pipeline = hw_async.pipeline;
 const tma = hw_async.tma_nd;
 const wgmma = hw_wgmma.fp8;
@@ -26,19 +30,6 @@ const weight_rows = configurations.weight_rows;
 
 extern var shared_storage: [0]u8 align(1024) addrspace(.shared);
 
-inline fn waitPhase(barrier: *addrspace(.shared) nvptx.Mbarrier, phase: u1) void {
-    if (barrier.tryWaitPhase(phase, null, null)) return;
-    const start = nvptx.globaltimer();
-    while (!barrier.tryWaitPhase(phase, null, null)) {
-        if (nvptx.globaltimer() -% start > configurations.wait_limit_ns) asm volatile ("trap;");
-    }
-}
-
-inline fn e8m0(byte: u8) f32 {
-    const bits: u32 = if (byte == 0) 0x0040_0000 else @as(u32, byte) << 23;
-    return @bitCast(bits);
-}
-
 const Problem = struct {
     y: [*]addrspace(.global) u16,
     workspace: [*]addrspace(.global) f32,
@@ -47,10 +38,8 @@ const Problem = struct {
     bias: [*]addrspace(.global) const u16,
     m: u32,
     n: u32,
-    k_blocks: u32,
     scale_blocks: u32,
-    first_unit: u32,
-    end_unit: u32,
+    range: decode_schedule.UnitRange,
 };
 
 pub fn Kernel(comptime variant: Variant) type {
@@ -88,9 +77,6 @@ pub fn Kernel(comptime variant: Variant) type {
             k_blocks: u32,
             scale_blocks: u32,
         ) callconv(.{ .nvptx_kernel = options }) void {
-            const units = tiles * k_blocks;
-            const cta: u32 = @workGroupId(0);
-            const ctas = nvptx.nctaid(0);
             const problem: Problem = .{
                 .y = y,
                 .workspace = workspace,
@@ -99,10 +85,8 @@ pub fn Kernel(comptime variant: Variant) type {
                 .bias = bias,
                 .m = m,
                 .n = n,
-                .k_blocks = k_blocks,
                 .scale_blocks = scale_blocks,
-                .first_unit = cta * units / ctas,
-                .end_unit = (cta + 1) * units / ctas,
+                .range = .of(k_blocks, tiles, @workGroupId(0), nvptx.nctaid(0)),
             };
             const base: u32 = @intCast(@intFromPtr(&shared_storage));
             const stages = std.mem.alignForward(u32, base, 1024);
@@ -124,11 +108,11 @@ pub fn Kernel(comptime variant: Variant) type {
             const evict_first = tma.createPolicy(.evict_first);
             const evict_last = tma.createPolicy(.evict_last);
             var slot: Ring.Slot = .{};
-            var unit = problem.first_unit;
-            while (unit < problem.end_unit) : (unit += 1) {
-                const tile = unit / problem.k_blocks;
-                const block = unit % problem.k_blocks;
-                waitPhase(ring.emptyBarrier(slot), ~slot.phase);
+            var unit = problem.range.begin;
+            while (unit < problem.range.end) : (unit += 1) {
+                const tile = unit / problem.range.k_blocks;
+                const block = unit % problem.range.k_blocks;
+                mbarrier.waitPhaseBounded(ring.emptyBarrier(slot), @as(u32, slot.phase) ^ 1, null, configurations.wait_limit_ns);
                 ring.producerExpect(slot, stage_bytes + scale_bytes);
                 const k: i32 = @intCast(block * k_block);
                 const stage = stages + slot.index * stage_bytes;
@@ -149,7 +133,7 @@ pub fn Kernel(comptime variant: Variant) type {
         inline fn weightScale(problem: Problem, tile: u32, block: u32) f32 {
             const s_w: [*]addrspace(.global) const Scale = @ptrFromInt(problem.s_w);
             const raw = s_w[tile * problem.scale_blocks + block];
-            return if (Scale == u8) e8m0(raw) else raw;
+            return if (Scale == u8) fp8.e8m0ToF32Fast(raw) else raw;
         }
 
         /// The products of the token scales and the weight scale for the tokens of one half of a
@@ -165,27 +149,25 @@ pub fn Kernel(comptime variant: Variant) type {
                 const step = half * (half_tokens / 8) + local;
                 inline for (0..2) |e| {
                     const raw = scales[comptime (step % 4) * 128 + e * 16 + step / 4 * 4];
-                    products[local][e] = (if (Scale == u8) e8m0(raw) else raw) * weight;
+                    products[local][e] = (if (Scale == u8) fp8.e8m0ToF32Fast(raw) else raw) * weight;
                 }
             }
             return products;
         }
 
         fn consume(stages: u32, consumer: u32, thread: u32, problem: Problem) void {
-            if (problem.first_unit >= problem.end_unit) return;
-            const k_blocks = problem.k_blocks;
-            const first_tile = problem.first_unit / k_blocks;
-            const last_tile = (problem.end_unit - 1) / k_blocks;
+            const range = problem.range;
+            if (range.isEmpty()) return;
+            const last_tile = range.lastTile();
             var slot: Ring.Slot = .{};
-            var tile = first_tile;
+            var tile = range.firstTile();
             while (tile <= last_tile) : (tile += 1) {
-                const start = @max(problem.first_unit, tile * k_blocks) - tile * k_blocks;
-                const end = @min(problem.end_unit, (tile + 1) * k_blocks) - tile * k_blocks;
+                const seg = range.segment(tile);
                 var sums: Sums = @splat(0);
                 var partials: [halves]Half = @splat(@splat(0));
-                var block = start;
-                while (block < end) : (block += 1) {
-                    waitPhase(ring.fullBarrier(slot), slot.phase);
+                var block = seg.first;
+                while (block < seg.last) : (block += 1) {
+                    mbarrier.waitPhaseBounded(ring.fullBarrier(slot), slot.phase, null, configurations.wait_limit_ns);
                     const stage = stages + slot.index * stage_bytes;
                     const a: wgmma.Descriptor = .kMajor(stage + consumer * 64 * k_block, .bytes_128);
                     wgmma.fence();
@@ -224,11 +206,11 @@ pub fn Kernel(comptime variant: Variant) type {
                 }
                 const row = tile * weight_rows + consumer * 64 + thread / 32 * 16 + (thread % 32) / 4;
                 const token = 2 * (thread % 4);
-                if (start == 0 and end == k_blocks) {
+                if (seg.first == 0 and seg.last == range.k_blocks) {
                     store(problem, row, token, sums);
                 } else {
                     const cta = @workGroupId(0);
-                    const index = 2 * cta + @intFromBool(tile != first_tile);
+                    const index = 2 * cta + seg.slot;
                     storePartial(problem, index, row - tile * weight_rows, token, sums);
                 }
             }
@@ -265,13 +247,14 @@ pub fn Kernel(comptime variant: Variant) type {
         /// Slot `index` of the workspace holds `tokens` rows of 128 FP32 sums, one per weight row
         /// of the tile, and the kernel writes the rows of the first `m` tokens.
         inline fn storePartial(problem: Problem, index: u32, local_row: u32, token: u32, sums: Sums) void {
-            const slot = problem.workspace + @as(u64, index) * tokens * weight_rows;
             inline for (0..2) |half| {
                 inline for (0..steps) |step| {
                     inline for (0..2) |e| {
                         const t = token + 8 * @as(u32, step) + @as(u32, e);
-                        if (t < problem.m)
-                            slot[t * weight_rows + local_row + 8 * half] = sums[4 * step + 2 * half + e];
+                        if (t < problem.m) {
+                            const row_offset = decode_schedule.partialRowOffset(index, tokens, t, weight_rows);
+                            problem.workspace[row_offset + local_row + 8 * half] = sums[4 * step + 2 * half + e];
+                        }
                     }
                 }
             }

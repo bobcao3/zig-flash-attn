@@ -33,7 +33,7 @@ pub const modules: []const ops.Module = &.{.{
     .name = "glu_quantize_sm89",
     .source = "glu_quantize",
     .export_path = "zig/kernels/exports/sm89/glu_quantize.zig",
-    .family = .glu,
+    .family = .activations,
     .arch = 89,
     .kernels = kernels(),
 }};

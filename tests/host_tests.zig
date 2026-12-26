@@ -302,7 +302,7 @@ test "multi-arch workspace exact <= bound for gemm_fp8 and gemm_mxfp8" {
 }
 
 test "multi-arch workspace exact <= bound for glu_quantize, gemm_glu_quantize, gemm_mxfp8_qk_rms_norm_rope" {
-    const GluOp = host.launch.glu.glu_quantize;
+    const GluOp = host.launch.activations.glu_quantize;
     const GemmGluOp = host.launch.gemm.gemm_glu_quantize;
     const QkvOp = host.launch.gemm.gemm_mxfp8_qk_rms_norm_rope;
     const ms = [_]u64{ 16, 128, 1124, 4196 };
@@ -314,8 +314,8 @@ test "multi-arch workspace exact <= bound for glu_quantize, gemm_glu_quantize, g
             const eval: HostEval = .{ .device = dev };
             for (ms) |m| {
                 // glu_quantize
-                for (std.enums.values(host.select.glu.GluFormat)) |fmt| {
-                    for (std.enums.values(host.select.glu.GluAct)) |act| {
+                for (std.enums.values(host.select.activations.GluFormat)) |fmt| {
+                    for (std.enums.values(host.select.activations.GluAct)) |act| {
                         const l = try bind.resolveHostOutputLayouts(GluOp, dev, .{
                             .z = HostEval.TensorDescriptor.init(&.{ m, 2048 }, .bf16),
                             .format = fmt,
@@ -648,34 +648,9 @@ test "FlashAttention L2 swizzle: dynamic l2_bytes, swizzleFactor, section biject
     }
 }
 
-/// Exact formula mirror of `gemm_bf16_sm80.rasterPosition` and `gemm_fp8_sm89.Gemm(...).Problem.tileAt`.
-fn sm80Sm89SerpentineTile(
-    panel: u32,
-    by_columns: bool,
-    tile: u32,
-    tiles_m: u32,
-    tiles_n: u32,
-) struct { row_tile: u32, column_tile: u32 } {
-    if (!by_columns) {
-        const panel_idx = tile / (panel * tiles_n);
-        const first = panel_idx * panel;
-        const height = @min(panel, tiles_m - first);
-        const within = tile - first * tiles_n;
-        const col = within / height;
-        const column_tile = if ((panel_idx & 1) == 1) tiles_n - 1 - col else col;
-        return .{ .row_tile = first + within % height, .column_tile = column_tile };
-    }
-    const panel_idx = tile / (panel * tiles_m);
-    const first = panel_idx * panel;
-    const width = @min(panel, tiles_n - first);
-    const within = tile - first * tiles_m;
-    const row = within / width;
-    const row_tile = if ((panel_idx & 1) == 1) tiles_m - 1 - row else row;
-    return .{ .row_tile = row_tile, .column_tile = first + within % width };
-}
-
-test "SM80/SM89 serpentine raster tile mapping is a bijection across odd/non-divisible grids" {
+test "configs.ops.raster.serpentineTile is a bijection across odd/non-divisible grids" {
     const alloc = std.testing.allocator;
+    const raster = configs.ops.raster;
     const grids = [_][2]u32{
         .{ 1, 1 },
         .{ 1, 7 },
@@ -698,15 +673,15 @@ test "SM80/SM89 serpentine raster tile mapping is a bijection across odd/non-div
         defer alloc.free(seen);
 
         for ([_]bool{ false, true }) |by_col| {
-            var panel: u32 = 1;
+            var panel: u32 = 0;
             while (panel <= 32) : (panel += 1) {
                 @memset(seen, false);
                 var idx: u32 = 0;
                 while (idx < total) : (idx += 1) {
-                    const pos = sm80Sm89SerpentineTile(panel, by_col, idx, tm, tn);
-                    try std.testing.expect(pos.row_tile < tm);
-                    try std.testing.expect(pos.column_tile < tn);
-                    const flat = pos.row_tile * tn + pos.column_tile;
+                    const pos = raster.serpentineTile(idx, tm, tn, panel, by_col);
+                    try std.testing.expect(pos.m < tm);
+                    try std.testing.expect(pos.n < tn);
+                    const flat = pos.m * tn + pos.n;
                     try std.testing.expect(!seen[flat]);
                     seen[flat] = true;
                 }
@@ -799,35 +774,9 @@ test "SM80/SM89 GEMM selectors return valid bounded raster parameters across all
     }
 }
 
-fn sm120RasterPosition(
-    panel: u32,
-    by_columns: bool,
-    tile: u32,
-    tiles_m: u32,
-    tiles_n: u32,
-) struct { row_tile: u32, column_tile: u32 } {
-    if (!by_columns) {
-        const p = @max(@as(u32, 1), @min(panel, tiles_m));
-        const panel_idx = tile / (p * tiles_n);
-        const first = panel_idx * p;
-        const height = @min(p, tiles_m - first);
-        const within = tile - first * tiles_n;
-        const col = within / height;
-        const column_tile = if (panel_idx & 1 == 1) tiles_n - 1 - col else col;
-        return .{ .row_tile = first + within % height, .column_tile = column_tile };
-    }
-    const p = @max(@as(u32, 1), @min(panel, tiles_n));
-    const panel_idx = tile / (p * tiles_m);
-    const first = panel_idx * p;
-    const width = @min(p, tiles_n - first);
-    const within = tile - first * tiles_m;
-    const row = within / width;
-    const row_tile = if (panel_idx & 1 == 1) tiles_m - 1 - row else row;
-    return .{ .row_tile = row_tile, .column_tile = first + within % width };
-}
-
-test "sm120 gemm rasterPosition bijection, serpentine order, and split-K coverage" {
+test "sm120 gemm rasterPosition bijection, serpentine order, PDL, and split-K coverage" {
     const alloc = std.testing.allocator;
+    const raster = configs.ops.raster;
     const max_tiles = 33 * 48;
     const seen = try alloc.alloc(bool, max_tiles);
     defer alloc.free(seen);
@@ -844,10 +793,10 @@ test "sm120 gemm rasterPosition bijection, serpentine order, and split-K coverag
                     @memset(seen[0..total], false);
                     for (0..total) |cta_usize| {
                         const cta: u32 = @intCast(cta_usize);
-                        const pos = sm120RasterPosition(panel, by_col, cta, tm, tn);
-                        try std.testing.expect(pos.row_tile < tm);
-                        try std.testing.expect(pos.column_tile < tn);
-                        const idx = pos.row_tile * tn + pos.column_tile;
+                        const pos = raster.serpentineTile(cta, tm, tn, panel, by_col);
+                        try std.testing.expect(pos.m < tm);
+                        try std.testing.expect(pos.n < tn);
+                        const idx = pos.m * tn + pos.n;
                         try std.testing.expect(!seen[idx]);
                         seen[idx] = true;
                     }
@@ -856,16 +805,16 @@ test "sm120 gemm rasterPosition bijection, serpentine order, and split-K coverag
                     // Serpentine direction check on first two panels when both exist.
                     const eff_p = @max(@as(u32, 1), @min(panel, if (by_col) tn else tm));
                     if (!by_col and eff_p < tm and tn >= 2) {
-                        const p0_start = sm120RasterPosition(panel, false, 0, tm, tn);
-                        const p1_start = sm120RasterPosition(panel, false, eff_p * tn, tm, tn);
-                        try std.testing.expectEqual(@as(u32, 0), p0_start.column_tile);
-                        try std.testing.expectEqual(tn - 1, p1_start.column_tile);
+                        const p0_start = raster.serpentineTile(0, tm, tn, panel, false);
+                        const p1_start = raster.serpentineTile(eff_p * tn, tm, tn, panel, false);
+                        try std.testing.expectEqual(@as(u32, 0), p0_start.n);
+                        try std.testing.expectEqual(tn - 1, p1_start.n);
                     }
                     if (by_col and eff_p < tn and tm >= 2) {
-                        const p0_start = sm120RasterPosition(panel, true, 0, tm, tn);
-                        const p1_start = sm120RasterPosition(panel, true, eff_p * tm, tm, tn);
-                        try std.testing.expectEqual(@as(u32, 0), p0_start.row_tile);
-                        try std.testing.expectEqual(tm - 1, p1_start.row_tile);
+                        const p0_start = raster.serpentineTile(0, tm, tn, panel, true);
+                        const p1_start = raster.serpentineTile(eff_p * tm, tm, tn, panel, true);
+                        try std.testing.expectEqual(@as(u32, 0), p0_start.m);
+                        try std.testing.expectEqual(tm - 1, p1_start.m);
                     }
                 }
             }
@@ -893,10 +842,10 @@ test "sm120 gemm rasterPosition bijection, serpentine order, and split-K coverag
                         for (0..total_ctas) |cta_usize| {
                             const cta: u32 = @intCast(cta_usize);
                             if (cta < dp_ctas) {
-                                const pos = sm120RasterPosition(panel, by_col, cta, wb, tn);
-                                try std.testing.expect(pos.row_tile < wb);
-                                try std.testing.expect(pos.column_tile < tn);
-                                const idx = pos.row_tile * tn + pos.column_tile;
+                                const pos = raster.serpentineTile(cta, wb, tn, panel, by_col);
+                                try std.testing.expect(pos.m < wb);
+                                try std.testing.expect(pos.n < tn);
+                                const idx = pos.m * tn + pos.n;
                                 try std.testing.expect(!seen[idx]);
                                 seen[idx] = true;
                             } else {
@@ -981,6 +930,23 @@ test "sm120 gemm rasterPosition bijection, serpentine order, and split-K coverag
     try std.testing.expect(p_block128_tail.tail_panel >= 1);
     try std.testing.expectEqual((p_block128_tail.bands - p_block128_tail.tail_bands) * 16, p_block128_tail.launch.grid[0]);
     try std.testing.expectEqual(@as(u32, 1), p_block128_tail.launch.grid[1]);
+
+    // Verify SM120 decode enables PDL.
+    const p_dec = try sel_gemm.selectGemmFp8(dev_l2_96, .mxfp8, 16, 4096, 4096, 4096, false, false, false, false, false);
+    try std.testing.expectEqual(sel_gemm.ArchPath.sm120_decode, p_dec.path);
+    try std.testing.expect(p_dec.launch.pdl);
+
+    // Verify SM100 fused gemm_mxfp8_qk_rms_norm_rope selects 2-CTA cluster with 0 workspace (including odd head counts).
+    var dev_sm100 = DeviceInfo.synthetic(100, 148);
+    dev_sm100.l2_cache_bytes = 96 * 1024 * 1024;
+    for ([_]u32{ 384, 2048 }) |attn_dim| {
+        const p_qkv_100 = try sel_gemm.selectGemmMxfp8QkRmsNormRope(dev_sm100, 4096, attn_dim, 4096, 128, false, false);
+        try std.testing.expect(p_qkv_100.fused);
+        try std.testing.expectEqual(@as(u64, 0), p_qkv_100.total_workspace_bytes);
+        try std.testing.expectEqual(@as(u32, 2), p_qkv_100.launch.cluster[0]);
+        try std.testing.expect(p_qkv_100.panel >= 1);
+        try std.testing.expect(p_qkv_100.by_columns <= 1);
+    }
 }
 
 test "gemm_fp8_sm90 cluster-pair and gemm_fp8_sm100 serpentine rasterization bijections and L2 host plans" {

@@ -400,7 +400,7 @@ pub fn RmsNorm(comptime options: Options, comptime size: Size) type {
                     const own_inv = nvptx.math.rcpApproxF32(true, own_scale);
                     var inv_scales: [slots]f32 = undefined;
                     inline for (&inv_scales, 0..) |*inv, slot| {
-                        inv.* = shuffleIndex(f32, own_inv, group_first + @as(u32, slot));
+                        inv.* = warp.shuffleIdx(own_inv, group_first + @as(u32, slot));
                     }
                     inline for (inv_scales, words, 0..) |inv, word, slot| {
                         if (position.holds(slot)) {
@@ -414,8 +414,8 @@ pub fn RmsNorm(comptime options: Options, comptime size: Size) type {
                     var prescales: [slots]f32 = undefined;
                     inline for (&inv_scales, &prescales, 0..) |*inv, *ps, slot| {
                         const source = group_first + @as(u32, slot);
-                        inv.* = shuffleIndex(f32, own_inv, source);
-                        ps.* = shuffleIndex(f32, prescale, source);
+                        inv.* = warp.shuffleIdx(own_inv, source);
+                        ps.* = warp.shuffleIdx(prescale, source);
                     }
                     inline for (inv_scales, prescales, words, 0..) |inv, ps, word, slot| {
                         if (position.holds(slot)) {
@@ -428,7 +428,7 @@ pub fn RmsNorm(comptime options: Options, comptime size: Size) type {
                 var quantizers: [slots]Quantizer = undefined;
                 inline for (&quantizers, 0..) |*quantizer, slot| {
                     const source = group_first + @as(u32, slot);
-                    const shared = shuffleIndex(u32, own_shared, source);
+                    const shared = warp.shuffleIdx(own_shared, source);
                     quantizer.* = .fromShared(0, shared);
                 }
                 storeCodes(Quantizer, position, codes, quantizers, words);
@@ -606,7 +606,7 @@ pub fn RmsNorm(comptime options: Options, comptime size: Size) type {
             var result = value;
             if (position.threads_per_row <= 32) {
                 var mask = position.threads_per_row / 2;
-                while (mask > 0) : (mask /= 2) result = combine(result, shuffleXor(result, mask));
+                while (mask > 0) : (mask /= 2) result = combine(result, warp.shuffleXor(result, mask));
                 return result;
             }
             const warps_per_row = position.threads_per_row / 32;
@@ -759,16 +759,6 @@ pub fn RmsNorm(comptime options: Options, comptime size: Size) type {
             return bits;
         }
     };
-}
-
-inline fn shuffleXor(x: f32, mask: u32) f32 {
-    const clamp: nvptx.ShuffleClamp = .{ .clamp = 31, .segment_mask = 0 };
-    return nvptx.shflSync(.bfly, f32, x, mask, clamp, .all);
-}
-
-inline fn shuffleIndex(comptime T: type, x: T, lane: u32) T {
-    const clamp: nvptx.ShuffleClamp = .{ .clamp = 31, .segment_mask = 0 };
-    return nvptx.shflSync(.idx, T, x, lane, clamp, .all);
 }
 
 inline fn overWarp(comptime combine: fn (f32, f32) callconv(.@"inline") f32, x: f32) f32 {

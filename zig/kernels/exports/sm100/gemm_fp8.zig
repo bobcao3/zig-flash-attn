@@ -18,4 +18,6 @@ comptime {
     @export(&gemm_fp8.Entry(.mxfp8, .gemm_tn).run, .{ .name = tn_name });
     const low_rank_name = configurations.name(.mxfp8, .gemm_low_rank);
     @export(&gemm_fp8.LowRankEntry.run, .{ .name = low_rank_name });
+    const qk_name = configurations.name(.mxfp8, .gemm_qk_rms_norm_rope);
+    @export(&gemm_fp8.QkRmsNormRopeEntry.run, .{ .name = qk_name });
 }

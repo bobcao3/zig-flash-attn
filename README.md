@@ -70,7 +70,7 @@ The quantization family implements FP8 and MXFP8 quantizers. It exposes four fun
 
 ### GLU
 
-The GLU family implements fused GLU activation with quantization and GLU backward passes. It exposes four functions in [`src/zigfa/glu.py`](src/zigfa/glu.py):
+The activations family implements standalone GLU activations with quantization and backward passes. It exposes four functions in [`src/zigfa/activations.py`](src/zigfa/activations.py):
 
 - `glu_quantize_fp8` and `glu_quantize_mxfp8`
 - `glu_bwd` and `glu_quantize_mxfp8_bwd`

@@ -8,7 +8,7 @@ const cp_async = nvptx.cp_async;
 const configs = @import("configs");
 const hw_base = @import("hw_base");
 const bf16 = hw_base.bf16;
-const epilogue = @import("epilogue.zig");
+const epilogue = @import("activations").pointwise;
 const configurations = configs.ops.gemm_bf16_sm80;
 
 const Chunk = bf16.Chunk;
@@ -38,22 +38,8 @@ pub inline fn rasterPosition(
     tiles_m: u32,
     tiles_n: u32,
 ) Position {
-    if (!by_columns) {
-        const panel_idx = tile / (panel * tiles_n);
-        const first = panel_idx * panel;
-        const height = @min(panel, tiles_m - first);
-        const within = tile - first * tiles_n;
-        const col = within / height;
-        const column_tile = if (panel_idx & 1 == 1) tiles_n - 1 - col else col;
-        return .{ .row_tile = first + within % height, .column_tile = column_tile };
-    }
-    const panel_idx = tile / (panel * tiles_m);
-    const first = panel_idx * panel;
-    const width = @min(panel, tiles_n - first);
-    const within = tile - first * tiles_m;
-    const row = within / width;
-    const row_tile = if (panel_idx & 1 == 1) tiles_m - 1 - row else row;
-    return .{ .row_tile = row_tile, .column_tile = first + within % width };
+    const t = configs.ops.raster.serpentineTile(tile, tiles_m, tiles_n, panel, by_columns);
+    return .{ .row_tile = t.m, .column_tile = t.n };
 }
 
 const Operands = struct {

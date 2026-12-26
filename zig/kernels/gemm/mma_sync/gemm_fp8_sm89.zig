@@ -11,9 +11,13 @@ const configs = @import("configs");
 const hw_base = @import("hw_base");
 const bf16 = hw_base.bf16;
 const fp8 = hw_base.fp8;
-const epilogue = @import("epilogue.zig");
+const activations = @import("activations");
+const glu_math = activations.glu;
+const qk_rope = @import("norm").qk_rms_norm_rope;
+const epilogue = activations.pointwise;
 const fp8_swizzled = hw_base.fp8.swizzled;
 const warp_functions = hw_base.warp;
+const quad_store = @import("gemm_common").quad_store;
 const configurations = configs.ops.gemm_fp8_sm89;
 pub const decode = @import("gemm_decode_sm89.zig");
 
@@ -147,7 +151,8 @@ pub fn Gemm(comptime variant: Variant, comptime kind: Kind, comptime tiling: Til
                 @compileError("mxfp8 kernels store whole scale atoms of each chain");
             }
             const glu_tile = k_warps == 1 and half_fragments == 4 and
-                (atom_scales or block_columns == scale_group);
+                (atom_scales or block_columns == scale_group) and
+                (!(block_scales or atom_scales) or tile_m == fp8_swizzled.atom_rows);
             if (kind == .glu and !glu_tile) {
                 @compileError("the warps of a row of warp tiles hold one scale block of h");
             }
@@ -190,8 +195,6 @@ pub fn Gemm(comptime variant: Variant, comptime kind: Kind, comptime tiling: Til
 
         extern var shared_storage: [0]u8 align(128) addrspace(.shared);
         const layout: *addrspace(.shared) Layout = @ptrCast(&shared_storage);
-        var full: [stages]nvptx.Mbarrier addrspace(.shared) = undefined;
-        var empty: [stages]nvptx.Mbarrier addrspace(.shared) = undefined;
         var last_part: bool addrspace(.shared) = undefined;
 
         const Accumulators = [a_fragments][b_fragments]@Vector(4, f32);
@@ -260,36 +263,18 @@ pub fn Gemm(comptime variant: Variant, comptime kind: Kind, comptime tiling: Til
             }
 
             /// The raster order visits panels of `panel` tile rows, or tile columns with `along_m`,
-            /// using serpentine (snake) traversal across consecutive panels for non-MXFP8 L2 reuse.
+            /// using serpentine (snake) traversal across consecutive panels for L2 reuse.
             inline fn tileAt(p: Problem, index: u32) Tile {
-                var row_tile: u32 = undefined;
-                var column_tile: u32 = undefined;
-                if (!p.raster.along_m) {
-                    const panel_idx = index / (p.raster.panel * p.tiles_n);
-                    const first = panel_idx * p.raster.panel;
-                    const height = @min(p.raster.panel, p.tiles_m - first);
-                    const within = index - first * p.tiles_n;
-                    row_tile = first + within % height;
-                    const raw_col = within / height;
-                    column_tile = if ((panel_idx & 1) == 1)
-                        p.tiles_n - 1 - raw_col
-                    else
-                        raw_col;
-                } else {
-                    const panel_idx = index / (p.raster.panel * p.tiles_m);
-                    const first = panel_idx * p.raster.panel;
-                    const width = @min(p.raster.panel, p.tiles_n - first);
-                    const within = index - first * p.tiles_m;
-                    column_tile = first + within % width;
-                    const raw_row = within / width;
-                    row_tile = if ((panel_idx & 1) == 1)
-                        p.tiles_m - 1 - raw_row
-                    else
-                        raw_row;
-                }
-                const first_row = column_tile * block_columns;
+                const pos = configs.ops.raster.serpentineTile(
+                    index,
+                    p.tiles_m,
+                    p.tiles_n,
+                    p.raster.panel,
+                    p.raster.along_m,
+                );
+                const first_row = pos.n * block_columns;
                 return .{
-                    .m_offset = row_tile * tile_m,
+                    .m_offset = pos.m * tile_m,
                     .column_offset = first_row,
                     .b_rows = switch (kind) {
                         .store, .qk_rms_norm_rope => .{ first_row, first_row + half_rows },
@@ -1066,61 +1051,14 @@ pub fn Gemm(comptime variant: Variant, comptime kind: Kind, comptime tiling: Til
                         );
                     }
                 }
-                if (block_scales) copier.copyScales(problem, stage);
+                if (block_scales) copyBlockScales(
+                    problem,
+                    stage,
+                    copier.cursor.firstBlock(),
+                    copier.tile_m_offset,
+                    copier.tile_col_offset,
+                );
                 copier.cursor.next(schedule);
-            }
-
-            inline fn copyScales(copier: *const FastCopier, problem: Problem, stage: u32) void {
-                const tid = @workItemId(0);
-                const first_block = copier.cursor.firstBlock();
-                const blocks = problem.k / scale_group;
-                const scales = problem.scales;
-                if (tid < blocks_per_stage * a_scale_copies) {
-                    const block = first_block + tid / a_scale_copies;
-                    const first_row = (tid % a_scale_copies) * 4;
-                    const row = copier.tile_m_offset + first_row;
-                    const count: u32 = if (row < problem.m and block < blocks)
-                        @min(problem.m - row, 4)
-                    else
-                        0;
-                    const first = if (scales.a_atoms)
-                        atomIndex(row, block, scales.a_blocks)
-                    else
-                        @as(u64, block) * scales.a_blocks + @as(u64, row) * scales.a_rows;
-                    const target = &layout.a_scales[stage][tid / a_scale_copies];
-                    if (scales.a_vectors and count == 4) {
-                        const source: *addrspace(.global) const Chunk =
-                            @ptrFromInt(scales.a + first * 4);
-                        const chunk: *addrspace(.shared) Chunk =
-                            @ptrCast(@alignCast(&target[first_row]));
-                        cp_async.copy(.cache_all_levels, chunk, source);
-                    } else {
-                        inline for (0..4) |e| {
-                            copyScale(
-                                &target[first_row + e],
-                                scales.a,
-                                first + e * scales.a_rows,
-                                scales.a_e8m0,
-                                e < count,
-                            );
-                        }
-                    }
-                } else if (tid < (a_scale_copies + 2) * blocks_per_stage) {
-                    const index = tid - blocks_per_stage * a_scale_copies;
-                    const half = index % 2;
-                    const block = first_block + index / 2;
-                    const b_row = switch (kind) {
-                        .store, .qk_rms_norm_rope => copier.tile_col_offset + half * half_rows,
-                        .gated, .glu => copier.tile_col_offset,
-                    };
-                    copyScale(
-                        &layout.b_scales[stage][index / 2][half],
-                        pick(u64, scales.b, half),
-                        problem.weightIndex(half, b_row, block),
-                        pick(bool, scales.b_e8m0, half),
-                        block < blocks,
-                    );
-                }
             }
         };
 
@@ -1186,16 +1124,6 @@ pub fn Gemm(comptime variant: Variant, comptime kind: Kind, comptime tiling: Til
                 }
             }
 
-            inline fn refill(
-                copier: *Copier,
-                problem: Problem,
-                schedule: Schedule,
-                stage: u32,
-            ) void {
-                copier.copy(problem, schedule, stage);
-                cp_async.mbarrierArriveNoinc(&full[stage]);
-            }
-
             inline fn copy(copier: *Copier, problem: Problem, schedule: Schedule, stage: u32) void {
                 if (copier.cursor.k_tile == copier.cursor.k_begin) copier.start(problem);
                 const tid = @workItemId(0);
@@ -1252,7 +1180,13 @@ pub fn Gemm(comptime variant: Variant, comptime kind: Kind, comptime tiling: Til
                         a_passes + pass,
                     );
                 }
-                if (block_scales) copier.copyScales(problem, stage);
+                if (block_scales) copyBlockScales(
+                    problem,
+                    stage,
+                    copier.cursor.firstBlock(),
+                    copier.tile.m_offset,
+                    copier.tile.column_offset,
+                );
                 copier.cursor.next(schedule);
             }
 
@@ -1270,103 +1204,65 @@ pub fn Gemm(comptime variant: Variant, comptime kind: Kind, comptime tiling: Til
                     if (inside and (copier.valid >> pass) & 1 != 0) 16 else 0,
                 );
             }
+        };
 
-            /// Copies the scales of the stage's scale groups, or zeros past the end of k or of A.
-            inline fn copyScales(copier: *const Copier, problem: Problem, stage: u32) void {
-                const tid = @workItemId(0);
-                const first_block = copier.cursor.firstBlock();
-                const blocks = problem.k / scale_group;
-                const scales = problem.scales;
-                if (tid < blocks_per_stage * a_scale_copies) {
-                    const block = first_block + tid / a_scale_copies;
-                    const first_row = (tid % a_scale_copies) * 4;
-                    const row = copier.tile_m_offset + first_row;
-                    const count: u32 = if (row < problem.m and block < blocks)
-                        @min(problem.m - row, 4)
-                    else
-                        0;
-                    const first = if (scales.a_atoms)
-                        atomIndex(row, block, scales.a_blocks)
-                    else
-                        @as(u64, block) * scales.a_blocks + @as(u64, row) * scales.a_rows;
-                    const target = &layout.a_scales[stage][tid / a_scale_copies];
-                    if (scales.a_vectors and count == 4) {
-                        const source: *addrspace(.global) const Chunk =
-                            @ptrFromInt(scales.a + first * 4);
-                        const chunk: *addrspace(.shared) Chunk =
-                            @ptrCast(@alignCast(&target[first_row]));
-                        cp_async.copy(.cache_all_levels, chunk, source);
-                    } else {
-                        inline for (0..4) |e| {
-                            copyScale(
-                                &target[first_row + e],
-                                scales.a,
-                                first + e * scales.a_rows,
-                                scales.a_e8m0,
-                                e < count,
-                            );
-                        }
-                    }
-                } else if (tid < (a_scale_copies + 2) * blocks_per_stage) {
-                    const index = tid - blocks_per_stage * a_scale_copies;
-                    const half = index % 2;
-                    const block = first_block + index / 2;
-                    const b_row = switch (kind) {
-                        .store, .qk_rms_norm_rope => copier.tile_col_offset + half * half_rows,
-                        .gated, .glu => copier.tile_col_offset,
-                    };
-                    copyScale(
-                        &layout.b_scales[stage][index / 2][half],
-                        pick(u64, scales.b, half),
-                        problem.weightIndex(half, b_row, block),
-                        pick(bool, scales.b_e8m0, half),
-                        block < blocks,
-                    );
-                }
-            }
-
-            /// Copies the scale words of the stage's rows of A and B. The word of row `r` and 128
-            /// values `w` lies at byte `512 * (r / 128 * k / 128 + w) + r % 32 * 16 + r % 128 / 32 * 4`.
-            inline fn copyAtoms(copier: *const Copier, problem: Problem, stage: u32) void {
-                const words = tile_k / mxfp8_atom_k;
-                const rows = tile_m + tile_n;
-                const row_atoms = problem.k / mxfp8_atom_k;
-                const first_word = copier.cursor.k_tile * words;
-                inline for (0..(words * rows + threads - 1) / threads) |pass| {
-                    const index = @as(u32, pass) * threads + @workItemId(0);
-                    if (index < words * rows) {
-                        const word = index / rows;
-                        const row = index % rows;
-                        const in_a = row < tile_m;
-                        const b_row = row -% tile_m;
-                        const half = if (kind == .glu) b_row / half_rows else 0;
-                        const global_row = if (in_a)
-                            copier.tile.m_offset + row
-                        else if (kind == .glu)
-                            copier.tile.column_offset + b_row % half_rows
-                        else
-                            copier.tile.column_offset + b_row;
-                        const k_word = first_word + word;
-                        const limit = if (in_a) problem.m else problem.columns;
-                        const atom = @as(u64, global_row / 128) * row_atoms + k_word;
-                        const offset = atom * 512 + (global_row % 32) * 16 + (global_row % 128) / 32 * 4;
+        /// Copies the scales of the stage's scale groups, or zeros past the end of k or of A.
+        inline fn copyBlockScales(
+            problem: Problem,
+            stage: u32,
+            first_block: u32,
+            tile_m_offset: u32,
+            tile_col_offset: u32,
+        ) void {
+            const tid = @workItemId(0);
+            const blocks = problem.k / scale_group;
+            const scales = problem.scales;
+            if (tid < blocks_per_stage * a_scale_copies) {
+                const block = first_block + tid / a_scale_copies;
+                const first_row = (tid % a_scale_copies) * 4;
+                const row = tile_m_offset + first_row;
+                const count: u32 = if (row < problem.m and block < blocks)
+                    @min(problem.m - row, 4)
+                else
+                    0;
+                const first = if (scales.a_atoms)
+                    fp8_swizzled.atomIndex(row, block, scales.a_blocks)
+                else
+                    @as(u64, block) * scales.a_blocks + @as(u64, row) * scales.a_rows;
+                const target = &layout.a_scales[stage][tid / a_scale_copies];
+                if (scales.a_vectors and count == 4) {
+                    const source: *addrspace(.global) const Chunk =
+                        @ptrFromInt(scales.a + first * 4);
+                    const chunk: *addrspace(.shared) Chunk =
+                        @ptrCast(@alignCast(&target[first_row]));
+                    cp_async.copy(.cache_all_levels, chunk, source);
+                } else {
+                    inline for (0..4) |e| {
                         copyScale(
-                            &layout.atoms[stage][word][row],
-                            if (in_a) problem.scales.a else pick(u64, problem.scales.b, half),
-                            offset / 4,
-                            false,
-                            k_word < row_atoms and global_row < limit,
+                            &target[first_row + e],
+                            scales.a,
+                            first + e * scales.a_rows,
+                            scales.a_e8m0,
+                            e < count,
                         );
                     }
                 }
+            } else if (tid < (a_scale_copies + 2) * blocks_per_stage) {
+                const index = tid - blocks_per_stage * a_scale_copies;
+                const half = index % 2;
+                const block = first_block + index / 2;
+                const b_row = switch (kind) {
+                    .store, .qk_rms_norm_rope => tile_col_offset + half * half_rows,
+                    .gated, .glu => tile_col_offset,
+                };
+                copyScale(
+                    &layout.b_scales[stage][index / 2][half],
+                    pick(u64, scales.b, half),
+                    problem.weightIndex(half, b_row, block),
+                    pick(bool, scales.b_e8m0, half),
+                    block < blocks,
+                );
             }
-        };
-
-        /// Returns the index of the scale of `row` and scale group `group` in scale atoms with
-        /// `spans` atoms per 128 rows, laid out as swizzled `fp8_block128` activation scales.
-        inline fn atomIndex(row: u32, group: u32, spans: u32) u64 {
-            const atom = @as(u64, row / 128) * spans + group / 4;
-            return atom * 512 + (row % 32) * 16 + (row % 128) / 32 * 4 + group % 4;
         }
 
         /// A one-byte scale arrives in byte `address % 4` of the aligned word that holds it.
@@ -1386,9 +1282,7 @@ pub fn Gemm(comptime variant: Variant, comptime kind: Kind, comptime tiling: Til
 
         inline fn decodeByte(word: f32, address: u32) f32 {
             const bits: u32 = @bitCast(word);
-            const byte: u32 = @as(u8, @truncate(bits >> @intCast((address & 3) * 8)));
-            const shifted = byte << 23;
-            return @bitCast(if (byte -% 1 >= 254) shifted | 0x0040_0000 else shifted);
+            return fp8.e8m0ToF32Fast(@truncate(bits >> @intCast((address & 3) * 8)));
         }
 
         inline fn swizzle(row: u32, column: u32) u32 {
@@ -1628,7 +1522,7 @@ pub fn Gemm(comptime variant: Variant, comptime kind: Kind, comptime tiling: Til
                         inline for (0..2) |h| {
                             const row = warp.m + fragmentRow(i, h, warp.lane);
                             const word = layout.a_scales[stage][warp.localBlock()][row];
-                            var scale_a = e8m0ToF32Fast(@truncate(@as(u32, @bitCast(word)) >> shift));
+                            var scale_a = fp8.e8m0ToF32Fast(@truncate(@as(u32, @bitCast(word)) >> shift));
                             if (fast) scale_a *= preshift_a_scale;
                             inline for (row_factors, weights) |*pair, weight| pair[h] = scale_a * weight;
                         }
@@ -1646,41 +1540,12 @@ pub fn Gemm(comptime variant: Variant, comptime kind: Kind, comptime tiling: Til
                 return factors;
             }
 
-            inline fn shuffleIdxU32(x: u32, src_lane: u32) u32 {
-                const clamp: nvptx.ShuffleClamp = .{ .clamp = 31, .segment_mask = 0 };
-                return nvptx.shflSync(.idx, u32, x, src_lane, clamp, .all);
-            }
-
-            inline fn shuffleXorU32(x: u32, lane_mask: u32) u32 {
-                const clamp: nvptx.ShuffleClamp = .{ .clamp = 31, .segment_mask = 0 };
-                return nvptx.shflSync(.bfly, u32, x, lane_mask, clamp, .all);
-            }
-
             inline fn prmt(a: u32, b: u32, comptime selector: u32) u32 {
                 return asm (std.fmt.comptimePrint("prmt.b32 %[d], %[a], %[b], 0x{x};", .{selector})
                     : [d] "=r" (-> u32),
                     : [a] "r" (a),
                       [b] "r" (b),
                 );
-            }
-
-            /// Fast branchless E8M0-to-F32 decode: shifts `b << 23` and sets bit 22 (`0x0040_0000`)
-            /// for both special cases `b == 0` (`2^-127` subnormal) and `b == 255` (quiet NaN).
-            inline fn e8m0ToF32Fast(byte: u8) f32 {
-                const b: u32 = byte;
-                const shifted = b << 23;
-                const bits: u32 = if (b -% 1 >= 254) shifted | 0x0040_0000 else shifted;
-                return @bitCast(bits);
-            }
-
-            /// Fast branchless E8M0-to-BF16 decode: every E8M0 byte (2^-127..2^127, NaN) has 0
-            /// mantissa bits and converts bit-exact to BF16 (`b << 7`, setting bit 6 `0x0040` for
-            /// both special cases `b == 0` subnormal `2^-127` and `b == 255` quiet NaN).
-            inline fn e8m0ToBf16Fast(byte: u8) u16 {
-                const b: u32 = byte;
-                const shifted = b << 7;
-                const bits: u32 = if (b -% 1 >= 254) shifted | 0x0040 else shifted;
-                return @truncate(bits);
             }
 
             inline fn localKWord(warp: Warp) u32 {
@@ -1781,15 +1646,15 @@ pub fn Gemm(comptime variant: Variant, comptime kind: Kind, comptime tiling: Til
                 const shift: u5 = @intCast((warp.localKByte0() + chain) * 8);
                 var packed_pairs: [b_scale_words]u32 = undefined;
                 if (b_scale_words == 2) {
-                    const sb0: u32 = e8m0ToBf16Fast(@truncate(atoms.b[0] >> shift));
-                    const sb1: u32 = e8m0ToBf16Fast(@truncate(atoms.b[1] >> shift));
+                    const sb0: u32 = fp8.e8m0ToBf16Fast(@truncate(atoms.b[0] >> shift));
+                    const sb1: u32 = fp8.e8m0ToBf16Fast(@truncate(atoms.b[1] >> shift));
                     const both = sb0 | (sb1 << 16);
-                    const partner = shuffleXorU32(both, 1);
+                    const partner = warp_functions.shuffleXor(both, 1);
                     packed_pairs[0] = prmt(both, partner, 0x5410);
                     packed_pairs[1] = prmt(both, partner, 0x7632);
                 } else {
-                    const sb0: u32 = e8m0ToBf16Fast(@truncate(atoms.b[0] >> shift));
-                    const partner = shuffleXorU32(sb0, 1);
+                    const sb0: u32 = fp8.e8m0ToBf16Fast(@truncate(atoms.b[0] >> shift));
+                    const partner = warp_functions.shuffleXor(sb0, 1);
                     packed_pairs[0] = prmt(sb0, partner, 0x5410);
                 }
                 var scales: [b_fragments][2]f32 = undefined;
@@ -1797,7 +1662,7 @@ pub fn Gemm(comptime variant: Variant, comptime kind: Kind, comptime tiling: Til
                 inline for (0..b_fragments) |j| {
                     const src = packed_pairs[j / 4];
                     const base: u32 = @as(u32, (j % 4) * 8) + quad_col;
-                    const pair: nvptx.Bf16x2 = @fromBackingInt(shuffleIdxU32(src, base));
+                    const pair: nvptx.Bf16x2 = @fromBackingInt(warp_functions.shuffleIdx(src, base));
                     var u = pair.toF32();
                     if (fast) {
                         u[0] *= preshift_b_scale;
@@ -1818,8 +1683,8 @@ pub fn Gemm(comptime variant: Variant, comptime kind: Kind, comptime tiling: Til
             ) [@max(1, a_fragments / 2)][2]f32 {
                 const shift: u5 = @intCast((warp.localKByte0() + chain) * 8);
                 const word_idx = if (a_scale_words == 2) part else 0;
-                const sa: u32 = e8m0ToBf16Fast(@truncate(atoms.a[word_idx] >> shift));
-                const partner = shuffleXorU32(sa, 8);
+                const sa: u32 = fp8.e8m0ToBf16Fast(@truncate(atoms.a[word_idx] >> shift));
+                const partner = warp_functions.shuffleXor(sa, 8);
                 const packed_pair = prmt(sa, partner, 0x5410);
                 const rows = @max(1, a_fragments / 2);
                 const lane_row = warp.lane / 4;
@@ -1828,7 +1693,7 @@ pub fn Gemm(comptime variant: Variant, comptime kind: Kind, comptime tiling: Til
                 inline for (0..rows) |r| {
                     const i = part * rows + r;
                     const base: u32 = row_off + @as(u32, (i % 2) * 16) + lane_row;
-                    const pair: nvptx.Bf16x2 = @fromBackingInt(shuffleIdxU32(packed_pair, base));
+                    const pair: nvptx.Bf16x2 = @fromBackingInt(warp_functions.shuffleIdx(packed_pair, base));
                     var u = pair.toF32();
                     if (fast) {
                         u[0] *= preshift_a_scale;
@@ -1888,11 +1753,11 @@ pub fn Gemm(comptime variant: Variant, comptime kind: Kind, comptime tiling: Til
                         const w0 = layout.a_scales[stage][warp.localBlock()][warp.m + fragmentRow(r, 0, warp.lane)];
                         const w1 = layout.a_scales[stage][warp.localBlock()][warp.m + fragmentRow(r, 1, warp.lane)];
                         const sa0 = if (scales.a_e8m0)
-                            e8m0ToF32Fast(@truncate(@as(u32, @bitCast(w0)) >> a_shift))
+                            fp8.e8m0ToF32Fast(@truncate(@as(u32, @bitCast(w0)) >> a_shift))
                         else
                             w0;
                         const sa1 = if (scales.a_e8m0)
-                            e8m0ToF32Fast(@truncate(@as(u32, @bitCast(w1)) >> a_shift))
+                            fp8.e8m0ToF32Fast(@truncate(@as(u32, @bitCast(w1)) >> a_shift))
                         else
                             w1;
                         inline for (row, partial, 0..) |*sum, p, j| {
@@ -2182,49 +2047,6 @@ pub fn Gemm(comptime variant: Variant, comptime kind: Kind, comptime tiling: Til
             }
         };
 
-        /// Work item `q` of a quad receives word `q` of each work item of the quad, in their order.
-        inline fn transposeQuad(x: [4]u32, quad: u32) Chunk {
-            const upper = quad >= 2;
-            var y = x;
-            inline for (0..2) |e| {
-                const got: u32 = @bitCast(warp_functions.shuffleXor(
-                    @bitCast(if (upper) x[e] else x[e + 2]),
-                    2,
-                ));
-                if (upper) y[e] = got else y[e + 2] = got;
-            }
-            const odd = quad % 2 == 1;
-            var z = y;
-            inline for (0..2) |e| {
-                const got: u32 = @bitCast(warp_functions.shuffleXor(
-                    @bitCast(if (odd) y[2 * e] else y[2 * e + 1]),
-                    1,
-                ));
-                if (odd) z[2 * e] = got else z[2 * e + 1] = got;
-            }
-            return z;
-        }
-
-        inline fn storeChunk(out: [*]addrspace(.global) Chunk, index: u64, chunk: Chunk) void {
-            asm volatile ("st.global.cs.v4.u32 [%[p]], {%[x], %[y], %[z], %[w]};"
-                :
-                : [p] "l" (out + index),
-                  [x] "r" (chunk[0]),
-                  [y] "r" (chunk[1]),
-                  [z] "r" (chunk[2]),
-                  [w] "r" (chunk[3]),
-                : .{ .memory = true });
-        }
-
-        inline fn storeCodes(address: u64, words: @Vector(4, u32)) void {
-            asm volatile ("st.global.cs.v2.u32 [%[p]], {%[x], %[y]};"
-                :
-                : [p] "l" (address),
-                  [x] "r" (words[0]),
-                  [y] "r" (words[1]),
-                : .{ .memory = true });
-        }
-
         /// Pairs the BF16 rounding of the sums with the GEMM store, which adds a zero bias.
         inline fn zPair(v: @Vector(4, f32), comptime h: u32) u32 {
             return bf16.pack(v[h * 2] + 0.0, v[h * 2 + 1] + 0.0);
@@ -2270,14 +2092,14 @@ pub fn Gemm(comptime variant: Variant, comptime kind: Kind, comptime tiling: Til
                         inline for (&words, grp * 4..) |*word, j| {
                             word.* = zPair(row_fragments[j], h);
                         }
-                        chunks[h][grp] = transposeQuad(words, quad);
+                        chunks[h][grp] = quad_store.transposeQuad(words, quad);
                     }
                     const row = tile.m_offset + warp.m + fragmentRow(i, h, warp.lane);
                     if (row < problem.m and qkv.z != 0) {
                         const z_ptr: [*]addrspace(.global) Chunk = @ptrFromInt(qkv.z);
                         const z_base = @as(u64, row) * z_row_chunks + col_z_base / 8;
-                        storeChunk(z_ptr, z_base, chunks[h][0]);
-                        storeChunk(z_ptr, z_base + 4, chunks[h][1]);
+                        quad_store.storeChunkCs(z_ptr, z_base, chunks[h][0]);
+                        quad_store.storeChunkCs(z_ptr, z_base + 4, chunks[h][1]);
                     }
                 }
                 if (plane == 2) {
@@ -2285,26 +2107,14 @@ pub fn Gemm(comptime variant: Variant, comptime kind: Kind, comptime tiling: Til
                         const row = tile.m_offset + warp.m + fragmentRow(i, h, warp.lane);
                         if (row < problem.m) {
                             const kv_base = @as(u64, row) * kv_row_chunks + attn_chunks + col_in_plane_base / 8;
-                            storeChunk(kv_ptr, kv_base, chunks[h][0]);
-                            storeChunk(kv_ptr, kv_base + 4, chunks[h][1]);
+                            quad_store.storeChunkCs(kv_ptr, kv_base, chunks[h][0]);
+                            quad_store.storeChunkCs(kv_ptr, kv_base + 4, chunks[h][1]);
                         }
                     }
                 } else {
                     inline for (0..2) |h| {
-                        var sq0: f32 = 0;
-                        inline for (bf16.unpackChunk(chunks[h][0])) |v| {
-                            const sq = bf16.round(math.mulF32(.nearest_even, .{}, v, v));
-                            sq0 = math.addF32(.nearest_even, .{}, sq0, sq);
-                        }
-                        var sq1: f32 = 0;
-                        inline for (bf16.unpackChunk(chunks[h][1])) |v| {
-                            const sq = bf16.round(math.mulF32(.nearest_even, .{}, v, v));
-                            sq1 = math.addF32(.nearest_even, .{}, sq1, sq);
-                        }
-                        sq0 = math.addF32(.nearest_even, .{}, sq0, warp_functions.shuffleXor(sq0, 1));
-                        sq0 = math.addF32(.nearest_even, .{}, sq0, warp_functions.shuffleXor(sq0, 2));
-                        sq1 = math.addF32(.nearest_even, .{}, sq1, warp_functions.shuffleXor(sq1, 1));
-                        sq1 = math.addF32(.nearest_even, .{}, sq1, warp_functions.shuffleXor(sq1, 2));
+                        const sq0 = qk_rope.sumOfSquares(4, bf16.unpackChunk(chunks[h][0]));
+                        const sq1 = qk_rope.sumOfSquares(4, bf16.unpackChunk(chunks[h][1]));
                         const warp_sq = math.addF32(.nearest_even, .{}, sq0, sq1);
                         if (quad == 0) qkv_sq[warp_m_idx][h][lane_row][warp.n] = warp_sq;
                     }
@@ -2335,27 +2145,16 @@ pub fn Gemm(comptime variant: Variant, comptime kind: Kind, comptime tiling: Til
                                 inline for (0..4) |p| {
                                     if (first + 2 * p + 1 < qkv.rope_width) {
                                         const turn = rope_ptr[(@as(u64, row) * qkv.rope_width + first) / 2 + p];
-                                        const y0 = y[2 * p];
-                                        const y1 = y[2 * p + 1];
-                                        y[2 * p] = bf16.round(math.subF32(
-                                            .nearest_even,
-                                            .{},
-                                            math.mulF32(.nearest_even, .{}, y0, turn[0]),
-                                            math.mulF32(.nearest_even, .{}, y1, turn[1]),
-                                        ));
-                                        y[2 * p + 1] = bf16.round(math.addF32(
-                                            .nearest_even,
-                                            .{},
-                                            math.mulF32(.nearest_even, .{}, y0, turn[1]),
-                                            math.mulF32(.nearest_even, .{}, y1, turn[0]),
-                                        ));
+                                        const rotated = qk_rope.applyRopePair(y[2 * p], y[2 * p + 1], turn[0], turn[1]);
+                                        y[2 * p] = rotated[0];
+                                        y[2 * p + 1] = rotated[1];
                                     }
                                 }
                                 const out_chunk = bf16.packChunk(y);
                                 if (plane == 0) {
-                                    storeChunk(q_ptr, @as(u64, row) * attn_chunks + col_plane / 8, out_chunk);
+                                    quad_store.storeChunkCs(q_ptr, @as(u64, row) * attn_chunks + col_plane / 8, out_chunk);
                                 } else {
-                                    storeChunk(kv_ptr, @as(u64, row) * kv_row_chunks + col_plane / 8, out_chunk);
+                                    quad_store.storeChunkCs(kv_ptr, @as(u64, row) * kv_row_chunks + col_plane / 8, out_chunk);
                                 }
                             }
                         }
@@ -2381,6 +2180,9 @@ pub fn Gemm(comptime variant: Variant, comptime kind: Kind, comptime tiling: Til
             const column = tile.column_offset + warp.n * (warp_n / halves) + quad * 8;
             const scales: [*]addrspace(.global) fp8.Scale(format) = @ptrFromInt(glu.scales);
             const block = tile.column_offset / scale_group;
+            const hidden_blocks = glu.hidden / scale_group;
+            const padded_blocks = std.mem.alignForward(u32, hidden_blocks, fp8_swizzled.atom_blocks);
+            const padding_block = block + quad;
             inline for (sums, 0..) |row_fragments, i| {
                 var row_products: [2]Chunk = undefined;
                 inline for (&row_products, 0..) |*chunk, h| {
@@ -2390,24 +2192,24 @@ pub fn Gemm(comptime variant: Variant, comptime kind: Kind, comptime tiling: Til
                         up_pair.* = zPair(row_fragments[j], h);
                         gate_pair.* = zPair(row_fragments[j + half_fragments], h);
                     }
-                    const up = transposeQuad(up_pairs, quad);
-                    const gate = transposeQuad(gate_pairs, quad);
+                    const up = quad_store.transposeQuad(up_pairs, quad);
+                    const gate = quad_store.transposeQuad(gate_pairs, quad);
                     const tile_row = warp.m + fragmentRow(i, h, warp.lane);
                     const row = tile.m_offset + tile_row;
                     if (row < problem.m) {
                         const index = (@as(u64, row) * glu.z_stride + column) / 8;
-                        if (glu.z_up != 0) storeChunk(@ptrFromInt(glu.z_up), index, up);
-                        if (glu.z_gate != 0) storeChunk(@ptrFromInt(glu.z_gate), index, gate);
+                        if (glu.z_up != 0) quad_store.storeChunkCs(@ptrFromInt(glu.z_up), index, up);
+                        if (glu.z_gate != 0) quad_store.storeChunkCs(@ptrFromInt(glu.z_gate), index, gate);
                     }
                     var values: [8]f32 = undefined;
                     inline for (&values, bf16.unpackChunk(up), bf16.unpackChunk(gate)) |*value, u, g| {
                         value.* = switch (activation) {
-                            .swiglu => swiglu(u, g, glu.limit),
-                            .geglu_tanh => gegluTanh(u, g),
+                            .swiglu => glu_math.swiglu(u, g, glu.limit),
+                            .geglu_tanh => glu_math.gegluTanh(u, g),
                         };
                     }
                     chunk.* = bf16.packChunk(values);
-                    const amax = fp8.maxNanOverLanes(fp8.amaxOf(values), 4);
+                    const amax = fp8.maxNanOverLanes(fp8.amaxOfBf16(chunk.*), 4);
                     if (quad == 0) glu_amax[tile_row][warp.n] = @truncate(@as(u32, @bitCast(amax)) >> 16);
                 }
                 nvptx.barrierSyncAligned(.work_group, null);
@@ -2419,18 +2221,19 @@ pub fn Gemm(comptime variant: Variant, comptime kind: Kind, comptime tiling: Til
                         amax = fp8.maxNan(amax, bf16.toF32(glu_amax[tile_row][w]));
                     }
                     const scaling: fp8_swizzled.Scaling(format) = .init(amax);
-                    var values: [16]f32 = @splat(0);
-                    values[0..8].* = bf16.unpackChunk(chunk);
-                    if (row < problem.m) {
-                        storeCodes(
+                    if (row < problem.m and column < glu.hidden) {
+                        quad_store.storeCodesCsAddr(
                             glu.codes + @as(u64, row) * glu.code_stride + column,
-                            fp8_swizzled.scaledCodes(values, scaling.factor),
+                            fp8_swizzled.scaledCodes8(bf16.unpackChunk(chunk), scaling.factor),
                         );
                     }
-                    if (warp.n == 0 and quad == 0) {
-                        const atom = row / 128 * glu.scale_spans + block / 4;
-                        const offset = atom * 512 + (row % 32) * 16 + (row % 128) / 32 * 4 + block % 4;
-                        scales[offset] = if (row < problem.m) scaling.scale else 0;
+                    if (warp.n == 0 and block < hidden_blocks) {
+                        if (quad == 0) {
+                            scales[fp8_swizzled.atomIndex(row, block, glu.scale_spans)] =
+                                if (row < problem.m) scaling.scale else 0;
+                        } else if (block + 1 == hidden_blocks and padding_block < padded_blocks) {
+                            scales[fp8_swizzled.atomIndex(row, padding_block, glu.scale_spans)] = 0;
+                        }
                     }
                 }
             }
@@ -2456,22 +2259,24 @@ pub fn Gemm(comptime variant: Variant, comptime kind: Kind, comptime tiling: Til
                         up_pair.* = zPair(row_fragments[j], h);
                         gate_pair.* = zPair(row_fragments[j + half_fragments], h);
                     }
-                    const up = transposeQuad(up_pairs, quad);
-                    const gate = transposeQuad(gate_pairs, quad);
+                    const up = quad_store.transposeQuad(up_pairs, quad);
+                    const gate = quad_store.transposeQuad(gate_pairs, quad);
                     const row = tile.m_offset + warp.m + fragmentRow(i, h, warp.lane);
                     if (row < problem.m) {
                         const index = (@as(u64, row) * glu.z_stride + column) / 8;
-                        if (glu.z_up != 0) storeChunk(@ptrFromInt(glu.z_up), index, up);
-                        if (glu.z_gate != 0) storeChunk(@ptrFromInt(glu.z_gate), index, gate);
-                        var values: [8]f32 = undefined;
-                        inline for (&values, bf16.unpackChunk(up), bf16.unpackChunk(gate)) |*value, u, g| {
-                            value.* = switch (activation) {
-                                .swiglu => swiglu(u, g, glu.limit),
-                                .geglu_tanh => gegluTanh(u, g),
-                            };
+                        if (glu.z_up != 0) quad_store.storeChunkCs(@ptrFromInt(glu.z_up), index, up);
+                        if (glu.z_gate != 0) quad_store.storeChunkCs(@ptrFromInt(glu.z_gate), index, gate);
+                        if (column < glu.hidden) {
+                            var values: [8]f32 = undefined;
+                            inline for (&values, bf16.unpackChunk(up), bf16.unpackChunk(gate)) |*value, u, g| {
+                                value.* = switch (activation) {
+                                    .swiglu => glu_math.swiglu(u, g, glu.limit),
+                                    .geglu_tanh => glu_math.gegluTanh(u, g),
+                                };
+                            }
+                            const index_h = (@as(u64, row) * glu.code_stride + column) / 8;
+                            quad_store.storeChunkCs(@ptrFromInt(glu.codes), index_h, bf16.packChunk(values));
                         }
-                        const index_h = (@as(u64, row) * glu.code_stride + column) / 8;
-                        storeChunk(@ptrFromInt(glu.codes), index_h, bf16.packChunk(values));
                     }
                 }
             }
@@ -2499,44 +2304,35 @@ pub fn Gemm(comptime variant: Variant, comptime kind: Kind, comptime tiling: Til
                         up_pair.* = zPair(row_fragments[j], h);
                         gate_pair.* = zPair(row_fragments[j + half_fragments], h);
                     }
-                    const up = transposeQuad(up_pairs, quad);
-                    const gate = transposeQuad(gate_pairs, quad);
+                    const up = quad_store.transposeQuad(up_pairs, quad);
+                    const gate = quad_store.transposeQuad(gate_pairs, quad);
                     const row = tile.m_offset + warp.m + fragmentRow(i, h, warp.lane);
                     if (row < problem.m) {
                         const index = (@as(u64, row) * glu.z_stride + column) / 8;
-                        if (glu.z_up != 0) storeChunk(@ptrFromInt(glu.z_up), index, up);
-                        if (glu.z_gate != 0) storeChunk(@ptrFromInt(glu.z_gate), index, gate);
+                        if (glu.z_up != 0) quad_store.storeChunkCs(@ptrFromInt(glu.z_up), index, up);
+                        if (glu.z_gate != 0) quad_store.storeChunkCs(@ptrFromInt(glu.z_gate), index, gate);
                     }
-                    var values: [16]f32 = @splat(0);
-                    inline for (values[0..8], bf16.unpackChunk(up), bf16.unpackChunk(gate), 0..) |*value, u, g, e| {
+                    var values: [8]f32 = undefined;
+                    inline for (&values, bf16.unpackChunk(up), bf16.unpackChunk(gate), 0..) |*value, u, g, e| {
                         const product = switch (activation) {
-                            .swiglu => swiglu(u, g, glu.limit),
-                            .geglu_tanh => gegluTanh(u, g),
+                            .swiglu => glu_math.swiglu(u, g, glu.limit),
+                            .geglu_tanh => glu_math.gegluTanh(u, g),
                         };
                         value.* = if (row < problem.m and column + e < glu.hidden) product else 0;
                     }
-                    const amax = fp8.maxNanOverLanes(fp8.amaxOf(values[0..8].*), 4);
+                    const amax = fp8.maxNanOverLanes(fp8.amaxOf(values), 4);
                     const scaling: fp8_swizzled.Scaling(.e8m0) = .init(amax);
-                    if (row < problem.m) {
-                        storeCodes(
+                    if (row < problem.m and column < glu.code_stride) {
+                        quad_store.storeCodesCsAddr(
                             glu.codes + @as(u64, row) * glu.code_stride + column,
-                            fp8_swizzled.scaledCodes(values, scaling.factor),
+                            fp8_swizzled.scaledCodes8(values, scaling.factor),
                         );
                     }
-                    if (quad == 0) {
-                        const atom = row / 128 * glu.scale_spans + block / 4;
-                        scales[atom * 512 + (row % 32) * 16 + (row % 128) / 32 * 4 + block % 4] =
-                            scaling.scale;
+                    if (quad == 0 and block / 4 < glu.scale_spans) {
+                        scales[fp8_swizzled.atomIndex(row, block, glu.scale_spans)] = scaling.scale;
                     }
                 }
             }
-        }
-
-        inline fn activateChunk(comptime activation: epilogue.Activation, chunk: Chunk) Chunk {
-            if (activation == .none) return chunk;
-            var values = bf16.unpackChunk(chunk);
-            inline for (&values) |*value| value.* = epilogue.activate(activation, value.*);
-            return bf16.packChunk(values);
         }
 
         /// `mxfp8` kernels add the BF16 or FP32 residual to the FP32 sums before the one rounding to
@@ -2554,8 +2350,7 @@ pub fn Gemm(comptime variant: Variant, comptime kind: Kind, comptime tiling: Til
 
         inline fn biasPair(bias: u64, column: u32, columns: u32) @Vector(2, f32) {
             if (bias == 0 or column >= columns) return @splat(0);
-            const words: [*]addrspace(.global) const u32 = @ptrFromInt(bias);
-            return bf16.unpack(words[column / 2]);
+            return quad_store.biasPair(@ptrFromInt(bias), column);
         }
 
         /// After a transpose in the quad, work item `q` holds the 8 columns of fragment `4 s + q`
@@ -2611,20 +2406,20 @@ pub fn Gemm(comptime variant: Variant, comptime kind: Kind, comptime tiling: Til
                             inline for (&words, group_index * 4..) |*word, j| {
                                 if (j < half_fragments) word.* = pairs[j];
                             }
-                            var chunk = transposeQuad(words, quad);
+                            var chunk = quad_store.transposeQuad(words, quad);
                             const fragment = @as(u32, group_index) * 4 + quad;
                             const column = first_column + fragment * 8;
                             if (fragment < half_fragments and row < problem.m and
                                 column < problem.columns)
                             {
-                                if (kind == .store) chunk = activateChunk(activation, chunk);
+                                if (kind == .store) chunk = epilogue.activateChunk(activation, chunk);
                                 if (!atom_scales and output.residual != 0) {
                                     chunk = epilogue.addChunk(
                                         chunk,
                                         residual[(@as(u64, row) * output.residual_stride + column) / 8],
                                     );
                                 }
-                                storeChunk(
+                                quad_store.storeChunkCs(
                                     output.out,
                                     (@as(u64, row) * output.out_stride + column) / 8,
                                     chunk,
@@ -2636,38 +2431,6 @@ pub fn Gemm(comptime variant: Variant, comptime kind: Kind, comptime tiling: Til
             }
         }
     };
-}
-
-const negative_log2e: f32 = @bitCast(@as(u32, 0xbfb8_aa3b));
-const gelu_linear: f32 = @bitCast(@as(u32, 0x4013_5761));
-const gelu_cubic: f32 = @bitCast(@as(u32, 0x3dd2_d3e8));
-
-/// The GLU products give the bits of the products of `glu_quantize.zig`. That file flushes the
-/// subnormal operands of the multiply and the add of the sigmoid, which changes no result:
-/// `ex2.approx.ftz` flushes a subnormal input and never returns a subnormal result, and a product
-/// with a normal `g` and `log2(e)` is normal (PTX ISA 9.7.3.21, 9.7.3.13).
-inline fn swiglu(up: f32, gate: f32, limit: f32) f32 {
-    const math = nvptx.math;
-    const g = @min(gate, limit);
-    const u = @max(@min(up, limit), -limit);
-    const exponent = math.mulF32(.nearest_even, .{}, g, negative_log2e);
-    const power = math.ex2ApproxF32(true, exponent);
-    const sigmoid = math.rcpApproxF32(true, math.addF32(.nearest_even, .{}, power, 1));
-    const silu = bf16.round(math.mulF32(.nearest_even, .{}, g, sigmoid));
-    return bf16.round(math.mulF32(.nearest_even, .{}, u, silu));
-}
-
-inline fn gegluTanh(up: f32, gate: f32) f32 {
-    const math = nvptx.math;
-    const square = math.mulF32(.nearest_even, .{}, gate, gate);
-    const inner = math.fmaF32(.nearest_even, .{}, gelu_cubic, square, gelu_linear);
-    const power = math.ex2ApproxF32(true, math.mulF32(.nearest_even, .{}, @abs(gate), inner));
-    const reciprocal = math.rcpApproxF32(true, math.addF32(.nearest_even, .{}, power, 1));
-    const magnitude = math.fmaF32(.nearest_even, .{}, reciprocal, -2, 1);
-    const sign: f32 = if (gate < 0) -0.5 else 0.5;
-    const half = math.fmaF32(.nearest_even, .{}, sign, magnitude, 0.5);
-    const gelu = bf16.round(math.mulF32(.nearest_even, .{}, gate, half));
-    return bf16.round(math.mulF32(.nearest_even, .{}, gelu, up));
 }
 
 /// Zero-workspace register-direct MXFP8 decode kernel for `m <= 16` (`16` B columns per CTA).
@@ -2692,24 +2455,12 @@ pub const FewRowsMxfp8 = struct {
 
     extern var shared_storage: [0]u8 align(128) addrspace(.shared);
 
-    inline fn e8m0ToF32Fast(byte: u8) f32 {
-        const b: u32 = byte;
-        const shifted = b << 23;
-        const bits: u32 = if (b -% 1 >= 254) shifted | 0x0040_0000 else shifted;
-        return @bitCast(bits);
-    }
-
-    inline fn shuffleIdx(x: f32, src_lane: u32) f32 {
-        const clamp: nvptx.ShuffleClamp = .{ .clamp = 31, .segment_mask = 0 };
-        return nvptx.shflSync(.idx, f32, x, src_lane, clamp, .all);
-    }
-
     inline fn unpackTwoBlocks(v: Chunk, t: u32) [2]Pair {
         const hi = t >= 2;
         const send0: u32 = if (hi) v[0] else v[2];
         const send1: u32 = if (hi) v[1] else v[3];
-        const got0: u32 = @bitCast(warp_functions.shuffleXor(@bitCast(send0), 2));
-        const got1: u32 = @bitCast(warp_functions.shuffleXor(@bitCast(send1), 2));
+        const got0 = warp_functions.shuffleXor(send0, 2);
+        const got1 = warp_functions.shuffleXor(send1, 2);
         return if (hi)
             .{ .{ got0, got1 }, .{ v[2], v[3] } }
         else
@@ -2729,7 +2480,7 @@ pub const FewRowsMxfp8 = struct {
     }
 
     inline fn scaleRowAddr(base: u64, row: u32, row_atoms: u32) u64 {
-        return base + (@as(u64, row / 128) * row_atoms) * 512 + (row % 32) * 16 + ((row % 128) / 32) * 4;
+        return base + fp8_swizzled.atomIndex(row, 0, row_atoms);
     }
 
     const Loaded = struct {
@@ -2785,6 +2536,12 @@ pub const FewRowsMxfp8 = struct {
     inline fn multiply(loaded: Loaded, totals: *[a_tiles]Sums, t: u32) void {
         const lane0 = t * 8;
         const lane1 = t * 8 + 4;
+        var sa0_words: [a_tiles]u32 = undefined;
+        var sa1_words: [a_tiles]u32 = undefined;
+        inline for (0..a_tiles) |j| {
+            sa0_words[j] = warp_functions.shuffleIdx(loaded.sa[j], lane0);
+            sa1_words[j] = warp_functions.shuffleIdx(loaded.sa[j], lane1);
+        }
         inline for (0..2) |h| {
             const low_blocks = unpackTwoBlocks(loaded.low[h], t);
             const high_blocks = unpackTwoBlocks(loaded.high[h], t);
@@ -2793,8 +2550,8 @@ pub const FewRowsMxfp8 = struct {
             inline for (0..2) |s| {
                 const c = h * 2 + s;
                 const shift: u5 = @intCast(c * 8);
-                const sb_low = e8m0ToF32Fast(@truncate(loaded.sb_low >> shift));
-                const sb_high = e8m0ToF32Fast(@truncate(loaded.sb_high >> shift));
+                const sb_low = fp8.e8m0ToF32Fast(@truncate(loaded.sb_low >> shift));
+                const sb_high = fp8.e8m0ToF32Fast(@truncate(loaded.sb_high >> shift));
                 const b_frag: @Vector(4, u32) = .{
                     low_blocks[s][0],
                     high_blocks[s][0],
@@ -2804,9 +2561,8 @@ pub const FewRowsMxfp8 = struct {
                 inline for (0..a_tiles) |j| {
                     const a_frag: @Vector(2, u32) = .{ a_blocks[j][s][0], a_blocks[j][s][1] };
                     const p = nvptx.mmaSync(mma_options, b_frag, a_frag, @as(Sums, @splat(0)));
-                    const sa_lane = e8m0ToF32Fast(@truncate(loaded.sa[j] >> shift));
-                    const sa0 = shuffleIdx(sa_lane, lane0);
-                    const sa1 = shuffleIdx(sa_lane, lane1);
+                    const sa0 = fp8.e8m0ToF32Fast(@truncate(sa0_words[j] >> shift));
+                    const sa1 = fp8.e8m0ToF32Fast(@truncate(sa1_words[j] >> shift));
                     totals[j] = @mulAdd(Sums, p, .{
                         sb_low * sa0,
                         sb_low * sa1,
@@ -2816,17 +2572,6 @@ pub const FewRowsMxfp8 = struct {
                 }
             }
         }
-    }
-
-    inline fn storeChunk(out: [*]addrspace(.global) Chunk, index: u64, chunk: Chunk) void {
-        asm volatile ("st.global.cs.v4.u32 [%[p]], {%[x], %[y], %[z], %[w]};"
-            :
-            : [p] "l" (out + index),
-              [x] "r" (chunk[0]),
-              [y] "r" (chunk[1]),
-              [z] "r" (chunk[2]),
-              [w] "r" (chunk[3]),
-            : .{ .memory = true });
     }
 
     pub fn storeKernel(
@@ -2934,7 +2679,7 @@ pub const FewRowsMxfp8 = struct {
                     const bv = bf16.unpackChunk(bias_chunks[col / 8]);
                     inline for (0..8) |e| vals[e] += bv[e];
                 }
-                storeChunk(out, (@as(u64, row) * out_stride + col) / 8, bf16.packChunk(vals));
+                quad_store.storeChunkCs(out, (@as(u64, row) * out_stride + col) / 8, bf16.packChunk(vals));
             }
         }
     }

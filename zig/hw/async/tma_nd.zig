@@ -36,6 +36,12 @@ pub inline fn sharedAddress(address: anytype) u32 {
     return @intCast(@intFromPtr(address));
 }
 
+/// TMA writes the 16-byte chunk `column` of row `row` of a 128-byte swizzled tile at chunk
+/// `column ^ (row % 8)` of the row (PTX ISA 5.5.7).
+pub inline fn swizzle128(row: u32, column: u32) u32 {
+    return row * 8 + (column ^ (row % 8));
+}
+
 fn copyText(
     comptime dimensions: usize,
     comptime destination: []const u8,

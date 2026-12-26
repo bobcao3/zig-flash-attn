@@ -7,7 +7,7 @@ const kc = @import("../kernel_case.zig");
 pub const elementwise = @import("elementwise.zig");
 pub const norm = @import("norm.zig");
 pub const quantize = @import("quantize.zig");
-pub const glu = @import("glu.zig");
+pub const activations = @import("activations.zig");
 pub const gemm = @import("gemm.zig");
 pub const attn = @import("attn.zig");
 
@@ -15,7 +15,7 @@ pub const Family = enum {
     elementwise,
     norm,
     quantize,
-    glu,
+    activations,
     gemm,
     attn,
 
@@ -38,7 +38,7 @@ pub fn familyForOp(comptime op_name: []const u8) Family {
         std.mem.eql(u8, op_name, "quantize_mxfp8")) return .quantize;
     if (comptime std.mem.eql(u8, op_name, "glu_quantize") or
         std.mem.eql(u8, op_name, "glu_bwd") or
-        std.mem.eql(u8, op_name, "glu_quantize_mxfp8_bwd")) return .glu;
+        std.mem.eql(u8, op_name, "glu_quantize_mxfp8_bwd")) return .activations;
     if (comptime std.mem.eql(u8, op_name, "gemm_bf16") or
         std.mem.eql(u8, op_name, "gemm_fp8") or
         std.mem.eql(u8, op_name, "gemm_mxfp8") or
@@ -56,9 +56,9 @@ pub fn casesForOp(comptime op_name: []const u8) []const kc.KernelCase(host.ops_t
     if (comptime std.mem.eql(u8, op_name, "qk_rms_norm_rope")) return norm.qk_rms_norm_rope_cases;
     if (comptime std.mem.eql(u8, op_name, "quantize_fp8")) return quantize.quantize_fp8_cases;
     if (comptime std.mem.eql(u8, op_name, "quantize_mxfp8")) return quantize.quantize_mxfp8_cases;
-    if (comptime std.mem.eql(u8, op_name, "glu_quantize")) return glu.glu_quantize_cases;
-    if (comptime std.mem.eql(u8, op_name, "glu_bwd")) return glu.glu_bwd_cases;
-    if (comptime std.mem.eql(u8, op_name, "glu_quantize_mxfp8_bwd")) return glu.glu_quantize_mxfp8_bwd_cases;
+    if (comptime std.mem.eql(u8, op_name, "glu_quantize")) return activations.glu_quantize_cases;
+    if (comptime std.mem.eql(u8, op_name, "glu_bwd")) return activations.glu_bwd_cases;
+    if (comptime std.mem.eql(u8, op_name, "glu_quantize_mxfp8_bwd")) return activations.glu_quantize_mxfp8_bwd_cases;
     if (comptime std.mem.eql(u8, op_name, "gemm_bf16")) return gemm.gemm_bf16_cases;
     if (comptime std.mem.eql(u8, op_name, "gemm_fp8")) return gemm.gemm_fp8_cases;
     if (comptime std.mem.eql(u8, op_name, "gemm_mxfp8")) return gemm.gemm_mxfp8_cases;

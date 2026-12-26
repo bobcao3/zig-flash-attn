@@ -30,7 +30,7 @@ zig/
     │   ├── gemm.zig         # SM80, SM89, SM90, SM100, and SM120 GEMM and decode selectors
     │   ├── norm.zig         # RMSNorm and QK-RMSNorm-RoPE selectors
     │   ├── quantize.zig     # FP8 and MXFP8 quantization selectors
-    │   ├── glu.zig          # GLU activation/quantization and backward selectors
+    │   ├── activations.zig  # Standalone activation / GLU quantization and backward selectors
     │   └── elementwise.zig  # Elementwise selectors
     ├── cuda/                # CUDA Driver API runtime (libcuda.so.1 loaded with dlopen and dlsym)
     │   ├── driver.zig       # Dynamic libcuda.so.1 symbols
@@ -42,7 +42,7 @@ zig/
     │   ├── gemm.zig
     │   ├── norm.zig
     │   ├── quantize.zig
-    │   ├── glu.zig
+    │   ├── activations.zig
     │   └── elementwise.zig
     ├── abi/                 # External C ABI exports and layout evaluation
     │   ├── tensor_layout.zig # Pure CPU HostLayoutEvaluator, WorkCounts, deviceWorkspace, enum(i64)

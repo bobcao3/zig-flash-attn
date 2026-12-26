@@ -12,16 +12,18 @@ const configs = @import("configs");
 const hw_base = @import("hw_base");
 const hw_async = @import("hw_async");
 const mma = @import("hw_mma_sm120");
+const gemm_common = @import("gemm_common");
 const configurations = configs.ops.gemm_decode_sm120;
 const tma = hw_async.tma_nd;
 const pipeline = hw_async.pipeline;
+const mbarrier = hw_async.mbarrier;
 const bf16 = hw_base.bf16;
+const fp8_swizzled = hw_base.fp8.swizzled;
+const decode_schedule = gemm_common.decode_schedule;
 
 const Recipe = configurations.Recipe;
-const Mbarrier = nvptx.Mbarrier;
-const Chunk = @Vector(4, u32);
-const atom_bytes = 512;
-const atom_rows = 128;
+const Chunk = bf16.Chunk;
+const UnitRange = decode_schedule.UnitRange;
 const weight_rows = configurations.weight_rows;
 const block_k = configurations.block_k;
 const row_chunks = block_k / 16;
@@ -29,6 +31,10 @@ const k_steps = block_k / 32;
 const weight_bytes = weight_rows * block_k;
 const zero: mma.Accumulator = @splat(0);
 const unit_e8m0_scale: u32 = 0x7f7f_7f7f;
+
+comptime {
+    std.debug.assert(row_chunks == 8);
+}
 
 extern var storage: [0]u8 align(16) addrspace(.shared);
 
@@ -46,31 +52,6 @@ const Problem = struct {
     ctas: u32,
 };
 
-const Range = struct {
-    first: u32,
-    end: u32,
-};
-
-fn waitBounded(barrier: *addrspace(.shared) Mbarrier, phase: u1) void {
-    if (barrier.tryWaitParity(phase)) return;
-    const start = nvptx.globaltimer();
-    while (!barrier.tryWaitParity(phase)) {
-        if (nvptx.globaltimer() -% start > configurations.wait_limit_ns) @trap();
-    }
-}
-
-/// The byte of `(row, block)` in a 4-D scale tensor whose rows hold `atoms_per_row` atoms.
-inline fn atomIndex(row: u32, block: u32, atoms_per_row: u32) u32 {
-    const atom = row / atom_rows * atoms_per_row + block / 4;
-    return atom * atom_bytes + (row % 32) * 16 + (row % atom_rows) / 32 * 4 + block % 4;
-}
-
-/// TMA writes the 16-byte chunk `c` of row `r` of a 128-byte swizzled tile at chunk `c ^ (r % 8)`
-/// of the row (PTX ISA 5.5.7).
-inline fn swizzle(row: u32, column: u32) u32 {
-    return row * row_chunks + (column ^ (row % 8));
-}
-
 pub fn Decode(comptime tokens: u32) type {
     return struct {
         const stages = configurations.stages(tokens);
@@ -86,28 +67,24 @@ pub fn Decode(comptime tokens: u32) type {
             .required_work_group_size = .{ .x = configurations.threads },
         } };
 
-        fn range(p: Problem) Range {
-            const units: u64 = @as(u64, p.padded_n / weight_rows) * p.k_blocks;
-            const c: u64 = @workGroupId(0);
-            return .{
-                .first = @intCast(c * units / p.ctas),
-                .end = @intCast((c + 1) * units / p.ctas),
-            };
-        }
-
         fn produce(
             map_w: *const tma.TensorMap,
             map_x: *const tma.TensorMap,
             base: u32,
             p: Problem,
-            r: Range,
+            r: UnitRange,
         ) void {
             const weights = tma.createPolicy(.evict_first);
             const activations = tma.createPolicy(.evict_last);
             var slot: Ring.Slot = .{};
-            var unit = r.first;
+            var unit = r.begin;
             while (unit < r.end) : (unit += 1) {
-                waitBounded(ring.emptyBarrier(slot), ~slot.phase);
+                mbarrier.waitPhaseBounded(
+                    ring.emptyBarrier(slot),
+                    ~slot.phase,
+                    null,
+                    configurations.wait_limit_ns,
+                );
                 ring.producerExpect(slot, stage_bytes);
                 const stage = base + slot.index * stage_bytes;
                 const k: i32 = @intCast((unit % p.k_blocks) * block_k);
@@ -142,10 +119,10 @@ pub fn Decode(comptime tokens: u32) type {
                             const words_x: [*]addrspace(.global) const u32 = @ptrFromInt(p.scale_x);
                             const row = tile * weight_rows + warp * 16 + lane / 4 + (lane % 2) * 8;
                             var scales: BlockScales = undefined;
-                            scales.w = words_w[atomIndex(row, block * 4, p.k_blocks) / 4];
+                            scales.w = words_w[fp8_swizzled.atomIndex(row, block * 4, p.k_blocks) / 4];
                             inline for (&scales.x, 0..) |*word, quad| {
                                 const token = @as(u32, quad) * 32 + (lane % 4) * 8 + lane / 4;
-                                word.* = words_x[atomIndex(token, block * 4, p.k_blocks) / 4];
+                                word.* = words_x[fp8_swizzled.atomIndex(token, block * 4, p.k_blocks) / 4];
                             }
                             return scales;
                         },
@@ -156,7 +133,7 @@ pub fn Decode(comptime tokens: u32) type {
                             scales.w = bytes_w[weight_index];
                             inline for (&scales.x, 0..) |*word, quad| {
                                 const token = @as(u32, quad) * 32 + (lane % 4) * 8 + lane / 4;
-                                word.* = bytes_x[atomIndex(token, block, span)];
+                                word.* = bytes_x[fp8_swizzled.atomIndex(token, block, span)];
                             }
                             return scales;
                         },
@@ -169,7 +146,7 @@ pub fn Decode(comptime tokens: u32) type {
                             inline for (&scales.x, 0..) |*pair, j| {
                                 inline for (pair, 0..) |*factor, e| {
                                     const token = @as(u32, j) * 8 + (lane % 4) * 2 + @as(u32, e);
-                                    factor.* = factors_x[atomIndex(token, block, span)];
+                                    factor.* = factors_x[fp8_swizzled.atomIndex(token, block, span)];
                                 }
                             }
                             return scales;
@@ -258,8 +235,6 @@ pub fn Decode(comptime tokens: u32) type {
                     sums: *const Sums,
                 ) void {
                     const out: [*]addrspace(.global) u16 = @ptrFromInt(p.out);
-                    const bias: [*]addrspace(.global) const u16 = @ptrFromInt(p.bias);
-                    const residual: [*]addrspace(.global) const u16 = @ptrFromInt(p.residual);
                     const token_scales: [*]addrspace(.global) const f32 = @ptrFromInt(p.scale_x);
                     const weight_scales: [*]addrspace(.global) const f32 = @ptrFromInt(p.scale_w);
                     inline for (0..2) |h| {
@@ -269,10 +244,10 @@ pub fn Decode(comptime tokens: u32) type {
                             weight_scales[column]
                         else
                             1;
-                        const bias_term = if (p.bias != 0 and inside)
-                            bf16.toF32(bias[column])
-                        else
-                            0;
+                        const bias_term = if (p.bias != 0 and inside) blk: {
+                            const bias: [*]addrspace(.global) const u16 = @ptrFromInt(p.bias);
+                            break :blk bf16.toF32(bias[column]);
+                        } else 0;
                         inline for (0..n_tiles) |j| {
                             inline for (0..2) |e| {
                                 const token = @as(u32, j) * 8 + (lane % 4) * 2 + @as(u32, e);
@@ -283,6 +258,8 @@ pub fn Decode(comptime tokens: u32) type {
                                     }
                                     const token64: u64 = token;
                                     if (p.residual != 0) {
+                                        const residual: [*]addrspace(.global) const u16 =
+                                            @ptrFromInt(p.residual);
                                         x += bf16.toF32(residual[token64 * p.n + column]);
                                     }
                                     if (p.bias != 0) x += bias_term;
@@ -301,14 +278,19 @@ pub fn Decode(comptime tokens: u32) type {
                     sums: *const Sums,
                 ) void {
                     const partials: [*]addrspace(.global) f32 = @ptrFromInt(p.partials);
-                    const first: u64 = (@as(u64, @workGroupId(0)) * 2 + slot) * tokens;
+                    const partial_slot: u64 = @as(u64, @workGroupId(0)) * 2 + slot;
                     inline for (0..2) |h| {
                         const row = warp * 16 + lane / 4 + h * 8;
                         inline for (0..n_tiles) |j| {
                             inline for (0..2) |e| {
                                 const token = @as(u32, j) * 8 + (lane % 4) * 2 + @as(u32, e);
                                 if (token < p.m) {
-                                    const index = (first + token) * weight_rows + row;
+                                    const index = decode_schedule.partialRowOffset(
+                                        partial_slot,
+                                        tokens,
+                                        token,
+                                        weight_rows,
+                                    ) + row;
                                     partials[index] = sums[j][h * 2 + e];
                                 }
                             }
@@ -316,20 +298,25 @@ pub fn Decode(comptime tokens: u32) type {
                     }
                 }
 
-                fn run(p: Problem, r: Range, base: u32, warp: u32, lane: u32) void {
-                    const a_lane = swizzle(warp * 16 + lane % 16, lane / 16);
-                    const b_lane = swizzle(lane % 8 + lane / 16 * 8, (lane / 8) % 2);
-                    const first_tile = r.first / p.k_blocks;
+                fn run(p: Problem, r: UnitRange, base: u32, warp: u32, lane: u32) void {
+                    const a_lane = tma.swizzle128(warp * 16 + lane % 16, lane / 16);
+                    const b_lane = tma.swizzle128(lane % 8 + lane / 16 * 8, (lane / 8) % 2);
+                    const first_tile = r.firstTile();
                     var sums: Sums = @splat(zero);
                     var slot: Ring.Slot = .{};
-                    var scales = if (r.first < r.end)
-                        blockScales(p, r.first, warp, lane)
+                    var scales = if (!r.isEmpty())
+                        blockScales(p, r.begin, warp, lane)
                     else
                         undefined;
-                    var unit = r.first;
+                    var unit = r.begin;
                     while (unit < r.end) : (unit += 1) {
                         const next_scales = blockScales(p, @min(unit + 1, r.end - 1), warp, lane);
-                        waitBounded(ring.fullBarrier(slot), slot.phase);
+                        mbarrier.waitPhaseBounded(
+                            ring.fullBarrier(slot),
+                            slot.phase,
+                            null,
+                            configurations.wait_limit_ns,
+                        );
                         const stage: [*]addrspace(.shared) Chunk =
                             @ptrFromInt(base + slot.index * stage_bytes);
                         multiply(stage, a_lane, b_lane, scales, &sums);
@@ -340,7 +327,7 @@ pub fn Decode(comptime tokens: u32) type {
                         const tile = unit / p.k_blocks;
                         const tile_end = (tile + 1) * p.k_blocks;
                         if (unit + 1 == tile_end or unit + 1 == r.end) {
-                            const whole = tile * p.k_blocks >= r.first and tile_end <= r.end;
+                            const whole = tile * p.k_blocks >= r.begin and tile_end <= r.end;
                             if (whole) {
                                 store(p, tile, warp, lane, &sums);
                             } else {
@@ -398,7 +385,14 @@ pub fn Decode(comptime tokens: u32) type {
                         ring.init(1, configurations.consumer_warps);
                     }
                     nvptx.barrierSyncAligned(.work_group, null);
-                    const r = range(p);
+                    nvptx.griddepcontrol(.wait);
+                    nvptx.griddepcontrol(.launch_dependents);
+                    const r = UnitRange.of(
+                        p.k_blocks,
+                        p.padded_n / weight_rows,
+                        @workGroupId(0),
+                        p.ctas,
+                    );
                     if (warp == configurations.consumer_warps) {
                         if (lane == 0) produce(&map_w, &map_x, base, p, r);
                         return;

@@ -1773,11 +1773,6 @@ pub fn launchGemmGluQuantize(p: GemmGluQuantizeParams, stream: bind.CUstream) !v
 
     if (plan.fused) {
         if (dev.cc_major == 8) {
-            if (recipe == .fp8_block128_e8m0 or recipe == .fp8_block128_f32) {
-                if ((hidden / 128) % 4 != 0) {
-                    try driver.memsetD8Async(p.h_scale_out.dl.addr(), 0, p.h_scale_out.dl.nbytes(), stream);
-                }
-            }
             const sp = plan.sm89_plan.?;
             const tiles = sp.tiles_m * sp.tiles_n;
             const use_sk = sp.data_parallel_tiles < tiles;
@@ -1792,7 +1787,7 @@ pub fn launchGemmGluQuantize(p: GemmGluQuantizeParams, stream: bind.CUstream) !v
             const sw_rc = scaleRowsCols(p.w1_scale, k, is_block, false);
             var e8m0: u32 = 0;
             if (p.a_scale.dl.isE8m0()) e8m0 |= 1;
-            if (p.w1_scale.dl.isE8m0()) e8m0 |= 2;
+            if (p.w1_scale.dl.isE8m0()) e8m0 |= 6;
             if (is_atom_a) e8m0 |= 16;
             if (p.h_scale_out.dl.isE8m0()) e8m0 |= 32;
 
@@ -1800,12 +1795,16 @@ pub fn launchGemmGluQuantize(p: GemmGluQuantizeParams, stream: bind.CUstream) !v
             const codes_addr = if (plan.use_rowwise_post_quant) ws_addr + plan.h_offset else p.h_out.dl.addr();
             const half_w_bytes: u64 = @as(u64, half) * k;
             const half_sw_bytes: u64 = p.w1_scale.dl.nbytes() / 2;
+            const w_first = p.w1.dl.addr();
+            const w_second = w_first + half_w_bytes;
+            const sw_first = p.w1_scale.dl.addr();
+            const sw_second = sw_first + half_sw_bytes;
             var p_a = p.a.dl.addr();
-            var p_g = p.w1.dl.addr();
-            var p_u = p.w1.dl.addr() + half_w_bytes;
+            var p_g = if (p.gate_first) w_first else w_second;
+            var p_u = if (p.gate_first) w_second else w_first;
             var p_sa = p.a_scale.dl.addr();
-            var p_sg = p.w1_scale.dl.addr();
-            var p_su = p.w1_scale.dl.addr() + half_sw_bytes;
+            var p_sg = if (p.gate_first) sw_first else sw_second;
+            var p_su = if (p.gate_first) sw_second else sw_first;
             var p_zg: u64 = 0;
             var p_zu: u64 = 0;
             var p_codes = codes_addr;
@@ -1823,7 +1822,7 @@ pub fn launchGemmGluQuantize(p: GemmGluQuantizeParams, stream: bind.CUstream) !v
             var p_e8 = e8m0;
             var p_zs: u32 = 0;
             var p_cs = lastDim(p.h_out.dl);
-            var p_ssp: u32 = if (recipe == .mxfp8) types.ceilDiv(hidden, 128) else types.ceilDiv(hidden, 512) * 4;
+            var p_ssp: u32 = if (recipe == .mxfp8) types.ceilDiv(hidden, 128) else types.ceilDiv(hidden, 512);
             var p_m = m;
             var p_f = half;
             var p_hid = hidden;
@@ -2084,6 +2083,39 @@ pub fn launchGemmMxfp8QkRmsNormRope(p: GemmMxfp8QkRmsNormRopeParams, stream: bin
                 &p_qks, &p_rope, &p_ws, &p_cnt, &p_as,  &p_bs,    &p_sbf16,
                 &p_m,   &p_ad,   &p_k,  &p_rw,  &p_eps, &p_panel, &p_along_m,
                 &p_dp,
+            };
+            try driver.launch(func, plan.launch, &args, stream);
+            return;
+        }
+        if (dev.cc_major == 10) {
+            const func = try registry.getOpsFunction(dev_id, plan.kernel_id);
+            const a_map = try tma.encode2D(tma.DATA_TYPE_UINT8, p.a.dl.addr(), m, k, k, 128, 128, tma.SWIZZLE_128B);
+            const b_map = try tma.encode2D(tma.DATA_TYPE_UINT8, p.b.dl.addr(), 3 * attn_dim, k, k, 128, 128, tma.SWIZZLE_128B);
+            const a_scale_map = try tma.encodeScaleAtoms(p.a_scale.dl.addr(), p.a_scale.dl.nbytes() / 512);
+            const b_scale_map = try tma.encodeScaleAtoms(p.b_scale.dl.addr(), p.b_scale.dl.nbytes() / 512);
+            var p_am = a_map;
+            var p_bm = b_map;
+            var p_asm = a_scale_map;
+            var p_bsm = b_scale_map;
+            var p_q = p.q_out.dl.addr();
+            var p_kv = p.kv_out.dl.addr();
+            var p_z = optMutAddr(p.z_out);
+            var p_qks = p.qk_scales.dl.addr();
+            var p_rope = p.rope.dl.addr();
+            var p_sbf16 = scales_bf16;
+            var p_m = m;
+            var p_ad = attn_dim;
+            var p_kb = types.ceilDiv(k, 128);
+            var p_tm = types.ceilDiv(m, 256);
+            var p_tn = types.ceilDiv(3 * attn_dim, 256);
+            var p_rw = rope_width;
+            var p_eps = eps_f32;
+            var p_panel = plan.panel;
+            var p_by_col = plan.by_columns;
+            var args = [_]?*anyopaque{
+                &p_am,   &p_bm,    &p_asm,    &p_bsm, &p_q,  &p_kv, &p_z,  &p_qks,
+                &p_rope, &p_sbf16, &p_m,      &p_ad,  &p_kb, &p_tm, &p_tn, &p_rw,
+                &p_eps,  &p_panel, &p_by_col,
             };
             try driver.launch(func, plan.launch, &args, stream);
             return;

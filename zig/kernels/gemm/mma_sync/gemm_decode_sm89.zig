@@ -13,8 +13,11 @@ const cache = nvptx.cache;
 const configs = @import("configs");
 const hw_base = @import("hw_base");
 const bf16 = hw_base.bf16;
-const epilogue = @import("epilogue.zig");
+const fp8 = hw_base.fp8;
+const fp8_swizzled = fp8.swizzled;
+const epilogue = @import("activations").pointwise;
 const warp_functions = hw_base.warp;
+const quad_store = @import("gemm_common").quad_store;
 const configurations = configs.ops.gemm_fp8_sm89;
 
 const Chunk = bf16.Chunk;
@@ -26,18 +29,6 @@ const mma_options: nvptx.matrix.MmaOptions = .{
     .element = .e4m3,
     .accumulator = .f32,
 };
-
-inline fn e8m0ToF32Fast(byte: u8) f32 {
-    const b: u32 = byte;
-    const shifted = b << 23;
-    const bits: u32 = if (b -% 1 >= 254) shifted | 0x0040_0000 else shifted;
-    return @bitCast(bits);
-}
-
-inline fn atomIndex(row: u32, group: u32, spans: u32) u64 {
-    const atom = @as(u64, row / 128) * spans + group / 4;
-    return atom * 512 + (row % 32) * 16 + (row % 128) / 32 * 4 + group % 4;
-}
 
 inline fn loadBStreaming(ptr: [*]addrspace(.global) const u8, policy: cache.CachePolicy) @Vector(4, u32) {
     var x: u32 = undefined;
@@ -74,7 +65,7 @@ inline fn loadACached(ptr: [*]addrspace(.global) const u8, policy: cache.CachePo
 inline fn loadScale(base: u64, index: u64, is_e8m0: bool) f32 {
     if (is_e8m0) {
         const ptr: *addrspace(.global) const u8 = @ptrFromInt(base + index);
-        return e8m0ToF32Fast(ptr.*);
+        return fp8.e8m0ToF32Fast(ptr.*);
     }
     const ptr: *addrspace(.global) const f32 = @ptrFromInt(base + index * 4);
     return ptr.*;
@@ -88,26 +79,7 @@ inline fn loadRowwiseScale(base: u64, index: u32, stride: u32) f32 {
 
 inline fn biasPair(bias: u64, column: u32, columns: u32) @Vector(2, f32) {
     if (bias == 0 or column >= columns) return @splat(0);
-    const words: [*]addrspace(.global) const u32 = @ptrFromInt(bias);
-    return bf16.unpack(words[column / 2]);
-}
-
-inline fn storeChunk(out: [*]addrspace(.global) Chunk, index: u64, chunk: Chunk) void {
-    asm volatile ("st.global.cs.v4.u32 [%[p]], {%[x], %[y], %[z], %[w]};"
-        :
-        : [p] "l" (out + index),
-          [x] "r" (chunk[0]),
-          [y] "r" (chunk[1]),
-          [z] "r" (chunk[2]),
-          [w] "r" (chunk[3]),
-        : .{ .memory = true });
-}
-
-inline fn activateChunk(comptime activation: epilogue.Activation, chunk: Chunk) Chunk {
-    if (activation == .none) return chunk;
-    var values = bf16.unpackChunk(chunk);
-    inline for (&values) |*value| value.* = epilogue.activate(activation, value.*);
-    return bf16.packChunk(values);
+    return quad_store.biasPair(@ptrFromInt(bias), column);
 }
 
 pub fn Decode(comptime scaling: Scaling, comptime max_m: u32, comptime k_warps: u32) type {
@@ -236,7 +208,7 @@ pub fn Decode(comptime scaling: Scaling, comptime max_m: u32, comptime k_warps: 
                         const sb = loadScale(scale_b, b_tile_row + @as(u64, blk) * scale_b_blocks, b_e8m0);
                         if (a_row0_valid) {
                             const sa0_idx = if (a_atoms)
-                                atomIndex(group_id, blk, scale_a_blocks)
+                                fp8_swizzled.atomIndex(group_id, blk, scale_a_blocks)
                             else
                                 @as(u64, blk) * scale_a_blocks + @as(u64, group_id) * scale_a_rows;
                             f0 = loadScale(scale_a, sa0_idx, a_e8m0) * sb;
@@ -247,7 +219,7 @@ pub fn Decode(comptime scaling: Scaling, comptime max_m: u32, comptime k_warps: 
                             if (a_row1_valid) {
                                 const r1 = group_id + 8;
                                 const sa1_idx = if (a_atoms)
-                                    atomIndex(r1, blk, scale_a_blocks)
+                                    fp8_swizzled.atomIndex(r1, blk, scale_a_blocks)
                                 else
                                     @as(u64, blk) * scale_a_blocks + @as(u64, r1) * scale_a_rows;
                                 f1 = loadScale(scale_a, sa1_idx, a_e8m0) * sb;
@@ -341,14 +313,14 @@ pub fn Decode(comptime scaling: Scaling, comptime max_m: u32, comptime k_warps: 
             inline for (0..halves) |h| {
                 const pair = bf16.pack(sums[h * 2] + b_pair[0], sums[h * 2 + 1] + b_pair[1]);
                 const w0 = pair;
-                const w1: u32 = @bitCast(warp_functions.shuffleXor(@as(f32, @bitCast(pair)), 1));
-                const w2: u32 = @bitCast(warp_functions.shuffleXor(@as(f32, @bitCast(pair)), 2));
-                const w3: u32 = @bitCast(warp_functions.shuffleXor(@as(f32, @bitCast(pair)), 3));
+                const w1 = warp_functions.shuffleXor(pair, 1);
+                const w2 = warp_functions.shuffleXor(pair, 2);
+                const w3 = warp_functions.shuffleXor(pair, 3);
                 const row = group_id + @as(u32, h) * 8;
                 if (q == 0 and row < m) {
                     var chunk: Chunk = .{ w0, w1, w2, w3 };
                     switch (act) {
-                        inline else => |a_tag| chunk = activateChunk(a_tag, chunk),
+                        inline else => |a_tag| chunk = epilogue.activateChunk(a_tag, chunk),
                     }
                     if (residual != 0) {
                         chunk = epilogue.addChunk(
@@ -356,7 +328,7 @@ pub fn Decode(comptime scaling: Scaling, comptime max_m: u32, comptime k_warps: 
                             residual_ptr[(@as(u64, row) * residual_stride + n_base) / 8],
                         );
                     }
-                    storeChunk(out, (@as(u64, row) * out_stride + n_base) / 8, chunk);
+                    quad_store.storeChunkCs(out, (@as(u64, row) * out_stride + n_base) / 8, chunk);
                 }
             }
         }
@@ -486,7 +458,7 @@ pub fn DecodeContiguous(comptime scaling: Scaling) type {
                 const k_blocks = k / scale_group;
                 sa_smem[r][lb] = if (blk < k_blocks) blk_sa: {
                     const sa_idx = if (a_atoms)
-                        atomIndex(r, blk, scale_a_blocks)
+                        fp8_swizzled.atomIndex(r, blk, scale_a_blocks)
                     else
                         @as(u64, blk) * scale_a_blocks + @as(u64, r) * scale_a_rows;
                     break :blk_sa loadScale(scale_a, sa_idx, a_e8m0);
@@ -671,7 +643,7 @@ pub fn DecodeContiguous(comptime scaling: Scaling) type {
                     }
                     var chunk = bf16.packChunk(vals);
                     switch (act) {
-                        inline else => |a_tag| chunk = activateChunk(a_tag, chunk),
+                        inline else => |a_tag| chunk = epilogue.activateChunk(a_tag, chunk),
                     }
                     if (residual != 0) {
                         chunk = epilogue.addChunk(
@@ -679,7 +651,7 @@ pub fn DecodeContiguous(comptime scaling: Scaling) type {
                             residual_ptr[(@as(u64, r) * residual_stride + n_base) / 8],
                         );
                     }
-                    storeChunk(out, (@as(u64, r) * out_stride + n_base) / 8, chunk);
+                    quad_store.storeChunkCs(out, (@as(u64, r) * out_stride + n_base) / 8, chunk);
                 }
                 nvptx.barrierSyncAligned(.work_group, null);
             }

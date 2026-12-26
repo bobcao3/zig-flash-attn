@@ -1,9 +1,14 @@
 const std = @import("std");
 const nvptx = std.nvptx;
 
-pub inline fn shuffleXor(x: f32, comptime mask: u32) f32 {
-    const clamp: nvptx.ShuffleClamp = .{ .clamp = 31, .segment_mask = 0 };
-    return nvptx.shflSync(.bfly, f32, x, mask, clamp, .all);
+const full_clamp: nvptx.ShuffleClamp = .{ .clamp = 31, .segment_mask = 0 };
+
+pub inline fn shuffleXor(x: anytype, mask: u32) @TypeOf(x) {
+    return nvptx.shflSync(.bfly, @TypeOf(x), x, mask, full_clamp, .all);
+}
+
+pub inline fn shuffleIdx(x: anytype, src_lane: u32) @TypeOf(x) {
+    return nvptx.shflSync(.idx, @TypeOf(x), x, src_lane, full_clamp, .all);
 }
 
 pub inline fn sum(x: f32) f32 {
