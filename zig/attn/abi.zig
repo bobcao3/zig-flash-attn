@@ -25,6 +25,7 @@ pub fn Entry(
 ) type {
     return struct {
         const names = kernel_names ++
+            (if (@hasField(Params, "l2_bytes")) .{"l2_bytes"} else .{}) ++
             if (profile.enabled and @hasField(Params, "profile")) .{"profile"} else .{};
 
         const map: [max_arguments]bool = mapped: {
@@ -112,7 +113,7 @@ pub fn Entry(
                 if (map[36]) &a36 else a36, if (map[37]) &a37 else a37, if (map[38]) &a38 else a38,
                 if (map[39]) &a39 else a39, if (map[40]) &a40 else a40, if (map[41]) &a41 else a41,
                 if (map[42]) &a42 else a42, if (map[43]) &a43 else a43, if (map[44]) &a44 else a44,
-                if (map[45]) &a45 else a45, if (map[46]) &a46 else a46, a47,
+                if (map[45]) &a45 else a45, if (map[46]) &a46 else a46, if (map[47]) &a47 else a47,
             };
             var params: Params = .{};
             var args: Args = undefined;

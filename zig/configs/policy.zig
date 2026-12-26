@@ -103,7 +103,7 @@ pub fn VariantList(comptime T: type) type {
 
 pub const L2SwizzleRule = struct {
     masks: std.EnumSet(Mask),
-    size_l2: u32,
+    size_l2: u32 = device_l2,
     max_l2_major: u32 = unlimited,
     min_seqlen_other: u32 = 0,
     max_seqlen_other: u32 = unlimited,
@@ -112,13 +112,51 @@ pub const L2SwizzleRule = struct {
     varlen: bool = false,
     block_order: ?BlockOrder = null,
 
+    pub const device_l2: u32 = 0;
+    pub const default_l2_bytes: u32 = 16 << 20;
     pub const unlimited: u32 = std.math.maxInt(u32);
+
+    pub fn effectiveL2Bytes(rule_size_l2: u32, device_l2_bytes: u32) u32 {
+        if (rule_size_l2 != device_l2) return rule_size_l2;
+        if (device_l2_bytes == 0) return default_l2_bytes;
+        return (device_l2_bytes >> 2) * 3;
+    }
+
+    pub fn swizzleFactor(size_l2: u32, row_bytes: u32, rows: u32) u32 {
+        const bytes = @max(@as(u64, row_bytes) * rows, 1);
+        if (size_l2 < bytes) return 1;
+        const fit = size_l2 / @as(u32, @intCast(bytes));
+        return @as(u32, 1) << @intCast(31 - @clz(fit));
+    }
+
+    pub const Section = struct {
+        block: u32,
+        bidhb: u32,
+    };
+
+    pub fn sectionOf(tile_idx: u32, num_block: u32, num_hb: u32, l2_minor: u32) Section {
+        const l2_major = l2_minor * num_block;
+        const section_idx = tile_idx / l2_major;
+        const l2_mod = tile_idx % l2_major;
+        const num_hb_quotient = num_hb / l2_minor;
+        const nheads_in_this_section =
+            if (section_idx < num_hb_quotient) l2_minor else num_hb % l2_minor;
+        return .{
+            .block = l2_mod / nheads_in_this_section,
+            .bidhb = section_idx * l2_minor + l2_mod % nheads_in_this_section,
+        };
+    }
 };
 
 pub const L2SwizzlePolicy = []const L2SwizzleRule;
 
+pub const default_l2_swizzle: L2SwizzlePolicy = &.{
+    .{ .masks = Mask.bounded, .size_l2 = L2SwizzleRule.device_l2, .varlen = true },
+    .{ .masks = .initOne(.dense), .size_l2 = L2SwizzleRule.device_l2, .max_l2_major = 64, .varlen = true },
+};
+
 pub const causal_l2_swizzle: L2SwizzlePolicy = &.{
-    .{ .masks = .initOne(.causal), .size_l2 = 16 << 20, .min_seqlen_other = 1024 },
+    .{ .masks = .initOne(.causal), .size_l2 = L2SwizzleRule.device_l2, .min_seqlen_other = 1024, .varlen = true },
 };
 
 pub const capped_causal_l2_swizzle: L2SwizzleRule = capped: {

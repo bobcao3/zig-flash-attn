@@ -225,6 +225,9 @@ pub fn FlashAttnBwdSm100TwoCta(
                     split = grid.block / key_blocks;
                     grid.block -= split * key_blocks;
                     grid.num_block = key_blocks;
+                    grid.tile_idx =
+                        grid.block + grid.num_block * (grid.head + grid.num_head * grid.batch);
+                    grid.num_qhead_splits = splits * 2;
                 }
             }
             const scheduler = TileScheduler.create(tile_scheduler.keyArguments(params, grid));

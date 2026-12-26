@@ -536,6 +536,7 @@ pub fn launchAttnFwd(p: AttnFwdParams, stream: bind.CUstream) !void {
     var p_nhp = num_head_packed;
     var p_sem = sem_ptr;
     var p_sm = sched_meta_ptr;
+    var p_l2 = dev.l2_cache_bytes;
 
     const pdl = info.pdl != 0;
 
@@ -564,7 +565,7 @@ pub fn launchAttnFwd(p: AttnFwdParams, stream: bind.CUstream) !void {
         var p_nspl = splits;
         var p_oaw = ws_layout.split_plan.o_accum_warps;
 
-        var args: [32]?*anyopaque = undefined;
+        var args: [33]?*anyopaque = undefined;
         var n: usize = 0;
         const base = [_]?*anyopaque{
             ptrArg(&p_q),   ptrArg(&p_k),    ptrArg(&p_v),          ptrArg(&p_o),
@@ -588,6 +589,8 @@ pub fn launchAttnFwd(p: AttnFwdParams, stream: bind.CUstream) !void {
             args[n + 3] = ptrArg(&p_oaw);
             n += 4;
         }
+        args[n] = ptrArg(&p_l2);
+        n += 1;
         try driver.launch(func, .{
             .grid = .{ num_m_blocks * splits, num_head_packed, grid_z },
             .block = .{ info.threads, 1, 1 },
@@ -610,7 +613,7 @@ pub fn launchAttnFwd(p: AttnFwdParams, stream: bind.CUstream) !void {
         q_map;
 
     if (entry.source == .flash_fwd_sm120) {
-        var args: [20]?*anyopaque = undefined;
+        var args: [21]?*anyopaque = undefined;
         const base = [_]?*anyopaque{
             ptrArg(&q_map), ptrArg(&k_map),  ptrArg(&v_map),        ptrArg(&p_o),
             ptrArg(&p_lse), ptrArg(&p_cu_q), ptrArg(&p_cu_k),       ptrArg(&p_sq),
@@ -624,6 +627,8 @@ pub fn launchAttnFwd(p: AttnFwdParams, stream: bind.CUstream) !void {
             args[n] = ptrArg(&p_sm);
             n += 1;
         }
+        args[n] = ptrArg(&p_l2);
+        n += 1;
         try driver.launch(func, .{
             .grid = .{ num_m_blocks, num_head_packed, grid_z },
             .block = .{ info.threads, 1, 1 },
@@ -636,7 +641,7 @@ pub fn launchAttnFwd(p: AttnFwdParams, stream: bind.CUstream) !void {
     const tiles: u32 = num_m_blocks * num_head_packed * grid_z;
 
     if (entry.source == .flash_fwd_sm90) {
-        var args: [23]?*anyopaque = undefined;
+        var args: [24]?*anyopaque = undefined;
         const base = [_]?*anyopaque{
             ptrArg(&q_map), ptrArg(&k_map),  ptrArg(&v_map),        ptrArg(&p_o),
             ptrArg(&p_lse), ptrArg(&p_cu_q), ptrArg(&p_cu_k),       ptrArg(&p_sq),
@@ -651,6 +656,8 @@ pub fn launchAttnFwd(p: AttnFwdParams, stream: bind.CUstream) !void {
             args[n] = ptrArg(&p_sm);
             n += 1;
         }
+        args[n] = ptrArg(&p_l2);
+        n += 1;
         try driver.launch(func, .{
             .grid = .{ @min(tiles, dev.sm_count), 1, 1 },
             .block = .{ info.threads, 1, 1 },
@@ -665,7 +672,7 @@ pub fn launchAttnFwd(p: AttnFwdParams, stream: bind.CUstream) !void {
     const windowed = wl != -1 or wr != -1;
     const resident: u32 = if (windowed) tiles else (dev.sm_count / cluster_ctas);
     const grid_x: u32 = @min(tiles, resident) * cluster_ctas;
-    var args: [23]?*anyopaque = undefined;
+    var args: [24]?*anyopaque = undefined;
     const base = [_]?*anyopaque{
         ptrArg(&q_map), ptrArg(&k_map), ptrArg(&v_map),  ptrArg(&o_map),
         ptrArg(&p_o),   ptrArg(&p_lse), ptrArg(&p_cu_q), ptrArg(&p_cu_k),
@@ -680,6 +687,8 @@ pub fn launchAttnFwd(p: AttnFwdParams, stream: bind.CUstream) !void {
         args[n] = ptrArg(&p_sm);
         n += 1;
     }
+    args[n] = ptrArg(&p_l2);
+    n += 1;
     try driver.launch(func, .{
         .grid = .{ grid_x, 1, 1 },
         .block = .{ info.threads, 1, 1 },
@@ -824,6 +833,7 @@ pub fn launchAttnBwd(p: AttnBwdParams, stream: bind.CUstream) !void {
     var l_h = l_st.h;
     var p_nb = batch;
     var p_sm = sched_meta_ptr;
+    var p_l2 = dev.l2_cache_bytes;
 
     const num_qhead_splits: u32 = if (info.cluster_ctas == 0)
         sel.qheadSplits(dev, info, qpk, window, cluster_ctas * num_n_blocks * num_head_kv * grid_z)
@@ -869,6 +879,7 @@ pub fn launchAttnBwd(p: AttnBwdParams, stream: bind.CUstream) !void {
                 ptrArg(&p_scale), ptrArg(&p_wl),    ptrArg(&p_wr),   ptrArg(&dq_b),
                 ptrArg(&dq_r),    ptrArg(&dq_h),    ptrArg(&k_b),    ptrArg(&k_r),
                 ptrArg(&k_h),     ptrArg(&l_b),     ptrArg(&l_h),    ptrArg(&p_nb),
+                ptrArg(&p_l2),
             };
             try driver.launch(dq_func, .{
                 .grid = .{ 2 * dq_blocks, num_head_q, grid_z },
@@ -889,6 +900,7 @@ pub fn launchAttnBwd(p: AttnBwdParams, stream: bind.CUstream) !void {
                 ptrArg(&dk_b),         ptrArg(&dk_r),    ptrArg(&dk_h),   ptrArg(&dv_b),
                 ptrArg(&dv_r),         ptrArg(&dv_h),    ptrArg(&dqa_b),  ptrArg(&dqa_r),
                 ptrArg(&dqa_h),        ptrArg(&l_b),     ptrArg(&l_h),    ptrArg(&p_nb),
+                ptrArg(&p_l2),
             };
             try driver.launch(bwd_func, .{
                 .grid = .{ 2 * num_n_blocks, num_head_kv, grid_z },
@@ -924,7 +936,7 @@ pub fn launchAttnBwd(p: AttnBwdParams, stream: bind.CUstream) !void {
             var do_r = do_st.r;
             var do_h = do_st.h;
 
-            var args: [45]?*anyopaque = undefined;
+            var args: [46]?*anyopaque = undefined;
             const base = [_]?*anyopaque{
                 ptrArg(&p_q),          ptrArg(&p_k),     ptrArg(&p_v),    ptrArg(&p_do),
                 ptrArg(&p_lse2),       ptrArg(&p_dpsum), ptrArg(&p_psum), ptrArg(&p_pkey),
@@ -944,6 +956,8 @@ pub fn launchAttnBwd(p: AttnBwdParams, stream: bind.CUstream) !void {
                 args[n] = ptrArg(&p_sm);
                 n += 1;
             }
+            args[n] = ptrArg(&p_l2);
+            n += 1;
             try driver.launch(bwd_func, .{
                 .grid = .{ main_gx, main_gy, grid_z },
                 .block = .{ info.threads, 1, 1 },
@@ -963,7 +977,7 @@ pub fn launchAttnBwd(p: AttnBwdParams, stream: bind.CUstream) !void {
                 q_map;
             var do_map = try encodeAttnMap(do_dl, varlen, info.box_columns, 1, info.block_m, info.swizzle_bytes);
 
-            var args: [33]?*anyopaque = undefined;
+            var args: [34]?*anyopaque = undefined;
             const base = [_]?*anyopaque{
                 ptrArg(&q_map),        ptrArg(&k_map),   ptrArg(&v_map),  ptrArg(&do_map),
                 ptrArg(&p_lse2),       ptrArg(&p_dpsum), ptrArg(&p_psum), ptrArg(&p_pkey),
@@ -980,6 +994,8 @@ pub fn launchAttnBwd(p: AttnBwdParams, stream: bind.CUstream) !void {
                 args[n] = ptrArg(&p_sm);
                 n += 1;
             }
+            args[n] = ptrArg(&p_l2);
+            n += 1;
             try driver.launch(bwd_func, .{
                 .grid = .{ main_gx, main_gy, grid_z },
                 .block = .{ info.threads, 1, 1 },
@@ -1024,7 +1040,7 @@ pub fn launchAttnBwd(p: AttnBwdParams, stream: bind.CUstream) !void {
                     dqa_map;
             }
 
-            var args: [32]?*anyopaque = undefined;
+            var args: [33]?*anyopaque = undefined;
             const base = [_]?*anyopaque{
                 ptrArg(&q_map),        ptrArg(&k_map),   ptrArg(&v_map),   ptrArg(&do_map),
                 ptrArg(&dqa_map),      ptrArg(&p_lse2),  ptrArg(&p_dpsum), ptrArg(&p_psum),
@@ -1046,6 +1062,8 @@ pub fn launchAttnBwd(p: AttnBwdParams, stream: bind.CUstream) !void {
                 args[n + 1] = ptrArg(&dv_map);
                 n += 2;
             }
+            args[n] = ptrArg(&p_l2);
+            n += 1;
             try driver.launch(bwd_func, .{
                 .grid = .{ main_gx, main_gy, grid_z },
                 .block = .{ info.threads, 1, 1 },
@@ -1306,7 +1324,7 @@ pub fn launchInterSeqAttnFwd(p: InterSeqAttnFwdParams, stream: bind.CUstream) !v
     var p_qpk = qpk;
 
     if (!choice.persistent) {
-        // Single-tile SM80 hd256 inter-sequence (33 params)
+        // Single-tile SM80 hd256 inter-sequence (34 params)
         var p_q = q_dl.addr();
         var p_k = k_dl.addr();
         var p_v = v_dl.addr();
@@ -1318,6 +1336,7 @@ pub fn launchInterSeqAttnFwd(p: InterSeqAttnFwdParams, stream: bind.CUstream) !v
         var o_b: u64 = 0;
         var l_b: u64 = 0;
         var p_bt = ws_base;
+        var p_l2 = dev.l2_cache_bytes;
         var args = [_]?*anyopaque{
             ptrArg(&p_q),   ptrArg(&p_k),    ptrArg(&p_v),          ptrArg(&p_o),
             ptrArg(&p_lse), ptrArg(&p_cu_q), ptrArg(&p_cu_k),       ptrArg(&p_sq),
@@ -1327,7 +1346,7 @@ pub fn launchInterSeqAttnFwd(p: InterSeqAttnFwdParams, stream: bind.CUstream) !v
             ptrArg(&v_r),   ptrArg(&v_h),    ptrArg(&o_b),          ptrArg(&o_r),
             ptrArg(&o_h),   ptrArg(&l_b),    ptrArg(&l_h),          ptrArg(&p_ns),
             ptrArg(&p_vis), ptrArg(&p_win),  ptrArg(&p_bt),         ptrArg(&p_sr),
-            ptrArg(&p_nh),
+            ptrArg(&p_nh),  ptrArg(&p_l2),
         };
         const heads = @max(@as(u32, 1), sec_heads / choice.packing);
         const sections = (num_head_q / choice.packing) / heads;
@@ -1542,6 +1561,7 @@ pub fn launchInterSeqAttnBwd(p: InterSeqAttnBwdParams, stream: bind.CUstream) !v
         var p_sm = sched_meta_ptr;
         var p_vist = vis_t;
         var p_win = win_sizes_ptr;
+        var p_l2 = dev.l2_cache_bytes;
 
         const num_qhead_splits: u32 = if (info.box_columns != 0 and info.cluster_ctas == 0)
             sel.qheadSplits(dev, info, qpk, window, cluster_ctas * num_n_blocks * num_head_kv)
@@ -1571,7 +1591,7 @@ pub fn launchInterSeqAttnBwd(p: InterSeqAttnBwdParams, stream: bind.CUstream) !v
             var do_r = do_st.r;
             var do_h = do_st.h;
 
-            var args: [47]?*anyopaque = undefined;
+            var args: [48]?*anyopaque = undefined;
             const base = [_]?*anyopaque{
                 ptrArg(&p_q),          ptrArg(&p_k),     ptrArg(&p_v),    ptrArg(&p_do),
                 ptrArg(&p_lse2),       ptrArg(&p_dpsum), ptrArg(&p_psum), ptrArg(&p_pkey),
@@ -1593,6 +1613,8 @@ pub fn launchInterSeqAttnBwd(p: InterSeqAttnBwdParams, stream: bind.CUstream) !v
             }
             args[n] = ptrArg(&p_vist);
             args[n + 1] = ptrArg(&p_win);
+            args[n + 2] = ptrArg(&p_l2);
+            n += 3;
             try driver.launch(bwd_func, .{
                 .grid = .{ cluster_ctas * num_n_blocks, num_head_kv * num_qhead_splits, 1 },
                 .block = .{ info.threads, 1, 1 },
@@ -1637,7 +1659,7 @@ pub fn launchInterSeqAttnBwd(p: InterSeqAttnBwdParams, stream: bind.CUstream) !v
                     dqa_map;
             }
 
-            var args: [34]?*anyopaque = undefined;
+            var args: [35]?*anyopaque = undefined;
             const base = [_]?*anyopaque{
                 ptrArg(&q_map),        ptrArg(&k_map),   ptrArg(&v_map),   ptrArg(&do_map),
                 ptrArg(&dqa_map),      ptrArg(&p_lse2),  ptrArg(&p_dpsum), ptrArg(&p_psum),
@@ -1661,6 +1683,8 @@ pub fn launchInterSeqAttnBwd(p: InterSeqAttnBwdParams, stream: bind.CUstream) !v
             }
             args[n] = ptrArg(&p_vist);
             args[n + 1] = ptrArg(&p_win);
+            args[n + 2] = ptrArg(&p_l2);
+            n += 3;
             try driver.launch(bwd_func, .{
                 .grid = .{ cluster_ctas * num_n_blocks, num_head_kv * num_qhead_splits, 1 },
                 .block = .{ info.threads, 1, 1 },

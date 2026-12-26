@@ -97,6 +97,10 @@ pub const Fp8MmPlan = struct {
     splits: u32, // sm90/sm120 split tail splits
     tail_bands: u32, // sm120 square tail row bands
     bands: u32, // sm120 total 128-row bands
+    panel: u32 = 1,
+    by_columns: u32 = 0,
+    tail_panel: u32 = 1,
+    tail_by_columns: u32 = 0,
     transpose_a: bool,
     has_low_rank: bool,
     launch: types.LaunchConfig,
@@ -114,6 +118,8 @@ pub const Fp8MmGluPlan = struct {
     quant_kernel_id: u16, // fp8_rowwise_quant_bf16 / glu_quant fallback
     use_rowwise_post_quant: bool,
     use_one_pass_rowwise_glu: bool,
+    panel: u32 = 1,
+    by_columns: u32 = 0,
     launch: types.LaunchConfig,
     sm89_plan: ?Fp8GemmSm89Plan,
     mm_plan: ?Fp8MmPlan,
@@ -130,6 +136,8 @@ pub const Fp8MmQkRmsNormRopePlan = struct {
     fused: bool,
     kernel_id: u16,
     prep_kernel_id: u16,
+    panel: u32 = 1,
+    by_columns: u32 = 0,
     launch: types.LaunchConfig,
     sm89_plan: ?Fp8GemmSm89Plan = null,
     mm_plan: ?Fp8MmPlan,
@@ -195,6 +203,13 @@ fn sm80FewRowsId(kind: GemmKind, m: u32) u16 {
     };
 }
 
+const RasterChoice = struct { panel: u32, by_columns: u32 };
+
+/// Chooses serpentine L2 rasterization `(panel, by_columns)` minimizing estimated DRAM reads
+/// subject to keeping `panel` tiles of the pinned operand plus one streaming tile within
+/// `budget_num / budget_den` of L2, with a 4% wave-alignment preference.
+/// When `by_columns == 0`, visits panels of `panel` tile rows sweeping along N (keeping A hot).
+/// When `by_columns == 1`, visits panels of `panel` tile columns sweeping along M (keeping B hot).
 fn chooseRaster(
     l2_bytes: u32,
     sm_count: u32,
@@ -204,16 +219,20 @@ fn chooseRaster(
     tile_n: u32,
     k: u32,
     elem_bytes: u32,
-) struct { panel: u32, by_columns: u32 } {
+    budget_num: u64,
+    budget_den: u64,
+    max_panel: u32,
+) RasterChoice {
     if (tiles_m <= 1 or tiles_n <= 1) return .{ .panel = 1, .by_columns = 0 };
-    const budget: u64 = (@as(u64, l2_bytes) * 3) / 4;
+    const budget: u64 = (@as(u64, l2_bytes) * budget_num) / budget_den;
     const row_bytes_a: u64 = @as(u64, tile_m) * k * elem_bytes;
     const row_bytes_b: u64 = @as(u64, tile_n) * k * elem_bytes;
 
     var best_panel: u32 = 1;
     var best_by_col: u32 = 0;
     var best_score: f64 = std.math.inf(f64);
-    const wave = @max(@as(u32, 1), sm_count);
+    var best_ws: u64 = std.math.maxInt(u64);
+    const wave: u64 = @max(@as(u64, 1), sm_count);
 
     for ([_]u32{ 0, 1 }) |by_col| {
         const major_tiles = if (by_col == 1) tiles_n else tiles_m;
@@ -221,7 +240,7 @@ fn chooseRaster(
         const panel_bytes = if (by_col == 1) row_bytes_b else row_bytes_a;
         const other_bytes = if (by_col == 1) row_bytes_a else row_bytes_b;
 
-        const max_p: u32 = @min(major_tiles, 16);
+        const max_p: u32 = @max(@as(u32, 1), @min(major_tiles, max_panel));
         var p: u32 = 1;
         while (p <= max_p) : (p += 1) {
             const ws: u64 = @as(u64, p) * panel_bytes + other_bytes;
@@ -229,58 +248,11 @@ fn chooseRaster(
             const panels = types.ceilDiv(major_tiles, p);
             const total_reads: f64 = @as(f64, @floatFromInt(major_tiles)) * @as(f64, @floatFromInt(panel_bytes)) +
                 @as(f64, @floatFromInt(panels)) * @as(f64, @floatFromInt(other_tiles)) * @as(f64, @floatFromInt(other_bytes));
-            const aligned_bonus: f64 = if ((p * other_tiles) % wave == 0) 0.96 else 1.0;
+            const aligned_bonus: f64 = if ((@as(u64, p) * other_tiles) % wave == 0) 0.96 else 1.0;
             const score = total_reads * aligned_bonus;
-            if (score < best_score) {
+            if (score < best_score or (score == best_score and ws < best_ws)) {
                 best_score = score;
-                best_panel = p;
-                best_by_col = by_col;
-            }
-        }
-    }
-    return .{ .panel = best_panel, .by_columns = best_by_col };
-}
-
-fn chooseBf16Raster(
-    l2_bytes: u32,
-    sm_count: u32,
-    tiles_m: u32,
-    tiles_n: u32,
-    tile_m: u32,
-    tile_n: u32,
-    k: u32,
-) struct { panel: u32, by_columns: u32 } {
-    if (tiles_m <= 1 or tiles_n <= 1) return .{ .panel = 1, .by_columns = 0 };
-    // Keep the L2 panel working set within 60% of L2 so an operand fits in one panel when it
-    // comfortably fits alongside active streaming tiles, while larger operands stay in serpentine
-    // panels without thrashing L2.
-    const budget: u64 = (@as(u64, l2_bytes) * 3) / 5;
-    const row_bytes_a: u64 = @as(u64, tile_m) * k * 2;
-    const row_bytes_b: u64 = @as(u64, tile_n) * k * 2;
-
-    var best_panel: u32 = 1;
-    var best_by_col: u32 = 0;
-    var best_score: f64 = std.math.inf(f64);
-    const wave = @max(@as(u32, 1), sm_count);
-
-    for ([_]u32{ 0, 1 }) |by_col| {
-        const major_tiles = if (by_col == 1) tiles_n else tiles_m;
-        const other_tiles = if (by_col == 1) tiles_m else tiles_n;
-        const panel_bytes = if (by_col == 1) row_bytes_b else row_bytes_a;
-        const other_bytes = if (by_col == 1) row_bytes_a else row_bytes_b;
-
-        const max_p: u32 = @min(major_tiles, 64);
-        var p: u32 = 1;
-        while (p <= max_p) : (p += 1) {
-            const ws: u64 = @as(u64, p) * panel_bytes + other_bytes;
-            if (ws > budget and p > 1) break;
-            const panels = types.ceilDiv(major_tiles, p);
-            const total_reads: f64 = @as(f64, @floatFromInt(major_tiles)) * @as(f64, @floatFromInt(panel_bytes)) +
-                @as(f64, @floatFromInt(panels)) * @as(f64, @floatFromInt(other_tiles)) * @as(f64, @floatFromInt(other_bytes));
-            const aligned_bonus: f64 = if ((p * other_tiles) % wave == 0) 0.96 else 1.0;
-            const score = total_reads * aligned_bonus;
-            if (score < best_score) {
-                best_score = score;
+                best_ws = ws;
                 best_panel = p;
                 best_by_col = by_col;
             }
@@ -452,7 +424,7 @@ fn selectGemmSm80Core(
     const tiles_m = types.ceilDiv(m, best_tile.tile_m);
     const tiles_n = if (best_body_tn > 0) best_body_tn else types.ceilDiv(n, block_cols);
     const tiles = tiles_m * tiles_n;
-    const raster = chooseBf16Raster(dev.l2_cache_bytes, sms, tiles_m, tiles_n, best_tile.tile_m, best_tile.tile_n, k);
+    const raster = chooseRaster(dev.l2_cache_bytes, sms, tiles_m, tiles_n, best_tile.tile_m, best_tile.tile_n, k, 2, 3, 5, 64);
 
     var partials_bytes: u64 = 0;
     var counters_offset: u64 = 0;
@@ -652,8 +624,6 @@ fn selectMxfp8FewRowsSm89(m: u32, n: u32) Fp8GemmSm89Plan {
     };
 }
 
-const Mxfp8Raster = struct { panel: u32, by_columns: u32 };
-
 /// Chooses the DP tile boundary for Hybrid DP + Stream-K tail-wave balancing on SM89 MXFP8.
 /// When the final wave is sparse (`rem < sms / 2`), absorbs one full wave into Stream-K so
 /// tiles split <= 2-way and all SMs share partial reduction in parallel.
@@ -678,88 +648,12 @@ fn chooseMxfp8HybridDpTiles(tiles: u32, k_tiles: u32, sms: u32) u32 {
     return dp_tiles;
 }
 
-fn chooseMxfp8Raster(
-    l2_bytes: u32,
-    sm_count: u32,
-    tiles_m: u32,
-    tiles_n: u32,
-    tile_m: u32,
-    tile_n: u32,
-    k: u32,
-    max_panel: u32,
-) Mxfp8Raster {
-    if (tiles_m <= 1 or tiles_n <= 1) return .{ .panel = 1, .by_columns = 0 };
-    const budget: u64 = (@as(u64, l2_bytes) * 3) / 4;
-    const row_bytes_a: u64 = @as(u64, tile_m) * k;
-    const row_bytes_b: u64 = @as(u64, tile_n) * k;
-
-    var best_panel: u32 = 1;
-    var best_by_col: u32 = 0;
-    var best_score: f64 = std.math.inf(f64);
-    const wave = @max(@as(u32, 1), sm_count);
-
-    for ([_]u32{ 0, 1 }) |by_col| {
-        const major_tiles = if (by_col == 1) tiles_n else tiles_m;
-        const other_tiles = if (by_col == 1) tiles_m else tiles_n;
-        const panel_bytes = if (by_col == 1) row_bytes_b else row_bytes_a;
-        const other_bytes = if (by_col == 1) row_bytes_a else row_bytes_b;
-
-        const max_p: u32 = @min(major_tiles, max_panel);
-        var p: u32 = 1;
-        while (p <= max_p) : (p += 1) {
-            const ws: u64 = @as(u64, p) * panel_bytes + other_bytes;
-            if (ws > budget and p > 1) break;
-            const panels = types.ceilDiv(major_tiles, p);
-            const total_reads: f64 = @as(f64, @floatFromInt(major_tiles)) * @as(f64, @floatFromInt(panel_bytes)) +
-                @as(f64, @floatFromInt(panels)) * @as(f64, @floatFromInt(other_tiles)) * @as(f64, @floatFromInt(other_bytes));
-            const aligned_bonus: f64 = if ((p * other_tiles) % wave == 0) 0.96 else 1.0;
-            const score = total_reads * aligned_bonus;
-            if (score < best_score) {
-                best_score = score;
-                best_panel = p;
-                best_by_col = by_col;
-            }
-        }
-    }
-    return .{ .panel = best_panel, .by_columns = best_by_col };
-}
-
 pub fn sm89GluKernelId(scaling: Fp8Scaling, fast_accum: bool) ?u16 {
     return switch (scaling) {
         .mxfp8 => if (fast_accum) types.opsKernelId("mxfp8_mm_glu_sm89_fast_128x256") else types.opsKernelId("mxfp8_mm_glu_sm89_128x256"),
         .block128 => if (fast_accum) types.opsKernelId("fp8_gemm_block128_fast_glu_128x256") else types.opsKernelId("fp8_gemm_block128_glu_128x256"),
         .rowwise, .tensorwise => if (fast_accum) types.opsKernelId("fp8_gemm_rowwise_fast_glu_128x256") else types.opsKernelId("fp8_gemm_rowwise_glu_128x256"),
     };
-}
-
-fn chooseFp8Sm89Raster(
-    l2_bytes: u32,
-    sm_count: u32,
-    tiles_m: u32,
-    tiles_n: u32,
-    tile_m: u32,
-    tile_n: u32,
-    k: u32,
-) struct { panel: u32, along_m: u32 } {
-    if (tiles_m <= 1 or tiles_n <= 1) return .{ .panel = 1, .along_m = 0 };
-    const total_a: u64 = @as(u64, tiles_m) * tile_m * k;
-    const total_b: u64 = @as(u64, tiles_n) * tile_n * k;
-    // When A + B fit in L2 simultaneously, sweep column panels along M (or row panels along N if B < A)
-    // with panel width minimizing simultaneous wave footprint H*tile_m + W*tile_n (H*W = sm_count).
-    if (total_a + total_b <= l2_bytes) {
-        const sms_f: f64 = @floatFromInt(@max(@as(u32, 1), sm_count));
-        if (total_a <= total_b) {
-            const w_ideal = @sqrt(sms_f * @as(f64, @floatFromInt(tile_m)) / @as(f64, @floatFromInt(tile_n)));
-            const target: u32 = @max(1, @min(tiles_n, @as(u32, @intFromFloat(@round(w_ideal)))));
-            return .{ .panel = target, .along_m = 1 };
-        } else {
-            const h_ideal = @sqrt(sms_f * @as(f64, @floatFromInt(tile_n)) / @as(f64, @floatFromInt(tile_m)));
-            const target: u32 = @max(1, @min(tiles_m, @as(u32, @intFromFloat(@round(h_ideal)))));
-            return .{ .panel = target, .along_m = 0 };
-        }
-    }
-    const r = chooseRaster(l2_bytes, sm_count, tiles_m, tiles_n, tile_m, tile_n, k, 1);
-    return .{ .panel = r.panel, .along_m = r.by_columns };
 }
 
 pub fn selectFp8GemmSm89(
@@ -846,12 +740,10 @@ pub fn selectFp8GemmSm89(
             counters_offset = types.alignUp(partials_bytes, 16);
             total_ws = counters_offset + @as(u64, tiles - dp_tiles) * 4;
         }
-        const raster: Mxfp8Raster = if (effective_scaling == .mxfp8)
-            chooseMxfp8Raster(dev.l2_cache_bytes, sms, tm, tn, kl.tile_m, kl.tile_n, k, 16)
-        else blk: {
-            const r = chooseRaster(dev.l2_cache_bytes, sms, tm, tn, kl.tile_m, kl.tile_n, k, 1);
-            break :blk .{ .panel = r.panel, .by_columns = r.by_columns };
-        };
+        const raster = if (effective_scaling == .mxfp8)
+            chooseRaster(dev.l2_cache_bytes, sms, tm, tn, kl.tile_m, kl.tile_n, k, 1, 3, 4, 16)
+        else
+            chooseRaster(dev.l2_cache_bytes, sms, tm, tn, kl.tile_m, kl.tile_n, k, 1, 3, 5, 128);
         return .{
             .kernel_id = kid,
             .low_rank_kernel_id = kid,
@@ -1001,13 +893,12 @@ pub fn selectFp8GemmSm89(
         }
     }
 
-    const raster_panel, const raster_along_m = if (effective_scaling == .mxfp8) blk: {
-        const r = chooseMxfp8Raster(dev.l2_cache_bytes, sms, tm, tn, best_tile.tile_m, best_tile.tile_n, k, 16);
-        break :blk .{ r.panel, r.by_columns };
-    } else blk: {
-        const r = chooseFp8Sm89Raster(dev.l2_cache_bytes, sms, tm, tn, best_tile.tile_m, best_tile.tile_n, k);
-        break :blk .{ r.panel, r.along_m };
-    };
+    const raster = if (effective_scaling == .mxfp8)
+        chooseRaster(dev.l2_cache_bytes, sms, tm, tn, best_tile.tile_m, best_tile.tile_n, k, 1, 3, 4, 16)
+    else
+        chooseRaster(dev.l2_cache_bytes, sms, tm, tn, best_tile.tile_m, best_tile.tile_n, k, 1, 3, 5, 128);
+    const raster_panel = raster.panel;
+    const raster_along_m = raster.by_columns;
 
     var partials_bytes: u64 = 0;
     var counters_offset: u64 = 0;
@@ -1431,6 +1322,7 @@ pub fn selectFp8Mm(
                         const counters_offset = types.alignUp(partials_bytes, 16);
                         const total_ws = counters_offset + groups * 4;
                         const clusters = @max(@as(u32, 1), @min(whole + tail * splits, slots));
+                        const raster = chooseRaster(dev.l2_cache_bytes, slots, pairs_m, tiles_n, 2 * skl.tile_m, skl.tile_n, k, 1, 3, 4, 128);
                         return .{
                             .path = .sm90_split,
                             .recipe = recipe,
@@ -1447,6 +1339,8 @@ pub fn selectFp8Mm(
                             .splits = splits,
                             .tail_bands = 0,
                             .bands = pairs_m,
+                            .panel = raster.panel,
+                            .by_columns = raster.by_columns,
                             .transpose_a = false,
                             .has_low_rank = false,
                             .launch = .{
@@ -1466,6 +1360,7 @@ pub fn selectFp8Mm(
         }
 
         const clusters = @max(@as(u32, 1), @min(tiles, slots));
+        const raster = chooseRaster(dev.l2_cache_bytes, slots, pairs_m, tiles_n, 2 * base_kl.tile_m, base_kl.tile_n, k, 1, 3, 4, 128);
         return .{
             .path = .sm90_tiled,
             .recipe = recipe,
@@ -1482,6 +1377,8 @@ pub fn selectFp8Mm(
             .splits = 1,
             .tail_bands = 0,
             .bands = pairs_m,
+            .panel = raster.panel,
+            .by_columns = raster.by_columns,
             .transpose_a = false,
             .has_low_rank = false,
             .launch = .{
@@ -1559,6 +1456,7 @@ pub fn selectFp8Mm(
             @max(@as(u32, 1), total_tiles)
         else
             @max(@as(u32, 1), @min(total_tiles, slots));
+        const raster = chooseRaster(dev.l2_cache_bytes, slots, tiles_m, tiles_n, 256, 256, k, 1, 3, 4, 128);
         return .{
             .path = .sm100_tiled,
             .recipe = recipe,
@@ -1575,6 +1473,8 @@ pub fn selectFp8Mm(
             .splits = 1,
             .tail_bands = 0,
             .bands = tiles_m,
+            .panel = raster.panel,
+            .by_columns = raster.by_columns,
             .transpose_a = transpose_a,
             .has_low_rank = has_low_rank,
             .launch = .{
@@ -1670,6 +1570,7 @@ pub fn selectFp8Mm(
                     const skid = mmSm120WideId(recipe, false, true);
                     const skl = types.ops_kernels[skid].launch;
                     const ws: u64 = @as(u64, padded_n / 128) * best_sp * 2 * 128 * 128 * 4;
+                    const split_raster = chooseRaster(dev.l2_cache_bytes, sms, bands - 1, wide_cols, 128, 256, k, 1, 3, 4, 128);
                     return .{
                         .path = .sm120_split,
                         .recipe = recipe,
@@ -1686,10 +1587,12 @@ pub fn selectFp8Mm(
                         .splits = best_sp,
                         .tail_bands = 0,
                         .bands = bands,
+                        .panel = split_raster.panel,
+                        .by_columns = split_raster.by_columns,
                         .transpose_a = false,
                         .has_low_rank = false,
                         .launch = .{
-                            .grid = .{ wide_cols, bands - 1 + best_sp, 1 },
+                            .grid = .{ (bands - 1 + best_sp) * wide_cols, 1, 1 },
                             .block = .{ skl.threads, 1, 1 },
                             .shared_bytes = skl.shared_bytes,
                         },
@@ -1701,6 +1604,9 @@ pub fn selectFp8Mm(
                 }
             }
 
+            const wide_bands = bands - best_tail;
+            const raster = chooseRaster(dev.l2_cache_bytes, sms, wide_bands, wide_cols, 128, 256, k, 1, 3, 4, 128);
+            const tail_raster = chooseRaster(dev.l2_cache_bytes, sms, best_tail, sq_cols, 128, 128, k, 1, 3, 4, 128);
             return .{
                 .path = .sm120_tiled,
                 .recipe = recipe,
@@ -1717,10 +1623,14 @@ pub fn selectFp8Mm(
                 .splits = 1,
                 .tail_bands = best_tail,
                 .bands = bands,
+                .panel = raster.panel,
+                .by_columns = raster.by_columns,
+                .tail_panel = tail_raster.panel,
+                .tail_by_columns = tail_raster.by_columns,
                 .transpose_a = false,
                 .has_low_rank = has_low_rank,
                 .launch = .{
-                    .grid = .{ wide_cols, bands - best_tail, 1 },
+                    .grid = .{ wide_bands * wide_cols, 1, 1 },
                     .block = .{ wkl.threads, 1, 1 },
                     .shared_bytes = wkl.shared_bytes,
                 },
@@ -1731,6 +1641,7 @@ pub fn selectFp8Mm(
             };
         }
 
+        const raster = chooseRaster(dev.l2_cache_bytes, sms, bands, wide_cols, 128, 256, k, 1, 3, 4, 128);
         return .{
             .path = .sm120_tiled,
             .recipe = recipe,
@@ -1747,10 +1658,12 @@ pub fn selectFp8Mm(
             .splits = 1,
             .tail_bands = 0,
             .bands = bands,
+            .panel = raster.panel,
+            .by_columns = raster.by_columns,
             .transpose_a = false,
             .has_low_rank = has_low_rank,
             .launch = .{
-                .grid = .{ wide_cols, bands, 1 },
+                .grid = .{ bands * wide_cols, 1, 1 },
                 .block = .{ wkl.threads, 1, 1 },
                 .shared_bytes = wkl.shared_bytes,
             },
@@ -1879,7 +1792,9 @@ pub fn selectFp8MmGlu(
         const kl = types.ops_kernels[kid].launch;
         const pairs_m = types.ceilDiv(m, 2 * kl.tile_m);
         const tiles_n = half / 128;
-        const clusters = @max(@as(u32, 1), @min(pairs_m * tiles_n, sms / 2));
+        const slots = @max(@as(u32, 1), sms / 2);
+        const clusters = @max(@as(u32, 1), @min(pairs_m * tiles_n, slots));
+        const raster = chooseRaster(dev.l2_cache_bytes, slots, pairs_m, tiles_n, 2 * kl.tile_m, kl.tile_n, k, 1, 3, 4, 128);
         return .{
             .fused = true,
             .recipe = recipe,
@@ -1888,6 +1803,8 @@ pub fn selectFp8MmGlu(
             .quant_kernel_id = 0,
             .use_rowwise_post_quant = false,
             .use_one_pass_rowwise_glu = false,
+            .panel = raster.panel,
+            .by_columns = raster.by_columns,
             .launch = .{
                 .grid = .{ 2 * clusters, 1, 1 },
                 .block = .{ kl.threads, 1, 1 },
@@ -1912,7 +1829,9 @@ pub fn selectFp8MmGlu(
         const kl = types.ops_kernels[kid].launch;
         const tiles_m = types.ceilDiv(m, 256);
         const tiles_n = half / 128;
-        const clusters = @max(@as(u32, 1), @min(tiles_m * tiles_n, sms / 2));
+        const slots = @max(@as(u32, 1), sms / 2);
+        const clusters = @max(@as(u32, 1), @min(tiles_m * tiles_n, slots));
+        const raster = chooseRaster(dev.l2_cache_bytes, slots, tiles_m, tiles_n, 256, 256, k, 1, 3, 4, 128);
         return .{
             .fused = true,
             .recipe = recipe,
@@ -1921,6 +1840,8 @@ pub fn selectFp8MmGlu(
             .quant_kernel_id = 0,
             .use_rowwise_post_quant = false,
             .use_one_pass_rowwise_glu = false,
+            .panel = raster.panel,
+            .by_columns = raster.by_columns,
             .launch = .{
                 .grid = .{ 2 * clusters, 1, 1 },
                 .block = .{ kl.threads, 1, 1 },
@@ -1944,6 +1865,10 @@ pub fn selectFp8MmGlu(
         const kid = mmSm120GluKernelId(recipe, act);
         const kl = types.ops_kernels[kid].launch;
         const h_bytes: u64 = if (recipe == .fp8_rowwise) types.alignUp(@as(u64, m) * hidden * 2, 16) else 0;
+        const tiles_m = types.ceilDiv(m, 128);
+        const tiles_n = half / 128;
+        // Each GLU tile loads `2 * 128 = 256` rows of `W1` (128 gate + 128 up).
+        const raster = chooseRaster(dev.l2_cache_bytes, sms, tiles_m, tiles_n, 128, 256, k, 1, 3, 4, 128);
         return .{
             .fused = true,
             .recipe = recipe,
@@ -1952,8 +1877,10 @@ pub fn selectFp8MmGlu(
             .quant_kernel_id = row_quant_id,
             .use_rowwise_post_quant = (recipe == .fp8_rowwise),
             .use_one_pass_rowwise_glu = false,
+            .panel = raster.panel,
+            .by_columns = raster.by_columns,
             .launch = .{
-                .grid = .{ half / 128, types.ceilDiv(m, 128), 1 },
+                .grid = .{ tiles_m * tiles_n, 1, 1 },
                 .block = .{ kl.threads, 1, 1 },
                 .shared_bytes = kl.shared_bytes,
             },
@@ -2053,7 +1980,7 @@ pub fn selectFp8MmQkRmsNormRope(
             counters_offset = types.alignUp(partials_bytes, 16);
             total_ws = counters_offset + @as(u64, tiles - dp_tiles) * 4;
         }
-        const raster = chooseMxfp8Raster(dev.l2_cache_bytes, sms, tm, tn, kl.tile_m, kl.tile_n, k, 32);
+        const raster = chooseRaster(dev.l2_cache_bytes, sms, tm, tn, kl.tile_m, kl.tile_n, k, 1, 3, 4, 32);
         const sp: Fp8GemmSm89Plan = .{
             .kernel_id = kid,
             .low_rank_kernel_id = kid,
@@ -2095,12 +2022,18 @@ pub fn selectFp8MmQkRmsNormRope(
     if (dev.cc_major == 12 and head_dim == 128 and m > 0 and attn_dim % 256 == 0) {
         const kid = types.opsKernelId("mxfp8_mm_qk_rms_norm_rope_d128_sm120_128x256x128");
         const kl = types.ops_kernels[kid].launch;
+        const sms = @max(@as(u32, 1), dev.sm_count);
+        const tiles_m = types.ceilDiv(m, 128);
+        const tiles_n = types.ceilDiv(3 * attn_dim, 256);
+        const raster = chooseRaster(dev.l2_cache_bytes, sms, tiles_m, tiles_n, 128, 256, k, 1, 3, 4, 128);
         return .{
             .fused = true,
             .kernel_id = kid,
             .prep_kernel_id = prep_id,
+            .panel = raster.panel,
+            .by_columns = raster.by_columns,
             .launch = .{
-                .grid = .{ types.ceilDiv(3 * attn_dim, 256), types.ceilDiv(m, 128), 1 },
+                .grid = .{ tiles_m * tiles_n, 1, 1 },
                 .block = .{ kl.threads, 1, 1 },
                 .shared_bytes = kl.shared_bytes,
             },

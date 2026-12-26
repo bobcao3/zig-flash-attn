@@ -67,6 +67,7 @@ pub const TileSchedulerArguments = struct {
     cu_seqlens: u64 = 0,
     cu_seqlens_other: u64 = 0,
     scheduler_metadata: u64 = 0,
+    l2_bytes: u32 = 0,
 
     pub fn numHb(args: TileSchedulerArguments) u32 {
         return if (args.cu_seqlens != 0) args.num_head else args.num_head * args.num_batch;
@@ -79,10 +80,7 @@ pub const Location = struct {
     head: u32 = 0,
 };
 
-pub const Section = struct {
-    block: u32,
-    bidhb: u32,
-};
+pub const Section = configurations.L2SwizzleRule.Section;
 
 pub const FastDivmodDivisor = fast_divmod.FastDivmodDivisor;
 
@@ -155,23 +153,11 @@ pub fn gridTile(comptime axis: SplitAxis, num_qhead_splits: u32, ctaid: [3]u32) 
 }
 
 pub fn swizzle(size_l2: u32, row_bytes: u32, rows: u32) u32 {
-    const bytes = @max(@as(u64, row_bytes) * rows, 1);
-    if (size_l2 < bytes) return 1;
-    const fit = size_l2 / @as(u32, @intCast(bytes));
-    return @as(u32, 1) << @intCast(31 - @clz(fit));
+    return configurations.L2SwizzleRule.swizzleFactor(size_l2, row_bytes, rows);
 }
 
 pub fn section(tile_idx: u32, num_block: u32, num_hb: u32, l2_minor: u32) Section {
-    const l2_major = l2_minor * num_block;
-    const section_idx = tile_idx / l2_major;
-    const l2_mod = tile_idx % l2_major;
-    const num_hb_quotient = num_hb / l2_minor;
-    const nheads_in_this_section =
-        if (section_idx < num_hb_quotient) l2_minor else num_hb % l2_minor;
-    return .{
-        .block = l2_mod / nheads_in_this_section,
-        .bidhb = section_idx * l2_minor + l2_mod % nheads_in_this_section,
-    };
+    return configurations.L2SwizzleRule.sectionOf(tile_idx, num_block, num_hb, l2_minor);
 }
 
 pub fn locate(
@@ -506,6 +492,7 @@ pub fn SingleTileLPTScheduler(comptime options: Options) type {
         single: Single,
         l2_minor: u32,
         block_order: configurations.BlockOrder,
+        is_swizzled: bool,
 
         const Scheduler = @This();
         const Single = SingleTileScheduler(options);
@@ -521,11 +508,15 @@ pub fn SingleTileLPTScheduler(comptime options: Options) type {
                 if (matches(rule, args, seqlen_other)) {
                     const row_bytes = if (options.pack_gqa) options.row_bytes *
                         args.qhead_per_kvhead else options.row_bytes;
+                    const size_l2 = configurations.L2SwizzleRule.effectiveL2Bytes(
+                        rule.size_l2,
+                        args.l2_bytes,
+                    );
                     const l2_minor =
-                        if (rule.size_l2 == configurations.L2SwizzleRule.unlimited) sectionNumHb(
+                        if (size_l2 == configurations.L2SwizzleRule.unlimited) sectionNumHb(
                             args,
                         ) else @min(
-                            swizzle(rule.size_l2, row_bytes, seqlen_other),
+                            swizzle(size_l2, row_bytes, seqlen_other),
                             sectionNumHb(args),
                         );
                     return .{
@@ -535,20 +526,16 @@ pub fn SingleTileLPTScheduler(comptime options: Options) type {
                         else
                             @min(l2_minor, @max(rule.max_l2_major / @max(args.num_block, 1), 1)),
                         .block_order = rule.block_order orelse default_block_order,
+                        .is_swizzled = true,
                     };
                 }
             }
-            return .{ .single = single, .l2_minor = 1, .block_order = default_block_order };
-        }
-
-        fn swizzles(args: TileSchedulerArguments) bool {
-            const seqlen_other = sectionSeqlenOther(args);
-            var any = false;
-            inline for (options.l2_swizzle) |rule| {
-                const match = matches(rule, args, seqlen_other);
-                any = any or match;
-            }
-            return any;
+            return .{
+                .single = single,
+                .l2_minor = 1,
+                .block_order = default_block_order,
+                .is_swizzled = false,
+            };
         }
 
         fn matches(
@@ -572,7 +559,8 @@ pub fn SingleTileLPTScheduler(comptime options: Options) type {
                 }
             }
             const ctas = @as(u64, args.num_block) * args.num_qhead_splits * sectionNumHb(args);
-            return (rule.varlen or args.cu_seqlens == 0) and window_matches and
+            return ((rule.varlen and !options.batch_major) or args.cu_seqlens == 0) and
+                window_matches and
                 seqlen_other >= rule.min_seqlen_other and seqlen_other <= rule.max_seqlen_other and
                 args.num_block <= rule.max_num_block and
                 (rule.max_ctas == configurations.L2SwizzleRule.unlimited or ctas <= rule.max_ctas);
@@ -598,8 +586,8 @@ pub fn SingleTileLPTScheduler(comptime options: Options) type {
         }
 
         pub fn getGridWork(scheduler: Scheduler, grid: GridTile) ?WorkTileInfo {
-            if (!swizzles(scheduler.single.args)) return scheduler.single.getGridWork(grid);
-            return create(scheduler.single.args).sectionWork(grid.tile_idx);
+            if (!scheduler.is_swizzled) return scheduler.single.getGridWork(grid);
+            return scheduler.sectionWork(grid.tile_idx);
         }
 
         fn sectionNumHb(args: TileSchedulerArguments) u32 {
@@ -673,6 +661,7 @@ pub fn forwardArguments(params: ForwardParams) TileSchedulerArguments {
         .cu_seqlens = params.cu_seqlens_q,
         .cu_seqlens_other = params.cu_seqlens_k,
         .scheduler_metadata = params.scheduler_metadata,
+        .l2_bytes = params.l2_bytes,
     };
 }
 
@@ -689,5 +678,6 @@ pub fn keyArguments(params: BackwardParams, grid: GridTile) TileSchedulerArgumen
         .cu_seqlens = params.cu_seqlens_k,
         .cu_seqlens_other = params.cu_seqlens_q,
         .scheduler_metadata = params.scheduler_metadata,
+        .l2_bytes = params.l2_bytes,
     };
 }

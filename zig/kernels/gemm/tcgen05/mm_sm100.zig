@@ -66,7 +66,7 @@ fn waitPhase(barrier: *addrspace(.shared) Mbarrier, phase: u32, comptime order: 
     }
 }
 
-const Tile = struct { m: u32, n: u32 };
+const Tile = configurations.Tile;
 
 /// A cluster computes the tiles `first`, `first + step`, ... below `count`.
 const Walk = struct {
@@ -75,6 +75,8 @@ const Walk = struct {
     count: u32,
     tiles_m: u32,
     tiles_n: u32,
+    panel: u32,
+    by_columns: bool,
 };
 
 /// The rowwise recipe keeps two accumulators of 256 columns. The block-scaled recipes keep one slot
@@ -100,15 +102,16 @@ fn Accumulator(comptime recipe: Recipe, comptime operation: Operation) type {
     };
 }
 
-/// Walks bands of `band_rows` tile rows, row first within a band, so that resident clusters share
-/// the tiles of B in L2.
-fn tileOf(index: u32, tiles_m: u32, tiles_n: u32) Tile {
-    const band_tiles = configurations.band_rows * tiles_n;
-    const band = index / band_tiles;
-    const first = band * configurations.band_rows;
-    const rows_in_band = @min(configurations.band_rows, tiles_m - first);
-    const within = index - band * band_tiles;
-    return .{ .m = first + within % rows_in_band, .n = within / rows_in_band };
+/// Walks serpentine panels of `walk.panel` tile rows (when `!walk.by_columns`) or tile columns
+/// (when `walk.by_columns`) so that resident clusters share tiles of A and B in L2.
+inline fn tileOf(index: u32, walk: Walk) Tile {
+    return configurations.rasterTile(
+        index,
+        walk.tiles_m,
+        walk.tiles_n,
+        walk.panel,
+        walk.by_columns,
+    );
 }
 
 const Layout = struct {
@@ -275,7 +278,7 @@ fn produce(
     var phase: u32 = 0;
     var tile_index = walk.first;
     while (tile_index < walk.count) : (tile_index += walk.step) {
-        const tile = tileOf(tile_index, walk.tiles_m, walk.tiles_n);
+        const tile = tileOf(tile_index, walk);
         produceTile(
             recipe,
             operation,
@@ -741,7 +744,7 @@ fn drain(
         tile_index += walk.step;
         local += 1;
     }) {
-        const tile = tileOf(tile_index, walk.tiles_m, walk.tiles_n);
+        const tile = tileOf(tile_index, walk);
         const stage = local % 2;
         waitPhase(&Shared.accumulator_full[stage], (local / 2) % 2, null);
         tcgen05.fence(.after_thread_sync);
@@ -1024,6 +1027,8 @@ fn multiply(
     terms: Terms,
     sizes: Sizes,
     tiles: [2]u32,
+    panel: u32,
+    by_columns: u32,
 ) void {
     const thread = @workItemId(0);
     const warp = thread / 32;
@@ -1034,6 +1039,8 @@ fn multiply(
         .count = tiles[0] * tiles[1],
         .tiles_m = tiles[0],
         .tiles_n = tiles[1],
+        .panel = @max(@as(u32, 1), panel),
+        .by_columns = by_columns != 0,
     };
     const storage = tma.sharedAddress(&Shared.storage);
     const layout: Layout = .{
@@ -1091,6 +1098,8 @@ pub fn Entry(comptime recipe: Recipe, comptime operation: Operation) type {
             scale_blocks: u32,
             b_blocks: u32,
             residual_stride: u32,
+            panel: u32,
+            by_columns: u32,
         ) callconv(kernel) void {
             const maps: Maps = .{
                 .a = &a_map,
@@ -1126,6 +1135,8 @@ pub fn Entry(comptime recipe: Recipe, comptime operation: Operation) type {
                 terms,
                 sizes,
                 tiles,
+                panel,
+                by_columns,
             );
         }
     };
@@ -1151,6 +1162,8 @@ pub const LowRankEntry = struct {
         tiles_n: u32,
         scale_blocks: u32,
         rank_steps: u32,
+        panel: u32,
+        by_columns: u32,
     ) callconv(kernel) void {
         const maps: Maps = .{
             .a = &a_map,
@@ -1186,6 +1199,8 @@ pub const LowRankEntry = struct {
             terms,
             sizes,
             tiles,
+            panel,
+            by_columns,
         );
     }
 };
@@ -1211,6 +1226,8 @@ pub fn GluEntry(comptime operation: Operation) type {
             b_blocks: u32,
             gate_first: u32,
             limit: f32,
+            panel: u32,
+            by_columns: u32,
         ) callconv(kernel) void {
             const maps: Maps = .{
                 .a = &a_map,
@@ -1254,6 +1271,8 @@ pub fn GluEntry(comptime operation: Operation) type {
                 terms,
                 sizes,
                 tiles,
+                panel,
+                by_columns,
             );
         }
     };

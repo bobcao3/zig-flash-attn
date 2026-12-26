@@ -31,7 +31,7 @@ pub const Sm90FwdTiling = struct {
     hdim_multiple_of: u32 = 16,
     bottom_aligned: bool = false,
     batch_major: bool = false,
-    l2_swizzle: L2SwizzlePolicy = policy.causal_l2_swizzle,
+    l2_swizzle: L2SwizzlePolicy = policy.default_l2_swizzle,
     scheduling_mode: SchedulingMode = .dynamic,
 
     pub const producer_warps = swizzle.warps_per_warp_group;
@@ -106,10 +106,6 @@ pub fn forwardSm90(head_dim: u32) Sm90FwdTiling {
             .rescale_o_before_gemm = true,
             .use_scheduler_barrier = false,
             .overlap_so_sv = true,
-            .l2_swizzle = &.{
-                policy.capped_causal_l2_swizzle,
-                .{ .masks = .initOne(.causal), .size_l2 = 32 << 20, .min_seqlen_other = 4096 },
-            },
         },
         else => @panic("unsupported head dimension"),
     };
@@ -126,7 +122,6 @@ pub fn forwardSm90Bounded(head_dim: u32) ?Sm90FwdTiling {
         256 => {
             tiling.block_n = 64;
             tiling.overlap_so_sv = false;
-            tiling.l2_swizzle = policy.causal_l2_swizzle;
         },
         else => return null,
     }
@@ -187,7 +182,7 @@ pub const Sm90BwdTiling = struct {
     separate_do_pipeline: bool = false,
     batch_major: bool = false,
     separate_masking_iterations: bool = false,
-    l2_swizzle: L2SwizzlePolicy = &.{},
+    l2_swizzle: L2SwizzlePolicy = policy.default_l2_swizzle,
     scheduling_mode: SchedulingMode = .single_tile,
 
     pub const DqSplit = enum { by_columns, by_rows, none };

@@ -13,6 +13,7 @@ fn withTensorMaps(sm80_tiling: Sm80BwdTiling) Sm80BwdTiling {
     tiling.bulk_reduce = tiling.head_dim == 96 or tiling.head_dim == 128 or tiling.head_dim == 256;
     tiling.p_first = tiling.head_dim == 64;
     tiling.pdl = true;
+    tiling.l2_swizzle = policy.default_l2_swizzle;
     return tiling;
 }
 
@@ -53,6 +54,7 @@ pub fn backwardSm120Variants(comptime head_dim: u32) Variants(Sm80BwdTiling) {
 fn withTma(sm80_tiling: Sm80FwdTiling) Sm80FwdTiling {
     var tiling = sm80_tiling;
     tiling.tma = true;
+    tiling.l2_swizzle = policy.default_l2_swizzle;
     return tiling;
 }
 

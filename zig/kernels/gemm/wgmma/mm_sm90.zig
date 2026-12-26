@@ -75,29 +75,32 @@ inline fn atomIndex(row: u32, block: u32, atoms_per_row: u32) u32 {
     return atom * 512 + (row % 32) * 16 + (row % 128) / 32 * 4 + block % 4;
 }
 
-const Tile = struct { m: u32, n: u32 };
+const Tile = configurations.Tile;
 
-/// Each cluster computes the tiles `first`, `first + stride`, ... of a walk through bands of
-/// `band_pairs` cluster rows, column by column, so that the tiles running at the same time share
-/// rows of `A` and columns of `B` in L2.
+/// Each cluster computes the tiles `first`, `first + stride`, ... of a serpentine walk through
+/// panels of `panel` cluster rows (when `!by_columns`) or `panel` column tiles (when `by_columns`),
+/// so that the tiles running at the same time share rows of `A` and columns of `B` in L2.
 const Walk = struct {
     first: u32,
     stride: u32,
     pairs_m: u32,
     tiles_n: u32,
-    band_pairs: u32,
+    panel: u32,
+    by_columns: bool,
 
     inline fn clusters(walk: Walk) u32 {
         return walk.pairs_m * walk.tiles_n;
     }
 
     inline fn tile(walk: Walk, cluster_index: u32, rank: u32) Tile {
-        const band_size = walk.band_pairs * walk.tiles_n;
-        const band = cluster_index / band_size;
-        const within = cluster_index % band_size;
-        const first = band * walk.band_pairs;
-        const height = @min(walk.band_pairs, walk.pairs_m - first);
-        return .{ .m = 2 * (first + within % height) + rank, .n = within / height };
+        return configurations.rasterTile(
+            cluster_index,
+            walk.pairs_m,
+            walk.tiles_n,
+            walk.panel,
+            walk.by_columns,
+            rank,
+        );
     }
 };
 
@@ -153,8 +156,10 @@ pub fn Kernel(comptime variant: Variant) type {
             k_blocks: u32,
             scale_blocks: u32,
             tiles_n: u32,
+            panel: u32,
+            by_columns: u32,
         ) callconv(.{ .nvptx_kernel = options }) void {
-            start(&a_map, &b_map, tiles_n, .{
+            start(&a_map, &b_map, tiles_n, panel, by_columns, .{
                 .y = y,
                 .s_a = s_a,
                 .s_b = s_b,
@@ -181,8 +186,10 @@ pub fn Kernel(comptime variant: Variant) type {
             tiles_n: u32,
             whole: u32,
             splits: u32,
+            panel: u32,
+            by_columns: u32,
         ) callconv(.{ .nvptx_kernel = options }) void {
-            start(&a_map, &b_map, tiles_n, .{
+            start(&a_map, &b_map, tiles_n, panel, by_columns, .{
                 .y = y,
                 .s_a = s_a,
                 .s_b = s_b,
@@ -213,8 +220,10 @@ pub fn Kernel(comptime variant: Variant) type {
             scale_blocks: u32,
             gate_first: u32,
             limit: f32,
+            panel: u32,
+            by_columns: u32,
         ) callconv(.{ .nvptx_kernel = options }) void {
-            start(&a_map, &b_map, half / (n / 2), .{
+            start(&a_map, &b_map, half / (n / 2), panel, by_columns, .{
                 .y = codes,
                 .s_a = s_a,
                 .s_b = s_b,
@@ -236,6 +245,8 @@ pub fn Kernel(comptime variant: Variant) type {
             a_map: *const tma.TensorMap,
             b_map: *const tma.TensorMap,
             tiles_n: u32,
+            panel: u32,
+            by_columns: u32,
             problem: Problem,
         ) void {
             const m = problem.m;
@@ -248,7 +259,8 @@ pub fn Kernel(comptime variant: Variant) type {
                 .stride = nvptx.nctaid(0) / ctas,
                 .pairs_m = std.math.divCeil(u32, m, 2 * tile_m) catch unreachable,
                 .tiles_n = tiles_n,
-                .band_pairs = variant.band_pairs,
+                .panel = @max(@as(u32, 1), panel),
+                .by_columns = by_columns != 0,
             };
             if (tid == 0) ring.init(1, 4 * variant.consumers * ctas);
             cluster.sync();

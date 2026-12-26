@@ -551,3 +551,547 @@ test "multi-arch workspace exact <= bound for all attention ops" {
         }
     }
 }
+
+test "FlashAttention L2 swizzle: dynamic l2_bytes, swizzleFactor, section bijection, and multi-arch policy coverage" {
+    const Rule = configs.L2SwizzleRule;
+    const Mask = configs.Mask;
+    const alloc = std.testing.allocator;
+
+    // 1. Dynamic device L2 sizing (3/4 of device L2, 16 MiB fallback, explicit & unlimited preserved)
+    try std.testing.expectEqual(Rule.default_l2_bytes, Rule.effectiveL2Bytes(Rule.device_l2, 0));
+    try std.testing.expectEqual(@as(u32, 30 << 20), Rule.effectiveL2Bytes(Rule.device_l2, 40 << 20)); // A100 40 MiB
+    try std.testing.expectEqual(@as(u32, 37_500_000), Rule.effectiveL2Bytes(Rule.device_l2, 50_000_000)); // H100 50 MB
+    try std.testing.expectEqual(@as(u32, 72 << 20), Rule.effectiveL2Bytes(Rule.device_l2, 96 << 20)); // Ada 96 MiB
+    try std.testing.expectEqual(@as(u32, 96 << 20), Rule.effectiveL2Bytes(Rule.device_l2, 128 << 20)); // Blackwell 128 MiB
+    try std.testing.expectEqual(@as(u32, 32 << 20), Rule.effectiveL2Bytes(32 << 20, 96 << 20));
+    try std.testing.expectEqual(Rule.unlimited, Rule.effectiveL2Bytes(Rule.unlimited, 96 << 20));
+
+    // 2. swizzleFactor scaling across GPU L2 sizes, head dims, and GQA pack scaling
+    // hd=128 fwd: row_bytes=512, seq=4096 -> 2 MiB per KV head
+    const kv_row_bytes: u32 = 4 * 128;
+    try std.testing.expectEqual(@as(u32, 8), Rule.swizzleFactor(Rule.effectiveL2Bytes(Rule.device_l2, 0), kv_row_bytes, 4096));
+    try std.testing.expectEqual(@as(u32, 8), Rule.swizzleFactor(Rule.effectiveL2Bytes(Rule.device_l2, 40 << 20), kv_row_bytes, 4096));
+    try std.testing.expectEqual(@as(u32, 32), Rule.swizzleFactor(Rule.effectiveL2Bytes(Rule.device_l2, 96 << 20), kv_row_bytes, 4096));
+    try std.testing.expectEqual(@as(u32, 32), Rule.swizzleFactor(Rule.effectiveL2Bytes(Rule.device_l2, 128 << 20), kv_row_bytes, 4096));
+    // Underflow when 1 head exceeds L2 budget -> returns 1
+    try std.testing.expectEqual(@as(u32, 1), Rule.swizzleFactor(1 << 20, kv_row_bytes, 4096));
+    // GQA bwd (qpk=4): row_bytes = 8 * 128 * 4 = 4096, seq=4096 -> 16 MiB per KV head
+    const gqa_bwd_row_bytes: u32 = 8 * 128 * 4;
+    try std.testing.expectEqual(@as(u32, 1), Rule.swizzleFactor(Rule.effectiveL2Bytes(Rule.device_l2, 0), gqa_bwd_row_bytes, 4096));
+    try std.testing.expectEqual(@as(u32, 4), Rule.swizzleFactor(Rule.effectiveL2Bytes(Rule.device_l2, 96 << 20), gqa_bwd_row_bytes, 4096));
+
+    // 3. Section bijection across dense, causal, local, varlen, GQA (including non-divisible remainder sections)
+    const section_cases = [_]struct { num_block: u32, num_hb: u32, l2_minor: u32 }{
+        .{ .num_block = 1, .num_hb = 1, .l2_minor = 1 },
+        .{ .num_block = 16, .num_hb = 16, .l2_minor = 16 },
+        .{ .num_block = 32, .num_hb = 16, .l2_minor = 8 },
+        .{ .num_block = 17, .num_hb = 13, .l2_minor = 4 }, // prime blocks & heads, remainder section of 1
+        .{ .num_block = 9, .num_hb = 23, .l2_minor = 8 }, // remainder section of 7
+        .{ .num_block = 64, .num_hb = 12, .l2_minor = 12 }, // clamped to num_hb
+        .{ .num_block = 5, .num_hb = 37, .l2_minor = 16 }, // 2 full sections + remainder of 5
+    };
+    for (section_cases) |sc| {
+        const total = sc.num_block * sc.num_hb;
+        const seen = try alloc.alloc(bool, total);
+        defer alloc.free(seen);
+        @memset(seen, false);
+        for (0..total) |ti| {
+            const coord = Rule.sectionOf(@intCast(ti), sc.num_block, sc.num_hb, sc.l2_minor);
+            try std.testing.expect(coord.block < sc.num_block);
+            try std.testing.expect(coord.bidhb < sc.num_hb);
+            const flat = coord.block * sc.num_hb + coord.bidhb;
+            try std.testing.expect(!seen[flat]);
+            seen[flat] = true;
+            // Verify L2 section locality: tile falls inside its expected head section
+            const sec_idx = @as(u32, @intCast(ti)) / (sc.l2_minor * sc.num_block);
+            try std.testing.expectEqual(sec_idx, coord.bidhb / sc.l2_minor);
+        }
+        for (seen) |was_seen| try std.testing.expect(was_seen);
+    }
+
+    // 4. Multi-arch policy audit: every arch (sm80, sm90, sm100, sm120) fwd & bwd covers all 5 masks
+    // and obeys `!rule.varlen or rule.block_order == null`.
+    const attn_sources = [_]configs.Source{
+        .flash_fwd_sm80,  .flash_bwd_sm80,
+        .flash_fwd_sm90,  .flash_bwd_sm90,
+        .flash_fwd_sm100, .flash_bwd_sm100,
+        .flash_fwd_sm120, .flash_bwd_sm120,
+    };
+    inline for (attn_sources) |src| {
+        inline for (comptime src.headDims()) |hd| {
+            const variants = comptime configs.variants(src, hd);
+            inline for (variants) |v| {
+                // Every rule with varlen=true must have block_order == null.
+                for (v.tiling.l2_swizzle) |rule| {
+                    try std.testing.expect(!rule.varlen or rule.block_order == null);
+                }
+                // Check non-split_kv, non-batch_major-varlen, non-inter_seq-fwd variants have full mask coverage
+                const skip = v.specialization.split_kv or
+                    (v.specialization.inter_sequence and (src == .flash_fwd_sm80)) or
+                    (v.tiling.batch_major and v.specialization.inputs == .varlen);
+                if (!skip) {
+                    try std.testing.expect(v.tiling.l2_swizzle.len > 0);
+                    inline for (std.enums.values(Mask)) |m| {
+                        var covered = false;
+                        for (v.tiling.l2_swizzle) |rule| {
+                            if (rule.masks.contains(m)) {
+                                if (v.specialization.inputs != .varlen or rule.varlen) {
+                                    covered = true;
+                                }
+                            }
+                        }
+                        try std.testing.expect(covered);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Exact formula mirror of `gemm_sm80.rasterPosition` and `fp8_gemm_sm89.Gemm(...).Problem.tileAt`.
+fn sm80Sm89SerpentineTile(
+    panel: u32,
+    by_columns: bool,
+    tile: u32,
+    tiles_m: u32,
+    tiles_n: u32,
+) struct { row_tile: u32, column_tile: u32 } {
+    if (!by_columns) {
+        const panel_idx = tile / (panel * tiles_n);
+        const first = panel_idx * panel;
+        const height = @min(panel, tiles_m - first);
+        const within = tile - first * tiles_n;
+        const col = within / height;
+        const column_tile = if ((panel_idx & 1) == 1) tiles_n - 1 - col else col;
+        return .{ .row_tile = first + within % height, .column_tile = column_tile };
+    }
+    const panel_idx = tile / (panel * tiles_m);
+    const first = panel_idx * panel;
+    const width = @min(panel, tiles_n - first);
+    const within = tile - first * tiles_m;
+    const row = within / width;
+    const row_tile = if ((panel_idx & 1) == 1) tiles_m - 1 - row else row;
+    return .{ .row_tile = row_tile, .column_tile = first + within % width };
+}
+
+test "SM80/SM89 serpentine raster tile mapping is a bijection across odd/non-divisible grids" {
+    const alloc = std.testing.allocator;
+    const grids = [_][2]u32{
+        .{ 1, 1 },
+        .{ 1, 7 },
+        .{ 7, 1 },
+        .{ 2, 3 },
+        .{ 3, 5 },
+        .{ 5, 7 },
+        .{ 8, 13 },
+        .{ 9, 15 },
+        .{ 17, 19 },
+        .{ 33, 47 },
+        .{ 65, 48 },
+    };
+
+    for (grids) |g| {
+        const tm = g[0];
+        const tn = g[1];
+        const total = tm * tn;
+        const seen = try alloc.alloc(bool, total);
+        defer alloc.free(seen);
+
+        for ([_]bool{ false, true }) |by_col| {
+            var panel: u32 = 1;
+            while (panel <= 32) : (panel += 1) {
+                @memset(seen, false);
+                var idx: u32 = 0;
+                while (idx < total) : (idx += 1) {
+                    const pos = sm80Sm89SerpentineTile(panel, by_col, idx, tm, tn);
+                    try std.testing.expect(pos.row_tile < tm);
+                    try std.testing.expect(pos.column_tile < tn);
+                    const flat = pos.row_tile * tn + pos.column_tile;
+                    try std.testing.expect(!seen[flat]);
+                    seen[flat] = true;
+                }
+                for (seen) |v| try std.testing.expect(v);
+            }
+        }
+    }
+}
+
+test "SM80/SM89 GEMM selectors return valid bounded raster parameters across all shapes and kinds" {
+    const sel = host.select.gemm;
+    const sm80_arches = [_]u32{ 80, 86, 89 };
+    const sm_counts = [_]u32{ 48, 108, 142 };
+    const ms = [_]u32{ 1, 4, 8, 13, 16, 32, 33, 65, 128, 1024, 1124, 4096, 4136, 4196, 8192, 8232, 8392 };
+
+    // 1. selectGemmSm80 (store_bf16, store_f32, gated, including split-tail)
+    for (sm80_arches) |arch| {
+        for (sm_counts) |sms| {
+            const dev = DeviceInfo.synthetic(arch, sms);
+            for (ms) |m| {
+                for ([_]u32{ 256, 512, 6144, 8192 }) |n| {
+                    for ([_]u32{ 512, 6144 }) |k| {
+                        for (std.enums.values(sel.GemmKind)) |kind| {
+                            const p = sel.selectGemmSm80(dev, kind, m, n, k);
+                            try std.testing.expect(p.panel >= 1);
+                            try std.testing.expect(p.by_columns <= 1);
+                            const major = if (p.by_columns == 1) p.tiles_n else p.tiles_m;
+                            try std.testing.expect(p.panel <= @max(@as(u32, 1), major));
+                            if (p.tail_n > 0) {
+                                try std.testing.expect(p.tail_panel >= 1);
+                                try std.testing.expect(p.tail_by_columns <= 1);
+                                const t_major = if (p.tail_by_columns == 1) p.tail_tiles_n else p.tail_tiles_m;
+                                try std.testing.expect(p.tail_panel <= @max(@as(u32, 1), t_major));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. selectFp8GemmSm89 (rowwise, block128, mxfp8; store, gated, glu; std & fast_accum)
+    for (sm_counts) |sms| {
+        const dev = DeviceInfo.synthetic(89, sms);
+        for (ms) |m| {
+            for ([_]u32{ 256, 4096, 8192, 12288 }) |n| {
+                for ([_]u32{ 512, 4096, 6144 }) |k| {
+                    for ([_]sel.Fp8Scaling{ .rowwise, .block128, .mxfp8 }) |scaling| {
+                        for (std.enums.values(sel.Fp8GemmKind)) |kind| {
+                            if (scaling == .mxfp8 and kind == .gated) continue;
+                            for ([_]bool{ false, true }) |fast| {
+                                const p = sel.selectFp8GemmSm89(dev, scaling, kind, fast, true, m, n, k);
+                                try std.testing.expect(p.panel >= 1);
+                                try std.testing.expect(p.along_m <= 1);
+                                const major = if (p.along_m == 1) p.tiles_n else p.tiles_m;
+                                try std.testing.expect(p.panel <= @max(@as(u32, 1), major));
+                                if (p.tail_n > 0) {
+                                    try std.testing.expect(p.tail_panel >= 1);
+                                    try std.testing.expect(p.tail_along_m <= 1);
+                                    const t_major = if (p.tail_along_m == 1) p.tail_tiles_n else p.tail_tiles_m;
+                                    try std.testing.expect(p.tail_panel <= @max(@as(u32, 1), t_major));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. selectFp8MmQkRmsNormRope (SM89 fused & unfused, std & fast_accum)
+    for (sm_counts) |sms| {
+        const dev = DeviceInfo.synthetic(89, sms);
+        for (ms) |m| {
+            for ([_]u32{ 1024, 4096 }) |attn_dim| {
+                for ([_]u32{ 512, 4096 }) |k| {
+                    for ([_]u32{ 64, 128 }) |head_dim| {
+                        for ([_]bool{ false, true }) |fast| {
+                            const qp = try sel.selectFp8MmQkRmsNormRope(dev, m, attn_dim, k, head_dim, false, fast);
+                            const sp = if (qp.sm89_plan) |s| s else qp.mm_plan.?.sm89_plan.?;
+                            try std.testing.expect(sp.panel >= 1);
+                            try std.testing.expect(sp.along_m <= 1);
+                            const major = if (sp.along_m == 1) sp.tiles_n else sp.tiles_m;
+                            try std.testing.expect(sp.panel <= @max(@as(u32, 1), major));
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn sm120RasterPosition(
+    panel: u32,
+    by_columns: bool,
+    tile: u32,
+    tiles_m: u32,
+    tiles_n: u32,
+) struct { row_tile: u32, column_tile: u32 } {
+    if (!by_columns) {
+        const p = @max(@as(u32, 1), @min(panel, tiles_m));
+        const panel_idx = tile / (p * tiles_n);
+        const first = panel_idx * p;
+        const height = @min(p, tiles_m - first);
+        const within = tile - first * tiles_n;
+        const col = within / height;
+        const column_tile = if (panel_idx & 1 == 1) tiles_n - 1 - col else col;
+        return .{ .row_tile = first + within % height, .column_tile = column_tile };
+    }
+    const p = @max(@as(u32, 1), @min(panel, tiles_n));
+    const panel_idx = tile / (p * tiles_m);
+    const first = panel_idx * p;
+    const width = @min(p, tiles_n - first);
+    const within = tile - first * tiles_m;
+    const row = within / width;
+    const row_tile = if (panel_idx & 1 == 1) tiles_m - 1 - row else row;
+    return .{ .row_tile = row_tile, .column_tile = first + within % width };
+}
+
+test "sm120 gemm rasterPosition bijection, serpentine order, and split-K coverage" {
+    const alloc = std.testing.allocator;
+    const max_tiles = 33 * 48;
+    const seen = try alloc.alloc(bool, max_tiles);
+    defer alloc.free(seen);
+
+    const tile_ms = [_]u32{ 1, 2, 3, 4, 5, 7, 8, 13, 16, 17, 32, 33 };
+    const tile_ns = [_]u32{ 1, 2, 3, 4, 5, 7, 8, 15, 16, 24, 31, 32, 47, 48 };
+    const panels = [_]u32{ 0, 1, 2, 3, 4, 5, 7, 8, 12, 16 };
+
+    for (tile_ms) |tm| {
+        for (tile_ns) |tn| {
+            const total = tm * tn;
+            for (panels) |panel| {
+                for ([_]bool{ false, true }) |by_col| {
+                    @memset(seen[0..total], false);
+                    for (0..total) |cta_usize| {
+                        const cta: u32 = @intCast(cta_usize);
+                        const pos = sm120RasterPosition(panel, by_col, cta, tm, tn);
+                        try std.testing.expect(pos.row_tile < tm);
+                        try std.testing.expect(pos.column_tile < tn);
+                        const idx = pos.row_tile * tn + pos.column_tile;
+                        try std.testing.expect(!seen[idx]);
+                        seen[idx] = true;
+                    }
+                    for (seen[0..total]) |visited| try std.testing.expect(visited);
+
+                    // Serpentine direction check on first two panels when both exist.
+                    const eff_p = @max(@as(u32, 1), @min(panel, if (by_col) tn else tm));
+                    if (!by_col and eff_p < tm and tn >= 2) {
+                        const p0_start = sm120RasterPosition(panel, false, 0, tm, tn);
+                        const p1_start = sm120RasterPosition(panel, false, eff_p * tn, tm, tn);
+                        try std.testing.expectEqual(@as(u32, 0), p0_start.column_tile);
+                        try std.testing.expectEqual(tn - 1, p1_start.column_tile);
+                    }
+                    if (by_col and eff_p < tn and tm >= 2) {
+                        const p0_start = sm120RasterPosition(panel, true, 0, tm, tn);
+                        const p1_start = sm120RasterPosition(panel, true, eff_p * tm, tm, tn);
+                        try std.testing.expectEqual(@as(u32, 0), p0_start.row_tile);
+                        try std.testing.expectEqual(tm - 1, p1_start.row_tile);
+                    }
+                }
+            }
+        }
+    }
+
+    // Split-K mapping bijection: DP bands [0..whole_bands) x [0..tiles_n) + tail {split_band} x [0..tiles_n) x [0..splits)
+    const whole_bands_list = [_]u32{ 0, 1, 2, 3, 5, 11, 17 };
+    const split_tns = [_]u32{ 1, 2, 3, 7, 16, 32 };
+    const splits_list = [_]u32{ 2, 3, 4, 8 };
+    const split_panels = [_]u32{ 0, 1, 2, 4, 8, 16 };
+    const tail_seen = try alloc.alloc(bool, 32 * 8);
+    defer alloc.free(tail_seen);
+
+    for (whole_bands_list) |wb| {
+        for (split_tns) |tn| {
+            const dp_ctas = wb * tn;
+            for (splits_list) |sp| {
+                const tail_ctas = sp * tn;
+                const total_ctas = dp_ctas + tail_ctas;
+                for (split_panels) |panel| {
+                    for ([_]bool{ false, true }) |by_col| {
+                        @memset(seen[0..dp_ctas], false);
+                        @memset(tail_seen[0..tail_ctas], false);
+                        for (0..total_ctas) |cta_usize| {
+                            const cta: u32 = @intCast(cta_usize);
+                            if (cta < dp_ctas) {
+                                const pos = sm120RasterPosition(panel, by_col, cta, wb, tn);
+                                try std.testing.expect(pos.row_tile < wb);
+                                try std.testing.expect(pos.column_tile < tn);
+                                const idx = pos.row_tile * tn + pos.column_tile;
+                                try std.testing.expect(!seen[idx]);
+                                seen[idx] = true;
+                            } else {
+                                const tail_idx = cta - dp_ctas;
+                                const col_tile = tail_idx % tn;
+                                const split = tail_idx / tn;
+                                try std.testing.expect(col_tile < tn);
+                                try std.testing.expect(split < sp);
+                                const idx = col_tile * sp + split;
+                                try std.testing.expect(!tail_seen[idx]);
+                                tail_seen[idx] = true;
+                            }
+                        }
+                        for (seen[0..dp_ctas]) |visited| try std.testing.expect(visited);
+                        for (tail_seen[0..tail_ctas]) |visited| try std.testing.expect(visited);
+                    }
+                }
+            }
+        }
+    }
+
+    // Verify SM120 selector populates valid L2-aware raster params and 1D grids across all entry points.
+    const sel_gemm = host.select.gemm;
+    var dev_l2_96 = DeviceInfo.synthetic(120, 170);
+    dev_l2_96.l2_cache_bytes = 96 * 1024 * 1024;
+    var dev_l2_0 = dev_l2_96;
+    dev_l2_0.l2_cache_bytes = 0;
+
+    for ([_]DeviceInfo{ dev_l2_96, dev_l2_0 }) |dev| {
+        // Wide tiled (no tail), low-rank, tail-band split, and split-K
+        const p_tiled = try sel_gemm.selectFp8Mm(dev, .mxfp8, 2048, 4096, 4096, 4096, false, false, false, false, false);
+        try std.testing.expect(p_tiled.panel >= 1);
+        try std.testing.expect(p_tiled.by_columns <= 1);
+        try std.testing.expect(p_tiled.tail_panel >= 1);
+        try std.testing.expect(p_tiled.tail_by_columns <= 1);
+        try std.testing.expectEqual(@as(u32, 1), p_tiled.launch.grid[1]);
+        try std.testing.expectEqual(@as(u32, 1), p_tiled.launch.grid[2]);
+
+        const p_lr = try sel_gemm.selectFp8Mm(dev, .mxfp8, 4096, 4096, 4096, 4096, false, false, true, false, false);
+        try std.testing.expectEqual(sel_gemm.ArchPath.sm120_tiled, p_lr.path);
+        try std.testing.expect(p_lr.panel >= 1);
+        try std.testing.expect(p_lr.by_columns <= 1);
+        try std.testing.expectEqual(@as(u32, 32 * 16), p_lr.launch.grid[0]);
+        try std.testing.expectEqual(@as(u32, 1), p_lr.launch.grid[1]);
+
+        const p_glu = try sel_gemm.selectFp8MmGlu(dev, .mxfp8, .swiglu, 4096, 4096, 4096, 4096, false, false);
+        try std.testing.expect(p_glu.fused);
+        try std.testing.expect(p_glu.panel >= 1);
+        try std.testing.expect(p_glu.by_columns <= 1);
+        try std.testing.expectEqual(@as(u32, 32 * 32), p_glu.launch.grid[0]);
+        try std.testing.expectEqual(@as(u32, 1), p_glu.launch.grid[1]);
+
+        const p_qkv = try sel_gemm.selectFp8MmQkRmsNormRope(dev, 4096, 2048, 4096, 128, false, false);
+        try std.testing.expect(p_qkv.fused);
+        try std.testing.expect(p_qkv.panel >= 1);
+        try std.testing.expect(p_qkv.by_columns <= 1);
+        try std.testing.expectEqual(@as(u32, 32 * 24), p_qkv.launch.grid[0]);
+        try std.testing.expectEqual(@as(u32, 1), p_qkv.launch.grid[1]);
+
+        if (dev.l2_cache_bytes == 0) {
+            try std.testing.expectEqual(@as(u32, 1), p_lr.panel);
+            try std.testing.expectEqual(@as(u32, 1), p_glu.panel);
+            try std.testing.expectEqual(@as(u32, 1), p_qkv.panel);
+        } else {
+            try std.testing.expect(p_lr.panel > 1);
+            try std.testing.expect(p_glu.panel > 1);
+            try std.testing.expect(p_qkv.panel > 1);
+        }
+    }
+
+    // Verify SM120 split-K and tail_bands paths specifically.
+    const p_split = try sel_gemm.selectFp8Mm(dev_l2_96, .mxfp8, 128 * 11, 4096, 4096, 4096, false, false, false, false, false);
+    if (p_split.path == .sm120_split) {
+        try std.testing.expect(p_split.splits >= 2);
+        try std.testing.expect(p_split.panel >= 1);
+        try std.testing.expectEqual((p_split.bands - 1 + p_split.splits) * 16, p_split.launch.grid[0]);
+        try std.testing.expectEqual(@as(u32, 1), p_split.launch.grid[1]);
+    }
+    const p_b128_tail = try sel_gemm.selectFp8Mm(dev_l2_96, .fp8_b128_e8m0, 128 * 11, 4096, 4096, 4096, false, false, false, false, false);
+    try std.testing.expectEqual(sel_gemm.ArchPath.sm120_tiled, p_b128_tail.path);
+    try std.testing.expect(p_b128_tail.panel >= 1);
+    try std.testing.expect(p_b128_tail.tail_panel >= 1);
+    try std.testing.expectEqual((p_b128_tail.bands - p_b128_tail.tail_bands) * 16, p_b128_tail.launch.grid[0]);
+    try std.testing.expectEqual(@as(u32, 1), p_b128_tail.launch.grid[1]);
+}
+
+test "mm_sm90 cluster-pair and mm_sm100 serpentine rasterization bijections and L2 host plans" {
+    const alloc = std.testing.allocator;
+    const sm90_cfg = configs.ops.mm_sm90;
+    const sm100_cfg = configs.ops.mm_sm100;
+
+    // Cover odd, prime, non-divisible, single-row, single-col, and wide/tall grids.
+    const dims = [_]u32{ 1, 2, 3, 5, 7, 8, 11, 13, 17, 25 };
+    const panels = [_]u32{ 0, 1, 2, 3, 4, 5, 7, 8, 9, 12, 16, 32 };
+
+    for (dims) |dm| {
+        for (dims) |dn| {
+            const total = dm * dn;
+            const seen_sm90 = try alloc.alloc(bool, total * 2);
+            defer alloc.free(seen_sm90);
+            const seen_sm100 = try alloc.alloc(bool, total);
+            defer alloc.free(seen_sm100);
+
+            for (panels) |panel| {
+                for ([_]bool{ false, true }) |by_columns| {
+                    @memset(seen_sm90, false);
+                    @memset(seen_sm100, false);
+
+                    for (0..total) |idx_usize| {
+                        const idx: u32 = @intCast(idx_usize);
+
+                        // SM90 2-CTA cluster lockstep: rank 0 and rank 1 must share pair_row and n.
+                        const t0 = sm90_cfg.rasterTile(idx, dm, dn, panel, by_columns, 0);
+                        const t1 = sm90_cfg.rasterTile(idx, dm, dn, panel, by_columns, 1);
+                        try std.testing.expectEqual(t0.n, t1.n);
+                        try std.testing.expectEqual(@as(u32, 0), t0.m & 1);
+                        try std.testing.expectEqual(t0.m + 1, t1.m);
+                        try std.testing.expect(t0.m / 2 < dm);
+                        try std.testing.expect(t0.n < dn);
+                        const flat0 = t0.m * dn + t0.n;
+                        const flat1 = t1.m * dn + t1.n;
+                        try std.testing.expect(!seen_sm90[flat0]);
+                        try std.testing.expect(!seen_sm90[flat1]);
+                        seen_sm90[flat0] = true;
+                        seen_sm90[flat1] = true;
+
+                        // SM100 2-CTA cluster tile bijection.
+                        const s = sm100_cfg.rasterTile(idx, dm, dn, panel, by_columns);
+                        try std.testing.expect(s.m < dm);
+                        try std.testing.expect(s.n < dn);
+                        try std.testing.expectEqual(t0.m / 2, s.m);
+                        try std.testing.expectEqual(t0.n, s.n);
+                        const flat_s = s.m * dn + s.n;
+                        try std.testing.expect(!seen_sm100[flat_s]);
+                        seen_sm100[flat_s] = true;
+                    }
+
+                    for (seen_sm90) |visited| try std.testing.expect(visited);
+                    for (seen_sm100) |visited| try std.testing.expect(visited);
+                }
+            }
+        }
+    }
+
+    // Verify serpentine reversal at panel boundary (panel 0 sweeps forward, panel 1 reverses).
+    {
+        // by_columns = false, dm = 5, dn = 4, panel = 2 -> panel 0 covers rows 0..1, panel 1 covers rows 2..3.
+        const end_p0 = sm100_cfg.rasterTile(2 * 4 - 1, 5, 4, 2, false);
+        const start_p1 = sm100_cfg.rasterTile(2 * 4, 5, 4, 2, false);
+        try std.testing.expectEqual(@as(u32, 3), end_p0.n);
+        try std.testing.expectEqual(@as(u32, 3), start_p1.n);
+        try std.testing.expectEqual(@as(u32, 1), end_p0.m);
+        try std.testing.expectEqual(@as(u32, 2), start_p1.m);
+
+        // by_columns = true, dm = 5, dn = 4, panel = 2 -> panel 0 covers cols 0..1, panel 1 covers cols 2..3.
+        const end_c0 = sm100_cfg.rasterTile(2 * 5 - 1, 5, 4, 2, true);
+        const start_c1 = sm100_cfg.rasterTile(2 * 5, 5, 4, 2, true);
+        try std.testing.expectEqual(@as(u32, 4), end_c0.m);
+        try std.testing.expectEqual(@as(u32, 4), start_c1.m);
+        try std.testing.expectEqual(@as(u32, 1), end_c0.n);
+        try std.testing.expectEqual(@as(u32, 2), start_c1.n);
+    }
+
+    // Verify SM90 and SM100 host selection computes valid L2-aware panel and by_columns plans.
+    const sel = host.select.gemm;
+    const sm90_dev = DeviceInfo.synthetic(90, 132);
+    const sm100_dev = DeviceInfo.synthetic(100, 148);
+
+    // Tall-A vs Wide-B flips by_columns when B < A vs A < B.
+    const sm90_wide_b = try sel.selectFp8Mm(sm90_dev, .fp8_b128_e8m0, 1024, 16384, 16384, 4096, false, false, false, false, false);
+    const sm90_tall_a = try sel.selectFp8Mm(sm90_dev, .fp8_b128_e8m0, 16384, 1024, 1024, 4096, false, false, false, false, false);
+    try std.testing.expect(sm90_wide_b.panel >= 1);
+    try std.testing.expect(sm90_tall_a.panel >= 1);
+    try std.testing.expectEqual(@as(u32, 0), sm90_wide_b.by_columns);
+    try std.testing.expectEqual(@as(u32, 1), sm90_tall_a.by_columns);
+
+    const sm90_glu = try sel.selectFp8MmGlu(sm90_dev, .fp8_b128_e8m0, .swiglu, 4096, 4096, 4096, 4096, false, false);
+    try std.testing.expect(sm90_glu.fused);
+    try std.testing.expect(sm90_glu.panel >= 1);
+    try std.testing.expect(sm90_glu.by_columns <= 1);
+
+    const sm100_wide_b = try sel.selectFp8Mm(sm100_dev, .mxfp8, 1024, 16384, 16384, 4096, false, false, false, false, false);
+    const sm100_tall_a = try sel.selectFp8Mm(sm100_dev, .mxfp8, 16384, 1024, 1024, 4096, false, false, false, false, false);
+    const sm100_atb = try sel.selectFp8Mm(sm100_dev, .mxfp8, 16384, 1024, 1024, 4096, false, false, false, true, false);
+    const sm100_lr = try sel.selectFp8Mm(sm100_dev, .mxfp8, 4096, 4096, 4096, 4096, false, false, true, false, false);
+    try std.testing.expect(sm100_wide_b.panel >= 1);
+    try std.testing.expect(sm100_tall_a.panel >= 1);
+    try std.testing.expectEqual(@as(u32, 0), sm100_wide_b.by_columns);
+    try std.testing.expectEqual(@as(u32, 1), sm100_tall_a.by_columns);
+    try std.testing.expectEqual(sm100_tall_a.panel, sm100_atb.panel);
+    try std.testing.expectEqual(sm100_tall_a.by_columns, sm100_atb.by_columns);
+    try std.testing.expect(sm100_lr.panel >= 1);
+
+    const sm100_glu = try sel.selectFp8MmGlu(sm100_dev, .mxfp8, .swiglu, 4096, 4096, 4096, 4096, false, false);
+    try std.testing.expect(sm100_glu.fused);
+    try std.testing.expect(sm100_glu.panel >= 1);
+    try std.testing.expect(sm100_glu.by_columns <= 1);
+}

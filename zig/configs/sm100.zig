@@ -22,9 +22,7 @@ pub const Sm100FwdTiling = struct {
     ex2_emulated_pairs: u32 = 0,
     ex2_emulation_placement: Ex2EmulationPlacement = .interleaved,
     load_backoff_ns: u32 = 0,
-    l2_swizzle: L2SwizzlePolicy = &.{
-        .{ .masks = Mask.bounded, .size_l2 = 64 << 20, .varlen = true },
-    },
+    l2_swizzle: L2SwizzlePolicy = policy.default_l2_swizzle,
     late_row_sum: bool = false,
     counts_ties_every_block: bool = false,
     p_split_pairs: u32 = 0,
@@ -83,7 +81,7 @@ pub fn forwardSm100(head_dim: u32) Sm100FwdTiling {
             .kv_stage = 8,
             .ex2_emulated_pairs = 2,
             .l2_swizzle = &.{
-                .{ .masks = .initOne(.dense), .size_l2 = 16 << 20, .varlen = true },
+                .{ .masks = .initOne(.dense), .size_l2 = L2SwizzleRule.device_l2, .varlen = true },
                 .{ .masks = Mask.bounded, .size_l2 = L2SwizzleRule.unlimited, .varlen = true },
             },
             .p_split_pairs = 40,
@@ -248,6 +246,7 @@ pub const Sm100BwdTiling = struct {
     pub const lpt_l2_swizzle = [_]L2SwizzleRule{
         lptL2Swizzle(.initMany(&.{ .causal, .local_right }), .ascending),
         lptL2Swizzle(.initOne(.local_left), .descending),
+        .{ .masks = .full, .size_l2 = L2SwizzleRule.device_l2, .varlen = true },
     };
 
     fn lptL2Swizzle(masks: std.EnumSet(Mask), block_order: BlockOrder) L2SwizzleRule {
@@ -317,7 +316,7 @@ pub fn backwardSm100(head_dim: u32) Sm100BwdTiling {
             .block_m = 64,
             .block_n = 64,
             .dq_block_m = 256,
-            .l2_swizzle = &.{},
+            .l2_swizzle = policy.default_l2_swizzle,
         },
         else => @panic("unsupported head dimension"),
     };
@@ -339,7 +338,6 @@ pub fn backwardSm100Variants(comptime head_dim: u32) Variants(Sm100BwdTiling) {
             .q_stage = 1,
             .use_2cta_instrs = true,
             .min_qhead_per_split = 0,
-            .l2_swizzle = &.{},
             .use_tma_store = true,
         };
         var grouped_varlen = policy.varlen_sorted;

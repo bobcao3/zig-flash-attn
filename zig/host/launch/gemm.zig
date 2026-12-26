@@ -1333,8 +1333,11 @@ fn launchFp8MmWithPlan(
             var p_kb = k_blocks;
             var p_scb = scale_blocks;
             var p_tn = types.ceilDiv(padded_n, plan.tile_n);
+            var p_panel = plan.panel;
+            var p_by_col = plan.by_columns;
             var args = [_]?*anyopaque{
-                &p_am, &p_bm, &p_y, &p_sa, &p_sb, &p_bias, &p_m, &p_w, &p_kb, &p_scb, &p_tn,
+                &p_am, &p_bm, &p_y,   &p_sa, &p_sb,    &p_bias,   &p_m,
+                &p_w,  &p_kb, &p_scb, &p_tn, &p_panel, &p_by_col,
             };
             try driver.launch(func, plan.launch, &args, stream);
         },
@@ -1363,9 +1366,12 @@ fn launchFp8MmWithPlan(
             var p_tn = tiles_n;
             var p_whole = plan.whole;
             var p_splits = plan.splits;
+            var p_panel = plan.panel;
+            var p_by_col = plan.by_columns;
             var args = [_]?*anyopaque{
-                &p_am, &p_bm, &p_y,  &p_sa,  &p_sb, &p_part,  &p_cnt,
-                &p_m,  &p_w,  &p_kb, &p_scb, &p_tn, &p_whole, &p_splits,
+                &p_am,    &p_bm,     &p_y,  &p_sa,  &p_sb, &p_part,  &p_cnt,
+                &p_m,     &p_w,      &p_kb, &p_scb, &p_tn, &p_whole, &p_splits,
+                &p_panel, &p_by_col,
             };
             try driver.launch(func, plan.launch, &args, stream);
         },
@@ -1461,6 +1467,8 @@ fn launchFp8MmWithPlan(
             var p_tm = tiles_m;
             var p_tn = tiles_n;
             var p_sb = scale_blocks;
+            var p_panel = plan.panel;
+            var p_by_col = plan.by_columns;
 
             if (plan.has_low_rank) {
                 const l = low orelse return error.MissingLowRank;
@@ -1472,8 +1480,8 @@ fn launchFp8MmWithPlan(
                 var p_um = up_map;
                 var p_rs = rank / 16;
                 var args = [_]?*anyopaque{
-                    &p_am, &p_bm, &p_asm, &p_bsm, &p_ym, &p_lm, &p_um, &p_bias, &p_res,
-                    &p_m,  &p_n,  &p_kb,  &p_tm,  &p_tn, &p_sb, &p_rs,
+                    &p_am, &p_bm, &p_asm, &p_bsm, &p_ym, &p_lm, &p_um, &p_bias,  &p_res,
+                    &p_m,  &p_n,  &p_kb,  &p_tm,  &p_tn, &p_sb, &p_rs, &p_panel, &p_by_col,
                 };
                 try driver.launch(func, plan.launch, &args, stream);
             } else {
@@ -1483,9 +1491,9 @@ fn launchFp8MmWithPlan(
                 var p_bb = b_blocks;
                 var p_res_s: u32 = if (residual) |r| rowStrideElems(r.dl) else 0;
                 var args = [_]?*anyopaque{
-                    &p_am,   &p_bm,    &p_asm, &p_bsm, &p_ym, &p_ws, &p_rows, &p_cols,
-                    &p_bias, &p_res,   &p_m,   &p_n,   &p_kb, &p_tm, &p_tn,   &p_sb,
-                    &p_bb,   &p_res_s,
+                    &p_am,   &p_bm,    &p_asm,   &p_bsm,    &p_ym, &p_ws, &p_rows, &p_cols,
+                    &p_bias, &p_res,   &p_m,     &p_n,      &p_kb, &p_tm, &p_tn,   &p_sb,
+                    &p_bb,   &p_res_s, &p_panel, &p_by_col,
                 };
                 try driver.launch(func, plan.launch, &args, stream);
             }
@@ -1553,6 +1561,8 @@ fn launchFp8MmWithPlan(
                 var p_n = n;
                 var p_pn = padded_n;
                 var p_k = k;
+                var p_panel = plan.panel;
+                var p_by_col = plan.by_columns;
                 if (plan.has_low_rank) {
                     const l = low orelse return error.MissingLowRank;
                     const u = up orelse return error.MissingLowRank;
@@ -1560,14 +1570,15 @@ fn launchFp8MmWithPlan(
                     var p_up = u.dl.addr();
                     var p_rank = lastDim(l.dl);
                     var args = [_]?*anyopaque{
-                        &p_ma, &p_mb, &p_out, &p_bias, &p_res, &p_sa, &p_sb,
-                        &p_m,  &p_n,  &p_pn,  &p_k,    &p_low, &p_up, &p_rank,
+                        &p_ma,    &p_mb,     &p_out, &p_bias, &p_res, &p_sa, &p_sb,
+                        &p_m,     &p_n,      &p_pn,  &p_k,    &p_low, &p_up, &p_rank,
+                        &p_panel, &p_by_col,
                     };
                     try driver.launch(func, plan.launch, &args, stream);
                 } else {
                     var args = [_]?*anyopaque{
-                        &p_ma, &p_mb, &p_out, &p_bias, &p_res, &p_sa, &p_sb,
-                        &p_m,  &p_n,  &p_pn,  &p_k,
+                        &p_ma, &p_mb, &p_out, &p_bias, &p_res,   &p_sa,     &p_sb,
+                        &p_m,  &p_n,  &p_pn,  &p_k,    &p_panel, &p_by_col,
                     };
                     try driver.launch(func, plan.launch, &args, stream);
                 }
@@ -1599,12 +1610,14 @@ fn launchFp8MmWithPlan(
                 var p_n = n;
                 var p_pn = padded_n;
                 var p_k = k;
+                var p_panel = plan.tail_panel;
+                var p_by_col = plan.tail_by_columns;
                 var args = [_]?*anyopaque{
-                    &p_ma, &p_mb, &p_out, &p_bias, &p_res, &p_sa, &p_sb,
-                    &p_m,  &p_n,  &p_pn,  &p_k,
+                    &p_ma, &p_mb, &p_out, &p_bias, &p_res,   &p_sa,     &p_sb,
+                    &p_m,  &p_n,  &p_pn,  &p_k,    &p_panel, &p_by_col,
                 };
                 const sq_cfg: types.LaunchConfig = .{
-                    .grid = .{ types.ceilDiv(n, 128), plan.tail_bands, 1 },
+                    .grid = .{ plan.tail_bands * types.ceilDiv(n, 128), 1, 1 },
                     .block = .{ sq_kl.threads, 1, 1 },
                     .shared_bytes = sq_kl.shared_bytes,
                 };
@@ -1628,9 +1641,12 @@ fn launchFp8MmWithPlan(
             var p_k = k;
             var p_part = ws_addr;
             var p_sp = plan.splits;
+            var p_panel = plan.panel;
+            var p_by_col = plan.by_columns;
             var args = [_]?*anyopaque{
-                &p_ma, &p_mb, &p_out, &p_bias, &p_res,  &p_sa, &p_sb,
-                &p_m,  &p_n,  &p_pn,  &p_k,    &p_part, &p_sp,
+                &p_ma,     &p_mb, &p_out, &p_bias, &p_res,  &p_sa, &p_sb,
+                &p_m,      &p_n,  &p_pn,  &p_k,    &p_part, &p_sp, &p_panel,
+                &p_by_col,
             };
             try driver.launch(func, plan.launch, &args, stream);
 
@@ -1840,9 +1856,12 @@ pub fn launchGemmGluQuantize(p: GemmGluQuantizeParams, stream: bind.CUstream) !v
             var p_scb = 4 * types.ceilDiv(k, 512);
             var p_gf = gate_first_u32;
             var p_lim = limit_f32;
+            var p_panel = plan.panel;
+            var p_by_col = plan.by_columns;
             var args = [_]?*anyopaque{
-                &p_am, &p_bm,   &p_codes, &p_hsc, &p_z,   &p_sa, &p_sb,
-                &p_m,  &p_half, &p_hid,   &p_kb,  &p_scb, &p_gf, &p_lim,
+                &p_am,    &p_bm,     &p_codes, &p_hsc, &p_z,   &p_sa, &p_sb,
+                &p_m,     &p_half,   &p_hid,   &p_kb,  &p_scb, &p_gf, &p_lim,
+                &p_panel, &p_by_col,
             };
             try driver.launch(func, plan.launch, &args, stream);
             return;
@@ -1874,9 +1893,12 @@ pub fn launchGemmGluQuantize(p: GemmGluQuantizeParams, stream: bind.CUstream) !v
             var p_bb = types.ceilDiv(2 * half, 128);
             var p_gf = gate_first_u32;
             var p_lim = limit_f32;
+            var p_panel = plan.panel;
+            var p_by_col = plan.by_columns;
             var args = [_]?*anyopaque{
-                &p_am, &p_bm,  &p_asm, &p_bsm, &p_zm, &p_codes, &p_hsc, &p_z,
-                &p_m,  &p_hid, &p_kb,  &p_tm,  &p_tn, &p_bb,    &p_gf,  &p_lim,
+                &p_am,    &p_bm,     &p_asm, &p_bsm, &p_zm, &p_codes, &p_hsc, &p_z,
+                &p_m,     &p_hid,    &p_kb,  &p_tm,  &p_tn, &p_bb,    &p_gf,  &p_lim,
+                &p_panel, &p_by_col,
             };
             try driver.launch(func, plan.launch, &args, stream);
             return;
@@ -1900,9 +1922,12 @@ pub fn launchGemmGluQuantize(p: GemmGluQuantizeParams, stream: bind.CUstream) !v
             var p_k = k;
             var p_gf = gate_first_u32;
             var p_lim = limit_f32;
+            var p_panel = plan.panel;
+            var p_by_col = plan.by_columns;
             var args = [_]?*anyopaque{
-                &p_ma, &p_mb,   &p_codes, &p_hsc, &p_z,  &p_sa,  &p_sb,
-                &p_m,  &p_half, &p_hid,   &p_k,   &p_gf, &p_lim,
+                &p_ma,     &p_mb,   &p_codes, &p_hsc, &p_z,  &p_sa,  &p_sb,
+                &p_m,      &p_half, &p_hid,   &p_k,   &p_gf, &p_lim, &p_panel,
+                &p_by_col,
             };
             try driver.launch(func, plan.launch, &args, stream);
             if (plan.use_rowwise_post_quant) {
@@ -2072,9 +2097,12 @@ pub fn launchGemmMxfp8QkRmsNormRope(p: GemmMxfp8QkRmsNormRopeParams, stream: bin
         var p_k = k;
         var p_rw = rope_width;
         var p_eps = eps_f32;
+        var p_panel = plan.panel;
+        var p_by_col = plan.by_columns;
         var args = [_]?*anyopaque{
-            &p_ma,   &p_mb,    &p_q, &p_kv, &p_z, &p_sa, &p_sb,  &p_qks,
-            &p_rope, &p_sbf16, &p_m, &p_ad, &p_k, &p_rw, &p_eps,
+            &p_ma,     &p_mb,    &p_q, &p_kv, &p_z, &p_sa, &p_sb,  &p_qks,
+            &p_rope,   &p_sbf16, &p_m, &p_ad, &p_k, &p_rw, &p_eps, &p_panel,
+            &p_by_col,
         };
         try driver.launch(func, plan.launch, &args, stream);
         return;

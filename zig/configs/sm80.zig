@@ -30,7 +30,6 @@ pub const Sm80BwdSchedule = struct {
             96 => .{
                 .double_buffered_query = true,
                 .plain_loop_barriers = true,
-                .key_block_major = true,
                 .decode_work_twice = true,
             },
             128 => .{
@@ -218,44 +217,53 @@ pub fn forwardSm80Variants(comptime head_dim: u32) Variants(Sm80FwdTiling) {
     comptime {
         const regular = forwardSm80Regular(head_dim);
         var swizzled = regular;
-        if (head_dim != 96) swizzled.l2_swizzle = policy.causal_l2_swizzle;
+        swizzled.l2_swizzle = policy.default_l2_swizzle;
         const small_tiles = forwardSm80SmallTiles(head_dim);
+        const small_tiles_swizzled: ?Sm80FwdTiling = if (small_tiles) |t| blk: {
+            var s = t;
+            s.l2_swizzle = policy.default_l2_swizzle;
+            break :blk s;
+        } else null;
         const sorted_head_dim = head_dim == 64 or head_dim == 128;
         const maxq256: SequenceLimits = .{ .max_seqlen_q = 256 };
         const dense_or_causal: std.EnumSet(Mask) = .initMany(&.{ .dense, .causal });
         var list: VariantList(Sm80FwdTiling) = .{};
         if (sorted_head_dim) list.add(regular, policy.grouped_split_kv);
         list.add(small_tiles orelse regular, policy.split_kv);
-        if (sorted_head_dim) if (small_tiles) |tiling| list.add(tiling, policy.varlenSorted(maxq256));
+        if (sorted_head_dim) if (small_tiles_swizzled) |tiling| list.add(tiling, policy.varlenSorted(maxq256));
         switch (head_dim) {
             72 => {
                 var tiling = forwardSm80(head_dim);
                 tiling.batch_major = true;
                 list.add(tiling, .{ .inputs = .varlen, .limits = .{ .max_seqlen_q = 1024 } });
             },
-            96 => list.add(regular, .{
+            96 => list.add(swizzled, .{
                 .inputs = .varlen,
                 .limits = .{ .min_seqlen_q = 257, .max_seqlen_q = 1024 },
             }),
-            128 => list.add(forwardSm80Short(head_dim), .{
-                .inputs = .varlen,
-                .limits = .{
-                    .min_seqlen_q = 257,
-                    .max_seqlen_q = 2048,
-                    .max_seqlen_k = 2048,
-                    .masks = dense_or_causal,
-                },
-            }),
+            128 => {
+                var short_varlen = forwardSm80Short(head_dim);
+                short_varlen.l2_swizzle = policy.default_l2_swizzle;
+                list.add(short_varlen, .{
+                    .inputs = .varlen,
+                    .limits = .{
+                        .min_seqlen_q = 257,
+                        .max_seqlen_q = 2048,
+                        .max_seqlen_k = 2048,
+                        .masks = dense_or_causal,
+                    },
+                });
+            },
             else => {},
         }
         if (sorted_head_dim) {
-            list.add(regular, policy.varlen_sorted);
+            list.add(swizzled, policy.varlen_sorted);
             list.add(swizzled, policy.grouped_pack);
         }
-        if (small_tiles) |tiling| list.add(tiling, .{ .limits = maxq256 });
+        if (small_tiles_swizzled) |tiling| list.add(tiling, .{ .limits = maxq256 });
         if (head_dim == 128) {
             var short = forwardSm80Short(head_dim);
-            short.l2_swizzle = policy.causal_l2_swizzle;
+            short.l2_swizzle = policy.default_l2_swizzle;
             list.add(short, .{ .limits = .{
                 .max_seqlen_q = 1024,
                 .max_seqlen_k = 2048,
@@ -422,13 +430,16 @@ pub fn backwardSm80SmallTiles(head_dim: u32) ?Sm80BwdTiling {
 
 pub fn backwardSm80Variants(comptime head_dim: u32) Variants(Sm80BwdTiling) {
     comptime {
-        const regular = backwardSm80(head_dim);
+        var regular = backwardSm80(head_dim);
+        regular.l2_swizzle = policy.default_l2_swizzle;
         var interleaved = regular;
         if (head_dim == 64) interleaved.schedule.interleaved_dq_reduction = true;
         if (head_dim == 128) interleaved.skips_padding_rows = true;
-        var swizzled = regular;
-        if (head_dim != 96) swizzled.l2_swizzle = policy.causal_l2_swizzle;
-        const small_tiles = backwardSm80SmallTiles(head_dim);
+        const small_tiles: ?Sm80BwdTiling = if (backwardSm80SmallTiles(head_dim)) |t| blk: {
+            var s = t;
+            s.l2_swizzle = policy.default_l2_swizzle;
+            break :blk s;
+        } else null;
         const maxk128: SequenceLimits = .{ .max_seqlen_k = 128 };
         var list: VariantList(Sm80BwdTiling) = .{};
         if (head_dim == 64 or head_dim == 128) {
@@ -437,7 +448,7 @@ pub fn backwardSm80Variants(comptime head_dim: u32) Variants(Sm80BwdTiling) {
         }
         list.add(interleaved, policy.grouped_head_split);
         if (small_tiles) |tiling| list.add(tiling, .{ .limits = maxk128 });
-        list.add(swizzled, .{});
+        list.add(regular, .{});
         if (policy.hasInterSequence(head_dim)) list.add(interleaved, policy.inter_sequence_sorted);
         return list.slice();
     }

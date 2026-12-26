@@ -48,6 +48,7 @@ num_batch: u32 = 0,
 scheduler_metadata: u64 = 0,
 visibility_bits: u64 = 0,
 window_sizes: u64 = 0,
+l2_bytes: u32 = 0,
 
 /// `pivot_sum` holds `pivot_sum_scale` times the row sums of the BF16 dS. Kernels that sum a row in
 /// parts add the parts with `red.add.f32`, which flushes subnormal inputs and results to zero (PTX

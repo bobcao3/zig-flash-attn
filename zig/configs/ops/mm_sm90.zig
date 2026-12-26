@@ -5,6 +5,45 @@ pub const k_block = 128;
 pub const cluster_ctas = 2;
 pub const wait_limit_ns = 1_000_000_000;
 
+pub const Tile = struct { m: u32, n: u32 };
+
+/// Serpentine cluster-pair rasterization for 2-CTA clusters on SM90. Both CTAs of a cluster
+/// visit the exact same `(pair_row, tile_n)` cluster coordinate in lockstep, with `m = 2 *
+/// pair_row + rank`. Panels of `panel` cluster rows (when `!by_columns`) or `panel` column tiles
+/// (when `by_columns`) reverse sweep direction on odd panels to preserve L2 locality at panel
+/// turns. Safely guards `panel >= 1` and clamps `panel` to the major dimension.
+pub inline fn rasterTile(
+    cluster_index: u32,
+    pairs_m: u32,
+    tiles_n: u32,
+    panel: u32,
+    by_columns: bool,
+    rank: u32,
+) Tile {
+    if (!by_columns) {
+        const p = @min(@max(panel, 1), pairs_m);
+        const panel_size = p * tiles_n;
+        const panel_idx = cluster_index / panel_size;
+        const first = panel_idx * p;
+        const height = @min(p, pairs_m - first);
+        const within = cluster_index - first * tiles_n;
+        const col = within / height;
+        const tile_n = if (panel_idx & 1 == 1) tiles_n - 1 - col else col;
+        const pair_row = first + within % height;
+        return .{ .m = 2 * pair_row + rank, .n = tile_n };
+    }
+    const p = @min(@max(panel, 1), tiles_n);
+    const panel_size = p * pairs_m;
+    const panel_idx = cluster_index / panel_size;
+    const first = panel_idx * p;
+    const width = @min(p, tiles_n - first);
+    const within = cluster_index - first * pairs_m;
+    const row = within / width;
+    const pair_row = if (panel_idx & 1 == 1) pairs_m - 1 - row else row;
+    const tile_n = first + within % width;
+    return .{ .m = 2 * pair_row + rank, .n = tile_n };
+}
+
 pub const Recipe = enum { fp8_b128_e8m0, fp8_b128_fp32, fp8_rowwise };
 pub const Epilogue = enum { store, bias, swiglu, geglu_tanh };
 

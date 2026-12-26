@@ -66,6 +66,41 @@ const Problem = struct {
     k_total: u32 = 0,
 };
 
+pub const Position = struct {
+    row_tile: u32,
+    column_tile: u32,
+};
+
+/// Returns the tile of C of work group `tile`. Work groups visit tiles in serpentine panels of
+/// `panel` tile rows (or `panel` tile columns when `by_columns` holds), reversing sweep direction
+/// on odd panels so adjacent panels reuse tiles of A and B in L2.
+pub inline fn rasterPosition(
+    panel: u32,
+    by_columns: bool,
+    tile: u32,
+    tiles_m: u32,
+    tiles_n: u32,
+) Position {
+    if (!by_columns) {
+        const p = @max(@as(u32, 1), @min(panel, tiles_m));
+        const panel_idx = tile / (p * tiles_n);
+        const first = panel_idx * p;
+        const height = @min(p, tiles_m - first);
+        const within = tile - first * tiles_n;
+        const col = within / height;
+        const column_tile = if (panel_idx & 1 == 1) tiles_n - 1 - col else col;
+        return .{ .row_tile = first + within % height, .column_tile = column_tile };
+    }
+    const p = @max(@as(u32, 1), @min(panel, tiles_n));
+    const panel_idx = tile / (p * tiles_m);
+    const first = panel_idx * p;
+    const width = @min(p, tiles_n - first);
+    const within = tile - first * tiles_m;
+    const row = within / width;
+    const row_tile = if (panel_idx & 1 == 1) tiles_m - 1 - row else row;
+    return .{ .row_tile = row_tile, .column_tile = first + within % width };
+}
+
 const head_dim = configurations.qkv_head_dim;
 const inverse_head_dim: f32 = 1.0 / @as(f32, head_dim);
 
@@ -955,6 +990,18 @@ pub fn Gemm(comptime tile: Tile, comptime epilogue: Epilogue) type {
 
         pub fn Kernel(comptime recipe: Recipe) type {
             return struct {
+                inline fn tilePosition(
+                    m: u32,
+                    col_extent: u32,
+                    panel: u32,
+                    by_columns: u32,
+                ) Position {
+                    const col_step: u32 = if (glu) glu_columns else tile_n;
+                    const tiles_m = (m + tile_m - 1) / tile_m;
+                    const tiles_n = (col_extent + col_step - 1) / col_step;
+                    return rasterPosition(panel, by_columns != 0, @workGroupId(0), tiles_m, tiles_n);
+                }
+
                 pub fn kernel(
                     map_a: tma.TensorMap,
                     map_b: tma.TensorMap,
@@ -967,6 +1014,8 @@ pub fn Gemm(comptime tile: Tile, comptime epilogue: Epilogue) type {
                     n: u32,
                     padded_n: u32,
                     k: u32,
+                    panel: u32,
+                    by_columns: u32,
                 ) callconv(kernel_convention) void {
                     run(&map_a, &map_b, .{
                         .out = out,
@@ -978,11 +1027,12 @@ pub fn Gemm(comptime tile: Tile, comptime epilogue: Epilogue) type {
                         .n = n,
                         .padded_n = padded_n,
                         .k_blocks = (k + tile_k - 1) / tile_k,
-                    });
+                    }, tilePosition(m, n, panel, by_columns));
                 }
 
-                /// Work groups in the rows `split_band + s` of the grid compute the last row
-                /// band over the K blocks of split `s` and write FP32 partials.
+                /// Work groups `[0, split_band * tiles_n)` compute whole row bands with serpentine
+                /// panel rasterization; work groups `[split_band * tiles_n, ...)` compute the last
+                /// row band over the K blocks of split `s` and write FP32 partials.
                 pub fn kernelSplit(
                     map_a: tma.TensorMap,
                     map_b: tma.TensorMap,
@@ -997,11 +1047,21 @@ pub fn Gemm(comptime tile: Tile, comptime epilogue: Epilogue) type {
                     k: u32,
                     partials: u64,
                     splits: u32,
+                    panel: u32,
+                    by_columns: u32,
                 ) callconv(kernel_convention) void {
                     const k_total = (k + tile_k - 1) / tile_k;
                     const split_band = (m + tile_m - 1) / tile_m - 1;
-                    const split = @workGroupId(1) -| split_band;
-                    const partial = @workGroupId(1) >= split_band;
+                    const tiles_n = (n + tile_n - 1) / tile_n;
+                    const dp_ctas = split_band * tiles_n;
+                    const cta_id = @workGroupId(0);
+                    const partial = cta_id >= dp_ctas;
+                    const tail_idx = cta_id -| dp_ctas;
+                    const split = if (partial) tail_idx / tiles_n else 0;
+                    const pos: Position = if (partial)
+                        .{ .row_tile = split_band, .column_tile = tail_idx % tiles_n }
+                    else
+                        rasterPosition(panel, by_columns != 0, cta_id, split_band, tiles_n);
                     const k_first = if (partial) split * k_total / splits else 0;
                     const k_end = if (partial) (split + 1) * k_total / splits else k_total;
                     run(&map_a, &map_b, .{
@@ -1020,7 +1080,7 @@ pub fn Gemm(comptime tile: Tile, comptime epilogue: Epilogue) type {
                         .split_band = split_band,
                         .k_first = k_first,
                         .k_total = k_total,
-                    });
+                    }, pos);
                 }
 
                 pub fn kernelLowRank(
@@ -1038,6 +1098,8 @@ pub fn Gemm(comptime tile: Tile, comptime epilogue: Epilogue) type {
                     low: u64,
                     up: u64,
                     rank: u32,
+                    panel: u32,
+                    by_columns: u32,
                 ) callconv(kernel_convention) void {
                     run(&map_a, &map_b, .{
                         .out = out,
@@ -1052,7 +1114,7 @@ pub fn Gemm(comptime tile: Tile, comptime epilogue: Epilogue) type {
                         .low = low,
                         .up = up,
                         .rank = rank,
-                    });
+                    }, tilePosition(m, n, panel, by_columns));
                 }
 
                 pub fn kernelGlu(
@@ -1069,6 +1131,8 @@ pub fn Gemm(comptime tile: Tile, comptime epilogue: Epilogue) type {
                     k: u32,
                     gate_first: u32,
                     limit: f32,
+                    panel: u32,
+                    by_columns: u32,
                 ) callconv(kernel_convention) void {
                     run(&map_a, &map_b, .{
                         .out = codes,
@@ -1086,7 +1150,7 @@ pub fn Gemm(comptime tile: Tile, comptime epilogue: Epilogue) type {
                         .hidden = hidden,
                         .gate_first = gate_first != 0,
                         .limit = limit,
-                    });
+                    }, tilePosition(m, half, panel, by_columns));
                 }
 
                 pub fn kernelQkv(
@@ -1105,6 +1169,8 @@ pub fn Gemm(comptime tile: Tile, comptime epilogue: Epilogue) type {
                     k: u32,
                     rope_width: u32,
                     eps: f32,
+                    panel: u32,
+                    by_columns: u32,
                 ) callconv(kernel_convention) void {
                     run(&map_a, &map_b, .{
                         .out = 0,
@@ -1125,13 +1191,14 @@ pub fn Gemm(comptime tile: Tile, comptime epilogue: Epilogue) type {
                         .attn_dim = attn_dim,
                         .rope_width = rope_width,
                         .eps = eps,
-                    });
+                    }, tilePosition(m, 3 * attn_dim, panel, by_columns));
                 }
 
                 inline fn run(
                     map_a: *const tma.TensorMap,
                     map_b: *const tma.TensorMap,
                     p: Problem,
+                    pos: Position,
                 ) void {
                     const thread = @workItemId(0);
                     const warp = thread / 32;
@@ -1147,10 +1214,8 @@ pub fn Gemm(comptime tile: Tile, comptime epilogue: Epilogue) type {
                         ring.init(1, configurations.consumer_warps);
                     }
                     nvptx.barrierSyncAligned(.work_group, null);
-                    const grid_row = @workGroupId(1);
-                    const band = if (split_k) @min(grid_row, p.split_band) else grid_row;
-                    const tile_row = band * tile_m;
-                    const tile_column = @workGroupId(0) * if (glu) glu_columns else tile_n;
+                    const tile_row = pos.row_tile * tile_m;
+                    const tile_column = pos.column_tile * if (glu) glu_columns else tile_n;
                     const loader: Loader = .{
                         .map_a = map_a,
                         .map_b = map_b,

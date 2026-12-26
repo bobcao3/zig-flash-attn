@@ -23,6 +23,43 @@ pub const weight_spans = 88;
 pub const weight_table_bytes = weight_spans * weight_span_bytes;
 pub const band_rows = 8;
 
+pub const Tile = struct { m: u32, n: u32 };
+
+/// Serpentine cluster-tile rasterization for 2-CTA clusters on SM100. Both CTAs of a cluster
+/// compute the exact same `(m, n)` 256x256 output tile coordinate so producer, MMA, and epilogue
+/// cluster synchronization stay in lockstep. Panels of `panel` tile rows (when `!by_columns`) or
+/// `panel` tile columns (when `by_columns`) reverse sweep direction on odd panels to preserve L2
+/// locality across panel boundaries. Safely guards `panel >= 1` and clamps `panel` to the major
+/// dimension.
+pub inline fn rasterTile(
+    index: u32,
+    tiles_m: u32,
+    tiles_n: u32,
+    panel: u32,
+    by_columns: bool,
+) Tile {
+    if (!by_columns) {
+        const p = @min(@max(panel, 1), tiles_m);
+        const panel_tiles = p * tiles_n;
+        const panel_idx = index / panel_tiles;
+        const first = panel_idx * p;
+        const height = @min(p, tiles_m - first);
+        const within = index - first * tiles_n;
+        const col = within / height;
+        const n = if (panel_idx & 1 == 1) tiles_n - 1 - col else col;
+        return .{ .m = first + within % height, .n = n };
+    }
+    const p = @min(@max(panel, 1), tiles_n);
+    const panel_tiles = p * tiles_m;
+    const panel_idx = index / panel_tiles;
+    const first = panel_idx * p;
+    const width = @min(p, tiles_n - first);
+    const within = index - first * tiles_m;
+    const row = within / width;
+    const m = if (panel_idx & 1 == 1) tiles_m - 1 - row else row;
+    return .{ .m = m, .n = first + within % width };
+}
+
 pub fn name(comptime recipe: Recipe, comptime operation: Operation) []const u8 {
     return @tagName(recipe) ++ "_" ++ @tagName(operation) ++ "_sm100";
 }

@@ -58,7 +58,7 @@ pub fn FlashAttnBwdSm100Dq(comptime tiling: configurations.Sm100BwdTiling) type 
         .block_m = cluster_rows,
         .row_bytes = 4 * head_dim,
         .pack_gqa = false,
-        .block_order = .ascending,
+        .block_order = .descending,
         .l2_swizzle = tiling.l2_swizzle,
     });
     const PersistentScheduler =
@@ -186,6 +186,7 @@ pub fn FlashAttnBwdSm100Dq(comptime tiling: configurations.Sm100BwdTiling) type 
                     .window_size_right = params.window_size_right,
                     .cu_seqlens = params.cu_seqlens_q,
                     .cu_seqlens_other = params.cu_seqlens_k,
+                    .l2_bytes = params.l2_bytes,
                 });
                 const tile = scheduler.getGridWork(grid) orelse return null;
                 const sequence = params.sequence(tile.batch);
