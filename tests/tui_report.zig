@@ -576,7 +576,7 @@ fn formatLogTick(buf: []u8, exp: i32) []const u8 {
 }
 
 /// Renders a log-log Roofline plot (Arithmetic Intensity vs Achieved TFLOPS) against
-/// live measured memory bandwidth slope and BF16 / FP8 Tensor Core ceilings.
+/// device spec-sheet memory bandwidth slope and BF16 / FP8 Tensor Core ceilings.
 pub fn renderRooflineRgb(
     gpa: std.mem.Allocator,
     sol: sol_bench.SolCalibration,
@@ -618,7 +618,7 @@ pub fn renderRooflineRgb(
     var min_ai: f64 = 1.0;
     var max_ai: f64 = 1000.0;
     var min_tf: f64 = 0.1;
-    var max_tf: f64 = @max(@max(sol.bf16_gemm_tflops, sol.fp8_gemm_tflops), 10.0) * 1.4;
+    var max_tf: f64 = @max(@max(sol.spec_bf16_tflops, sol.spec_fp8_tflops), 10.0) * 1.4;
     for (rows) |r| {
         if (r.arithmetic_intensity > 0.0 and r.achieved_tflops > 0.0) {
             min_ai = @min(min_ai, r.arithmetic_intensity * 0.5);
@@ -674,9 +674,9 @@ pub fn renderRooflineRgb(
     canvas.drawRect(pad_l, pad_t, plot_w, plot_h, pal.line);
     canvas.drawText(pad_l + @divTrunc(plot_w, 2) - 66, pad_t + plot_h + 22, "ARITHMETIC INTENSITY (FLOP/B)", pal.label);
 
-    // Draw measured ceilings (memory bandwidth slope + BF16 & FP8 horizontal roofs)
-    const peak_tc = @max(sol.bf16_gemm_tflops, sol.fp8_gemm_tflops);
-    const bw_tbps = @max(sol.copy_bw_gbps, sol.read_bw_gbps) * 1e-3;
+    // Draw device spec-sheet ceilings (memory bandwidth slope + BF16 & FP8 horizontal roofs)
+    const peak_tc = @max(sol.spec_bf16_tflops, sol.spec_fp8_tflops);
+    const bw_tbps = sol.spec_bw_gbps * 1e-3;
     if (bw_tbps > 0.0 and peak_tc > 0.0) {
         const ai_lo = std.math.pow(f64, 10.0, lx_min);
         const ai_hi = std.math.pow(f64, 10.0, lx_max);
@@ -687,27 +687,27 @@ pub fn renderRooflineRgb(
         const y_ridge = mapY(@min(@min(ridge, ai_hi) * bw_tbps, peak_tc), ly_min, ly_span, pad_t, plot_h);
         canvas.drawThickLine(x_start, y_start, x_ridge, y_ridge, pal.marker, false);
         var bw_lbl: [32]u8 = undefined;
-        const txt = std.fmt.bufPrint(&bw_lbl, "BW {d:.0} GB/S", .{bw_tbps * 1e3}) catch "BW";
-        canvas.drawText(@min(x_start + 8, pad_l + plot_w - 80), @max(pad_t + 6, y_start - 14), txt, pal.marker);
+        const txt = std.fmt.bufPrint(&bw_lbl, "SPEC BW {d:.0} GB/S", .{sol.spec_bw_gbps}) catch "SPEC BW";
+        canvas.drawText(@min(x_start + 8, pad_l + plot_w - 110), @max(pad_t + 6, y_start - 14), txt, pal.marker);
     }
 
-    if (sol.bf16_gemm_tflops > 0.0) {
-        const ridge_bf16 = if (bw_tbps > 0.0) sol.bf16_gemm_tflops / bw_tbps else std.math.pow(f64, 10.0, lx_min);
+    if (sol.spec_bf16_tflops > 0.0) {
+        const ridge_bf16 = if (bw_tbps > 0.0) sol.spec_bf16_tflops / bw_tbps else std.math.pow(f64, 10.0, lx_min);
         const x0 = mapX(ridge_bf16, lx_min, lx_span, pad_l, plot_w);
-        const y0 = mapY(sol.bf16_gemm_tflops, ly_min, ly_span, pad_t, plot_h);
+        const y0 = mapY(sol.spec_bf16_tflops, ly_min, ly_span, pad_t, plot_h);
         canvas.drawThickLine(x0, y0, pad_l + plot_w - 1, y0, pal.tone(0), false);
         var buf: [32]u8 = undefined;
-        const txt = std.fmt.bufPrint(&buf, "BF16 {d:.0} TF", .{sol.bf16_gemm_tflops}) catch "BF16";
+        const txt = std.fmt.bufPrint(&buf, "SPEC BF16 {d:.0} TF", .{sol.spec_bf16_tflops}) catch "BF16";
         canvas.drawText(pad_l + plot_w - @as(i32, @intCast(txt.len * 6)) - 6, @max(pad_t + 4, y0 - 10), txt, pal.tone(0));
     }
 
-    if (sol.fp8_gemm_tflops > 0.0) {
-        const ridge_fp8 = if (bw_tbps > 0.0) sol.fp8_gemm_tflops / bw_tbps else std.math.pow(f64, 10.0, lx_min);
+    if (sol.spec_fp8_tflops > 0.0) {
+        const ridge_fp8 = if (bw_tbps > 0.0) sol.spec_fp8_tflops / bw_tbps else std.math.pow(f64, 10.0, lx_min);
         const x0 = mapX(ridge_fp8, lx_min, lx_span, pad_l, plot_w);
-        const y0 = mapY(sol.fp8_gemm_tflops, ly_min, ly_span, pad_t, plot_h);
+        const y0 = mapY(sol.spec_fp8_tflops, ly_min, ly_span, pad_t, plot_h);
         canvas.drawThickLine(x0, y0, pad_l + plot_w - 1, y0, pal.tone(1), true);
         var buf: [32]u8 = undefined;
-        const txt = std.fmt.bufPrint(&buf, "FP8 {d:.0} TF", .{sol.fp8_gemm_tflops}) catch "FP8";
+        const txt = std.fmt.bufPrint(&buf, "SPEC FP8 {d:.0} TF", .{sol.spec_fp8_tflops}) catch "FP8";
         canvas.drawText(pad_l + plot_w - @as(i32, @intCast(txt.len * 6)) - 6, @max(pad_t + 4, y0 - 10), txt, pal.tone(1));
     }
 
@@ -1192,13 +1192,14 @@ pub fn renderBenchReport(
     });
     defer session.deinit();
 
-    // Device & measured SoL header
+    // Device, spec-sheet SoL, and informational microbenchmark header
     {
         var hdr_arena = std.heap.ArenaAllocator.init(gpa);
         defer hdr_arena.deinit();
         const a = hdr_arena.allocator();
 
         const dev_name = if (sol.deviceName().len > 0) sol.deviceName() else "CUDA Device";
+        const spec_lbl = if (sol.specLabel().len > 0) sol.specLabel() else sol.sol_source.label();
         const l2_mb: f64 = @as(f64, @floatFromInt(sol.l2_cache_bytes)) / (1024.0 * 1024.0);
         const drv_major = @divTrunc(sol.driver_version, 1000);
         const drv_minor = @divTrunc(@mod(sol.driver_version, 1000), 10);
@@ -1208,11 +1209,33 @@ pub fn renderBenchReport(
             "{s} · sm_{d} · {d} SMs · {d:.0} MiB L2 · CUDA {d}.{d}",
             .{ dev_name, sol.sm_arch, sol.sm_count, l2_mb, drv_major, drv_minor },
         );
-        const sol_line = try std.fmt.allocPrint(
-            a,
-            "SoL ceilings: read {d:.1} GB/s · write {d:.1} GB/s · copy {d:.1} GB/s · bf16 {d:.1} TFLOPS · fp8 {d:.1} TFLOPS",
-            .{ sol.read_bw_gbps, sol.write_bw_gbps, sol.copy_bw_gbps, sol.bf16_gemm_tflops, sol.fp8_gemm_tflops },
-        );
+        const has_split_fp8 = sol.spec_fp8_fast_accum_tflops > 0.0 and
+            @abs(sol.spec_fp8_fast_accum_tflops - sol.spec_fp8_tflops) > 0.5;
+        const sol_line = if (has_split_fp8)
+            try std.fmt.allocPrint(
+                a,
+                "Spec SoL ({s}: {s}): mem {d:.1} GB/s · bf16 {d:.1} TFLOPS · fp8 {d:.1} TFLOPS (f16-acc {d:.1})",
+                .{
+                    sol.sol_source.label(),
+                    spec_lbl,
+                    sol.spec_bw_gbps,
+                    sol.spec_bf16_tflops,
+                    sol.spec_fp8_tflops,
+                    sol.spec_fp8_fast_accum_tflops,
+                },
+            )
+        else
+            try std.fmt.allocPrint(
+                a,
+                "Spec SoL ({s}: {s}): mem {d:.1} GB/s · bf16 {d:.1} TFLOPS · fp8 {d:.1} TFLOPS",
+                .{
+                    sol.sol_source.label(),
+                    spec_lbl,
+                    sol.spec_bw_gbps,
+                    sol.spec_bf16_tflops,
+                    sol.spec_fp8_tflops,
+                },
+            );
         try session.append(.{ .text = .{
             .bytes = dev_line,
             .style = .{ .foreground = .{ .rgb = pal.ink }, .bold = true },
@@ -1221,6 +1244,29 @@ pub fn renderBenchReport(
             .bytes = sol_line,
             .style = .{ .foreground = .{ .rgb = pal.muted } },
         } });
+        if (sol.measured_read_bw_gbps > 0.0 or sol.measured_bf16_gemm_tflops > 0.0 or sol.measured_fp8_gemm_tflops > 0.0) {
+            const read_pct = if (sol.spec_bw_gbps > 0.0) (sol.measured_read_bw_gbps / sol.spec_bw_gbps) * 100.0 else 0.0;
+            const bf16_pct = if (sol.spec_bf16_tflops > 0.0) (sol.measured_bf16_gemm_tflops / sol.spec_bf16_tflops) * 100.0 else 0.0;
+            const fp8_pct = if (sol.spec_fp8_tflops > 0.0) (sol.measured_fp8_gemm_tflops / sol.spec_fp8_tflops) * 100.0 else 0.0;
+            const meas_line = try std.fmt.allocPrint(
+                a,
+                "Measured microbench: read {d:.1} ({d:.1}%) · write {d:.1} · copy {d:.1} GB/s · bf16 {d:.1} TF ({d:.1}%) · fp8 {d:.1} TF ({d:.1}%)",
+                .{
+                    sol.measured_read_bw_gbps,
+                    read_pct,
+                    sol.measured_write_bw_gbps,
+                    sol.measured_copy_bw_gbps,
+                    sol.measured_bf16_gemm_tflops,
+                    bf16_pct,
+                    sol.measured_fp8_gemm_tflops,
+                    fp8_pct,
+                },
+            );
+            try session.append(.{ .text = .{
+                .bytes = meas_line,
+                .style = .{ .foreground = .{ .rgb = pal.muted } },
+            } });
+        }
         try session.append(.{ .spacer = 1 });
     }
 
@@ -1504,15 +1550,13 @@ fn runFullscreenExplorer(
         const dev_name = if (sol.deviceName().len > 0) sol.deviceName() else "CUDA Device";
         const top_bar = try std.fmt.allocPrint(
             a,
-            " {s} (sm_{d}) · read {d:.0} / write {d:.0} / copy {d:.0} GB/s · bf16 {d:.0} / fp8 {d:.0} TF · sort: {s} ({s})",
+            " {s} (sm_{d}) · spec mem {d:.0} GB/s · bf16 {d:.0} / fp8 {d:.0} TF · sort: {s} ({s})",
             .{
                 dev_name,
                 sol.sm_arch,
-                sol.read_bw_gbps,
-                sol.write_bw_gbps,
-                sol.copy_bw_gbps,
-                sol.bf16_gemm_tflops,
-                sol.fp8_gemm_tflops,
+                sol.spec_bw_gbps,
+                sol.spec_bf16_tflops,
+                sol.spec_fp8_tflops,
                 sort_col.label(),
                 if (sort_desc) "desc" else "asc",
             },
@@ -1863,22 +1907,31 @@ pub fn writeBenchJsonl(
     var fw = file.writer(io, &buf);
     const w = &fw.interface;
 
-    // Header record: measured SoL calibration
+    // Header record: authoritative spec-sheet SoL ceilings + informational live microbenchmarks
     try w.writeAll("{\"kind\":\"sol_calibration\",\"device_name\":");
     try writeJsonString(w, sol.deviceName());
+    try w.writeAll(",\"sol_source\":");
+    try writeJsonString(w, sol.sol_source.label());
+    try w.writeAll(",\"spec_label\":");
+    try writeJsonString(w, sol.specLabel());
     try w.print(
-        ",\"sm_arch\":{d},\"sm_count\":{d},\"l2_cache_bytes\":{d},\"driver_version\":{d},\"read_bw_gbps\":{d:.4},\"write_bw_gbps\":{d:.4},\"copy_bw_gbps\":{d:.4},\"bf16_gemm_tflops\":{d:.4},\"fp8_gemm_tflops\":{d:.4},\"mxfp8_gemm_tflops\":{d:.4}}}\n",
+        ",\"sm_arch\":{d},\"sm_count\":{d},\"l2_cache_bytes\":{d},\"driver_version\":{d},\"spec_bw_gbps\":{d:.4},\"spec_bf16_tflops\":{d:.4},\"spec_fp8_tflops\":{d:.4},\"spec_fp8_fast_accum_tflops\":{d:.4},\"spec_mxfp8_tflops\":{d:.4},\"measured_read_bw_gbps\":{d:.4},\"measured_write_bw_gbps\":{d:.4},\"measured_copy_bw_gbps\":{d:.4},\"measured_bf16_gemm_tflops\":{d:.4},\"measured_fp8_gemm_tflops\":{d:.4},\"measured_mxfp8_gemm_tflops\":{d:.4}}}\n",
         .{
             sol.sm_arch,
             sol.sm_count,
             sol.l2_cache_bytes,
             sol.driver_version,
-            sol.read_bw_gbps,
-            sol.write_bw_gbps,
-            sol.copy_bw_gbps,
-            sol.bf16_gemm_tflops,
-            sol.fp8_gemm_tflops,
-            sol.mxfp8_gemm_tflops,
+            sol.spec_bw_gbps,
+            sol.spec_bf16_tflops,
+            sol.spec_fp8_tflops,
+            sol.spec_fp8_fast_accum_tflops,
+            sol.spec_mxfp8_tflops,
+            sol.measured_read_bw_gbps,
+            sol.measured_write_bw_gbps,
+            sol.measured_copy_bw_gbps,
+            sol.measured_bf16_gemm_tflops,
+            sol.measured_fp8_gemm_tflops,
+            sol.measured_mxfp8_gemm_tflops,
         },
     );
 
@@ -2084,12 +2137,17 @@ test "JSONL round-trip, Chrome trace parsing, and RGB plot rasterization" {
         .sm_count = 142,
         .l2_cache_bytes = 96 * 1024 * 1024,
         .driver_version = 13000,
-        .read_bw_gbps = 910.0,
-        .write_bw_gbps = 840.0,
-        .copy_bw_gbps = 875.0,
-        .bf16_gemm_tflops = 320.0,
-        .fp8_gemm_tflops = 640.0,
-        .mxfp8_gemm_tflops = 640.0,
+        .spec_bw_gbps = 960.0,
+        .spec_bf16_tflops = 364.2,
+        .spec_fp8_tflops = 728.5,
+        .spec_fp8_fast_accum_tflops = 728.5,
+        .spec_mxfp8_tflops = 728.5,
+        .measured_read_bw_gbps = 910.0,
+        .measured_write_bw_gbps = 840.0,
+        .measured_copy_bw_gbps = 875.0,
+        .measured_bf16_gemm_tflops = 320.0,
+        .measured_fp8_gemm_tflops = 640.0,
+        .measured_mxfp8_gemm_tflops = 640.0,
     };
     const trials = [_]f64{ 101.0, 100.2, 99.8, 102.5, 100.0 };
     const rows = [_]BenchCaseReport{

@@ -1993,7 +1993,9 @@ fn benchOneCase(
     const p95_us = quantileSorted(&sorted, 0.95);
 
     const work = Op.workCounts(prepared.params);
-    const roof = sol_bench.evaluateRoofline(sol, work, median_us);
+    const use_fp16_accum = dev.sm_arch == 89 and
+        if (comptime @hasField(Op.Params, "fast_accum")) prepared.params.fast_accum else false;
+    const roof = sol_bench.evaluateRooflineForOp(sol, work, median_us, use_fp16_accum);
     const is_compute = roof.regime == .bf16_tc or roof.regime == .fp8_tc or roof.regime == .mxfp8_tc;
     const achieved_str = if (is_compute)
         try std.fmt.allocPrint(report_arena, "{d:.1} TF", .{roof.achieved_tflops})

@@ -1,14 +1,16 @@
-//! Host Speed-of-Light (SoL) GPU calibration and input-size-dependent roofline solver.
+//! Host Speed-of-Light (SoL) device-spec ceilings, live microbenchmarks, and
+//! input-size-dependent roofline solver.
 //!
-//! Measures live GPU ceilings on the target device:
-//! 1. Read bandwidth (`sol_read_bw` from `sol_bw.cubin`)
-//! 2. Write bandwidth (`sol_write_bw` from `sol_bw.cubin`)
-//! 3. Copy bandwidth (`sol_copy_bw` from `sol_bw.cubin`)
-//! 4. Random-value `8192 x 8192 x 8192` BF16 GEMM (`libcublasLt.so` + `randn`)
-//! 5. Random-value `8192 x 8192 x 8192` FP8 E4M3 GEMM (`libcublasLt.so` + `randn`, `sm >= 89`)
+//! `% SoL`, `t_sol_us`, limiting regime, and roofline plot ceilings are ALWAYS
+//! evaluated against the GPU's official device spec sheet (dense, non-sparse
+//! peaks), falling back to CUDA driver hardware attributes (`CLOCK_RATE`,
+//! `MEMORY_CLOCK_RATE`, `GLOBAL_MEMORY_BUS_WIDTH`, `MULTIPROCESSOR_COUNT`) for
+//! unlisted GPUs.
 //!
-//! Then evaluates every benchmark case's true SoL minimum time and limiting regime
-//! directly from its `WorkCounts` and measured ceilings.
+//! Live microbenchmarks (`sol_read_bw`, `sol_write_bw`, `sol_copy_bw` from
+//! `sol_bw.cubin`, plus random-value `libcublasLt.so` BF16/FP8 GEMMs) are still
+//! measured and reported alongside the spec-sheet ceilings for visibility into
+//! real-world TDP / driver headroom, without distorting `% SoL`.
 
 const std = @import("std");
 const tl = @import("host").tensor_layout;
@@ -19,6 +21,180 @@ extern "c" fn dlclose(handle: ?*anyopaque) c_int;
 
 const RTLD_LAZY: c_int = 1;
 
+pub const SolSource = enum {
+    spec_sheet,
+    cuda_derived,
+
+    pub fn label(self: SolSource) []const u8 {
+        return switch (self) {
+            .spec_sheet => "spec_sheet",
+            .cuda_derived => "cuda_derived",
+        };
+    }
+};
+
+/// Official NVIDIA datasheet dense (non-sparse) peak hardware ceilings.
+pub const DeviceSpec = struct {
+    label: []const u8,
+    /// Peak DRAM/HBM memory bandwidth in GB/s (decimal, 1e9 B/s).
+    mem_bw_gbps: f64,
+    /// Peak dense BF16 Tensor Core TFLOPS (FP32 accumulate).
+    bf16_tflops: f64,
+    /// Peak dense FP8 Tensor Core TFLOPS (FP32 accumulate; 0 on sm < 89).
+    fp8_tflops: f64,
+    /// Peak dense FP8 Tensor Core TFLOPS with FP16 accumulate (equals `fp8_tflops`
+    /// on full-rate workstation/datacenter GPUs; 2x on consumer GeForce & L40).
+    fp8_fast_accum_tflops: f64,
+};
+
+const SpecEntry = struct {
+    pattern: []const u8,
+    spec: DeviceSpec,
+};
+
+// Ordered most-specific to least-specific; matched case-insensitively on token boundaries.
+// All compute ceilings are official NVIDIA datasheet DENSE (non-sparse) peaks.
+const known_device_specs = [_]SpecEntry{
+    // Blackwell Ultra / Blackwell Datacenter (sm_100 / sm_103)
+    .{ .pattern = "GB300", .spec = .{ .label = "NVIDIA GB300", .mem_bw_gbps = 8000.0, .bf16_tflops = 2500.0, .fp8_tflops = 5000.0, .fp8_fast_accum_tflops = 5000.0 } },
+    .{ .pattern = "B300", .spec = .{ .label = "NVIDIA B300", .mem_bw_gbps = 8000.0, .bf16_tflops = 2250.0, .fp8_tflops = 4500.0, .fp8_fast_accum_tflops = 4500.0 } },
+    .{ .pattern = "GB200", .spec = .{ .label = "NVIDIA GB200", .mem_bw_gbps = 8000.0, .bf16_tflops = 2500.0, .fp8_tflops = 5000.0, .fp8_fast_accum_tflops = 5000.0 } },
+    .{ .pattern = "B200", .spec = .{ .label = "NVIDIA B200", .mem_bw_gbps = 8000.0, .bf16_tflops = 2250.0, .fp8_tflops = 4500.0, .fp8_fast_accum_tflops = 4500.0 } },
+    .{ .pattern = "B100", .spec = .{ .label = "NVIDIA B100", .mem_bw_gbps = 8000.0, .bf16_tflops = 1750.0, .fp8_tflops = 3500.0, .fp8_fast_accum_tflops = 3500.0 } },
+
+    // Hopper Datacenter (sm_90)
+    .{ .pattern = "H200 NVL", .spec = .{ .label = "NVIDIA H200 NVL", .mem_bw_gbps = 4800.0, .bf16_tflops = 835.5, .fp8_tflops = 1671.0, .fp8_fast_accum_tflops = 1671.0 } },
+    .{ .pattern = "H200", .spec = .{ .label = "NVIDIA H200 SXM", .mem_bw_gbps = 4800.0, .bf16_tflops = 989.4, .fp8_tflops = 1978.9, .fp8_fast_accum_tflops = 1978.9 } },
+    .{ .pattern = "H100 NVL", .spec = .{ .label = "NVIDIA H100 NVL", .mem_bw_gbps = 3900.0, .bf16_tflops = 835.5, .fp8_tflops = 1671.0, .fp8_fast_accum_tflops = 1671.0 } },
+    .{ .pattern = "H100 PCIe", .spec = .{ .label = "NVIDIA H100 PCIe", .mem_bw_gbps = 2000.0, .bf16_tflops = 756.5, .fp8_tflops = 1513.0, .fp8_fast_accum_tflops = 1513.0 } },
+    .{ .pattern = "H100", .spec = .{ .label = "NVIDIA H100 SXM", .mem_bw_gbps = 3350.0, .bf16_tflops = 989.4, .fp8_tflops = 1978.9, .fp8_fast_accum_tflops = 1978.9 } },
+
+    // Blackwell Workstation / Server / Edge (sm_120 / sm_121)
+    .{ .pattern = "RTX PRO 6000 Blackwell Server", .spec = .{ .label = "NVIDIA RTX PRO 6000 Blackwell Server Edition", .mem_bw_gbps = 1597.0, .bf16_tflops = 500.0, .fp8_tflops = 1000.0, .fp8_fast_accum_tflops = 1000.0 } },
+    .{ .pattern = "RTX PRO 6000 Blackwell Max-Q", .spec = .{ .label = "NVIDIA RTX PRO 6000 Blackwell Max-Q", .mem_bw_gbps = 1792.0, .bf16_tflops = 438.9, .fp8_tflops = 877.8, .fp8_fast_accum_tflops = 877.8 } },
+    .{ .pattern = "RTX PRO 6000 Blackwell", .spec = .{ .label = "NVIDIA RTX PRO 6000 Blackwell Workstation", .mem_bw_gbps = 1792.0, .bf16_tflops = 503.8, .fp8_tflops = 1007.6, .fp8_fast_accum_tflops = 1007.6 } },
+    .{ .pattern = "GB10", .spec = .{ .label = "NVIDIA GB10", .mem_bw_gbps = 273.0, .bf16_tflops = 125.0, .fp8_tflops = 250.0, .fp8_fast_accum_tflops = 250.0 } },
+
+    // Ada Lovelace Workstation / Datacenter (sm_89)
+    .{ .pattern = "RTX 6000 Ada", .spec = .{ .label = "NVIDIA RTX 6000 Ada", .mem_bw_gbps = 960.0, .bf16_tflops = 364.2, .fp8_tflops = 728.5, .fp8_fast_accum_tflops = 728.5 } },
+    .{ .pattern = "L40S", .spec = .{ .label = "NVIDIA L40S", .mem_bw_gbps = 864.0, .bf16_tflops = 362.05, .fp8_tflops = 733.0, .fp8_fast_accum_tflops = 733.0 } },
+    .{ .pattern = "L40", .spec = .{ .label = "NVIDIA L40", .mem_bw_gbps = 864.0, .bf16_tflops = 181.05, .fp8_tflops = 362.1, .fp8_fast_accum_tflops = 724.2 } },
+    .{ .pattern = "NVIDIA L4", .spec = .{ .label = "NVIDIA L4", .mem_bw_gbps = 300.0, .bf16_tflops = 121.0, .fp8_tflops = 242.5, .fp8_fast_accum_tflops = 242.5 } },
+
+    // GeForce Blackwell (sm_120)
+    .{ .pattern = "RTX 5090", .spec = .{ .label = "GeForce RTX 5090", .mem_bw_gbps = 1792.0, .bf16_tflops = 209.5, .fp8_tflops = 419.0, .fp8_fast_accum_tflops = 838.0 } },
+    .{ .pattern = "RTX 5080", .spec = .{ .label = "GeForce RTX 5080", .mem_bw_gbps = 960.0, .bf16_tflops = 112.6, .fp8_tflops = 225.1, .fp8_fast_accum_tflops = 450.2 } },
+
+    // GeForce Ada Lovelace (sm_89)
+    .{ .pattern = "RTX 4090", .spec = .{ .label = "GeForce RTX 4090", .mem_bw_gbps = 1008.0, .bf16_tflops = 165.2, .fp8_tflops = 330.3, .fp8_fast_accum_tflops = 660.6 } },
+    .{ .pattern = "RTX 4080 SUPER", .spec = .{ .label = "GeForce RTX 4080 SUPER", .mem_bw_gbps = 736.3, .bf16_tflops = 104.4, .fp8_tflops = 208.9, .fp8_fast_accum_tflops = 417.8 } },
+    .{ .pattern = "RTX 4080", .spec = .{ .label = "GeForce RTX 4080", .mem_bw_gbps = 716.8, .bf16_tflops = 97.5, .fp8_tflops = 194.9, .fp8_fast_accum_tflops = 389.9 } },
+
+    // Ampere Datacenter & Consumer (sm_80 / sm_86)
+    .{ .pattern = "A100-SXM4-80GB", .spec = .{ .label = "NVIDIA A100 SXM4 80GB", .mem_bw_gbps = 2039.0, .bf16_tflops = 312.0, .fp8_tflops = 0.0, .fp8_fast_accum_tflops = 0.0 } },
+    .{ .pattern = "A100 80GB SXM", .spec = .{ .label = "NVIDIA A100 SXM4 80GB", .mem_bw_gbps = 2039.0, .bf16_tflops = 312.0, .fp8_tflops = 0.0, .fp8_fast_accum_tflops = 0.0 } },
+    .{ .pattern = "A100-PCIE-80GB", .spec = .{ .label = "NVIDIA A100 PCIe 80GB", .mem_bw_gbps = 1935.0, .bf16_tflops = 312.0, .fp8_tflops = 0.0, .fp8_fast_accum_tflops = 0.0 } },
+    .{ .pattern = "A100 80GB PCIe", .spec = .{ .label = "NVIDIA A100 PCIe 80GB", .mem_bw_gbps = 1935.0, .bf16_tflops = 312.0, .fp8_tflops = 0.0, .fp8_fast_accum_tflops = 0.0 } },
+    .{ .pattern = "A100-SXM4-40GB", .spec = .{ .label = "NVIDIA A100 SXM4 40GB", .mem_bw_gbps = 1555.0, .bf16_tflops = 312.0, .fp8_tflops = 0.0, .fp8_fast_accum_tflops = 0.0 } },
+    .{ .pattern = "A100-PCIE-40GB", .spec = .{ .label = "NVIDIA A100 PCIe 40GB", .mem_bw_gbps = 1555.0, .bf16_tflops = 312.0, .fp8_tflops = 0.0, .fp8_fast_accum_tflops = 0.0 } },
+    .{ .pattern = "A100", .spec = .{ .label = "NVIDIA A100", .mem_bw_gbps = 1555.0, .bf16_tflops = 312.0, .fp8_tflops = 0.0, .fp8_fast_accum_tflops = 0.0 } },
+    .{ .pattern = "A10G", .spec = .{ .label = "NVIDIA A10G", .mem_bw_gbps = 600.0, .bf16_tflops = 125.0, .fp8_tflops = 0.0, .fp8_fast_accum_tflops = 0.0 } },
+    .{ .pattern = "A10", .spec = .{ .label = "NVIDIA A10", .mem_bw_gbps = 600.0, .bf16_tflops = 125.0, .fp8_tflops = 0.0, .fp8_fast_accum_tflops = 0.0 } },
+    .{ .pattern = "RTX 3090 Ti", .spec = .{ .label = "GeForce RTX 3090 Ti", .mem_bw_gbps = 1008.0, .bf16_tflops = 80.0, .fp8_tflops = 0.0, .fp8_fast_accum_tflops = 0.0 } },
+    .{ .pattern = "RTX 3090", .spec = .{ .label = "GeForce RTX 3090", .mem_bw_gbps = 936.2, .bf16_tflops = 71.0, .fp8_tflops = 0.0, .fp8_fast_accum_tflops = 0.0 } },
+};
+
+fn isTokenChar(c: u8) bool {
+    return std.ascii.isAlphanumeric(c);
+}
+
+fn containsTokenIgnoreCase(haystack: []const u8, needle: []const u8) bool {
+    if (needle.len == 0 or needle.len > haystack.len) return false;
+    var i: usize = 0;
+    while (i + needle.len <= haystack.len) : (i += 1) {
+        if (std.ascii.eqlIgnoreCase(haystack[i .. i + needle.len], needle)) {
+            const left_ok = (i == 0) or !isTokenChar(haystack[i - 1]);
+            const right_idx = i + needle.len;
+            const right_ok = (right_idx == haystack.len) or !isTokenChar(haystack[right_idx]);
+            if (left_ok and right_ok) return true;
+        }
+    }
+    return false;
+}
+
+pub fn lookupDeviceSpec(device_name: []const u8) ?DeviceSpec {
+    for (known_device_specs) |entry| {
+        if (containsTokenIgnoreCase(device_name, entry.pattern)) {
+            return entry.spec;
+        }
+    }
+    return null;
+}
+
+/// Derives analytical dense hardware peaks from CUDA driver attributes when a GPU
+/// is not listed in `known_device_specs`.
+pub fn deriveDeviceSpecFromCuda(
+    device_name: []const u8,
+    sm_arch: u32,
+    sm_count: u32,
+    clock_khz: u32,
+    mem_clock_khz: u32,
+    mem_bus_width_bits: u32,
+) DeviceSpec {
+    const is_geforce = containsTokenIgnoreCase(device_name, "GeForce");
+    const clk_ghz: f64 = @as(f64, @floatFromInt(clock_khz)) * 1e-6;
+    const sms: f64 = @floatFromInt(sm_count);
+    const mem_bw_gbps: f64 = 2.0 *
+        @as(f64, @floatFromInt(mem_clock_khz)) * 1e3 *
+        (@as(f64, @floatFromInt(mem_bus_width_bits)) / 8.0) / 1e9;
+
+    const bf16_flops_per_sm_clk: f64 = switch (sm_arch) {
+        80 => 2048.0,
+        86, 87 => if (is_geforce) 512.0 else 1024.0,
+        89 => if (is_geforce) 512.0 else 1024.0,
+        90 => 4096.0,
+        100, 101, 103 => 8192.0,
+        120, 121 => if (is_geforce) 512.0 else 1024.0,
+        else => if (sm_arch >= 100) 8192.0 else if (sm_arch >= 90) 4096.0 else 1024.0,
+    };
+    const fp8_flops_per_sm_clk: f64 = if (sm_arch < 89)
+        0.0
+    else
+        2.0 * bf16_flops_per_sm_clk;
+    const fp8_fast_accum_flops_per_sm_clk: f64 = if (sm_arch < 89)
+        0.0
+    else if (is_geforce and (sm_arch == 89 or sm_arch == 120 or sm_arch == 121))
+        2.0 * fp8_flops_per_sm_clk
+    else
+        fp8_flops_per_sm_clk;
+
+    const scale = sms * clk_ghz * 1e-3; // (FLOPs/SM/clk) * SMs * GHz / 1000 => TFLOPS
+    return .{
+        .label = "CUDA attributes",
+        .mem_bw_gbps = mem_bw_gbps,
+        .bf16_tflops = bf16_flops_per_sm_clk * scale,
+        .fp8_tflops = fp8_flops_per_sm_clk * scale,
+        .fp8_fast_accum_tflops = fp8_fast_accum_flops_per_sm_clk * scale,
+    };
+}
+
+pub fn resolveDeviceSpec(
+    device_name: []const u8,
+    sm_arch: u32,
+    sm_count: u32,
+    clock_khz: u32,
+    mem_clock_khz: u32,
+    mem_bus_width_bits: u32,
+) struct { spec: DeviceSpec, source: SolSource } {
+    if (lookupDeviceSpec(device_name)) |spec| {
+        return .{ .spec = spec, .source = .spec_sheet };
+    }
+    return .{
+        .spec = deriveDeviceSpecFromCuda(device_name, sm_arch, sm_count, clock_khz, mem_clock_khz, mem_bus_width_bits),
+        .source = .cuda_derived,
+    };
+}
+
 pub const SolCalibration = struct {
     device_name: [128]u8 = @splat(0),
     device_name_len: usize = 0,
@@ -26,15 +202,31 @@ pub const SolCalibration = struct {
     sm_count: u32 = 0,
     l2_cache_bytes: u32 = 0,
     driver_version: i32 = 0,
-    read_bw_gbps: f64 = 0.0,
-    write_bw_gbps: f64 = 0.0,
-    copy_bw_gbps: f64 = 0.0,
-    bf16_gemm_tflops: f64 = 0.0,
-    fp8_gemm_tflops: f64 = 0.0,
-    mxfp8_gemm_tflops: f64 = 0.0,
+
+    // Authoritative device spec-sheet ceilings (used for all `% SoL` & roofline calculations)
+    sol_source: SolSource = .spec_sheet,
+    spec_label: [64]u8 = @splat(0),
+    spec_label_len: usize = 0,
+    spec_bw_gbps: f64 = 0.0,
+    spec_bf16_tflops: f64 = 0.0,
+    spec_fp8_tflops: f64 = 0.0,
+    spec_fp8_fast_accum_tflops: f64 = 0.0,
+    spec_mxfp8_tflops: f64 = 0.0,
+
+    // Informational live microbenchmark readings (reported in header/JSONL, not used as `% SoL` denominator)
+    measured_read_bw_gbps: f64 = 0.0,
+    measured_write_bw_gbps: f64 = 0.0,
+    measured_copy_bw_gbps: f64 = 0.0,
+    measured_bf16_gemm_tflops: f64 = 0.0,
+    measured_fp8_gemm_tflops: f64 = 0.0,
+    measured_mxfp8_gemm_tflops: f64 = 0.0,
 
     pub fn deviceName(self: *const SolCalibration) []const u8 {
         return self.device_name[0..@min(self.device_name_len, self.device_name.len)];
+    }
+
+    pub fn specLabel(self: *const SolCalibration) []const u8 {
+        return self.spec_label[0..@min(self.spec_label_len, self.spec_label.len)];
     }
 };
 
@@ -70,40 +262,56 @@ pub const RooflineEval = struct {
     suspect: bool,
 };
 
-/// Evaluates the true input-size-dependent roofline time, `% SoL`, and limiting regime
-/// from measured hardware ceilings (`sol`), op `WorkCounts` (`work`), and measured latency.
+/// Evaluates the input-size-dependent roofline time, `% SoL`, and limiting regime
+/// strictly against the device spec-sheet ceilings (`sol.spec_*`).
 pub fn evaluateRoofline(
     sol: SolCalibration,
     work: tl.WorkCounts,
     measured_us: f64,
 ) RooflineEval {
+    return evaluateRooflineForOp(sol, work, measured_us, false);
+}
+
+/// Evaluates roofline against device spec-sheet ceilings; `use_fp16_accum` selects
+/// `spec_fp8_fast_accum_tflops` for kernels that actually execute FP16-accumulate FP8 MMA
+/// (relevant on consumer GeForce GPUs & L40 where FP16-accum runs at 2x FP32-accum).
+pub fn evaluateRooflineForOp(
+    sol: SolCalibration,
+    work: tl.WorkCounts,
+    measured_us: f64,
+    use_fp16_accum: bool,
+) RooflineEval {
     const r: f64 = @floatFromInt(work.read_bytes);
     const w: f64 = @floatFromInt(work.write_bytes);
     const paired: f64 = @min(r, w);
+    const copy_bytes: f64 = 2.0 * paired;
+    const extra_read: f64 = r - paired;
+    const extra_write: f64 = w - paired;
 
-    const t_copy_s: f64 = if (paired > 0.0 and sol.copy_bw_gbps > 0.0)
-        (2.0 * paired) / (sol.copy_bw_gbps * 1e9)
+    const total_bytes: f64 = @floatFromInt(work.totalBytes());
+    const t_mem_s: f64 = if (total_bytes > 0.0 and sol.spec_bw_gbps > 0.0)
+        total_bytes / (sol.spec_bw_gbps * 1e9)
     else
         0.0;
-    const t_read_s: f64 = if ((r - paired) > 0.0 and sol.read_bw_gbps > 0.0)
-        (r - paired) / (sol.read_bw_gbps * 1e9)
-    else
-        0.0;
-    const t_write_s: f64 = if ((w - paired) > 0.0 and sol.write_bw_gbps > 0.0)
-        (w - paired) / (sol.write_bw_gbps * 1e9)
-    else
-        0.0;
-    const t_mem_s: f64 = t_copy_s + t_read_s + t_write_s;
 
-    const gemm_tflops: f64 = switch (work.compute_unit) {
+    const fp8_ceiling: f64 = if (use_fp16_accum and sol.spec_fp8_fast_accum_tflops > 0.0)
+        sol.spec_fp8_fast_accum_tflops
+    else
+        sol.spec_fp8_tflops;
+    const mxfp8_ceiling: f64 = if (use_fp16_accum and sol.sm_arch == 89 and sol.spec_fp8_fast_accum_tflops > 0.0)
+        sol.spec_fp8_fast_accum_tflops
+    else
+        sol.spec_mxfp8_tflops;
+
+    const tc_tflops: f64 = switch (work.compute_unit) {
         .none => 0.0,
-        .bf16_tensor_core => sol.bf16_gemm_tflops,
-        .fp8_tensor_core => sol.fp8_gemm_tflops,
-        .mxfp8_tensor_core => sol.mxfp8_gemm_tflops,
+        .bf16_tensor_core => sol.spec_bf16_tflops,
+        .fp8_tensor_core => fp8_ceiling,
+        .mxfp8_tensor_core => mxfp8_ceiling,
     };
     const flops: f64 = @floatFromInt(work.flop_count);
-    const t_compute_s: f64 = if (work.compute_unit != .none and gemm_tflops > 0.0)
-        flops / (gemm_tflops * 1e12)
+    const t_compute_s: f64 = if (work.compute_unit != .none and tc_tflops > 0.0)
+        flops / (tc_tflops * 1e12)
     else
         0.0;
 
@@ -119,11 +327,11 @@ pub fn evaluateRoofline(
             .mxfp8_tensor_core => .mxfp8_tc,
             .none => .copy_bw,
         }
-    else if (t_copy_s >= t_read_s and t_copy_s >= t_write_s and t_copy_s > 0.0)
+    else if (copy_bytes >= extra_read and copy_bytes >= extra_write and copy_bytes > 0.0)
         .copy_bw
-    else if (t_read_s >= t_write_s and t_read_s > 0.0)
+    else if (extra_read >= extra_write and extra_read > 0.0)
         .read_bw
-    else if (t_write_s > 0.0)
+    else if (extra_write > 0.0)
         .write_bw
     else if (r > 0.0 and w == 0.0)
         .read_bw
@@ -132,7 +340,6 @@ pub fn evaluateRoofline(
     else
         .copy_bw;
 
-    const total_bytes: f64 = @floatFromInt(work.totalBytes());
     const measured_s: f64 = measured_us * 1e-6;
     const achieved_gbps: f64 = if (measured_s > 0.0) (total_bytes / measured_s) / 1e9 else 0.0;
     const achieved_tflops: f64 = if (measured_s > 0.0) (flops / measured_s) / 1e12 else 0.0;
@@ -167,7 +374,10 @@ const CUdeviceptr = u64;
 const CUDA_SUCCESS: CUresult = 0;
 const CU_EVENT_DEFAULT: u32 = 0;
 
+const CU_DEVICE_ATTRIBUTE_CLOCK_RATE: i32 = 13;
 const CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT: i32 = 16;
+const CU_DEVICE_ATTRIBUTE_MEMORY_CLOCK_RATE: i32 = 36;
+const CU_DEVICE_ATTRIBUTE_GLOBAL_MEMORY_BUS_WIDTH: i32 = 37;
 const CU_DEVICE_ATTRIBUTE_L2_CACHE_SIZE: i32 = 38;
 const CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR: i32 = 75;
 const CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR: i32 = 76;
@@ -772,15 +982,40 @@ pub fn measureSol(
     var minor: i32 = 0;
     var sm_count: i32 = 0;
     var l2_bytes: i32 = 0;
+    var clock_khz: i32 = 0;
+    var mem_clock_khz: i32 = 0;
+    var mem_bus_width: i32 = 0;
     _ = cuda.cuDeviceGetAttribute(&major, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, dev);
     _ = cuda.cuDeviceGetAttribute(&minor, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR, dev);
     _ = cuda.cuDeviceGetAttribute(&sm_count, CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT, dev);
     _ = cuda.cuDeviceGetAttribute(&l2_bytes, CU_DEVICE_ATTRIBUTE_L2_CACHE_SIZE, dev);
+    _ = cuda.cuDeviceGetAttribute(&clock_khz, CU_DEVICE_ATTRIBUTE_CLOCK_RATE, dev);
+    _ = cuda.cuDeviceGetAttribute(&mem_clock_khz, CU_DEVICE_ATTRIBUTE_MEMORY_CLOCK_RATE, dev);
+    _ = cuda.cuDeviceGetAttribute(&mem_bus_width, CU_DEVICE_ATTRIBUTE_GLOBAL_MEMORY_BUS_WIDTH, dev);
     _ = cuda.cuDriverGetVersion(&cal.driver_version);
 
     cal.sm_arch = @intCast(@max(major, 0) * 10 + @max(minor, 0));
     cal.sm_count = @intCast(@max(sm_count, 1));
     cal.l2_cache_bytes = @intCast(@max(l2_bytes, 0));
+
+    // Populate authoritative device spec-sheet SoL ceilings.
+    const resolved = resolveDeviceSpec(
+        cal.deviceName(),
+        cal.sm_arch,
+        cal.sm_count,
+        @intCast(@max(clock_khz, 0)),
+        @intCast(@max(mem_clock_khz, 0)),
+        @intCast(@max(mem_bus_width, 0)),
+    );
+    cal.sol_source = resolved.source;
+    const lbl_len = @min(resolved.spec.label.len, cal.spec_label.len);
+    @memcpy(cal.spec_label[0..lbl_len], resolved.spec.label[0..lbl_len]);
+    cal.spec_label_len = lbl_len;
+    cal.spec_bw_gbps = resolved.spec.mem_bw_gbps;
+    cal.spec_bf16_tflops = resolved.spec.bf16_tflops;
+    cal.spec_fp8_tflops = resolved.spec.fp8_tflops;
+    cal.spec_fp8_fast_accum_tflops = resolved.spec.fp8_fast_accum_tflops;
+    cal.spec_mxfp8_tflops = resolved.spec.fp8_tflops;
 
     var start_ev: CUevent = null;
     var stop_ev: CUevent = null;
@@ -848,13 +1083,13 @@ pub fn measureSol(
                             @ptrCast(&n_arg),
                         };
                         if (timeKernelMedianMs(&cuda, fn_read, grid_x, 256, &read_params, start_ev, stop_ev)) |ms| {
-                            if (ms > 0.0) cal.read_bw_gbps = (@as(f64, @floatFromInt(actual_bytes)) / (ms * 1e-3)) / 1e9;
+                            if (ms > 0.0) cal.measured_read_bw_gbps = (@as(f64, @floatFromInt(actual_bytes)) / (ms * 1e-3)) / 1e9;
                         } else |_| {}
 
                         // Write BW
                         dst_init = buf_b;
                         if (timeKernelMedianMs(&cuda, fn_write, grid_x, 256, &write_params, start_ev, stop_ev)) |ms| {
-                            if (ms > 0.0) cal.write_bw_gbps = (@as(f64, @floatFromInt(actual_bytes)) / (ms * 1e-3)) / 1e9;
+                            if (ms > 0.0) cal.measured_write_bw_gbps = (@as(f64, @floatFromInt(actual_bytes)) / (ms * 1e-3)) / 1e9;
                         } else |_| {}
 
                         // Copy BW (reads buf_a and writes buf_b => 2 * actual_bytes)
@@ -866,7 +1101,7 @@ pub fn measureSol(
                             @ptrCast(&n_arg),
                         };
                         if (timeKernelMedianMs(&cuda, fn_copy, grid_x, 256, &copy_params, start_ev, stop_ev)) |ms| {
-                            if (ms > 0.0) cal.copy_bw_gbps = (2.0 * @as(f64, @floatFromInt(actual_bytes)) / (ms * 1e-3)) / 1e9;
+                            if (ms > 0.0) cal.measured_copy_bw_gbps = (2.0 * @as(f64, @floatFromInt(actual_bytes)) / (ms * 1e-3)) / 1e9;
                         } else |_| {}
                     }
                 }
@@ -909,10 +1144,10 @@ pub fn measureSol(
                 }
             }
 
-            cal.bf16_gemm_tflops = measureCublasLtGemmTflops(&cuda, &lt, handle, randn_bf16, start_ev, stop_ev, false);
+            cal.measured_bf16_gemm_tflops = measureCublasLtGemmTflops(&cuda, &lt, handle, randn_bf16, start_ev, stop_ev, false);
             if (cal.sm_arch >= 89) {
-                cal.fp8_gemm_tflops = measureCublasLtGemmTflops(&cuda, &lt, handle, randn_fp8, start_ev, stop_ev, true);
-                cal.mxfp8_gemm_tflops = cal.fp8_gemm_tflops;
+                cal.measured_fp8_gemm_tflops = measureCublasLtGemmTflops(&cuda, &lt, handle, randn_fp8, start_ev, stop_ev, true);
+                cal.measured_mxfp8_gemm_tflops = cal.measured_fp8_gemm_tflops;
             }
         }
     }
@@ -920,20 +1155,106 @@ pub fn measureSol(
     return cal;
 }
 
-test "evaluateRoofline classifies compute, read, write, copy, and suspect regimes" {
+test "lookupDeviceSpec matches canonical GPUs without substring collisions" {
+    const ada = lookupDeviceSpec("NVIDIA RTX 6000 Ada Generation").?;
+    try std.testing.expectEqual(@as(f64, 960.0), ada.mem_bw_gbps);
+    try std.testing.expectEqual(@as(f64, 364.2), ada.bf16_tflops);
+    try std.testing.expectEqual(@as(f64, 728.5), ada.fp8_tflops);
+
+    const l4 = lookupDeviceSpec("NVIDIA L4").?;
+    try std.testing.expectEqual(@as(f64, 300.0), l4.mem_bw_gbps);
+    try std.testing.expectEqual(@as(f64, 121.0), l4.bf16_tflops);
+    try std.testing.expectEqual(@as(f64, 242.5), l4.fp8_tflops);
+
+    const l40s = lookupDeviceSpec("NVIDIA L40S").?;
+    try std.testing.expectEqual(@as(f64, 864.0), l40s.mem_bw_gbps);
+    try std.testing.expectEqual(@as(f64, 733.0), l40s.fp8_tflops);
+
+    const l40 = lookupDeviceSpec("NVIDIA L40").?;
+    try std.testing.expectEqual(@as(f64, 181.05), l40.bf16_tflops);
+    try std.testing.expectEqual(@as(f64, 362.1), l40.fp8_tflops);
+    try std.testing.expectEqual(@as(f64, 724.2), l40.fp8_fast_accum_tflops);
+
+    const pro_srv = lookupDeviceSpec("NVIDIA RTX PRO 6000 Blackwell Server Edition").?;
+    try std.testing.expectEqual(@as(f64, 1597.0), pro_srv.mem_bw_gbps);
+    try std.testing.expectEqual(@as(f64, 500.0), pro_srv.bf16_tflops);
+    try std.testing.expectEqual(@as(f64, 1000.0), pro_srv.fp8_tflops);
+
+    const pro_ws = lookupDeviceSpec("NVIDIA RTX PRO 6000 Blackwell Workstation Edition").?;
+    try std.testing.expectEqual(@as(f64, 1792.0), pro_ws.mem_bw_gbps);
+    try std.testing.expectEqual(@as(f64, 503.8), pro_ws.bf16_tflops);
+    try std.testing.expectEqual(@as(f64, 1007.6), pro_ws.fp8_tflops);
+
+    const pro_maxq = lookupDeviceSpec("NVIDIA RTX PRO 6000 Blackwell Max-Q Workstation Edition").?;
+    try std.testing.expectEqual(@as(f64, 1792.0), pro_maxq.mem_bw_gbps);
+    try std.testing.expectEqual(@as(f64, 438.9), pro_maxq.bf16_tflops);
+    try std.testing.expectEqual(@as(f64, 877.8), pro_maxq.fp8_tflops);
+
+    const b200 = lookupDeviceSpec("NVIDIA B200").?;
+    try std.testing.expectEqual(@as(f64, 8000.0), b200.mem_bw_gbps);
+    try std.testing.expectEqual(@as(f64, 2250.0), b200.bf16_tflops);
+    try std.testing.expectEqual(@as(f64, 4500.0), b200.fp8_tflops);
+
+    const h100_sxm = lookupDeviceSpec("NVIDIA H100 80GB HBM3").?;
+    try std.testing.expectEqual(@as(f64, 3350.0), h100_sxm.mem_bw_gbps);
+    try std.testing.expectEqual(@as(f64, 1978.9), h100_sxm.fp8_tflops);
+
+    const h100_pcie = lookupDeviceSpec("NVIDIA H100 PCIe").?;
+    try std.testing.expectEqual(@as(f64, 2000.0), h100_pcie.mem_bw_gbps);
+    try std.testing.expectEqual(@as(f64, 1513.0), h100_pcie.fp8_tflops);
+
+    const a100_80 = lookupDeviceSpec("NVIDIA A100-SXM4-80GB").?;
+    try std.testing.expectEqual(@as(f64, 2039.0), a100_80.mem_bw_gbps);
+    try std.testing.expectEqual(@as(f64, 312.0), a100_80.bf16_tflops);
+
+    const a10g = lookupDeviceSpec("NVIDIA A10G").?;
+    try std.testing.expectEqual(@as(f64, 600.0), a10g.mem_bw_gbps);
+
+    const rtx4090 = lookupDeviceSpec("NVIDIA GeForce RTX 4090").?;
+    try std.testing.expectEqual(@as(f64, 1008.0), rtx4090.mem_bw_gbps);
+    try std.testing.expectEqual(@as(f64, 165.2), rtx4090.bf16_tflops);
+    try std.testing.expectEqual(@as(f64, 330.3), rtx4090.fp8_tflops);
+    try std.testing.expectEqual(@as(f64, 660.6), rtx4090.fp8_fast_accum_tflops);
+
+    try std.testing.expect(lookupDeviceSpec("NVIDIA Future Unlisted GPU") == null);
+}
+
+test "deriveDeviceSpecFromCuda reproduces Ada workstation and GeForce Blackwell peaks" {
+    // Local RTX 6000 Ada hardware attributes: 142 SMs, 2505 MHz, 10001 MHz mem, 384-bit bus
+    const ada = deriveDeviceSpecFromCuda("NVIDIA Custom Ada Workstation", 89, 142, 2_505_000, 10_001_000, 384);
+    try std.testing.expectApproxEqRel(@as(f64, 960.096), ada.mem_bw_gbps, 1e-4);
+    try std.testing.expectApproxEqRel(@as(f64, 364.227), ada.bf16_tflops, 1e-3);
+    try std.testing.expectApproxEqRel(@as(f64, 728.454), ada.fp8_tflops, 1e-3);
+    try std.testing.expectApproxEqRel(ada.fp8_tflops, ada.fp8_fast_accum_tflops, 1e-6);
+
+    // GeForce Blackwell: half-rate FP32-accum vs full-rate FP16-accum
+    const gf = deriveDeviceSpecFromCuda("NVIDIA GeForce RTX 5099", 120, 170, 2_407_000, 14_000_000, 512);
+    try std.testing.expectApproxEqRel(@as(f64, 1792.0), gf.mem_bw_gbps, 1e-4);
+    try std.testing.expectApproxEqRel(@as(f64, 209.505), gf.bf16_tflops, 1e-3);
+    try std.testing.expectApproxEqRel(@as(f64, 419.01), gf.fp8_tflops, 1e-3);
+    try std.testing.expectApproxEqRel(@as(f64, 838.02), gf.fp8_fast_accum_tflops, 1e-3);
+}
+
+test "evaluateRoofline always evaluates % SoL against spec-sheet ceilings, ignoring lower microbench readings" {
     const sol: SolCalibration = .{
         .sm_arch = 89,
         .sm_count = 142,
         .l2_cache_bytes = 96 * 1024 * 1024,
-        .read_bw_gbps = 900.0,
-        .write_bw_gbps = 800.0,
-        .copy_bw_gbps = 850.0,
-        .bf16_gemm_tflops = 300.0,
-        .fp8_gemm_tflops = 600.0,
-        .mxfp8_gemm_tflops = 600.0,
+        .spec_bw_gbps = 960.0,
+        .spec_bf16_tflops = 364.2,
+        .spec_fp8_tflops = 728.5,
+        .spec_fp8_fast_accum_tflops = 728.5,
+        .spec_mxfp8_tflops = 728.5,
+        // Intentionally low microbenchmark readings must NOT inflate `% SoL`.
+        .measured_read_bw_gbps = 500.0,
+        .measured_write_bw_gbps = 450.0,
+        .measured_copy_bw_gbps = 480.0,
+        .measured_bf16_gemm_tflops = 200.0,
+        .measured_fp8_gemm_tflops = 400.0,
+        .measured_mxfp8_gemm_tflops = 400.0,
     };
 
-    // Large FP8 GEMM: compute-bound
+    // Large FP8 GEMM: compute-bound against spec 728.5 TF (NOT measured 400 TF)
     const big_gemm = evaluateRoofline(sol, .{
         .flop_count = 2 * 4096 * 12288 * 4096,
         .read_bytes = 4096 * 4096 + 12288 * 4096,
@@ -942,9 +1263,10 @@ test "evaluateRoofline classifies compute, read, write, copy, and suspect regime
     }, 1000.0);
     try std.testing.expectEqual(RooflineRegime.fp8_tc, big_gemm.regime);
     try std.testing.expect(big_gemm.t_compute_us > big_gemm.t_mem_us);
+    try std.testing.expectApproxEqRel(big_gemm.achieved_tflops / 728.5 * 100.0, big_gemm.pct_sol, 1e-4);
     try std.testing.expect(!big_gemm.suspect);
 
-    // Decode FP8 GEMM (m=4): read-bandwidth-bound
+    // Decode FP8 GEMM (m=4): read-bandwidth-bound against spec 960 GB/s
     const decode_gemm = evaluateRoofline(sol, .{
         .flop_count = 2 * 4 * 12288 * 4096,
         .read_bytes = 4 * 4096 + 12288 * 4096,
@@ -954,7 +1276,7 @@ test "evaluateRoofline classifies compute, read, write, copy, and suspect regime
     try std.testing.expectEqual(RooflineRegime.read_bw, decode_gemm.regime);
     try std.testing.expect(decode_gemm.t_mem_us > decode_gemm.t_compute_us);
 
-    // Pure-write randn: write-bandwidth-bound
+    // Pure-write randn: write-bandwidth-bound against spec 960 GB/s
     const randn_work = evaluateRoofline(sol, .{
         .flop_count = 0,
         .read_bytes = 0,
@@ -962,9 +1284,10 @@ test "evaluateRoofline classifies compute, read, write, copy, and suspect regime
         .compute_unit = .none,
     }, 100.0);
     try std.testing.expectEqual(RooflineRegime.write_bw, randn_work.regime);
-    try std.testing.expectApproxEqRel(@as(f64, 83.88608), randn_work.pct_sol, 1e-4);
+    const expected_write_pct = (64.0 * 1024.0 * 1024.0 / (960.0 * 1e9)) * 1e6 / 100.0 * 100.0;
+    try std.testing.expectApproxEqRel(expected_write_pct, randn_work.pct_sol, 1e-4);
 
-    // Balanced copy: copy-bandwidth-bound + suspect when faster than SoL
+    // Balanced copy: copy-bandwidth-bound + suspect when faster than spec 960 GB/s
     const copy_fast = evaluateRoofline(sol, .{
         .flop_count = 0,
         .read_bytes = 32 * 1024 * 1024,
