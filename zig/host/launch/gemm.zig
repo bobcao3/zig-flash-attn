@@ -1402,7 +1402,11 @@ fn launchFp8MmWithPlan(
             var p_n = n;
             var p_kb = k_blocks;
             var p_tiles = padded_n / 128;
-            var p_sb = scale_blocks;
+            const sm100_scale_blocks: u32 = switch (plan.recipe) {
+                .fp8_b128_e8m0 => types.ceilDiv(k, 512),
+                .mxfp8, .fp8_rowwise, .fp8_b128_fp32 => k_blocks,
+            };
+            var p_sb = sm100_scale_blocks;
             var p_ys = rowStrideElems(out.dl);
             var p_res_s: u32 = if (residual) |r| rowStrideElems(r.dl) else 0;
             var args = [_]?*anyopaque{
@@ -1466,7 +1470,12 @@ fn launchFp8MmWithPlan(
             var p_kb = k_blocks;
             var p_tm = tiles_m;
             var p_tn = tiles_n;
-            var p_sb = scale_blocks;
+            const sm100_scale_blocks: u32 = switch (plan.recipe) {
+                .fp8_b128_e8m0 => types.ceilDiv(k, 512),
+                .mxfp8 => if (plan.transpose_a) types.ceilDiv(m, 128) else k_blocks,
+                .fp8_rowwise, .fp8_b128_fp32 => k_blocks,
+            };
+            var p_sb = sm100_scale_blocks;
             var p_panel = plan.panel;
             var p_by_col = plan.by_columns;
 
@@ -1890,7 +1899,7 @@ pub fn launchGemmGluQuantize(p: GemmGluQuantizeParams, stream: bind.CUstream) !v
             var p_kb = types.ceilDiv(k, 128);
             var p_tm = types.ceilDiv(m, 256);
             var p_tn = half / 128;
-            var p_bb = types.ceilDiv(2 * half, 128);
+            var p_bb = half / 128;
             var p_gf = gate_first_u32;
             var p_lim = limit_f32;
             var p_panel = plan.panel;

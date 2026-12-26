@@ -1396,7 +1396,34 @@ pub fn selectFp8Mm(
 
     // SM100f (Blackwell tcgen05)
     if (dev.cc_major == 10) {
-        if (recipe == .fp8_b128_fp32) return error.UnsupportedOnArch;
+        if (recipe == .fp8_b128_fp32) {
+            if (transpose_a or has_low_rank) return error.UnsupportedOnArch;
+            const s89 = selectFp8GemmSm89(dev, .block128, .store, fast_accum, false, m, padded_n, k);
+            return .{
+                .path = .sm89_tiled,
+                .recipe = recipe,
+                .kernel_id = s89.kernel_id,
+                .tail_kernel_id = s89.kernel_id,
+                .reduce_kernel_id = 0,
+                .has_reduce = false,
+                .tile_m = s89.tile_m,
+                .tile_n = s89.tile_n,
+                .tile_k = s89.tile_k,
+                .token_tile = 0,
+                .ctas = s89.work_groups,
+                .whole = 0,
+                .splits = 1,
+                .tail_bands = 0,
+                .bands = s89.tiles_m,
+                .transpose_a = false,
+                .has_low_rank = false,
+                .launch = s89.launch,
+                .sm89_plan = s89,
+                .partials_bytes = s89.partials_bytes,
+                .counters_offset = s89.counters_offset,
+                .total_workspace_bytes = s89.total_workspace_bytes,
+            };
+        }
         if (recipe == .fp8_b128_e8m0 and k > 45056) return error.UnsupportedShape;
         if (transpose_a and (recipe != .mxfp8 or has_bias or has_residual or has_low_rank)) return error.UnsupportedOnArch;
         if (has_low_rank and (recipe != .mxfp8 or has_residual)) return error.UnsupportedOnArch;

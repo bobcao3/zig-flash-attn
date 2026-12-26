@@ -1094,4 +1094,9 @@ test "mm_sm90 cluster-pair and mm_sm100 serpentine rasterization bijections and 
     try std.testing.expect(sm100_glu.fused);
     try std.testing.expect(sm100_glu.panel >= 1);
     try std.testing.expect(sm100_glu.by_columns <= 1);
+
+    // SM100 plain fp8_b128_fp32 falls back to the SM89 tiled kernel compiled for sm_100.
+    const sm100_b128_f32 = try sel.selectFp8Mm(sm100_dev, .fp8_b128_fp32, 1024, 4096, 4096, 4096, false, false, false, false, false);
+    try std.testing.expectEqual(sel.ArchPath.sm89_tiled, sm100_b128_f32.path);
+    try std.testing.expect(sm100_b128_f32.sm89_plan != null);
 }
