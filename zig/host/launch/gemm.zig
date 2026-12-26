@@ -1,5 +1,5 @@
 //! Host CUDA Driver launchers for all BF16 and FP8 GEMM, decode, fused-GLU,
-//! and fused-QKV-prep families across SM80/SM89/SM90/SM100/SM120.
+//! and fused-QK-RMSNorm-RoPE families across SM80/SM89/SM90/SM100/SM120.
 //! Self-contained: looks up composed helper kernels directly via `types.opsKernelId`.
 
 const std = @import("std");
@@ -87,7 +87,7 @@ pub const GemmMxfp8QkRmsNormRopeParams = struct {
     workspace: ?bind.MutTensor,
 };
 
-fn fp8MmPlanIsSplitK(plan: sel.Fp8MmPlan) bool {
+fn gemmFp8PlanIsSplitK(plan: sel.GemmFp8Plan) bool {
     return switch (plan.path) {
         .sm89_tiled => if (plan.sm89_plan) |sp| sp.data_parallel_tiles < sp.tiles_m * sp.tiles_n else false,
         .sm90_decode, .sm100_decode, .sm120_decode => plan.has_reduce,
@@ -96,7 +96,7 @@ fn fp8MmPlanIsSplitK(plan: sel.Fp8MmPlan) bool {
     };
 }
 
-fn inferSm89ScalingFromDesc(scale_a: bind.HostLayoutEvaluator.TensorDescriptor, scale_b: bind.HostLayoutEvaluator.TensorDescriptor, k: u32) sel.Fp8Scaling {
+fn inferSm89ScalingFromDesc(scale_a: bind.HostLayoutEvaluator.TensorDescriptor, scale_b: bind.HostLayoutEvaluator.TensorDescriptor, k: u32) sel.GemmFp8Scaling {
     if (scale_a.numel() == 1 and scale_b.numel() == 1) return .tensorwise;
     if (scale_a.is4DScaleAtom()) {
         if (scale_a.element_type.isE8m0Compatible()) {
@@ -253,10 +253,10 @@ pub const gemm_fp8 = struct {
                 const recipe: sel.Recipe = if (scaling == .rowwise)
                     .fp8_rowwise
                 else if (w.args.a_scale.element_type.isE8m0Compatible())
-                    .fp8_b128_e8m0
+                    .fp8_block128_e8m0
                 else
-                    .fp8_b128_fp32;
-                return sel.fp8MmWorkspaceBytes(
+                    .fp8_block128_f32;
+                return sel.gemmFp8WorkspaceBytes(
                     dev,
                     recipe,
                     m_u32,
@@ -270,11 +270,11 @@ pub const gemm_fp8 = struct {
                     w.args.fast_accum,
                 );
             }
-            return sel.fp8GemmWorkspaceBytes(dev, scaling, is_gated, w.args.fast_accum, m_u32, n_u32, k_u32);
+            return sel.gemmFp8Sm89WorkspaceBytes(dev, scaling, is_gated, w.args.fast_accum, m_u32, n_u32, k_u32);
         }
 
         pub fn boundBytes(eval: anytype, w: anytype) @TypeOf(eval.*).Extent {
-            return bind.fp8GemmWorkspaceBoundBytes(eval, w.m, w.padded_n);
+            return bind.gemmFp8WorkspaceBoundBytes(eval, w.m, w.padded_n);
         }
     };
 
@@ -356,10 +356,10 @@ pub const gemm_fp8 = struct {
             const recipe: sel.Recipe = if (scaling == .rowwise)
                 .fp8_rowwise
             else if (p.a_scale.dl.isE8m0())
-                .fp8_b128_e8m0
+                .fp8_block128_e8m0
             else
-                .fp8_b128_fp32;
-            const plan = sel.selectFp8Mm(
+                .fp8_block128_f32;
+            const plan = sel.selectGemmFp8(
                 dev,
                 recipe,
                 m,
@@ -372,10 +372,10 @@ pub const gemm_fp8 = struct {
                 false,
                 p.fast_accum,
             ) catch return false;
-            return fp8MmPlanIsSplitK(plan);
+            return gemmFp8PlanIsSplitK(plan);
         }
 
-        const plan = sel.selectFp8GemmSm89(dev, scaling, if (is_gated) .gated else .store, p.fast_accum, true, m, n, k);
+        const plan = sel.selectGemmFp8Sm89(dev, scaling, if (is_gated) .gated else .store, p.fast_accum, true, m, n, k);
         return plan.data_parallel_tiles < plan.tiles_m * plan.tiles_n;
     }
 
@@ -397,7 +397,7 @@ pub const gemm_mxfp8 = struct {
             {
                 return error.InvalidShape;
             }
-            return sel.fp8MmWorkspaceBytes(
+            return sel.gemmFp8WorkspaceBytes(
                 dev,
                 .mxfp8,
                 @intCast(w.m),
@@ -413,7 +413,7 @@ pub const gemm_mxfp8 = struct {
         }
 
         pub fn boundBytes(eval: anytype, w: anytype) @TypeOf(eval.*).Extent {
-            return bind.fp8GemmWorkspaceBoundBytes(eval, w.m, w.padded_n);
+            return bind.gemmFp8WorkspaceBoundBytes(eval, w.m, w.padded_n);
         }
     };
 
@@ -493,7 +493,7 @@ pub const gemm_mxfp8 = struct {
         const padded_n = prodLeadingDims(p.b.dl);
         const n = lastDim(p.out.dl);
         if (m == 0 or n == 0 or k == 0) return false;
-        const plan = sel.selectFp8Mm(
+        const plan = sel.selectGemmFp8(
             dev,
             .mxfp8,
             m,
@@ -506,7 +506,7 @@ pub const gemm_mxfp8 = struct {
             false,
             p.fast_accum,
         ) catch return false;
-        return fp8MmPlanIsSplitK(plan);
+        return gemmFp8PlanIsSplitK(plan);
     }
 
     pub const launch = launchGemmMxfp8;
@@ -528,7 +528,7 @@ pub const gemm_glu_quantize = struct {
             {
                 return error.InvalidShape;
             }
-            return sel.fp8MmGluWorkspaceBytes(
+            return sel.gemmGluQuantizeWorkspaceBytes(
                 dev,
                 w.format,
                 w.activation,
@@ -551,7 +551,7 @@ pub const gemm_glu_quantize = struct {
                 eval.alignUp(eval.mul(w.m, eval.mul(eval.constant(2), w.hidden)), 16)
             else
                 eval.constant(0);
-            const mm_bytes = bind.fp8GemmWorkspaceBoundBytes(eval, w.m, two_half);
+            const mm_bytes = bind.gemmFp8WorkspaceBoundBytes(eval, w.m, two_half);
             return eval.add(eval.add(z_bytes, h_bytes), mm_bytes);
         }
     };
@@ -583,12 +583,12 @@ pub const gemm_glu_quantize = struct {
         const has_z = args.z_out.presence == .requested;
         const h_out = switch (args.format) {
             .mxfp8 => eval.buffer(&.{ m, eval.alignUp(hidden, 128) }, eval.elementLit(.fp8_e4m3), dev, .contiguous),
-            .fp8_b128_e8m0, .fp8_b128_fp32, .fp8_rowwise => eval.buffer(&.{ m, hidden }, eval.elementLit(.fp8_e4m3), dev, .contiguous),
+            .fp8_block128_e8m0, .fp8_block128_f32, .fp8_rowwise => eval.buffer(&.{ m, hidden }, eval.elementLit(.fp8_e4m3), dev, .contiguous),
         };
         const h_scale_out = switch (args.format) {
             .mxfp8 => eval.mxfp8Scales2D(m, eval.alignUp(hidden, 128), dev),
-            .fp8_b128_e8m0 => eval.fp8SwizzledScales2D(m, hidden, eval.elementLit(.e8m0), dev),
-            .fp8_b128_fp32 => eval.fp8SwizzledScales2D(m, hidden, eval.elementLit(.f32), dev),
+            .fp8_block128_e8m0 => eval.fp8SwizzledScales2D(m, hidden, eval.elementLit(.e8m0), dev),
+            .fp8_block128_f32 => eval.fp8SwizzledScales2D(m, hidden, eval.elementLit(.f32), dev),
             .fp8_rowwise => eval.buffer(&.{ m, eval.constant(1) }, eval.elementLit(.f32), dev, .trailing_singleton_or_1d),
         };
         const z_out = if (has_z)
@@ -635,9 +635,9 @@ pub const gemm_glu_quantize = struct {
         const half = prodLeadingDims(p.w1.dl) / 2;
         if (m == 0 or half == 0 or k == 0 or p.hidden <= 0) return false;
         const hidden: u32 = @intCast(p.hidden);
-        const plan = sel.selectFp8MmGlu(dev, p.format, p.activation, m, half, hidden, k, p.z_out != null, p.fast_accum) catch return false;
+        const plan = sel.selectGemmGluQuantize(dev, p.format, p.activation, m, half, hidden, k, p.z_out != null, p.fast_accum) catch return false;
         if (plan.sm89_plan) |sp| return sp.data_parallel_tiles < sp.tiles_m * sp.tiles_n;
-        return if (plan.mm_plan) |mp| fp8MmPlanIsSplitK(mp) else false;
+        return if (plan.mm_plan) |mp| gemmFp8PlanIsSplitK(mp) else false;
     }
 
     pub const launch = launchGemmGluQuantize;
@@ -656,7 +656,7 @@ pub const gemm_mxfp8_qk_rms_norm_rope = struct {
                 return error.InvalidShape;
             }
             if (w.head_dim <= 0 or w.head_dim > std.math.maxInt(u32)) return error.UnsupportedHeadDim;
-            return sel.fp8MmQkRmsNormRopeWorkspaceBytes(
+            return sel.gemmMxfp8QkRmsNormRopeWorkspaceBytes(
                 dev,
                 @intCast(w.m),
                 @intCast(w.attn_dim),
@@ -673,7 +673,7 @@ pub const gemm_mxfp8_qk_rms_norm_rope = struct {
                 eval.constant(0)
             else
                 eval.alignUp(eval.mul(w.m, eval.mul(eval.constant(6), w.attn_dim)), 16);
-            const mm_bytes = bind.fp8GemmWorkspaceBoundBytes(eval, w.m, three_attn);
+            const mm_bytes = bind.gemmFp8WorkspaceBoundBytes(eval, w.m, three_attn);
             return eval.add(z_bytes, mm_bytes);
         }
     };
@@ -742,9 +742,9 @@ pub const gemm_mxfp8_qk_rms_norm_rope = struct {
         const attn_dim = lastDim(p.q_out.dl);
         if (m == 0 or attn_dim == 0 or k == 0 or p.head_dim <= 0) return false;
         const head_dim: u32 = @intCast(p.head_dim);
-        const plan = sel.selectFp8MmQkRmsNormRope(dev, m, attn_dim, k, head_dim, p.z_out != null, p.fast_accum) catch return false;
+        const plan = sel.selectGemmMxfp8QkRmsNormRope(dev, m, attn_dim, k, head_dim, p.z_out != null, p.fast_accum) catch return false;
         if (plan.sm89_plan) |sp| return sp.data_parallel_tiles < sp.tiles_m * sp.tiles_n;
-        return if (plan.mm_plan) |mp| fp8MmPlanIsSplitK(mp) else false;
+        return if (plan.mm_plan) |mp| gemmFp8PlanIsSplitK(mp) else false;
     }
 
     pub const launch = launchGemmMxfp8QkRmsNormRope;
@@ -787,7 +787,7 @@ fn isScale4DAtom(t: bind.Tensor) bool {
     return t.dl.ndim == 4 and t.dl.dim(2) == 32 and t.dl.dim(3) == 16;
 }
 
-fn inferSm89Scaling(scale_a: bind.Tensor, scale_b: bind.Tensor, k: u32) sel.Fp8Scaling {
+fn inferSm89Scaling(scale_a: bind.Tensor, scale_b: bind.Tensor, k: u32) sel.GemmFp8Scaling {
     if (scale_a.dl.numel() == 1 and scale_b.dl.numel() == 1) return .tensorwise;
     if (isScale4DAtom(scale_a)) {
         if (scale_a.dl.isE8m0()) {
@@ -973,9 +973,9 @@ pub fn launchGemmBf16(p: GemmBf16Params, stream: bind.CUstream) !void {
     }
 }
 
-fn launchFp8GemmSm89Store(
+fn launchGemmFp8Sm89Store(
     dev_id: i32,
-    plan: sel.Fp8GemmSm89Plan,
+    plan: sel.GemmFp8Sm89Plan,
     a: bind.Tensor,
     b: bind.Tensor,
     scale_a: bind.Tensor,
@@ -1116,10 +1116,10 @@ pub fn launchGemmFp8(p: GemmFp8Params, stream: bind.CUstream) !void {
         const recipe: sel.Recipe = if (scaling == .rowwise)
             .fp8_rowwise
         else if (p.a_scale.dl.isE8m0())
-            .fp8_b128_e8m0
+            .fp8_block128_e8m0
         else
-            .fp8_b128_fp32;
-        const plan = try sel.selectFp8Mm(
+            .fp8_block128_f32;
+        const plan = try sel.selectGemmFp8(
             dev,
             recipe,
             m,
@@ -1133,7 +1133,7 @@ pub fn launchGemmFp8(p: GemmFp8Params, stream: bind.CUstream) !void {
             p.fast_accum,
         );
         const ws_addr = try requireWorkspace(p.workspace, plan.total_workspace_bytes);
-        return launchFp8MmWithPlan(
+        return launchGemmFp8WithPlan(
             dev_id,
             dev,
             plan,
@@ -1151,11 +1151,11 @@ pub fn launchGemmFp8(p: GemmFp8Params, stream: bind.CUstream) !void {
         );
     }
 
-    const plan = sel.selectFp8GemmSm89(dev, scaling, if (is_gated) .gated else .store, p.fast_accum, true, m, n, k);
+    const plan = sel.selectGemmFp8Sm89(dev, scaling, if (is_gated) .gated else .store, p.fast_accum, true, m, n, k);
     const ws_addr = try requireWorkspace(p.workspace, plan.total_workspace_bytes);
 
     if (!is_gated) {
-        return launchFp8GemmSm89Store(
+        return launchGemmFp8Sm89Store(
             dev_id,
             plan,
             p.a,
@@ -1234,10 +1234,10 @@ pub fn launchGemmFp8(p: GemmFp8Params, stream: bind.CUstream) !void {
     try driver.launch(func, plan.launch, &args, stream);
 }
 
-fn launchFp8MmWithPlan(
+fn launchGemmFp8WithPlan(
     dev_id: i32,
     dev: types.DeviceInfo,
-    plan: sel.Fp8MmPlan,
+    plan: sel.GemmFp8Plan,
     a: bind.Tensor,
     s_a: bind.Tensor,
     b: bind.Tensor,
@@ -1260,7 +1260,7 @@ fn launchFp8MmWithPlan(
 
     switch (plan.path) {
         .sm89_tiled => {
-            return launchFp8GemmSm89Store(
+            return launchGemmFp8Sm89Store(
                 dev_id,
                 plan.sm89_plan.?,
                 a,
@@ -1346,7 +1346,7 @@ fn launchFp8MmWithPlan(
             const tiles_n = types.ceilDiv(padded_n, plan.tile_n);
             const pairs_m = types.ceilDiv(m, 2 * plan.tile_m);
             const groups: usize = @as(usize, pairs_m * tiles_n - plan.whole) * 2 * (plan.tile_m / 64);
-            // mm_sm90 split does not reset counters on completion; always zero before launch.
+            // gemm_fp8_sm90 split does not reset counters on completion; always zero before launch.
             try driver.memsetD32Async(counters_addr, 0, groups, stream);
 
             const func = try registry.getOpsFunction(dev_id, plan.kernel_id);
@@ -1403,8 +1403,8 @@ fn launchFp8MmWithPlan(
             var p_kb = k_blocks;
             var p_tiles = padded_n / 128;
             const sm100_scale_blocks: u32 = switch (plan.recipe) {
-                .fp8_b128_e8m0 => types.ceilDiv(k, 512),
-                .mxfp8, .fp8_rowwise, .fp8_b128_fp32 => k_blocks,
+                .fp8_block128_e8m0 => types.ceilDiv(k, 512),
+                .mxfp8, .fp8_rowwise, .fp8_block128_f32 => k_blocks,
             };
             var p_sb = sm100_scale_blocks;
             var p_ys = rowStrideElems(out.dl);
@@ -1471,9 +1471,9 @@ fn launchFp8MmWithPlan(
             var p_tm = tiles_m;
             var p_tn = tiles_n;
             const sm100_scale_blocks: u32 = switch (plan.recipe) {
-                .fp8_b128_e8m0 => types.ceilDiv(k, 512),
+                .fp8_block128_e8m0 => types.ceilDiv(k, 512),
                 .mxfp8 => if (plan.transpose_a) types.ceilDiv(m, 128) else k_blocks,
-                .fp8_rowwise, .fp8_b128_fp32 => k_blocks,
+                .fp8_rowwise, .fp8_block128_f32 => k_blocks,
             };
             var p_sb = sm100_scale_blocks;
             var p_panel = plan.panel;
@@ -1697,7 +1697,7 @@ pub fn launchGemmMxfp8(p: GemmMxfp8Params, stream: bind.CUstream) !void {
     const n: u32 = lastDim(p.out.dl);
     if (m == 0 or n == 0 or k == 0) return;
 
-    const plan = try sel.selectFp8Mm(
+    const plan = try sel.selectGemmFp8(
         dev,
         .mxfp8,
         m,
@@ -1711,7 +1711,7 @@ pub fn launchGemmMxfp8(p: GemmMxfp8Params, stream: bind.CUstream) !void {
         p.fast_accum,
     );
     const ws_addr = try requireWorkspace(p.workspace, plan.total_workspace_bytes);
-    return launchFp8MmWithPlan(
+    return launchGemmFp8WithPlan(
         dev_id,
         dev,
         plan,
@@ -1729,7 +1729,7 @@ pub fn launchGemmMxfp8(p: GemmMxfp8Params, stream: bind.CUstream) !void {
     );
 }
 
-fn launchRowwiseQuantBf16(
+fn launchQuantizeFp8RowwiseBf16(
     dev_id: i32,
     input_addr: u64,
     codes_addr: u64,
@@ -1738,7 +1738,7 @@ fn launchRowwiseQuantBf16(
     width: u32,
     stream: bind.CUstream,
 ) !void {
-    const kid = types.opsKernelId("fp8_rowwise_quant_bf16");
+    const kid = types.opsKernelId("quantize_fp8_rowwise_bf16");
     const func = try registry.getOpsFunction(dev_id, kid);
     var p_in = input_addr;
     var p_codes = codes_addr;
@@ -1766,14 +1766,14 @@ pub fn launchGemmGluQuantize(p: GemmGluQuantizeParams, stream: bind.CUstream) !v
     const hidden: u32 = @intCast(p.hidden);
     if (m == 0 or half == 0 or hidden == 0 or k == 0) return;
 
-    const plan = try sel.selectFp8MmGlu(dev, recipe, act, m, half, hidden, k, p.z_out != null, p.fast_accum);
+    const plan = try sel.selectGemmGluQuantize(dev, recipe, act, m, half, hidden, k, p.z_out != null, p.fast_accum);
     const ws_addr = try requireWorkspace(p.workspace, plan.total_workspace_bytes);
     const gate_first_u32: u32 = @intFromBool(p.gate_first);
     const limit_f32: f32 = @floatCast(p.clamp_limit);
 
     if (plan.fused) {
         if (dev.cc_major == 8) {
-            if (recipe == .fp8_b128_e8m0 or recipe == .fp8_b128_fp32) {
+            if (recipe == .fp8_block128_e8m0 or recipe == .fp8_block128_f32) {
                 if ((hidden / 128) % 4 != 0) {
                     try driver.memsetD8Async(p.h_scale_out.dl.addr(), 0, p.h_scale_out.dl.nbytes(), stream);
                 }
@@ -1842,7 +1842,7 @@ pub fn launchGemmGluQuantize(p: GemmGluQuantizeParams, stream: bind.CUstream) !v
             };
             try driver.launch(func, plan.launch, &args, stream);
             if (plan.use_rowwise_post_quant) {
-                try launchRowwiseQuantBf16(dev_id, codes_addr, p.h_out.dl.addr(), p.h_scale_out.dl.addr(), m, hidden, stream);
+                try launchQuantizeFp8RowwiseBf16(dev_id, codes_addr, p.h_out.dl.addr(), p.h_scale_out.dl.addr(), m, hidden, stream);
             }
             return;
         }
@@ -1940,7 +1940,7 @@ pub fn launchGemmGluQuantize(p: GemmGluQuantizeParams, stream: bind.CUstream) !v
             };
             try driver.launch(func, plan.launch, &args, stream);
             if (plan.use_rowwise_post_quant) {
-                try launchRowwiseQuantBf16(dev_id, codes_addr, p.h_out.dl.addr(), p.h_scale_out.dl.addr(), m, hidden, stream);
+                try launchQuantizeFp8RowwiseBf16(dev_id, codes_addr, p.h_out.dl.addr(), p.h_scale_out.dl.addr(), m, hidden, stream);
             }
             return;
         }
@@ -1958,7 +1958,7 @@ pub fn launchGemmGluQuantize(p: GemmGluQuantizeParams, stream: bind.CUstream) !v
         .strides = &z_strides,
         .byte_offset = 0,
     };
-    try launchFp8MmWithPlan(
+    try launchGemmFp8WithPlan(
         dev_id,
         dev,
         plan.mm_plan.?,
@@ -1999,7 +1999,7 @@ pub fn launchGemmGluQuantize(p: GemmGluQuantizeParams, stream: bind.CUstream) !v
             var args = [_]?*anyopaque{ &p_z, &p_h, &p_rows, &p_pad, &p_hid, &p_gf, &p_lim };
             const gx = types.ceilDiv((m * hidden) / 16, 256);
             try driver.launch(gfunc, .{ .grid = .{ @max(1, gx), 1, 1 }, .block = .{ 256, 1, 1 } }, &args, stream);
-            try launchRowwiseQuantBf16(dev_id, h_buf, p.h_out.dl.addr(), p.h_scale_out.dl.addr(), m, hidden, stream);
+            try launchQuantizeFp8RowwiseBf16(dev_id, h_buf, p.h_out.dl.addr(), p.h_scale_out.dl.addr(), m, hidden, stream);
         }
     } else {
         const code_width = lastDim(p.h_out.dl);
@@ -2043,7 +2043,7 @@ pub fn launchGemmMxfp8QkRmsNormRope(p: GemmMxfp8QkRmsNormRopeParams, stream: bin
     const scales_bf16: u32 = @intFromBool(p.qk_scales.dl.isBf16());
     const eps_f32: f32 = @floatCast(p.eps);
 
-    const plan = try sel.selectFp8MmQkRmsNormRope(dev, m, attn_dim, k, head_dim, p.z_out != null, p.fast_accum);
+    const plan = try sel.selectGemmMxfp8QkRmsNormRope(dev, m, attn_dim, k, head_dim, p.z_out != null, p.fast_accum);
     const ws_addr = try requireWorkspace(p.workspace, plan.total_workspace_bytes);
 
     if (plan.fused) {
@@ -2129,7 +2129,7 @@ pub fn launchGemmMxfp8QkRmsNormRope(p: GemmMxfp8QkRmsNormRopeParams, stream: bin
         .strides = &z_strides,
         .byte_offset = 0,
     };
-    try launchFp8MmWithPlan(
+    try launchGemmFp8WithPlan(
         dev_id,
         dev,
         plan.mm_plan.?,

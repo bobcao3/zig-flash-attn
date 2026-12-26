@@ -73,7 +73,7 @@ At runtime, all calls converge on the same launcher:
 
 ## Python API and autograd rules
 
-- Allocate every output tensor and workspace buffer through the generated `allocate_<op>_outputs(...)` helper in `src/zigfa/_output_allocators.py`, then call `torch.ops.zfa.zfa_<op>.default(...)`. Do not hand-write `torch.empty*`, workspace sizing formulas, or symbolic fallbacks in `src/zigfa/{elementwise,norm,quant,gemm,attn}.py`. Under `torch.compile` and AOTInductor, Inductor lowers `torch.empty` to `empty_strided_cuda` or `aoti_torch_empty_strided` (bypassing `c10::Dispatcher`), reinplaces the mutating op, and reuses dead buffers across chains via `std::move`.
+- Allocate every output tensor and workspace buffer through the generated `allocate_<op>_outputs(...)` helper in `src/zigfa/_output_allocators.py`, then call `torch.ops.zfa.zfa_<op>.default(...)`. Do not hand-write `torch.empty*`, workspace sizing formulas, or symbolic fallbacks in `src/zigfa/{elementwise,norm,quantize,glu,gemm,attn}.py`. Under `torch.compile` and AOTInductor, Inductor lowers `torch.empty` to `empty_strided_cuda` or `aoti_torch_empty_strided` (bypassing `c10::Dispatcher`), reinplaces the mutating op, and reuses dead buffers across chains via `std::move`.
 - Expose a plain Python function for inference-only ops.
 - Wrap forward and backward in one `torch.autograd.Function` for differentiable ops.
 - Allocate optional outputs only when requested by a static `bool` flag (such as `return_lse=True`) or required for backward (`torch.is_grad_enabled()` and any input has `requires_grad=True`). Provide `@typing.overload` signatures for `Literal[False]` and `Literal[True]`.

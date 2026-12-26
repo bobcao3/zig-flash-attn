@@ -30,6 +30,12 @@ from .gemm import (
     gemm_mxfp8_qk_rms_norm_rope_fast_accum,
     gemm_mxfp8_tn,
 )
+from .glu import (
+    glu_bwd,
+    glu_quantize_fp8,
+    glu_quantize_mxfp8,
+    glu_quantize_mxfp8_bwd,
+)
 from .norm import (
     qk_rms_norm_rope,
     rms_norm,
@@ -37,11 +43,7 @@ from .norm import (
     rms_norm_residual,
     rms_norm_residual_quantize_fp8,
 )
-from .quant import (
-    glu_bwd,
-    glu_quantize_fp8,
-    glu_quantize_mxfp8,
-    glu_quantize_mxfp8_bwd,
+from .quantize import (
     quantize_fp8,
     quantize_mxfp8,
     quantize_mxfp8_col,

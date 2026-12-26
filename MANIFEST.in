@@ -1,0 +1,2 @@
+include build.zig build.zig.zon VERSION LICENSE README.md
+recursive-include zig *.zig

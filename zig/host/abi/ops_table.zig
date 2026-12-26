@@ -5,7 +5,8 @@
 const std = @import("std");
 const elementwise = @import("../launch/elementwise.zig");
 const norm = @import("../launch/norm.zig");
-const quant = @import("../launch/quant.zig");
+const quantize = @import("../launch/quantize.zig");
+const glu = @import("../launch/glu.zig");
 const gemm = @import("../launch/gemm.zig");
 const attn = @import("../launch/attn.zig");
 
@@ -21,13 +22,14 @@ pub const all_ops = [_]Entry{
     // Normalization & RoPE
     .{ .name = "rms_norm", .Op = norm.rms_norm },
     .{ .name = "rms_norm_residual", .Op = norm.rms_norm_residual },
-    .{ .name = "qk_rms_norm_rope", .Op = quant.qk_rms_norm_rope },
-    // Quantization & GLU
-    .{ .name = "quantize_fp8", .Op = quant.quantize_fp8 },
-    .{ .name = "quantize_mxfp8", .Op = quant.quantize_mxfp8 },
-    .{ .name = "glu_quantize", .Op = quant.glu_quantize },
-    .{ .name = "glu_bwd", .Op = quant.glu_bwd },
-    .{ .name = "glu_quantize_mxfp8_bwd", .Op = quant.glu_quantize_mxfp8_bwd },
+    .{ .name = "qk_rms_norm_rope", .Op = norm.qk_rms_norm_rope },
+    // Quantization
+    .{ .name = "quantize_fp8", .Op = quantize.quantize_fp8 },
+    .{ .name = "quantize_mxfp8", .Op = quantize.quantize_mxfp8 },
+    // GLU
+    .{ .name = "glu_quantize", .Op = glu.glu_quantize },
+    .{ .name = "glu_bwd", .Op = glu.glu_bwd },
+    .{ .name = "glu_quantize_mxfp8_bwd", .Op = glu.glu_quantize_mxfp8_bwd },
     // GEMM & fused epilogues
     .{ .name = "gemm_bf16", .Op = gemm.gemm_bf16 },
     .{ .name = "gemm_fp8", .Op = gemm.gemm_fp8 },

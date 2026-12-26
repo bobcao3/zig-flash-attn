@@ -1,4 +1,4 @@
-"""Pure-PyTorch references for BF16, FP8, MXFP8, fused-GLU, and fused-QKV-prep GEMM ops."""
+"""Pure-PyTorch references for BF16, FP8, MXFP8, fused-GLU, and fused-QK-RMSNorm-RoPE GEMM ops."""
 
 from __future__ import annotations
 
@@ -8,28 +8,28 @@ from torch import Tensor
 
 try:
     from ._common import apply_activation, dequant_fp8_input, dequant_fp8_weight, scale_to_f32
-    from .quant import (
+    from .glu import _glu_forward_bf16
+    from .norm import ref_qk_rms_norm_rope
+    from .quantize import (
         _E4M3,
         _MIN_GROUP_SCALE_F32,
         _cdiv,
         _e8m0_ceil_from_amax,
         _e8m0_factor_f32,
-        _glu_forward_bf16,
-        _pack_mxfp8_row,
-        ref_qk_rms_norm_rope,
+        _quantize_mxfp8_row,
         ref_quantize_fp8,
     )
 except ImportError:
     from _common import apply_activation, dequant_fp8_input, dequant_fp8_weight, scale_to_f32
-    from quant import (
+    from glu import _glu_forward_bf16
+    from norm import ref_qk_rms_norm_rope
+    from quantize import (
         _E4M3,
         _MIN_GROUP_SCALE_F32,
         _cdiv,
         _e8m0_ceil_from_amax,
         _e8m0_factor_f32,
-        _glu_forward_bf16,
-        _pack_mxfp8_row,
-        ref_qk_rms_norm_rope,
+        _quantize_mxfp8_row,
         ref_quantize_fp8,
     )
 
@@ -46,8 +46,8 @@ def _dequant_mxfp8_col(x: Tensor, scale: Tensor) -> Tensor:
     return x.to(torch.float32) * s
 
 
-def _quantize_glu_b128_swizzled(h_bf16: Tensor, is_e8m0: bool) -> tuple[Tensor, Tensor]:
-    """Match `glu_quant.zig::BlockGlu(..., fill_padding=true)` and `mm_sm120.zig::storeGlu`."""
+def _quantize_glu_block128_swizzled(h_bf16: Tensor, is_e8m0: bool) -> tuple[Tensor, Tensor]:
+    """Match `glu_quantize.zig::BlockGlu(..., fill_padding=true)` and `gemm_fp8_sm120.zig::storeGlu`."""
     rows, cols = h_bf16.shape
     x_f32 = h_bf16.to(torch.float32)
     b128 = cols // 128
@@ -239,11 +239,11 @@ def ref_gemm_glu_quantize(
 
     fmt = int(format)
     if fmt == 0:
-        h_out, h_scale_out = _pack_mxfp8_row(h_bf16)
+        h_out, h_scale_out = _quantize_mxfp8_row(h_bf16)
     elif fmt == 1:
-        h_out, h_scale_out = _quantize_glu_b128_swizzled(h_bf16, is_e8m0=True)
+        h_out, h_scale_out = _quantize_glu_block128_swizzled(h_bf16, is_e8m0=True)
     elif fmt == 2:
-        h_out, h_scale_out = _quantize_glu_b128_swizzled(h_bf16, is_e8m0=False)
+        h_out, h_scale_out = _quantize_glu_block128_swizzled(h_bf16, is_e8m0=False)
     elif fmt == 3:
         q_res = ref_quantize_fp8(h_bf16, granularity=1, scale_layout=0, static_scale=None)
         h_out, h_scale_out = q_res["q_out"], q_res["scale_out"]

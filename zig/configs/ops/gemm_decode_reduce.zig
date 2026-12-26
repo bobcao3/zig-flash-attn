@@ -1,0 +1,36 @@
+const ops = @import("root.zig");
+
+pub const Recipe = enum { mxfp8, fp8_block128_e8m0, fp8_block128_f32, fp8_rowwise };
+
+pub const Epilogue = enum { store, bias, residual };
+
+pub const threads = 128;
+pub const tile_columns = 128;
+pub const rows_per_work_group = 4;
+pub const columns_per_thread = 4;
+
+pub fn kernelName(comptime recipe: Recipe, comptime epilogue: Epilogue) []const u8 {
+    return "gemm_decode_reduce_" ++ @tagName(recipe) ++ "_" ++ @tagName(epilogue);
+}
+
+pub const modules: []const ops.Module = &.{.{
+    .name = "gemm_decode_reduce",
+    .source = "gemm_decode_reduce",
+    .export_path = "zig/kernels/exports/sm89/gemm_decode_reduce.zig",
+    .family = .gemm_decode_reduce,
+    .arch = 89,
+    .kernels = kernels(),
+}};
+
+fn kernels() []const ops.Kernel {
+    var list: []const ops.Kernel = &.{};
+    for (@typeInfo(Recipe).@"enum".field_names) |recipe| {
+        for (@typeInfo(Epilogue).@"enum".field_names) |epilogue| {
+            list = list ++ .{ops.Kernel{
+                .name = "gemm_decode_reduce_" ++ recipe ++ "_" ++ epilogue,
+                .launch = .{ .threads = threads, .tile_n = tile_columns, .tile_m = rows_per_work_group },
+            }};
+        }
+    }
+    return list;
+}

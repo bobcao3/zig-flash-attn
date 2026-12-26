@@ -30,7 +30,7 @@ fn decodeE4m3Fn(byte: u8) f64 {
 }
 
 test "preshiftE4m3x4 exhaustive bit-exactness across all 256 byte values, 4 lanes, and d=0..8" {
-    const fp8_cfg = configs.ops.fp8_gemm;
+    const fp8_cfg = configs.ops.gemm_fp8_sm89;
     const neighbor_bytes = [_]u8{ 0x00, 0x01, 0x07, 0x17, 0x18, 0x1F, 0x7E, 0x7F, 0x80, 0x81, 0x98, 0xFE, 0xFF };
     inline for (.{ 0, 1, 2, 3, 4, 5, 6, 7, 8 }) |d| {
         const shift: u4 = @intCast(d);
@@ -262,7 +262,7 @@ test "multi-arch workspace exact <= bound for gemm_fp8 and gemm_mxfp8" {
             const dev = DeviceInfo.synthetic(arch, sms);
             const eval: HostEval = .{ .device = dev };
             for (ms) |m| for (ns) |padded_n| for (ks) |k| {
-                const bound = tl.fp8GemmWorkspaceBoundBytes(&eval, m, padded_n);
+                const bound = tl.gemmFp8WorkspaceBoundBytes(&eval, m, padded_n);
                 // Rowwise & swizzled block128 FP8 (default and fast_accum)
                 for ([_]bool{ false, true }) |fast| {
                     const rw = try bind.resolveHostOutputLayouts(Fp8Op, dev, .{
@@ -302,7 +302,7 @@ test "multi-arch workspace exact <= bound for gemm_fp8 and gemm_mxfp8" {
 }
 
 test "multi-arch workspace exact <= bound for glu_quantize, gemm_glu_quantize, gemm_mxfp8_qk_rms_norm_rope" {
-    const GluOp = host.launch.quant.glu_quantize;
+    const GluOp = host.launch.glu.glu_quantize;
     const GemmGluOp = host.launch.gemm.gemm_glu_quantize;
     const QkvOp = host.launch.gemm.gemm_mxfp8_qk_rms_norm_rope;
     const ms = [_]u64{ 16, 128, 1124, 4196 };
@@ -314,8 +314,8 @@ test "multi-arch workspace exact <= bound for glu_quantize, gemm_glu_quantize, g
             const eval: HostEval = .{ .device = dev };
             for (ms) |m| {
                 // glu_quantize
-                for (std.enums.values(host.select.quant.GluFormat)) |fmt| {
-                    for (std.enums.values(host.select.quant.GluAct)) |act| {
+                for (std.enums.values(host.select.glu.GluFormat)) |fmt| {
+                    for (std.enums.values(host.select.glu.GluAct)) |act| {
                         const l = try bind.resolveHostOutputLayouts(GluOp, dev, .{
                             .z = HostEval.TensorDescriptor.init(&.{ m, 2048 }, .bf16),
                             .format = fmt,
@@ -648,7 +648,7 @@ test "FlashAttention L2 swizzle: dynamic l2_bytes, swizzleFactor, section biject
     }
 }
 
-/// Exact formula mirror of `gemm_sm80.rasterPosition` and `fp8_gemm_sm89.Gemm(...).Problem.tileAt`.
+/// Exact formula mirror of `gemm_bf16_sm80.rasterPosition` and `gemm_fp8_sm89.Gemm(...).Problem.tileAt`.
 fn sm80Sm89SerpentineTile(
     panel: u32,
     by_columns: bool,
@@ -748,17 +748,17 @@ test "SM80/SM89 GEMM selectors return valid bounded raster parameters across all
         }
     }
 
-    // 2. selectFp8GemmSm89 (rowwise, block128, mxfp8; store, gated, glu; std & fast_accum)
+    // 2. selectGemmFp8Sm89 (rowwise, block128, mxfp8; store, gated, glu; std & fast_accum)
     for (sm_counts) |sms| {
         const dev = DeviceInfo.synthetic(89, sms);
         for (ms) |m| {
             for ([_]u32{ 256, 4096, 8192, 12288 }) |n| {
                 for ([_]u32{ 512, 4096, 6144 }) |k| {
-                    for ([_]sel.Fp8Scaling{ .rowwise, .block128, .mxfp8 }) |scaling| {
-                        for (std.enums.values(sel.Fp8GemmKind)) |kind| {
+                    for ([_]sel.GemmFp8Scaling{ .rowwise, .block128, .mxfp8 }) |scaling| {
+                        for (std.enums.values(sel.GemmFp8Kind)) |kind| {
                             if (scaling == .mxfp8 and kind == .gated) continue;
                             for ([_]bool{ false, true }) |fast| {
-                                const p = sel.selectFp8GemmSm89(dev, scaling, kind, fast, true, m, n, k);
+                                const p = sel.selectGemmFp8Sm89(dev, scaling, kind, fast, true, m, n, k);
                                 try std.testing.expect(p.panel >= 1);
                                 try std.testing.expect(p.along_m <= 1);
                                 const major = if (p.along_m == 1) p.tiles_n else p.tiles_m;
@@ -777,7 +777,7 @@ test "SM80/SM89 GEMM selectors return valid bounded raster parameters across all
         }
     }
 
-    // 3. selectFp8MmQkRmsNormRope (SM89 fused & unfused, std & fast_accum)
+    // 3. selectGemmMxfp8QkRmsNormRope (SM89 fused & unfused, std & fast_accum)
     for (sm_counts) |sms| {
         const dev = DeviceInfo.synthetic(89, sms);
         for (ms) |m| {
@@ -785,7 +785,7 @@ test "SM80/SM89 GEMM selectors return valid bounded raster parameters across all
                 for ([_]u32{ 512, 4096 }) |k| {
                     for ([_]u32{ 64, 128 }) |head_dim| {
                         for ([_]bool{ false, true }) |fast| {
-                            const qp = try sel.selectFp8MmQkRmsNormRope(dev, m, attn_dim, k, head_dim, false, fast);
+                            const qp = try sel.selectGemmMxfp8QkRmsNormRope(dev, m, attn_dim, k, head_dim, false, fast);
                             const sp = if (qp.sm89_plan) |s| s else qp.mm_plan.?.sm89_plan.?;
                             try std.testing.expect(sp.panel >= 1);
                             try std.testing.expect(sp.along_m <= 1);
@@ -927,7 +927,7 @@ test "sm120 gemm rasterPosition bijection, serpentine order, and split-K coverag
 
     for ([_]DeviceInfo{ dev_l2_96, dev_l2_0 }) |dev| {
         // Wide tiled (no tail), low-rank, tail-band split, and split-K
-        const p_tiled = try sel_gemm.selectFp8Mm(dev, .mxfp8, 2048, 4096, 4096, 4096, false, false, false, false, false);
+        const p_tiled = try sel_gemm.selectGemmFp8(dev, .mxfp8, 2048, 4096, 4096, 4096, false, false, false, false, false);
         try std.testing.expect(p_tiled.panel >= 1);
         try std.testing.expect(p_tiled.by_columns <= 1);
         try std.testing.expect(p_tiled.tail_panel >= 1);
@@ -935,21 +935,21 @@ test "sm120 gemm rasterPosition bijection, serpentine order, and split-K coverag
         try std.testing.expectEqual(@as(u32, 1), p_tiled.launch.grid[1]);
         try std.testing.expectEqual(@as(u32, 1), p_tiled.launch.grid[2]);
 
-        const p_lr = try sel_gemm.selectFp8Mm(dev, .mxfp8, 4096, 4096, 4096, 4096, false, false, true, false, false);
+        const p_lr = try sel_gemm.selectGemmFp8(dev, .mxfp8, 4096, 4096, 4096, 4096, false, false, true, false, false);
         try std.testing.expectEqual(sel_gemm.ArchPath.sm120_tiled, p_lr.path);
         try std.testing.expect(p_lr.panel >= 1);
         try std.testing.expect(p_lr.by_columns <= 1);
         try std.testing.expectEqual(@as(u32, 32 * 16), p_lr.launch.grid[0]);
         try std.testing.expectEqual(@as(u32, 1), p_lr.launch.grid[1]);
 
-        const p_glu = try sel_gemm.selectFp8MmGlu(dev, .mxfp8, .swiglu, 4096, 4096, 4096, 4096, false, false);
+        const p_glu = try sel_gemm.selectGemmGluQuantize(dev, .mxfp8, .swiglu, 4096, 4096, 4096, 4096, false, false);
         try std.testing.expect(p_glu.fused);
         try std.testing.expect(p_glu.panel >= 1);
         try std.testing.expect(p_glu.by_columns <= 1);
         try std.testing.expectEqual(@as(u32, 32 * 32), p_glu.launch.grid[0]);
         try std.testing.expectEqual(@as(u32, 1), p_glu.launch.grid[1]);
 
-        const p_qkv = try sel_gemm.selectFp8MmQkRmsNormRope(dev, 4096, 2048, 4096, 128, false, false);
+        const p_qkv = try sel_gemm.selectGemmMxfp8QkRmsNormRope(dev, 4096, 2048, 4096, 128, false, false);
         try std.testing.expect(p_qkv.fused);
         try std.testing.expect(p_qkv.panel >= 1);
         try std.testing.expect(p_qkv.by_columns <= 1);
@@ -968,25 +968,25 @@ test "sm120 gemm rasterPosition bijection, serpentine order, and split-K coverag
     }
 
     // Verify SM120 split-K and tail_bands paths specifically.
-    const p_split = try sel_gemm.selectFp8Mm(dev_l2_96, .mxfp8, 128 * 11, 4096, 4096, 4096, false, false, false, false, false);
+    const p_split = try sel_gemm.selectGemmFp8(dev_l2_96, .mxfp8, 128 * 11, 4096, 4096, 4096, false, false, false, false, false);
     if (p_split.path == .sm120_split) {
         try std.testing.expect(p_split.splits >= 2);
         try std.testing.expect(p_split.panel >= 1);
         try std.testing.expectEqual((p_split.bands - 1 + p_split.splits) * 16, p_split.launch.grid[0]);
         try std.testing.expectEqual(@as(u32, 1), p_split.launch.grid[1]);
     }
-    const p_b128_tail = try sel_gemm.selectFp8Mm(dev_l2_96, .fp8_b128_e8m0, 128 * 11, 4096, 4096, 4096, false, false, false, false, false);
-    try std.testing.expectEqual(sel_gemm.ArchPath.sm120_tiled, p_b128_tail.path);
-    try std.testing.expect(p_b128_tail.panel >= 1);
-    try std.testing.expect(p_b128_tail.tail_panel >= 1);
-    try std.testing.expectEqual((p_b128_tail.bands - p_b128_tail.tail_bands) * 16, p_b128_tail.launch.grid[0]);
-    try std.testing.expectEqual(@as(u32, 1), p_b128_tail.launch.grid[1]);
+    const p_block128_tail = try sel_gemm.selectGemmFp8(dev_l2_96, .fp8_block128_e8m0, 128 * 11, 4096, 4096, 4096, false, false, false, false, false);
+    try std.testing.expectEqual(sel_gemm.ArchPath.sm120_tiled, p_block128_tail.path);
+    try std.testing.expect(p_block128_tail.panel >= 1);
+    try std.testing.expect(p_block128_tail.tail_panel >= 1);
+    try std.testing.expectEqual((p_block128_tail.bands - p_block128_tail.tail_bands) * 16, p_block128_tail.launch.grid[0]);
+    try std.testing.expectEqual(@as(u32, 1), p_block128_tail.launch.grid[1]);
 }
 
-test "mm_sm90 cluster-pair and mm_sm100 serpentine rasterization bijections and L2 host plans" {
+test "gemm_fp8_sm90 cluster-pair and gemm_fp8_sm100 serpentine rasterization bijections and L2 host plans" {
     const alloc = std.testing.allocator;
-    const sm90_cfg = configs.ops.mm_sm90;
-    const sm100_cfg = configs.ops.mm_sm100;
+    const sm90_cfg = configs.ops.gemm_fp8_sm90;
+    const sm100_cfg = configs.ops.gemm_fp8_sm100;
 
     // Cover odd, prime, non-divisible, single-row, single-col, and wide/tall grids.
     const dims = [_]u32{ 1, 2, 3, 5, 7, 8, 11, 13, 17, 25 };
@@ -1066,37 +1066,114 @@ test "mm_sm90 cluster-pair and mm_sm100 serpentine rasterization bijections and 
     const sm100_dev = DeviceInfo.synthetic(100, 148);
 
     // Tall-A vs Wide-B flips by_columns when B < A vs A < B.
-    const sm90_wide_b = try sel.selectFp8Mm(sm90_dev, .fp8_b128_e8m0, 1024, 16384, 16384, 4096, false, false, false, false, false);
-    const sm90_tall_a = try sel.selectFp8Mm(sm90_dev, .fp8_b128_e8m0, 16384, 1024, 1024, 4096, false, false, false, false, false);
+    const sm90_wide_b = try sel.selectGemmFp8(sm90_dev, .fp8_block128_e8m0, 1024, 16384, 16384, 4096, false, false, false, false, false);
+    const sm90_tall_a = try sel.selectGemmFp8(sm90_dev, .fp8_block128_e8m0, 16384, 1024, 1024, 4096, false, false, false, false, false);
     try std.testing.expect(sm90_wide_b.panel >= 1);
     try std.testing.expect(sm90_tall_a.panel >= 1);
     try std.testing.expectEqual(@as(u32, 0), sm90_wide_b.by_columns);
     try std.testing.expectEqual(@as(u32, 1), sm90_tall_a.by_columns);
 
-    const sm90_glu = try sel.selectFp8MmGlu(sm90_dev, .fp8_b128_e8m0, .swiglu, 4096, 4096, 4096, 4096, false, false);
+    const sm90_glu = try sel.selectGemmGluQuantize(sm90_dev, .fp8_block128_e8m0, .swiglu, 4096, 4096, 4096, 4096, false, false);
     try std.testing.expect(sm90_glu.fused);
     try std.testing.expect(sm90_glu.panel >= 1);
     try std.testing.expect(sm90_glu.by_columns <= 1);
 
-    const sm100_wide_b = try sel.selectFp8Mm(sm100_dev, .mxfp8, 1024, 16384, 16384, 4096, false, false, false, false, false);
-    const sm100_tall_a = try sel.selectFp8Mm(sm100_dev, .mxfp8, 16384, 1024, 1024, 4096, false, false, false, false, false);
-    const sm100_atb = try sel.selectFp8Mm(sm100_dev, .mxfp8, 16384, 1024, 1024, 4096, false, false, false, true, false);
-    const sm100_lr = try sel.selectFp8Mm(sm100_dev, .mxfp8, 4096, 4096, 4096, 4096, false, false, true, false, false);
+    const sm100_wide_b = try sel.selectGemmFp8(sm100_dev, .mxfp8, 1024, 16384, 16384, 4096, false, false, false, false, false);
+    const sm100_tall_a = try sel.selectGemmFp8(sm100_dev, .mxfp8, 16384, 1024, 1024, 4096, false, false, false, false, false);
+    const sm100_tn = try sel.selectGemmFp8(sm100_dev, .mxfp8, 16384, 1024, 1024, 4096, false, false, false, true, false);
+    const sm100_lr = try sel.selectGemmFp8(sm100_dev, .mxfp8, 4096, 4096, 4096, 4096, false, false, true, false, false);
     try std.testing.expect(sm100_wide_b.panel >= 1);
     try std.testing.expect(sm100_tall_a.panel >= 1);
     try std.testing.expectEqual(@as(u32, 0), sm100_wide_b.by_columns);
     try std.testing.expectEqual(@as(u32, 1), sm100_tall_a.by_columns);
-    try std.testing.expectEqual(sm100_tall_a.panel, sm100_atb.panel);
-    try std.testing.expectEqual(sm100_tall_a.by_columns, sm100_atb.by_columns);
+    try std.testing.expectEqual(sm100_tall_a.panel, sm100_tn.panel);
+    try std.testing.expectEqual(sm100_tall_a.by_columns, sm100_tn.by_columns);
     try std.testing.expect(sm100_lr.panel >= 1);
 
-    const sm100_glu = try sel.selectFp8MmGlu(sm100_dev, .mxfp8, .swiglu, 4096, 4096, 4096, 4096, false, false);
+    const sm100_glu = try sel.selectGemmGluQuantize(sm100_dev, .mxfp8, .swiglu, 4096, 4096, 4096, 4096, false, false);
     try std.testing.expect(sm100_glu.fused);
     try std.testing.expect(sm100_glu.panel >= 1);
     try std.testing.expect(sm100_glu.by_columns <= 1);
 
-    // SM100 plain fp8_b128_fp32 falls back to the SM89 tiled kernel compiled for sm_100.
-    const sm100_b128_f32 = try sel.selectFp8Mm(sm100_dev, .fp8_b128_fp32, 1024, 4096, 4096, 4096, false, false, false, false, false);
-    try std.testing.expectEqual(sel.ArchPath.sm89_tiled, sm100_b128_f32.path);
-    try std.testing.expect(sm100_b128_f32.sm89_plan != null);
+    // SM100 plain fp8_block128_f32 falls back to the SM89 tiled kernel compiled for sm_100.
+    const sm100_block128_f32 = try sel.selectGemmFp8(sm100_dev, .fp8_block128_f32, 1024, 4096, 4096, 4096, false, false, false, false, false);
+    try std.testing.expectEqual(sel.ArchPath.sm89_tiled, sm100_block128_f32.path);
+    try std.testing.expect(sm100_block128_f32.sm89_plan != null);
+}
+
+test "rms_norm has norm modules only and default op targets cover sm_80/89/90/100f/120f + ptx_80" {
+    const ops = configs.ops;
+    const expected_80 = [_][]const u8{ "sm_80", "sm_89", "sm_90", "sm_100f", "sm_120f", "ptx_80" };
+    const expected_89 = [_][]const u8{ "sm_89", "sm_90", "sm_100f", "sm_120f" };
+
+    try std.testing.expectEqual(ops.rms_norm.instances.len, ops.rms_norm.modules.len);
+    for (ops.rms_norm.modules) |m| {
+        try std.testing.expectEqual(ops.Family.norm, m.family);
+        try std.testing.expect(std.mem.indexOf(u8, m.name, "_bulk") == null);
+    }
+
+    inline for (ops.modules) |m| {
+        if (m.targets == null) {
+            const defaults = comptime ops.defaultTargets(m);
+            const expected: []const []const u8 = if (m.arch == 80) &expected_80 else &expected_89;
+            try std.testing.expectEqual(expected.len, defaults.len);
+            for (expected, defaults) |exp, got| {
+                try std.testing.expectEqualStrings(exp, got);
+            }
+            if (m.arch == 80) {
+                try std.testing.expectEqualStrings("sm_80", ops.ptxCpu(m, "ptx_80"));
+                try std.testing.expect(ops.isPtxTarget("ptx_80"));
+                try std.testing.expectEqualStrings("80", ops.targetSmSuffix("ptx_80"));
+            }
+            try std.testing.expectEqualStrings("sm_90", ops.ptxCpu(m, "sm_90"));
+            try std.testing.expectEqualStrings("sm_100f", ops.ptxCpu(m, "sm_100f"));
+            try std.testing.expectEqualStrings("sm_120f", ops.ptxCpu(m, "sm_120f"));
+        }
+    }
+}
+
+test "all configs.ops modules and kernel symbols obey canonical naming (zero legacy tokens)" {
+    const ops = configs.ops;
+    const forbidden = [_][]const u8{
+        "_pack",
+        "fp8_pack",
+        "glu_quant_",
+        "_quant_",
+        "_mm_",
+        "mm_sm",
+        "_abt",
+        "_atb",
+        "_b128",
+        "_fp32",
+        "fp8_gemm",
+        "fp8_quantize",
+        "mxfp8_glu_backward",
+        "qkv_prep",
+        "/quant/",
+    };
+
+    for (ops.modules) |m| {
+        for (forbidden) |bad| {
+            if (std.mem.indexOf(u8, m.name, bad) != null) {
+                std.debug.print("Forbidden token '{s}' in module name '{s}'\n", .{ bad, m.name });
+                return error.TestUnexpectedResult;
+            }
+            if (std.mem.indexOf(u8, m.source, bad) != null) {
+                std.debug.print("Forbidden token '{s}' in module source '{s}'\n", .{ bad, m.source });
+                return error.TestUnexpectedResult;
+            }
+            if (std.mem.indexOf(u8, m.export_path, bad) != null) {
+                std.debug.print("Forbidden token '{s}' in export_path '{s}'\n", .{ bad, m.export_path });
+                return error.TestUnexpectedResult;
+            }
+        }
+        for (m.kernels) |k| {
+            for (forbidden) |bad| {
+                if (std.mem.indexOf(u8, k.name, bad) != null) {
+                    std.debug.print("Forbidden token '{s}' in kernel symbol '{s}'\n", .{ bad, k.name });
+                    return error.TestUnexpectedResult;
+                }
+            }
+        }
+    }
 }

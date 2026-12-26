@@ -1,4 +1,5 @@
-//! Declarative test and benchmark cases for `rms_norm` and `rms_norm_residual`.
+//! Declarative test and benchmark cases for `rms_norm`, `rms_norm_residual`, and
+//! `qk_rms_norm_rope`.
 
 const host = @import("host");
 const kc = @import("../kernel_case.zig");
@@ -361,4 +362,65 @@ pub const rms_norm_residual_cases: []const kc.KernelCase(launch.RmsNormResidualP
     rmsNormResidualBenchCase("rms_norm_residual_bf16_1088x4096", "rms_norm_residual_bf16_d4096", 1088, 4096),
     rmsNormResidualBenchCase("rms_norm_residual_bf16_4196x4096", "rms_norm_residual_bf16_d4096", 4196, 4096),
     rmsNormResidualBenchCase("rms_norm_residual_bf16_8392x4096", "rms_norm_residual_bf16_d4096", 8392, 4096),
+};
+
+const tol_qk_rope: kc.OutputTolerance = .{
+    .default = .{ .atol_rtol = .{ .atol = 2e-2, .rtol = 2e-2 } },
+};
+
+const dyn_rows_128: kc.DynamicBounds = .{ .min = 128, .max = 8192, .multiple_of = 128 };
+
+pub const qk_rms_norm_rope_cases: []const kc.KernelCase(launch.QkRmsNormRopeParams) = &.{
+    .{
+        .id = "qk_rms_norm_rope_d64_bf16_16x768",
+        .min_sm_arch = 89,
+        .inputs = .{
+            .z = ib.gaussian(.{ Axis.fixed(16), Axis.fixed(768) }, .bf16, 1.0),
+            .qk_scales = ib.positiveScale(.{Axis.fixed(4)}, .bf16),
+            .rope = ib.ropeFreqs(Axis.fixed(16), 64),
+            .eps = 1e-6,
+            .head_dim = 64,
+        },
+        .tolerances = .{ .q_out = tol_qk_rope, .kv_out = tol_qk_rope },
+    },
+    .{
+        .id = "qk_rms_norm_rope_d128_f32_scales_33x3072",
+        .min_sm_arch = 89,
+        .inputs = .{
+            .z = ib.gaussian(.{ Axis.fixed(33), Axis.fixed(3072) }, .bf16, 1.0),
+            .qk_scales = ib.positiveScale(.{Axis.fixed(8)}, .f32),
+            .rope = ib.ropeFreqs(Axis.fixed(33), 128),
+            .eps = 1e-6,
+            .head_dim = 128,
+        },
+        .tolerances = .{ .q_out = tol_qk_rope, .kv_out = tol_qk_rope },
+    },
+    .{
+        .id = "qk_rms_norm_rope_d128_bf16_1024x6144",
+        .dynamic_group = "qk_rms_norm_rope_d128_bf16_d6144",
+        .benchmark = true,
+        .min_sm_arch = 89,
+        .inputs = .{
+            .z = ib.gaussian(.{ Axis.dynamic("batch_tokens", 1024, dyn_rows_128), Axis.fixed(6144) }, .bf16, 1.0),
+            .qk_scales = ib.positiveScale(.{Axis.fixed(16)}, .bf16),
+            .rope = ib.ropeFreqs(Axis.dynamic("batch_tokens", 1024, dyn_rows_128), 128),
+            .eps = 1e-6,
+            .head_dim = 128,
+        },
+        .tolerances = .{ .q_out = tol_qk_rope, .kv_out = tol_qk_rope },
+    },
+    .{
+        .id = "qk_rms_norm_rope_d128_bf16_4096x6144",
+        .dynamic_group = "qk_rms_norm_rope_d128_bf16_d6144",
+        .benchmark = true,
+        .min_sm_arch = 89,
+        .inputs = .{
+            .z = ib.gaussian(.{ Axis.dynamic("batch_tokens", 4096, dyn_rows_128), Axis.fixed(6144) }, .bf16, 1.0),
+            .qk_scales = ib.positiveScale(.{Axis.fixed(16)}, .bf16),
+            .rope = ib.ropeFreqs(Axis.dynamic("batch_tokens", 4096, dyn_rows_128), 128),
+            .eps = 1e-6,
+            .head_dim = 128,
+        },
+        .tolerances = .{ .q_out = tol_qk_rope, .kv_out = tol_qk_rope },
+    },
 };

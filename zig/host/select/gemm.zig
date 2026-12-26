@@ -1,5 +1,5 @@
 //! Pure CPU host selector and workspace planner for all BF16 and FP8 GEMM,
-//! decode, fused-GLU, and fused-QKV-prep families across SM80/SM89/SM90/SM100/SM120.
+//! decode, fused-GLU, and fused-QK-RMSNorm-RoPE families across SM80/SM89/SM90/SM100/SM120.
 //! Contains zero CUDA driver imports.
 
 const std = @import("std");
@@ -7,8 +7,8 @@ const types = @import("types.zig");
 
 pub const GemmKind = enum(u8) { store_bf16 = 0, store_f32 = 1, gated = 2 };
 pub const Activation = enum(i64) { none = 0, silu = 1, gelu_tanh = 2, gelu = 3 };
-pub const Fp8Scaling = enum(u8) { tensorwise = 0, rowwise = 1, block128 = 2, mxfp8 = 3 };
-pub const Recipe = enum(i64) { mxfp8 = 0, fp8_b128_e8m0 = 1, fp8_b128_fp32 = 2, fp8_rowwise = 3 };
+pub const GemmFp8Scaling = enum(u8) { tensorwise = 0, rowwise = 1, block128 = 2, mxfp8 = 3 };
+pub const Recipe = enum(i64) { mxfp8 = 0, fp8_block128_e8m0 = 1, fp8_block128_f32 = 2, fp8_rowwise = 3 };
 pub const GluAct = enum(i64) { swiglu = 0, geglu_tanh = 1 };
 
 pub const ReduceEpilogue = enum(u8) { store = 0, bias = 1, residual = 2 };
@@ -51,13 +51,13 @@ pub const GemmSm80Plan = struct {
     total_workspace_bytes: u64,
 };
 
-pub const Fp8GemmKind = enum(u8) { store = 0, gated = 1, glu = 2 };
+pub const GemmFp8Kind = enum(u8) { store = 0, gated = 1, glu = 2 };
 
-pub const Fp8GemmSm89Plan = struct {
+pub const GemmFp8Sm89Plan = struct {
     kernel_id: u16,
     low_rank_kernel_id: u16,
-    scaling: Fp8Scaling,
-    kind: Fp8GemmKind,
+    scaling: GemmFp8Scaling,
+    kind: GemmFp8Kind,
     fast_accum: bool,
     tile_m: u32,
     tile_n: u32,
@@ -81,7 +81,7 @@ pub const Fp8GemmSm89Plan = struct {
     total_workspace_bytes: u64,
 };
 
-pub const Fp8MmPlan = struct {
+pub const GemmFp8Plan = struct {
     path: ArchPath,
     recipe: Recipe,
     kernel_id: u16,
@@ -104,25 +104,25 @@ pub const Fp8MmPlan = struct {
     transpose_a: bool,
     has_low_rank: bool,
     launch: types.LaunchConfig,
-    sm89_plan: ?Fp8GemmSm89Plan,
+    sm89_plan: ?GemmFp8Sm89Plan,
     partials_bytes: u64,
     counters_offset: u64,
     total_workspace_bytes: u64,
 };
 
-pub const Fp8MmGluPlan = struct {
+pub const GemmGluQuantizePlan = struct {
     fused: bool,
     recipe: Recipe,
     act: GluAct,
     kernel_id: u16,
-    quant_kernel_id: u16, // fp8_rowwise_quant_bf16 / glu_quant fallback
+    quant_kernel_id: u16, // quantize_fp8_rowwise_bf16 / glu_quantize fallback
     use_rowwise_post_quant: bool,
     use_one_pass_rowwise_glu: bool,
     panel: u32 = 1,
     by_columns: u32 = 0,
     launch: types.LaunchConfig,
-    sm89_plan: ?Fp8GemmSm89Plan,
-    mm_plan: ?Fp8MmPlan,
+    sm89_plan: ?GemmFp8Sm89Plan,
+    mm_plan: ?GemmFp8Plan,
     z_offset: u64,
     z_bytes: u64,
     h_offset: u64,
@@ -132,15 +132,15 @@ pub const Fp8MmGluPlan = struct {
     total_workspace_bytes: u64,
 };
 
-pub const Fp8MmQkRmsNormRopePlan = struct {
+pub const GemmMxfp8QkRmsNormRopePlan = struct {
     fused: bool,
     kernel_id: u16,
     prep_kernel_id: u16,
     panel: u32 = 1,
     by_columns: u32 = 0,
     launch: types.LaunchConfig,
-    sm89_plan: ?Fp8GemmSm89Plan = null,
-    mm_plan: ?Fp8MmPlan,
+    sm89_plan: ?GemmFp8Sm89Plan = null,
+    mm_plan: ?GemmFp8Plan,
     z_offset: u64,
     z_bytes: u64,
     mm_ws_offset: u64,
@@ -158,24 +158,24 @@ const Sm80Tile = struct {
 };
 
 const sm80_store_bf16_tiles = [_]Sm80Tile{
-    sm80Tile("gemm_store_bf16_128x256x32"),
-    sm80Tile("gemm_store_bf16_192x192x32"),
-    sm80Tile("gemm_store_bf16_128x128x32"),
-    sm80Tile("gemm_store_bf16_256x128x32"),
-    sm80Tile("gemm_store_bf16_64x64x64"),
+    sm80Tile("gemm_bf16_store_bf16_128x256x32"),
+    sm80Tile("gemm_bf16_store_bf16_192x192x32"),
+    sm80Tile("gemm_bf16_store_bf16_128x128x32"),
+    sm80Tile("gemm_bf16_store_bf16_256x128x32"),
+    sm80Tile("gemm_bf16_store_bf16_64x64x64"),
 };
 
 const sm80_gated_tiles = [_]Sm80Tile{
-    sm80Tile("gemm_gated_128x256x32"),
-    sm80Tile("gemm_gated_192x192x32"),
-    sm80Tile("gemm_gated_128x128x32"),
-    sm80Tile("gemm_gated_256x128x32"),
-    sm80Tile("gemm_gated_64x64x64"),
+    sm80Tile("gemm_bf16_gated_128x256x32"),
+    sm80Tile("gemm_bf16_gated_192x192x32"),
+    sm80Tile("gemm_bf16_gated_128x128x32"),
+    sm80Tile("gemm_bf16_gated_256x128x32"),
+    sm80Tile("gemm_bf16_gated_64x64x64"),
 };
 
 const sm80_store_f32_tiles = [_]Sm80Tile{
-    sm80Tile("gemm_store_f32_128x128x64"),
-    sm80Tile("gemm_store_f32_64x64x64"),
+    sm80Tile("gemm_bf16_store_f32_128x128x64"),
+    sm80Tile("gemm_bf16_store_f32_64x64x64"),
 };
 
 fn sm80Tile(comptime name: []const u8) Sm80Tile {
@@ -193,13 +193,13 @@ fn sm80Tile(comptime name: []const u8) Sm80Tile {
 
 fn sm80FewRowsId(kind: GemmKind, m: u32) u16 {
     return if (m <= 8) switch (kind) {
-        .store_bf16 => types.opsKernelId("gemm_store_bf16_m8"),
-        .store_f32 => types.opsKernelId("gemm_store_f32_m8"),
-        .gated => types.opsKernelId("gemm_gated_m8"),
+        .store_bf16 => types.opsKernelId("gemm_bf16_store_bf16_m8"),
+        .store_f32 => types.opsKernelId("gemm_bf16_store_f32_m8"),
+        .gated => types.opsKernelId("gemm_bf16_gated_m8"),
     } else switch (kind) {
-        .store_bf16 => types.opsKernelId("gemm_store_bf16_m32"),
-        .store_f32 => types.opsKernelId("gemm_store_f32_m32"),
-        .gated => types.opsKernelId("gemm_gated_m32"),
+        .store_bf16 => types.opsKernelId("gemm_bf16_store_bf16_m32"),
+        .store_f32 => types.opsKernelId("gemm_bf16_store_f32_m32"),
+        .gated => types.opsKernelId("gemm_bf16_gated_m32"),
     };
 }
 
@@ -522,79 +522,79 @@ fn sm89Tile(comptime name: []const u8, comptime lr_name: ?[]const u8) Sm89Tile {
 }
 
 const sm89_rowwise_store = [_]Sm89Tile{
-    sm89Tile("fp8_gemm_rowwise_store_128x256", null),
-    sm89Tile("fp8_gemm_rowwise_store_64x128", null),
-    sm89Tile("fp8_gemm_rowwise_store_32x64", null),
-    sm89Tile("fp8_gemm_rowwise_store_128x128", null),
-    sm89Tile("fp8_gemm_rowwise_store_128x64", null),
+    sm89Tile("gemm_fp8_rowwise_sm89_128x256", null),
+    sm89Tile("gemm_fp8_rowwise_sm89_64x128", null),
+    sm89Tile("gemm_fp8_rowwise_sm89_32x64", null),
+    sm89Tile("gemm_fp8_rowwise_sm89_128x128", null),
+    sm89Tile("gemm_fp8_rowwise_sm89_128x64", null),
 };
 const sm89_rowwise_gated = [_]Sm89Tile{
-    sm89Tile("fp8_gemm_rowwise_gated_128x256", null),
-    sm89Tile("fp8_gemm_rowwise_gated_64x128", null),
-    sm89Tile("fp8_gemm_rowwise_gated_32x64", null),
-    sm89Tile("fp8_gemm_rowwise_gated_128x128", null),
-    sm89Tile("fp8_gemm_rowwise_gated_128x64", null),
+    sm89Tile("gemm_fp8_rowwise_gated_sm89_128x256", null),
+    sm89Tile("gemm_fp8_rowwise_gated_sm89_64x128", null),
+    sm89Tile("gemm_fp8_rowwise_gated_sm89_32x64", null),
+    sm89Tile("gemm_fp8_rowwise_gated_sm89_128x128", null),
+    sm89Tile("gemm_fp8_rowwise_gated_sm89_128x64", null),
 };
 const sm89_rowwise_fast_store = [_]Sm89Tile{
-    sm89Tile("fp8_gemm_rowwise_fast_store_128x256", null),
-    sm89Tile("fp8_gemm_rowwise_fast_store_64x128", null),
-    sm89Tile("fp8_gemm_rowwise_fast_store_32x64", null),
-    sm89Tile("fp8_gemm_rowwise_fast_store_128x128", null),
-    sm89Tile("fp8_gemm_rowwise_fast_store_128x64", null),
+    sm89Tile("gemm_fp8_rowwise_sm89_128x256_fast_accum", null),
+    sm89Tile("gemm_fp8_rowwise_sm89_64x128_fast_accum", null),
+    sm89Tile("gemm_fp8_rowwise_sm89_32x64_fast_accum", null),
+    sm89Tile("gemm_fp8_rowwise_sm89_128x128_fast_accum", null),
+    sm89Tile("gemm_fp8_rowwise_sm89_128x64_fast_accum", null),
 };
 const sm89_rowwise_fast_gated = [_]Sm89Tile{
-    sm89Tile("fp8_gemm_rowwise_fast_gated_128x256", null),
-    sm89Tile("fp8_gemm_rowwise_fast_gated_64x128", null),
-    sm89Tile("fp8_gemm_rowwise_fast_gated_32x64", null),
-    sm89Tile("fp8_gemm_rowwise_fast_gated_128x128", null),
-    sm89Tile("fp8_gemm_rowwise_fast_gated_128x64", null),
+    sm89Tile("gemm_fp8_rowwise_gated_sm89_128x256_fast_accum", null),
+    sm89Tile("gemm_fp8_rowwise_gated_sm89_64x128_fast_accum", null),
+    sm89Tile("gemm_fp8_rowwise_gated_sm89_32x64_fast_accum", null),
+    sm89Tile("gemm_fp8_rowwise_gated_sm89_128x128_fast_accum", null),
+    sm89Tile("gemm_fp8_rowwise_gated_sm89_128x64_fast_accum", null),
 };
 const sm89_block128_store = [_]Sm89Tile{
-    sm89Tile("fp8_gemm_block128_store_128x256", null),
-    sm89Tile("fp8_gemm_block128_store_64x128", null),
-    sm89Tile("fp8_gemm_block128_store_32x64", null),
-    sm89Tile("fp8_gemm_block128_store_128x128", null),
-    sm89Tile("fp8_gemm_block128_store_128x64", null),
+    sm89Tile("gemm_fp8_block128_sm89_128x256", null),
+    sm89Tile("gemm_fp8_block128_sm89_64x128", null),
+    sm89Tile("gemm_fp8_block128_sm89_32x64", null),
+    sm89Tile("gemm_fp8_block128_sm89_128x128", null),
+    sm89Tile("gemm_fp8_block128_sm89_128x64", null),
 };
 const sm89_block128_gated = [_]Sm89Tile{
-    sm89Tile("fp8_gemm_block128_gated_128x256", null),
-    sm89Tile("fp8_gemm_block128_gated_64x128", null),
-    sm89Tile("fp8_gemm_block128_gated_32x64", null),
-    sm89Tile("fp8_gemm_block128_gated_128x128", null),
-    sm89Tile("fp8_gemm_block128_gated_128x64", null),
+    sm89Tile("gemm_fp8_block128_gated_sm89_128x256", null),
+    sm89Tile("gemm_fp8_block128_gated_sm89_64x128", null),
+    sm89Tile("gemm_fp8_block128_gated_sm89_32x64", null),
+    sm89Tile("gemm_fp8_block128_gated_sm89_128x128", null),
+    sm89Tile("gemm_fp8_block128_gated_sm89_128x64", null),
 };
 const sm89_block128_fast_store = [_]Sm89Tile{
-    sm89Tile("fp8_gemm_block128_fast_store_128x256", null),
-    sm89Tile("fp8_gemm_block128_fast_store_64x128", null),
-    sm89Tile("fp8_gemm_block128_fast_store_32x64", null),
-    sm89Tile("fp8_gemm_block128_fast_store_128x128", null),
-    sm89Tile("fp8_gemm_block128_fast_store_128x64", null),
+    sm89Tile("gemm_fp8_block128_sm89_128x256_fast_accum", null),
+    sm89Tile("gemm_fp8_block128_sm89_64x128_fast_accum", null),
+    sm89Tile("gemm_fp8_block128_sm89_32x64_fast_accum", null),
+    sm89Tile("gemm_fp8_block128_sm89_128x128_fast_accum", null),
+    sm89Tile("gemm_fp8_block128_sm89_128x64_fast_accum", null),
 };
 const sm89_block128_fast_gated = [_]Sm89Tile{
-    sm89Tile("fp8_gemm_block128_fast_gated_128x256", null),
-    sm89Tile("fp8_gemm_block128_fast_gated_64x128", null),
-    sm89Tile("fp8_gemm_block128_fast_gated_32x64", null),
-    sm89Tile("fp8_gemm_block128_fast_gated_128x128", null),
-    sm89Tile("fp8_gemm_block128_fast_gated_128x64", null),
+    sm89Tile("gemm_fp8_block128_gated_sm89_128x256_fast_accum", null),
+    sm89Tile("gemm_fp8_block128_gated_sm89_64x128_fast_accum", null),
+    sm89Tile("gemm_fp8_block128_gated_sm89_32x64_fast_accum", null),
+    sm89Tile("gemm_fp8_block128_gated_sm89_128x128_fast_accum", null),
+    sm89Tile("gemm_fp8_block128_gated_sm89_128x64_fast_accum", null),
 };
 const sm89_mxfp8_store = [_]Sm89Tile{
-    sm89Tile("mxfp8_mm_abt_sm89_128x256", "mxfp8_mm_abt_low_rank_sm89_128x256"),
-    sm89Tile("mxfp8_mm_abt_sm89_128x128", "mxfp8_mm_abt_low_rank_sm89_128x128"),
-    sm89Tile("mxfp8_mm_abt_sm89_64x128", "mxfp8_mm_abt_low_rank_sm89_64x128"),
-    sm89Tile("mxfp8_mm_abt_sm89_32x64", "mxfp8_mm_abt_low_rank_sm89_32x64"),
-    sm89Tile("mxfp8_mm_abt_sm89_32x32", "mxfp8_mm_abt_low_rank_sm89_32x32"),
+    sm89Tile("gemm_mxfp8_sm89_128x256", "gemm_mxfp8_low_rank_sm89_128x256"),
+    sm89Tile("gemm_mxfp8_sm89_128x128", "gemm_mxfp8_low_rank_sm89_128x128"),
+    sm89Tile("gemm_mxfp8_sm89_64x128", "gemm_mxfp8_low_rank_sm89_64x128"),
+    sm89Tile("gemm_mxfp8_sm89_32x64", "gemm_mxfp8_low_rank_sm89_32x64"),
+    sm89Tile("gemm_mxfp8_sm89_32x32", "gemm_mxfp8_low_rank_sm89_32x32"),
 };
 const sm89_mxfp8_fast_store = [_]Sm89Tile{
-    sm89Tile("mxfp8_mm_abt_sm89_fast_128x256", "mxfp8_mm_abt_low_rank_sm89_fast_128x256"),
-    sm89Tile("mxfp8_mm_abt_sm89_fast_128x128", "mxfp8_mm_abt_low_rank_sm89_fast_128x128"),
-    sm89Tile("mxfp8_mm_abt_sm89_fast_64x128", "mxfp8_mm_abt_low_rank_sm89_fast_64x128"),
-    sm89Tile("mxfp8_mm_abt_sm89_fast_32x64", "mxfp8_mm_abt_low_rank_sm89_fast_32x64"),
-    sm89Tile("mxfp8_mm_abt_sm89_fast_32x32", "mxfp8_mm_abt_low_rank_sm89_fast_32x32"),
+    sm89Tile("gemm_mxfp8_sm89_128x256_fast_accum", "gemm_mxfp8_low_rank_sm89_128x256_fast_accum"),
+    sm89Tile("gemm_mxfp8_sm89_128x128_fast_accum", "gemm_mxfp8_low_rank_sm89_128x128_fast_accum"),
+    sm89Tile("gemm_mxfp8_sm89_64x128_fast_accum", "gemm_mxfp8_low_rank_sm89_64x128_fast_accum"),
+    sm89Tile("gemm_mxfp8_sm89_32x64_fast_accum", "gemm_mxfp8_low_rank_sm89_32x64_fast_accum"),
+    sm89Tile("gemm_mxfp8_sm89_32x32_fast_accum", "gemm_mxfp8_low_rank_sm89_32x32_fast_accum"),
 };
 
-const sm89_mxfp8_few_rows = sm89Tile("mxfp8_mm_abt_sm89_m16", null);
+const sm89_mxfp8_few_rows = sm89Tile("gemm_mxfp8_sm89_m16", null);
 
-fn selectMxfp8FewRowsSm89(m: u32, n: u32) Fp8GemmSm89Plan {
+fn selectMxfp8FewRowsSm89(m: u32, n: u32) GemmFp8Sm89Plan {
     const t = sm89_mxfp8_few_rows;
     const tn = types.ceilDiv(n, t.tile_n);
     const wg = @max(@as(u32, 1), tn);
@@ -648,26 +648,26 @@ fn chooseMxfp8HybridDpTiles(tiles: u32, k_tiles: u32, sms: u32) u32 {
     return dp_tiles;
 }
 
-pub fn sm89GluKernelId(scaling: Fp8Scaling, fast_accum: bool) ?u16 {
+pub fn sm89GluKernelId(scaling: GemmFp8Scaling, fast_accum: bool) ?u16 {
     return switch (scaling) {
-        .mxfp8 => if (fast_accum) types.opsKernelId("mxfp8_mm_glu_sm89_fast_128x256") else types.opsKernelId("mxfp8_mm_glu_sm89_128x256"),
-        .block128 => if (fast_accum) types.opsKernelId("fp8_gemm_block128_fast_glu_128x256") else types.opsKernelId("fp8_gemm_block128_glu_128x256"),
-        .rowwise, .tensorwise => if (fast_accum) types.opsKernelId("fp8_gemm_rowwise_fast_glu_128x256") else types.opsKernelId("fp8_gemm_rowwise_glu_128x256"),
+        .mxfp8 => if (fast_accum) types.opsKernelId("gemm_mxfp8_glu_quantize_sm89_128x256_fast_accum") else types.opsKernelId("gemm_mxfp8_glu_quantize_sm89_128x256"),
+        .block128 => if (fast_accum) types.opsKernelId("gemm_fp8_block128_glu_quantize_sm89_128x256_fast_accum") else types.opsKernelId("gemm_fp8_block128_glu_quantize_sm89_128x256"),
+        .rowwise, .tensorwise => if (fast_accum) types.opsKernelId("gemm_fp8_rowwise_glu_quantize_sm89_128x256_fast_accum") else types.opsKernelId("gemm_fp8_rowwise_glu_quantize_sm89_128x256"),
     };
 }
 
-pub fn selectFp8GemmSm89(
+pub fn selectGemmFp8Sm89(
     dev: types.DeviceInfo,
-    scaling: Fp8Scaling,
-    kind: Fp8GemmKind,
+    scaling: GemmFp8Scaling,
+    kind: GemmFp8Kind,
     fast_accum: bool,
     allow_stream_k: bool,
     m: u32,
     n: u32,
     k: u32,
-) Fp8GemmSm89Plan {
+) GemmFp8Sm89Plan {
     const sms = @max(@as(u32, 1), dev.sm_count);
-    const effective_scaling: Fp8Scaling = if (scaling == .tensorwise) .rowwise else scaling;
+    const effective_scaling: GemmFp8Scaling = if (scaling == .tensorwise) .rowwise else scaling;
     const is_gated = (kind == .gated or kind == .glu);
     const use_fast = fast_accum;
 
@@ -677,17 +677,17 @@ pub fn selectFp8GemmSm89(
     if (effective_scaling != .mxfp8 and kind == .store and m > 0 and m <= 16 and k >= 128 and k % 128 == 0 and n % 8 == 0) {
         const kid: u16 = switch (effective_scaling) {
             .block128 => if (m <= 4)
-                types.opsKernelId("fp8_gemm_block128_store_m4")
+                types.opsKernelId("gemm_fp8_block128_sm89_m4")
             else if (m <= 8)
-                types.opsKernelId("fp8_gemm_block128_store_m8")
+                types.opsKernelId("gemm_fp8_block128_sm89_m8")
             else
-                types.opsKernelId("fp8_gemm_block128_store_m16"),
+                types.opsKernelId("gemm_fp8_block128_sm89_m16"),
             .rowwise, .tensorwise => if (m <= 4)
-                types.opsKernelId("fp8_gemm_rowwise_store_m4")
+                types.opsKernelId("gemm_fp8_rowwise_sm89_m4")
             else if (m <= 8)
-                types.opsKernelId("fp8_gemm_rowwise_store_m8")
+                types.opsKernelId("gemm_fp8_rowwise_sm89_m8")
             else
-                types.opsKernelId("fp8_gemm_rowwise_store_m16"),
+                types.opsKernelId("gemm_fp8_rowwise_sm89_m16"),
             .mxfp8 => unreachable,
         };
         const kl = types.ops_kernels[kid].launch;
@@ -720,7 +720,7 @@ pub fn selectFp8GemmSm89(
     }
 
     if (kind == .glu) {
-        const kid = sm89GluKernelId(effective_scaling, use_fast) orelse types.opsKernelId("fp8_gemm_rowwise_glu_128x256");
+        const kid = sm89GluKernelId(effective_scaling, use_fast) orelse types.opsKernelId("gemm_fp8_rowwise_glu_quantize_sm89_128x256");
         const kl = types.ops_kernels[kid].launch;
         const block_n = kl.tile_n / 2;
         const tm = types.ceilDiv(m, kl.tile_m);
@@ -868,7 +868,7 @@ pub fn selectFp8GemmSm89(
                 const rem_n = n - split_n;
                 const body_tiles = tm * body_tn;
                 if (types.ceilDiv(body_tiles, sms) < types.ceilDiv(tiles, sms)) {
-                    const tail_plan = selectFp8GemmSm89(dev, scaling, .store, fast_accum, false, m, rem_n, k);
+                    const tail_plan = selectGemmFp8Sm89(dev, scaling, .store, fast_accum, false, m, rem_n, k);
                     const main_wave_work: f64 = @as(f64, @floatFromInt(@as(u64, best_tile.tile_m) * best_tile.tile_n)) *
                         (1.0 + 96.0 / @as(f64, @floatFromInt(best_tile.tile_m + best_tile.tile_n)));
                     const tail_waves = types.ceilDiv(tail_plan.tiles_m * tail_plan.tiles_n, sms);
@@ -942,17 +942,17 @@ pub fn selectFp8GemmSm89(
     };
 }
 
-pub fn fp8GemmWorkspaceBytes(
+pub fn gemmFp8Sm89WorkspaceBytes(
     dev: types.DeviceInfo,
-    scaling: Fp8Scaling,
+    scaling: GemmFp8Scaling,
     gated: bool,
     fast_accum: bool,
     m: u32,
     n: u32,
     k: u32,
 ) u64 {
-    const kind: Fp8GemmKind = if (gated) .gated else .store;
-    return selectFp8GemmSm89(dev, scaling, kind, fast_accum, true, m, n, k).total_workspace_bytes;
+    const kind: GemmFp8Kind = if (gated) .gated else .store;
+    return selectGemmFp8Sm89(dev, scaling, kind, fast_accum, true, m, n, k).total_workspace_bytes;
 }
 
 /// Returns true if any weight tile in `[0, tiles)` is split across more than one CTA.
@@ -988,89 +988,89 @@ fn partialCount(tiles: u32, k_blocks: u32, ctas: u32) u32 {
 pub fn decodeReduceKernelId(recipe: Recipe, epilogue: ReduceEpilogue) u16 {
     return switch (recipe) {
         .mxfp8 => switch (epilogue) {
-            .store => types.opsKernelId("mxfp8_decode_reduce_store"),
-            .bias => types.opsKernelId("mxfp8_decode_reduce_bias"),
-            .residual => types.opsKernelId("mxfp8_decode_reduce_residual"),
+            .store => types.opsKernelId("gemm_decode_reduce_mxfp8_store"),
+            .bias => types.opsKernelId("gemm_decode_reduce_mxfp8_bias"),
+            .residual => types.opsKernelId("gemm_decode_reduce_mxfp8_residual"),
         },
-        .fp8_b128_e8m0 => switch (epilogue) {
-            .store => types.opsKernelId("fp8_b128_e8m0_decode_reduce_store"),
-            .bias => types.opsKernelId("fp8_b128_e8m0_decode_reduce_bias"),
-            .residual => types.opsKernelId("fp8_b128_e8m0_decode_reduce_residual"),
+        .fp8_block128_e8m0 => switch (epilogue) {
+            .store => types.opsKernelId("gemm_decode_reduce_fp8_block128_e8m0_store"),
+            .bias => types.opsKernelId("gemm_decode_reduce_fp8_block128_e8m0_bias"),
+            .residual => types.opsKernelId("gemm_decode_reduce_fp8_block128_e8m0_residual"),
         },
-        .fp8_b128_fp32 => switch (epilogue) {
-            .store => types.opsKernelId("fp8_b128_fp32_decode_reduce_store"),
-            .bias => types.opsKernelId("fp8_b128_fp32_decode_reduce_bias"),
-            .residual => types.opsKernelId("fp8_b128_fp32_decode_reduce_residual"),
+        .fp8_block128_f32 => switch (epilogue) {
+            .store => types.opsKernelId("gemm_decode_reduce_fp8_block128_f32_store"),
+            .bias => types.opsKernelId("gemm_decode_reduce_fp8_block128_f32_bias"),
+            .residual => types.opsKernelId("gemm_decode_reduce_fp8_block128_f32_residual"),
         },
         .fp8_rowwise => switch (epilogue) {
-            .store => types.opsKernelId("fp8_rowwise_decode_reduce_store"),
-            .bias => types.opsKernelId("fp8_rowwise_decode_reduce_bias"),
-            .residual => types.opsKernelId("fp8_rowwise_decode_reduce_residual"),
+            .store => types.opsKernelId("gemm_decode_reduce_fp8_rowwise_store"),
+            .bias => types.opsKernelId("gemm_decode_reduce_fp8_rowwise_bias"),
+            .residual => types.opsKernelId("gemm_decode_reduce_fp8_rowwise_residual"),
         },
     };
 }
 
-fn recipeToSm89Scaling(recipe: Recipe) Fp8Scaling {
+fn recipeToSm89Scaling(recipe: Recipe) GemmFp8Scaling {
     return switch (recipe) {
         .mxfp8 => .mxfp8,
-        .fp8_b128_e8m0, .fp8_b128_fp32 => .block128,
+        .fp8_block128_e8m0, .fp8_block128_f32 => .block128,
         .fp8_rowwise => .rowwise,
     };
 }
 
 fn decodeSm90KernelId(recipe: Recipe, token_tile: u32, has_bias: bool) u16 {
     return switch (recipe) {
-        .fp8_b128_e8m0 => switch (token_tile) {
-            8 => types.opsKernelId("fp8_b128_e8m0_decode_sm90_t8"),
-            16 => types.opsKernelId("fp8_b128_e8m0_decode_sm90_t16"),
-            32 => types.opsKernelId("fp8_b128_e8m0_decode_sm90_t32"),
-            64 => types.opsKernelId("fp8_b128_e8m0_decode_sm90_t64"),
-            else => types.opsKernelId("fp8_b128_e8m0_decode_sm90_t128"),
+        .fp8_block128_e8m0 => switch (token_tile) {
+            8 => types.opsKernelId("gemm_decode_fp8_block128_e8m0_sm90_t8"),
+            16 => types.opsKernelId("gemm_decode_fp8_block128_e8m0_sm90_t16"),
+            32 => types.opsKernelId("gemm_decode_fp8_block128_e8m0_sm90_t32"),
+            64 => types.opsKernelId("gemm_decode_fp8_block128_e8m0_sm90_t64"),
+            else => types.opsKernelId("gemm_decode_fp8_block128_e8m0_sm90_t128"),
         },
-        .fp8_b128_fp32 => switch (token_tile) {
-            8 => types.opsKernelId("fp8_b128_fp32_decode_sm90_t8"),
-            16 => types.opsKernelId("fp8_b128_fp32_decode_sm90_t16"),
-            32 => types.opsKernelId("fp8_b128_fp32_decode_sm90_t32"),
-            64 => types.opsKernelId("fp8_b128_fp32_decode_sm90_t64"),
-            else => types.opsKernelId("fp8_b128_fp32_decode_sm90_t128"),
+        .fp8_block128_f32 => switch (token_tile) {
+            8 => types.opsKernelId("gemm_decode_fp8_block128_f32_sm90_t8"),
+            16 => types.opsKernelId("gemm_decode_fp8_block128_f32_sm90_t16"),
+            32 => types.opsKernelId("gemm_decode_fp8_block128_f32_sm90_t32"),
+            64 => types.opsKernelId("gemm_decode_fp8_block128_f32_sm90_t64"),
+            else => types.opsKernelId("gemm_decode_fp8_block128_f32_sm90_t128"),
         },
         .fp8_rowwise => if (has_bias) switch (token_tile) {
-            8 => types.opsKernelId("fp8_rowwise_decode_sm90_t8_bias"),
-            16 => types.opsKernelId("fp8_rowwise_decode_sm90_t16_bias"),
-            32 => types.opsKernelId("fp8_rowwise_decode_sm90_t32_bias"),
-            64 => types.opsKernelId("fp8_rowwise_decode_sm90_t64_bias"),
-            else => types.opsKernelId("fp8_rowwise_decode_sm90_t128_bias"),
+            8 => types.opsKernelId("gemm_decode_fp8_rowwise_sm90_t8_bias"),
+            16 => types.opsKernelId("gemm_decode_fp8_rowwise_sm90_t16_bias"),
+            32 => types.opsKernelId("gemm_decode_fp8_rowwise_sm90_t32_bias"),
+            64 => types.opsKernelId("gemm_decode_fp8_rowwise_sm90_t64_bias"),
+            else => types.opsKernelId("gemm_decode_fp8_rowwise_sm90_t128_bias"),
         } else switch (token_tile) {
-            8 => types.opsKernelId("fp8_rowwise_decode_sm90_t8"),
-            16 => types.opsKernelId("fp8_rowwise_decode_sm90_t16"),
-            32 => types.opsKernelId("fp8_rowwise_decode_sm90_t32"),
-            64 => types.opsKernelId("fp8_rowwise_decode_sm90_t64"),
-            else => types.opsKernelId("fp8_rowwise_decode_sm90_t128"),
+            8 => types.opsKernelId("gemm_decode_fp8_rowwise_sm90_t8"),
+            16 => types.opsKernelId("gemm_decode_fp8_rowwise_sm90_t16"),
+            32 => types.opsKernelId("gemm_decode_fp8_rowwise_sm90_t32"),
+            64 => types.opsKernelId("gemm_decode_fp8_rowwise_sm90_t64"),
+            else => types.opsKernelId("gemm_decode_fp8_rowwise_sm90_t128"),
         },
         .mxfp8 => unreachable,
     };
 }
 
-fn mmSm90KernelId(recipe: Recipe, has_bias: bool, fast_accum: bool, split: bool) u16 {
+fn gemmFp8Sm90KernelId(recipe: Recipe, has_bias: bool, fast_accum: bool, split: bool) u16 {
     return switch (recipe) {
-        .fp8_b128_e8m0 => if (split)
-            types.opsKernelId("fp8_b128_e8m0_mm_abt_sm90_split")
+        .fp8_block128_e8m0 => if (split)
+            types.opsKernelId("gemm_fp8_block128_e8m0_sm90_split")
         else if (has_bias)
-            types.opsKernelId("fp8_b128_e8m0_mm_abt_sm90_bias")
+            types.opsKernelId("gemm_fp8_block128_e8m0_sm90_bias")
         else
-            types.opsKernelId("fp8_b128_e8m0_mm_abt_sm90"),
-        .fp8_b128_fp32 => if (split)
-            types.opsKernelId("fp8_b128_fp32_mm_abt_sm90_split")
+            types.opsKernelId("gemm_fp8_block128_e8m0_sm90"),
+        .fp8_block128_f32 => if (split)
+            types.opsKernelId("gemm_fp8_block128_f32_sm90_split")
         else if (has_bias)
-            types.opsKernelId("fp8_b128_fp32_mm_abt_sm90_bias")
+            types.opsKernelId("gemm_fp8_block128_f32_sm90_bias")
         else
-            types.opsKernelId("fp8_b128_fp32_mm_abt_sm90"),
+            types.opsKernelId("gemm_fp8_block128_f32_sm90"),
         .fp8_rowwise => if (has_bias)
-            types.opsKernelId("fp8_rowwise_mm_abt_sm90_bias")
+            types.opsKernelId("gemm_fp8_rowwise_sm90_bias")
         else if (fast_accum)
-            types.opsKernelId("fp8_rowwise_mm_abt_sm90_fast")
+            types.opsKernelId("gemm_fp8_rowwise_sm90_fast_accum")
         else
-            types.opsKernelId("fp8_rowwise_mm_abt_sm90"),
+            types.opsKernelId("gemm_fp8_rowwise_sm90"),
         .mxfp8 => unreachable,
     };
 }
@@ -1078,90 +1078,90 @@ fn mmSm90KernelId(recipe: Recipe, has_bias: bool, fast_accum: bool, split: bool)
 fn decodeSm100KernelId(recipe: Recipe, token_tile: u32) u16 {
     return switch (recipe) {
         .mxfp8 => switch (token_tile) {
-            16 => types.opsKernelId("mxfp8_decode_mm_abt_sm100_t16"),
-            32 => types.opsKernelId("mxfp8_decode_mm_abt_sm100_t32"),
-            64 => types.opsKernelId("mxfp8_decode_mm_abt_sm100_t64"),
-            else => types.opsKernelId("mxfp8_decode_mm_abt_sm100_t128"),
+            16 => types.opsKernelId("gemm_decode_mxfp8_sm100_t16"),
+            32 => types.opsKernelId("gemm_decode_mxfp8_sm100_t32"),
+            64 => types.opsKernelId("gemm_decode_mxfp8_sm100_t64"),
+            else => types.opsKernelId("gemm_decode_mxfp8_sm100_t128"),
         },
-        .fp8_b128_e8m0 => switch (token_tile) {
-            16 => types.opsKernelId("fp8_b128_decode_mm_abt_sm100_t16"),
-            32 => types.opsKernelId("fp8_b128_decode_mm_abt_sm100_t32"),
-            64 => types.opsKernelId("fp8_b128_decode_mm_abt_sm100_t64"),
-            else => types.opsKernelId("fp8_b128_decode_mm_abt_sm100_t128"),
+        .fp8_block128_e8m0 => switch (token_tile) {
+            16 => types.opsKernelId("gemm_decode_fp8_block128_sm100_t16"),
+            32 => types.opsKernelId("gemm_decode_fp8_block128_sm100_t32"),
+            64 => types.opsKernelId("gemm_decode_fp8_block128_sm100_t64"),
+            else => types.opsKernelId("gemm_decode_fp8_block128_sm100_t128"),
         },
         .fp8_rowwise => switch (token_tile) {
-            16 => types.opsKernelId("fp8_rowwise_decode_mm_abt_sm100_t16"),
-            32 => types.opsKernelId("fp8_rowwise_decode_mm_abt_sm100_t32"),
-            64 => types.opsKernelId("fp8_rowwise_decode_mm_abt_sm100_t64"),
-            else => types.opsKernelId("fp8_rowwise_decode_mm_abt_sm100_t128"),
+            16 => types.opsKernelId("gemm_decode_fp8_rowwise_sm100_t16"),
+            32 => types.opsKernelId("gemm_decode_fp8_rowwise_sm100_t32"),
+            64 => types.opsKernelId("gemm_decode_fp8_rowwise_sm100_t64"),
+            else => types.opsKernelId("gemm_decode_fp8_rowwise_sm100_t128"),
         },
-        .fp8_b128_fp32 => unreachable,
+        .fp8_block128_f32 => unreachable,
     };
 }
 
-fn mmSm100KernelId(recipe: Recipe, transpose_a: bool, has_low_rank: bool) u16 {
-    if (transpose_a) return types.opsKernelId("mxfp8_mm_atb_sm100");
-    if (has_low_rank) return types.opsKernelId("mxfp8_mm_abt_low_rank_sm100");
+fn gemmFp8Sm100KernelId(recipe: Recipe, transpose_a: bool, has_low_rank: bool) u16 {
+    if (transpose_a) return types.opsKernelId("gemm_mxfp8_tn_sm100");
+    if (has_low_rank) return types.opsKernelId("gemm_mxfp8_low_rank_sm100");
     return switch (recipe) {
-        .mxfp8 => types.opsKernelId("mxfp8_mm_abt_sm100"),
-        .fp8_b128_e8m0 => types.opsKernelId("fp8_b128_mm_abt_sm100"),
-        .fp8_rowwise => types.opsKernelId("fp8_rowwise_mm_abt_sm100"),
-        .fp8_b128_fp32 => unreachable,
+        .mxfp8 => types.opsKernelId("gemm_mxfp8_sm100"),
+        .fp8_block128_e8m0 => types.opsKernelId("gemm_fp8_block128_sm100"),
+        .fp8_rowwise => types.opsKernelId("gemm_fp8_rowwise_sm100"),
+        .fp8_block128_f32 => unreachable,
     };
 }
 
 fn decodeSm120KernelId(recipe: Recipe, token_tile: u32) u16 {
     return switch (recipe) {
         .mxfp8 => switch (token_tile) {
-            16 => types.opsKernelId("mxfp8_mm_abt_decode_sm120_t16"),
-            32 => types.opsKernelId("mxfp8_mm_abt_decode_sm120_t32"),
-            64 => types.opsKernelId("mxfp8_mm_abt_decode_sm120_t64"),
-            else => types.opsKernelId("mxfp8_mm_abt_decode_sm120_t128"),
+            16 => types.opsKernelId("gemm_decode_mxfp8_sm120_t16"),
+            32 => types.opsKernelId("gemm_decode_mxfp8_sm120_t32"),
+            64 => types.opsKernelId("gemm_decode_mxfp8_sm120_t64"),
+            else => types.opsKernelId("gemm_decode_mxfp8_sm120_t128"),
         },
-        .fp8_b128_e8m0 => switch (token_tile) {
-            16 => types.opsKernelId("fp8_b128_e8m0_mm_abt_decode_sm120_t16"),
-            32 => types.opsKernelId("fp8_b128_e8m0_mm_abt_decode_sm120_t32"),
-            64 => types.opsKernelId("fp8_b128_e8m0_mm_abt_decode_sm120_t64"),
-            else => types.opsKernelId("fp8_b128_e8m0_mm_abt_decode_sm120_t128"),
+        .fp8_block128_e8m0 => switch (token_tile) {
+            16 => types.opsKernelId("gemm_decode_fp8_block128_e8m0_sm120_t16"),
+            32 => types.opsKernelId("gemm_decode_fp8_block128_e8m0_sm120_t32"),
+            64 => types.opsKernelId("gemm_decode_fp8_block128_e8m0_sm120_t64"),
+            else => types.opsKernelId("gemm_decode_fp8_block128_e8m0_sm120_t128"),
         },
-        .fp8_b128_fp32 => switch (token_tile) {
-            16 => types.opsKernelId("fp8_b128_fp32_mm_abt_decode_sm120_t16"),
-            32 => types.opsKernelId("fp8_b128_fp32_mm_abt_decode_sm120_t32"),
-            64 => types.opsKernelId("fp8_b128_fp32_mm_abt_decode_sm120_t64"),
-            else => types.opsKernelId("fp8_b128_fp32_mm_abt_decode_sm120_t128"),
+        .fp8_block128_f32 => switch (token_tile) {
+            16 => types.opsKernelId("gemm_decode_fp8_block128_f32_sm120_t16"),
+            32 => types.opsKernelId("gemm_decode_fp8_block128_f32_sm120_t32"),
+            64 => types.opsKernelId("gemm_decode_fp8_block128_f32_sm120_t64"),
+            else => types.opsKernelId("gemm_decode_fp8_block128_f32_sm120_t128"),
         },
         .fp8_rowwise => switch (token_tile) {
-            16 => types.opsKernelId("fp8_rowwise_mm_abt_decode_sm120_t16"),
-            32 => types.opsKernelId("fp8_rowwise_mm_abt_decode_sm120_t32"),
-            64 => types.opsKernelId("fp8_rowwise_mm_abt_decode_sm120_t64"),
-            else => types.opsKernelId("fp8_rowwise_mm_abt_decode_sm120_t128"),
+            16 => types.opsKernelId("gemm_decode_fp8_rowwise_sm120_t16"),
+            32 => types.opsKernelId("gemm_decode_fp8_rowwise_sm120_t32"),
+            64 => types.opsKernelId("gemm_decode_fp8_rowwise_sm120_t64"),
+            else => types.opsKernelId("gemm_decode_fp8_rowwise_sm120_t128"),
         },
     };
 }
 
-fn mmSm120WideId(recipe: Recipe, has_low_rank: bool, split: bool) u16 {
-    if (has_low_rank) return types.opsKernelId("mxfp8_mm_abt_low_rank_sm120_128x256x128");
+fn gemmFp8Sm120WideId(recipe: Recipe, has_low_rank: bool, split: bool) u16 {
+    if (has_low_rank) return types.opsKernelId("gemm_mxfp8_low_rank_sm120_128x256x128");
     if (split) return switch (recipe) {
-        .mxfp8 => types.opsKernelId("mxfp8_mm_abt_split_sm120_128x256x128"),
-        .fp8_b128_e8m0 => types.opsKernelId("fp8_b128_e8m0_mm_abt_split_sm120_128x256x128"),
-        .fp8_b128_fp32 => types.opsKernelId("fp8_b128_fp32_mm_abt_split_sm120_128x256x128"),
-        .fp8_rowwise => types.opsKernelId("fp8_rowwise_mm_abt_split_sm120_128x256x128"),
+        .mxfp8 => types.opsKernelId("gemm_mxfp8_split_sm120_128x256x128"),
+        .fp8_block128_e8m0 => types.opsKernelId("gemm_fp8_block128_e8m0_split_sm120_128x256x128"),
+        .fp8_block128_f32 => types.opsKernelId("gemm_fp8_block128_f32_split_sm120_128x256x128"),
+        .fp8_rowwise => types.opsKernelId("gemm_fp8_rowwise_split_sm120_128x256x128"),
     };
     return switch (recipe) {
-        .mxfp8 => types.opsKernelId("mxfp8_mm_abt_sm120_128x256x128"),
-        .fp8_b128_e8m0 => types.opsKernelId("fp8_b128_e8m0_mm_abt_sm120_128x256x128"),
-        .fp8_b128_fp32 => types.opsKernelId("fp8_b128_fp32_mm_abt_sm120_128x256x128"),
-        .fp8_rowwise => types.opsKernelId("fp8_rowwise_mm_abt_sm120_128x256x128"),
+        .mxfp8 => types.opsKernelId("gemm_mxfp8_sm120_128x256x128"),
+        .fp8_block128_e8m0 => types.opsKernelId("gemm_fp8_block128_e8m0_sm120_128x256x128"),
+        .fp8_block128_f32 => types.opsKernelId("gemm_fp8_block128_f32_sm120_128x256x128"),
+        .fp8_rowwise => types.opsKernelId("gemm_fp8_rowwise_sm120_128x256x128"),
     };
 }
 
-fn mmSm120SquareId(recipe: Recipe, has_low_rank: bool) u16 {
-    if (has_low_rank) return types.opsKernelId("mxfp8_mm_abt_low_rank_sm120_128x128x128");
+fn gemmFp8Sm120SquareId(recipe: Recipe, has_low_rank: bool) u16 {
+    if (has_low_rank) return types.opsKernelId("gemm_mxfp8_low_rank_sm120_128x128x128");
     return switch (recipe) {
-        .mxfp8 => types.opsKernelId("mxfp8_mm_abt_sm120_128x128x128"),
-        .fp8_b128_e8m0 => types.opsKernelId("fp8_b128_e8m0_mm_abt_sm120_128x128x128"),
-        .fp8_b128_fp32 => types.opsKernelId("fp8_b128_fp32_mm_abt_sm120_128x128x128"),
-        .fp8_rowwise => types.opsKernelId("fp8_rowwise_mm_abt_sm120_128x128x128"),
+        .mxfp8 => types.opsKernelId("gemm_mxfp8_sm120_128x128x128"),
+        .fp8_block128_e8m0 => types.opsKernelId("gemm_fp8_block128_e8m0_sm120_128x128x128"),
+        .fp8_block128_f32 => types.opsKernelId("gemm_fp8_block128_f32_sm120_128x128x128"),
+        .fp8_rowwise => types.opsKernelId("gemm_fp8_rowwise_sm120_128x128x128"),
     };
 }
 
@@ -1186,7 +1186,7 @@ fn sm120TailCost(bands: u32, wide_cols: u32, sq_cols: u32, sms: u32, tail: u32) 
     return @as(f64, @floatFromInt(w_waves)) + 0.56 * @as(f64, @floatFromInt(s_waves)) + if (tail > 0) @as(f64, 0.1) else 0.0;
 }
 
-pub fn selectFp8Mm(
+pub fn selectGemmFp8(
     dev: types.DeviceInfo,
     recipe: Recipe,
     m: u32,
@@ -1198,7 +1198,7 @@ pub fn selectFp8Mm(
     has_low_rank: bool,
     transpose_a: bool,
     fast_accum: bool,
-) !Fp8MmPlan {
+) !GemmFp8Plan {
     const sms = @max(@as(u32, 1), dev.sm_count);
     const epilogue: ReduceEpilogue = if (has_residual) .residual else if (has_bias) .bias else .store;
 
@@ -1209,7 +1209,7 @@ pub fn selectFp8Mm(
             selectMxfp8FewRowsSm89(m, n)
         else blk: {
             const allow_sk = (recipe == .mxfp8) or (m >= 65 and m <= 256);
-            break :blk selectFp8GemmSm89(dev, recipeToSm89Scaling(recipe), .store, fast_accum, allow_sk, m, padded_n, k);
+            break :blk selectGemmFp8Sm89(dev, recipeToSm89Scaling(recipe), .store, fast_accum, allow_sk, m, padded_n, k);
         };
         const kid = if (has_low_rank and recipe == .mxfp8) s89.low_rank_kernel_id else s89.kernel_id;
         return .{
@@ -1299,7 +1299,7 @@ pub fn selectFp8Mm(
             };
         }
 
-        const base_kid = mmSm90KernelId(recipe, has_bias, fast_accum, false);
+        const base_kid = gemmFp8Sm90KernelId(recipe, has_bias, fast_accum, false);
         const base_kl = types.ops_kernels[base_kid].launch;
         const pairs_m = types.ceilDiv(m, 2 * base_kl.tile_m);
         const tiles_n = types.ceilDiv(padded_n, base_kl.tile_n);
@@ -1314,7 +1314,7 @@ pub fn selectFp8Mm(
                 if (splits > 1) {
                     const gain = (1.0 - 1.0 / @as(f64, @floatFromInt(splits))) / @as(f64, @floatFromInt(types.ceilDiv(tiles, slots)));
                     if (gain >= 0.06) {
-                        const skid = mmSm90KernelId(recipe, false, false, true);
+                        const skid = gemmFp8Sm90KernelId(recipe, false, false, true);
                         const skl = types.ops_kernels[skid].launch;
                         const whole = tiles - tail;
                         const groups: u64 = @as(u64, tail) * 2 * (skl.tile_m / 64);
@@ -1396,9 +1396,9 @@ pub fn selectFp8Mm(
 
     // SM100f (Blackwell tcgen05)
     if (dev.cc_major == 10) {
-        if (recipe == .fp8_b128_fp32) {
+        if (recipe == .fp8_block128_f32) {
             if (transpose_a or has_low_rank) return error.UnsupportedOnArch;
-            const s89 = selectFp8GemmSm89(dev, .block128, .store, fast_accum, false, m, padded_n, k);
+            const s89 = selectGemmFp8Sm89(dev, .block128, .store, fast_accum, false, m, padded_n, k);
             return .{
                 .path = .sm89_tiled,
                 .recipe = recipe,
@@ -1424,7 +1424,7 @@ pub fn selectFp8Mm(
                 .total_workspace_bytes = s89.total_workspace_bytes,
             };
         }
-        if (recipe == .fp8_b128_e8m0 and k > 45056) return error.UnsupportedShape;
+        if (recipe == .fp8_block128_e8m0 and k > 45056) return error.UnsupportedShape;
         if (transpose_a and (recipe != .mxfp8 or has_bias or has_residual or has_low_rank)) return error.UnsupportedOnArch;
         if (has_low_rank and (recipe != .mxfp8 or has_residual)) return error.UnsupportedOnArch;
 
@@ -1473,13 +1473,13 @@ pub fn selectFp8Mm(
             }
         }
 
-        const kid = mmSm100KernelId(recipe, transpose_a, has_low_rank);
+        const kid = gemmFp8Sm100KernelId(recipe, transpose_a, has_low_rank);
         const kl = types.ops_kernels[kid].launch;
         const tiles_m = types.ceilDiv(m, 256);
         const tiles_n = types.ceilDiv(n, 256);
         const total_tiles = tiles_m * tiles_n;
         const slots = @max(@as(u32, 1), sms / 2);
-        const clusters = if (recipe == .fp8_b128_e8m0)
+        const clusters = if (recipe == .fp8_block128_e8m0)
             @max(@as(u32, 1), total_tiles)
         else
             @max(@as(u32, 1), @min(total_tiles, slots));
@@ -1563,8 +1563,8 @@ pub fn selectFp8Mm(
         const bands = types.ceilDiv(m, 128);
         const wide_cols = types.ceilDiv(n, 256);
         const sq_cols = types.ceilDiv(n, 128);
-        const wide_id = mmSm120WideId(recipe, has_low_rank, false);
-        const sq_id = mmSm120SquareId(recipe, has_low_rank);
+        const wide_id = gemmFp8Sm120WideId(recipe, has_low_rank, false);
+        const sq_id = gemmFp8Sm120SquareId(recipe, has_low_rank);
         const wkl = types.ops_kernels[wide_id].launch;
 
         if (bands * wide_cols > sms and !has_low_rank) {
@@ -1594,7 +1594,7 @@ pub fn selectFp8Mm(
                     }
                 }
                 if (best_sp >= 2) {
-                    const skid = mmSm120WideId(recipe, false, true);
+                    const skid = gemmFp8Sm120WideId(recipe, false, true);
                     const skl = types.ops_kernels[skid].launch;
                     const ws: u64 = @as(u64, padded_n / 128) * best_sp * 2 * 128 * 128 * 4;
                     const split_raster = chooseRaster(dev.l2_cache_bytes, sms, bands - 1, wide_cols, 128, 256, k, 1, 3, 4, 128);
@@ -1704,7 +1704,7 @@ pub fn selectFp8Mm(
     return error.UnsupportedOnArch;
 }
 
-pub fn fp8MmWorkspaceBytes(
+pub fn gemmFp8WorkspaceBytes(
     dev: types.DeviceInfo,
     recipe: Recipe,
     m: u32,
@@ -1717,53 +1717,53 @@ pub fn fp8MmWorkspaceBytes(
     transpose_a: bool,
     fast_accum: bool,
 ) u64 {
-    const plan = selectFp8Mm(dev, recipe, m, n, padded_n, k, has_bias, has_residual, has_low_rank, transpose_a, fast_accum) catch return 0;
+    const plan = selectGemmFp8(dev, recipe, m, n, padded_n, k, has_bias, has_residual, has_low_rank, transpose_a, fast_accum) catch return 0;
     return plan.total_workspace_bytes;
 }
 
-fn gluQuantKernelId(recipe: Recipe, act: GluAct, hidden: u32) struct { id: u16, one_pass: bool } {
+fn gluQuantizeKernelId(recipe: Recipe, act: GluAct, hidden: u32) struct { id: u16, one_pass: bool } {
     return switch (recipe) {
         .mxfp8 => .{
-            .id = if (act == .swiglu) types.opsKernelId("mxfp8_glu_quant_swiglu") else types.opsKernelId("mxfp8_glu_quant_geglu_tanh"),
+            .id = if (act == .swiglu) types.opsKernelId("glu_quantize_mxfp8_swiglu") else types.opsKernelId("glu_quantize_mxfp8_geglu_tanh"),
             .one_pass = true,
         },
-        .fp8_b128_e8m0 => .{
-            .id = if (act == .swiglu) types.opsKernelId("fp8_b128_glu_quant_e8m0_swiglu") else types.opsKernelId("fp8_b128_glu_quant_e8m0_geglu_tanh"),
+        .fp8_block128_e8m0 => .{
+            .id = if (act == .swiglu) types.opsKernelId("glu_quantize_fp8_block128_e8m0_swiglu") else types.opsKernelId("glu_quantize_fp8_block128_e8m0_geglu_tanh"),
             .one_pass = true,
         },
-        .fp8_b128_fp32 => .{
-            .id = if (act == .swiglu) types.opsKernelId("fp8_b128_glu_quant_f32_swiglu") else types.opsKernelId("fp8_b128_glu_quant_f32_geglu_tanh"),
+        .fp8_block128_f32 => .{
+            .id = if (act == .swiglu) types.opsKernelId("glu_quantize_fp8_block128_f32_swiglu") else types.opsKernelId("glu_quantize_fp8_block128_f32_geglu_tanh"),
             .one_pass = true,
         },
         .fp8_rowwise => if (act == .swiglu and hidden <= 24576)
-            .{ .id = types.opsKernelId("fp8_rowwise_glu_quant_swiglu"), .one_pass = true }
+            .{ .id = types.opsKernelId("glu_quantize_fp8_rowwise_swiglu"), .one_pass = true }
         else
             .{
-                .id = if (act == .swiglu) types.opsKernelId("fp8_rowwise_glu_bf16_swiglu") else types.opsKernelId("fp8_rowwise_glu_bf16_geglu_tanh"),
+                .id = if (act == .swiglu) types.opsKernelId("glu_bf16_swiglu") else types.opsKernelId("glu_bf16_geglu_tanh"),
                 .one_pass = false,
             },
     };
 }
 
-fn mmSm90GluKernelId(recipe: Recipe, act: GluAct) u16 {
+fn gemmFp8Sm90GluKernelId(recipe: Recipe, act: GluAct) u16 {
     return switch (recipe) {
-        .fp8_b128_e8m0 => if (act == .swiglu) types.opsKernelId("fp8_b128_e8m0_mm_glu_swiglu_sm90") else types.opsKernelId("fp8_b128_e8m0_mm_glu_geglu_tanh_sm90"),
-        .fp8_b128_fp32 => if (act == .swiglu) types.opsKernelId("fp8_b128_fp32_mm_glu_swiglu_sm90") else types.opsKernelId("fp8_b128_fp32_mm_glu_geglu_tanh_sm90"),
-        .fp8_rowwise => if (act == .swiglu) types.opsKernelId("fp8_rowwise_mm_glu_swiglu_sm90") else types.opsKernelId("fp8_rowwise_mm_glu_geglu_tanh_sm90"),
+        .fp8_block128_e8m0 => if (act == .swiglu) types.opsKernelId("gemm_fp8_block128_e8m0_glu_quantize_swiglu_sm90") else types.opsKernelId("gemm_fp8_block128_e8m0_glu_quantize_geglu_tanh_sm90"),
+        .fp8_block128_f32 => if (act == .swiglu) types.opsKernelId("gemm_fp8_block128_f32_glu_quantize_swiglu_sm90") else types.opsKernelId("gemm_fp8_block128_f32_glu_quantize_geglu_tanh_sm90"),
+        .fp8_rowwise => if (act == .swiglu) types.opsKernelId("gemm_fp8_rowwise_glu_quantize_swiglu_sm90") else types.opsKernelId("gemm_fp8_rowwise_glu_quantize_geglu_tanh_sm90"),
         .mxfp8 => unreachable,
     };
 }
 
-fn mmSm120GluKernelId(recipe: Recipe, act: GluAct) u16 {
+fn gemmFp8Sm120GluKernelId(recipe: Recipe, act: GluAct) u16 {
     return switch (recipe) {
-        .mxfp8 => if (act == .swiglu) types.opsKernelId("mxfp8_mm_glu_swiglu_sm120_128x256x128") else types.opsKernelId("mxfp8_mm_glu_geglu_tanh_sm120_128x256x128"),
-        .fp8_b128_e8m0 => if (act == .swiglu) types.opsKernelId("fp8_b128_e8m0_mm_glu_swiglu_sm120_128x256x128") else types.opsKernelId("fp8_b128_e8m0_mm_glu_geglu_tanh_sm120_128x256x128"),
-        .fp8_b128_fp32 => if (act == .swiglu) types.opsKernelId("fp8_b128_fp32_mm_glu_swiglu_sm120_128x256x128") else types.opsKernelId("fp8_b128_fp32_mm_glu_geglu_tanh_sm120_128x256x128"),
-        .fp8_rowwise => if (act == .swiglu) types.opsKernelId("fp8_rowwise_mm_glu_swiglu_sm120_128x256x128") else types.opsKernelId("fp8_rowwise_mm_glu_geglu_tanh_sm120_128x256x128"),
+        .mxfp8 => if (act == .swiglu) types.opsKernelId("gemm_mxfp8_glu_quantize_swiglu_sm120_128x256x128") else types.opsKernelId("gemm_mxfp8_glu_quantize_geglu_tanh_sm120_128x256x128"),
+        .fp8_block128_e8m0 => if (act == .swiglu) types.opsKernelId("gemm_fp8_block128_e8m0_glu_quantize_swiglu_sm120_128x256x128") else types.opsKernelId("gemm_fp8_block128_e8m0_glu_quantize_geglu_tanh_sm120_128x256x128"),
+        .fp8_block128_f32 => if (act == .swiglu) types.opsKernelId("gemm_fp8_block128_f32_glu_quantize_swiglu_sm120_128x256x128") else types.opsKernelId("gemm_fp8_block128_f32_glu_quantize_geglu_tanh_sm120_128x256x128"),
+        .fp8_rowwise => if (act == .swiglu) types.opsKernelId("gemm_fp8_rowwise_glu_quantize_swiglu_sm120_128x256x128") else types.opsKernelId("gemm_fp8_rowwise_glu_quantize_geglu_tanh_sm120_128x256x128"),
     };
 }
 
-pub fn selectFp8MmGlu(
+pub fn selectGemmGluQuantize(
     dev: types.DeviceInfo,
     recipe: Recipe,
     act: GluAct,
@@ -1773,14 +1773,14 @@ pub fn selectFp8MmGlu(
     k: u32,
     has_z_out: bool,
     fast_accum: bool,
-) !Fp8MmGluPlan {
+) !GemmGluQuantizePlan {
     const sms = @max(@as(u32, 1), dev.sm_count);
-    const row_quant_id = types.opsKernelId("fp8_rowwise_quant_bf16");
+    const row_quant_id = types.opsKernelId("quantize_fp8_rowwise_bf16");
 
     // SM89 fused GLU check
     if (dev.cc_major == 8 and !has_z_out and half % 128 == 0 and m > 0) {
         const scaling = recipeToSm89Scaling(recipe);
-        const store_plan = selectFp8GemmSm89(dev, scaling, .store, fast_accum, true, m, 2 * half, k);
+        const store_plan = selectGemmFp8Sm89(dev, scaling, .store, fast_accum, true, m, 2 * half, k);
         const glu_id = sm89GluKernelId(scaling, fast_accum).?;
         const glu_l = types.ops_kernels[glu_id].launch;
         const no_sk = store_plan.data_parallel_tiles == store_plan.tiles_m * store_plan.tiles_n;
@@ -1789,7 +1789,7 @@ pub fn selectFp8MmGlu(
         else
             (no_sk and store_plan.tile_m == glu_l.tile_m and store_plan.tile_n == glu_l.tile_n);
         if (use_fused) {
-            const gplan = selectFp8GemmSm89(dev, scaling, .glu, fast_accum, recipe == .mxfp8, m, half, k);
+            const gplan = selectGemmFp8Sm89(dev, scaling, .glu, fast_accum, recipe == .mxfp8, m, half, k);
             const h_bytes: u64 = if (recipe == .fp8_rowwise) types.alignUp(@as(u64, m) * hidden * 2, 16) else 0;
             return .{
                 .fused = true,
@@ -1813,9 +1813,9 @@ pub fn selectFp8MmGlu(
         }
     }
 
-    // SM90a fused GLU check (fp8_b128_* only when hidden == half)
-    if (dev.cc_major == 9 and dev.cc_minor == 0 and (recipe == .fp8_b128_e8m0 or recipe == .fp8_b128_fp32) and m > 0 and half % 128 == 0 and hidden == half) {
-        const kid = mmSm90GluKernelId(recipe, act);
+    // SM90a fused GLU check (fp8_block128_* only when hidden == half)
+    if (dev.cc_major == 9 and dev.cc_minor == 0 and (recipe == .fp8_block128_e8m0 or recipe == .fp8_block128_f32) and m > 0 and half % 128 == 0 and hidden == half) {
+        const kid = gemmFp8Sm90GluKernelId(recipe, act);
         const kl = types.ops_kernels[kid].launch;
         const pairs_m = types.ceilDiv(m, 2 * kl.tile_m);
         const tiles_n = half / 128;
@@ -1852,7 +1852,7 @@ pub fn selectFp8MmGlu(
 
     // SM100f fused GLU check (mxfp8 only)
     if (dev.cc_major == 10 and recipe == .mxfp8 and m > 0 and half % 128 == 0 and (!has_z_out or hidden % 8 == 0)) {
-        const kid = if (act == .swiglu) types.opsKernelId("mxfp8_mm_glu_swiglu_sm100") else types.opsKernelId("mxfp8_mm_glu_geglu_tanh_sm100");
+        const kid = if (act == .swiglu) types.opsKernelId("gemm_mxfp8_glu_quantize_swiglu_sm100") else types.opsKernelId("gemm_mxfp8_glu_quantize_geglu_tanh_sm100");
         const kl = types.ops_kernels[kid].launch;
         const tiles_m = types.ceilDiv(m, 256);
         const tiles_n = half / 128;
@@ -1889,7 +1889,7 @@ pub fn selectFp8MmGlu(
 
     // SM120f fused GLU check (all except fp8_rowwise with z_out)
     if (dev.cc_major == 12 and !(recipe == .fp8_rowwise and has_z_out) and m > 0 and half % 128 == 0) {
-        const kid = mmSm120GluKernelId(recipe, act);
+        const kid = gemmFp8Sm120GluKernelId(recipe, act);
         const kl = types.ops_kernels[kid].launch;
         const h_bytes: u64 = if (recipe == .fp8_rowwise) types.alignUp(@as(u64, m) * hidden * 2, 16) else 0;
         const tiles_m = types.ceilDiv(m, 128);
@@ -1923,9 +1923,9 @@ pub fn selectFp8MmGlu(
         };
     }
 
-    // Composed fallback: fp8_mm + glu_quant (+ optional fp8_rowwise_quant_bf16)
-    const mm_plan = try selectFp8Mm(dev, recipe, m, 2 * half, 2 * half, k, false, false, false, false, fast_accum);
-    const gq = gluQuantKernelId(recipe, act, hidden);
+    // Composed fallback: gemm_fp8 + glu_quantize (+ optional quantize_fp8_rowwise_bf16)
+    const mm_plan = try selectGemmFp8(dev, recipe, m, 2 * half, 2 * half, k, false, false, false, false, fast_accum);
+    const gq = gluQuantizeKernelId(recipe, act, hidden);
     const z_bytes: u64 = if (has_z_out) 0 else types.alignUp(@as(u64, m) * 2 * half * 2, 16);
     const h_bytes: u64 = if (recipe == .fp8_rowwise and !gq.one_pass) types.alignUp(@as(u64, m) * hidden * 2, 16) else 0;
     const mm_ws_offset = z_bytes + h_bytes;
@@ -1952,7 +1952,7 @@ pub fn selectFp8MmGlu(
     };
 }
 
-pub fn fp8MmGluWorkspaceBytes(
+pub fn gemmGluQuantizeWorkspaceBytes(
     dev: types.DeviceInfo,
     recipe: Recipe,
     act: GluAct,
@@ -1963,7 +1963,7 @@ pub fn fp8MmGluWorkspaceBytes(
     has_z_out: bool,
     fast_accum: bool,
 ) u64 {
-    const plan = selectFp8MmGlu(dev, recipe, act, m, half, hidden, k, has_z_out, fast_accum) catch return 0;
+    const plan = selectGemmGluQuantize(dev, recipe, act, m, half, hidden, k, has_z_out, fast_accum) catch return 0;
     return plan.total_workspace_bytes;
 }
 
@@ -1976,7 +1976,7 @@ fn qkRmsNormRopeKernelId(head_dim: u32) !u16 {
     };
 }
 
-pub fn selectFp8MmQkRmsNormRope(
+pub fn selectGemmMxfp8QkRmsNormRope(
     dev: types.DeviceInfo,
     m: u32,
     attn_dim: u32,
@@ -1984,13 +1984,13 @@ pub fn selectFp8MmQkRmsNormRope(
     head_dim: u32,
     has_saved_qkv: bool,
     fast_accum: bool,
-) !Fp8MmQkRmsNormRopePlan {
+) !GemmMxfp8QkRmsNormRopePlan {
     const prep_id = try qkRmsNormRopeKernelId(head_dim);
     if (dev.cc_major == 8 and head_dim == 128 and m > 0 and attn_dim % 256 == 0 and k % 128 == 0) {
         const kid = if (fast_accum)
-            types.opsKernelId("mxfp8_mm_qk_rms_norm_rope_d128_sm89_fast_128x256")
+            types.opsKernelId("gemm_mxfp8_qk_rms_norm_rope_d128_sm89_128x256_fast_accum")
         else
-            types.opsKernelId("mxfp8_mm_qk_rms_norm_rope_d128_sm89_128x256");
+            types.opsKernelId("gemm_mxfp8_qk_rms_norm_rope_d128_sm89_128x256");
         const kl = types.ops_kernels[kid].launch;
         const sms = @max(@as(u32, 1), dev.sm_count);
         const tm = types.ceilDiv(m, kl.tile_m);
@@ -2008,7 +2008,7 @@ pub fn selectFp8MmQkRmsNormRope(
             total_ws = counters_offset + @as(u64, tiles - dp_tiles) * 4;
         }
         const raster = chooseRaster(dev.l2_cache_bytes, sms, tm, tn, kl.tile_m, kl.tile_n, k, 1, 3, 4, 32);
-        const sp: Fp8GemmSm89Plan = .{
+        const sp: GemmFp8Sm89Plan = .{
             .kernel_id = kid,
             .low_rank_kernel_id = kid,
             .scaling = .mxfp8,
@@ -2047,7 +2047,7 @@ pub fn selectFp8MmQkRmsNormRope(
         };
     }
     if (dev.cc_major == 12 and head_dim == 128 and m > 0 and attn_dim % 256 == 0) {
-        const kid = types.opsKernelId("mxfp8_mm_qk_rms_norm_rope_d128_sm120_128x256x128");
+        const kid = types.opsKernelId("gemm_mxfp8_qk_rms_norm_rope_d128_sm120_128x256x128");
         const kl = types.ops_kernels[kid].launch;
         const sms = @max(@as(u32, 1), dev.sm_count);
         const tiles_m = types.ceilDiv(m, 128);
@@ -2074,8 +2074,8 @@ pub fn selectFp8MmQkRmsNormRope(
     }
 
     const mm_plan = if (dev.cc_major == 8) blk: {
-        const s89 = selectFp8GemmSm89(dev, .mxfp8, .store, fast_accum, false, m, 3 * attn_dim, k);
-        break :blk Fp8MmPlan{
+        const s89 = selectGemmFp8Sm89(dev, .mxfp8, .store, fast_accum, false, m, 3 * attn_dim, k);
+        break :blk GemmFp8Plan{
             .path = .sm89_tiled,
             .recipe = .mxfp8,
             .kernel_id = s89.kernel_id,
@@ -2099,7 +2099,7 @@ pub fn selectFp8MmQkRmsNormRope(
             .counters_offset = 0,
             .total_workspace_bytes = 0,
         };
-    } else try selectFp8Mm(dev, .mxfp8, m, 3 * attn_dim, 3 * attn_dim, k, false, false, false, false, fast_accum);
+    } else try selectGemmFp8(dev, .mxfp8, m, 3 * attn_dim, 3 * attn_dim, k, false, false, false, false, fast_accum);
     const z_bytes: u64 = if (has_saved_qkv) 0 else types.alignUp(@as(u64, m) * 3 * attn_dim * 2, 16);
     const total_ws = z_bytes + mm_plan.total_workspace_bytes;
     return .{
@@ -2116,7 +2116,7 @@ pub fn selectFp8MmQkRmsNormRope(
     };
 }
 
-pub fn fp8MmQkRmsNormRopeWorkspaceBytes(
+pub fn gemmMxfp8QkRmsNormRopeWorkspaceBytes(
     dev: types.DeviceInfo,
     m: u32,
     attn_dim: u32,
@@ -2125,6 +2125,6 @@ pub fn fp8MmQkRmsNormRopeWorkspaceBytes(
     has_saved_qkv: bool,
     fast_accum: bool,
 ) u64 {
-    const plan = selectFp8MmQkRmsNormRope(dev, m, attn_dim, k, head_dim, has_saved_qkv, fast_accum) catch return 0;
+    const plan = selectGemmMxfp8QkRmsNormRope(dev, m, attn_dim, k, head_dim, has_saved_qkv, fast_accum) catch return 0;
     return plan.total_workspace_bytes;
 }

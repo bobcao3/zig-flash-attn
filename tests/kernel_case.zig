@@ -3,14 +3,14 @@
 const std = @import("std");
 const host = @import("host");
 const tl = host.tensor_layout;
-const select_quant = host.select.quant;
+const select_quantize = host.select.quantize;
 
 pub const ElementType = tl.ElementType;
 pub const OutputPresence = tl.OutputPresence;
 pub const ParamKind = tl.ParamKind;
-pub const Fp8Granularity = select_quant.Fp8Granularity;
-pub const ScaleLayout = select_quant.ScaleLayout;
-pub const Mxfp8Axis = select_quant.Mxfp8Axis;
+pub const Fp8Granularity = select_quantize.Fp8Granularity;
+pub const ScaleLayout = select_quantize.ScaleLayout;
+pub const Mxfp8Axis = select_quantize.Mxfp8Axis;
 
 pub const DynamicBounds = struct {
     min: u64 = 1,

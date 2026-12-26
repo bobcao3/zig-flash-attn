@@ -1,4 +1,5 @@
-//! Pure CPU kernel selector and launch planner for `rms_norm` (registers SM80/SM89 + bulk SM90).
+//! Pure CPU kernel selector and launch planner for `rms_norm` (SM80/SM89 register engine)
+//! and `qk_rms_norm_rope` (SM89+).
 
 const std = @import("std");
 const configs = @import("configs");
@@ -11,7 +12,6 @@ pub const Weight = rms_norm.Weight;
 pub const Residual = rms_norm.Residual;
 pub const Output = rms_norm.Output;
 pub const Options = rms_norm.Options;
-pub const Engine = rms_norm.Engine;
 pub const Size = rms_norm.Size;
 pub const instances = rms_norm.instances;
 pub const sizesOf = rms_norm.sizesOf;
@@ -27,10 +27,8 @@ pub const Fp8Scaling = enum(i64) {
 
 pub const RmsNormPlan = struct {
     kernel_id: u16,
-    engine: Engine,
     instance_idx: u16,
     chunks_per_thread: u32,
-    stages: u32,
     launch: types.LaunchConfig,
 };
 
@@ -45,17 +43,13 @@ const max_sizes: usize = blk: {
 const invalid_kernel_id: u16 = std.math.maxInt(u16);
 
 /// Comptime lookup table verifying every `rms_norm` kernel exists in `ops_kernels`.
-const kernel_id_table: [std.enums.values(Engine).len][instances.len][max_sizes]u16 = blk: {
+const kernel_id_table: [instances.len][max_sizes]u16 = blk: {
     @setEvalBranchQuota(2_000_000);
-    var table: [std.enums.values(Engine).len][instances.len][max_sizes]u16 =
-        @splat(@splat(@splat(invalid_kernel_id)));
-    for (std.enums.values(Engine)) |engine| {
-        const e_idx = @backingInt(engine);
-        for (instances, 0..) |opts, i_idx| {
-            const opts_sizes = sizesOf(opts);
-            for (opts_sizes, 0..) |size, s_idx| {
-                table[e_idx][i_idx][s_idx] = types.opsKernelId(kernelName(opts, size, engine));
-            }
+    var table: [instances.len][max_sizes]u16 = @splat(@splat(invalid_kernel_id));
+    for (instances, 0..) |opts, i_idx| {
+        const opts_sizes = sizesOf(opts);
+        for (opts_sizes, 0..) |size, s_idx| {
+            table[i_idx][s_idx] = types.opsKernelId(kernelName(opts, size));
         }
     }
     break :blk table;
@@ -64,16 +58,14 @@ const kernel_id_table: [std.enums.values(Engine).len][instances.len][max_sizes]u
 /// Returns the total number of `rms_norm` kernels verified in `kernel_id_table`.
 pub const verified_kernel_count: usize = blk: {
     var total: usize = 0;
-    for (std.enums.values(Engine)) |_| {
-        for (instances) |opts| {
-            total += sizesOf(opts).len;
-        }
+    for (instances) |opts| {
+        total += sizesOf(opts).len;
     }
     break :blk total;
 };
 
-pub fn lookupKernelId(engine: Engine, instance_idx: u16, size_idx: usize) u16 {
-    return kernel_id_table[@backingInt(engine)][instance_idx][size_idx];
+pub fn lookupKernelId(instance_idx: u16, size_idx: usize) u16 {
+    return kernel_id_table[instance_idx][size_idx];
 }
 
 pub fn findInstance(opts: Options) ?u16 {
@@ -224,7 +216,6 @@ pub fn selectRmsNorm(
     opts: Options,
     rows: u32,
     width: u32,
-    prefer_bulk: bool,
 ) !RmsNormPlan {
     const instance_idx = findInstance(opts) orelse return error.UnsupportedOptions;
     const min_arch: u32 = if (rms_norm.isFp8(opts.output)) 89 else 80;
@@ -247,45 +238,6 @@ pub fn selectRmsNorm(
     const row_input_bytes: u64 = @as(u64, width) * (x_bytes + r_bytes);
     const row_output_bytes: u64 = @as(u64, width) * y_bytes;
 
-    // Bulk engine stages only X in shared memory.
-    const bulk_row_bytes: u64 = @as(u64, width) * x_bytes;
-    if (prefer_bulk and dev.sm_arch >= 90 and bulk_row_bytes > 0) {
-        // Reserve 4 KiB headroom for static shared memory (partials + mbarrier array).
-        const smem_headroom: u32 = 4096;
-        if (dev.max_shared_mem_optin > smem_headroom) {
-            const smem_budget: u32 = dev.max_shared_mem_optin - smem_headroom;
-            var tile_rows: u32 = @max(1, @min(@as(u32, 512), chosen.size.threads) / layout.threads_per_row);
-            while (tile_rows > 1) {
-                const candidate_stage: u64 = @as(u64, tile_rows) * bulk_row_bytes;
-                if (candidate_stage * 2 <= smem_budget) break;
-                tile_rows -= 1;
-            }
-            const stage_bytes: u64 = @as(u64, tile_rows) * bulk_row_bytes;
-            if (stage_bytes * 2 <= smem_budget) {
-                const stages: u32 = @intCast(@min(@as(u64, rms_norm.max_stages), @as(u64, smem_budget) / stage_bytes));
-                if (stages >= 2) {
-                    const tiles = types.ceilDiv(rows, tile_rows);
-                    const max_resident_ctas = @max(1, dev.sm_count) * 2;
-                    const grid_x = if (tiles == 0) 0 else @min(tiles, max_resident_ctas);
-                    return .{
-                        .kernel_id = lookupKernelId(.bulk, instance_idx, chosen.size_idx),
-                        .engine = .bulk,
-                        .instance_idx = instance_idx,
-                        .chunks_per_thread = chosen.size.chunks_per_thread,
-                        .stages = stages,
-                        .launch = .{
-                            .grid = .{ grid_x, 1, 1 },
-                            .block = .{ layout.threads_per_row, tile_rows, 1 },
-                            .cluster = .{ 1, 1, 1 },
-                            .shared_bytes = @intCast(@as(u64, stages) * stage_bytes),
-                            .pdl = false,
-                        },
-                    };
-                }
-            }
-        }
-    }
-
     const dyn_smem = registersDynamicSmem(
         dev,
         opts,
@@ -295,17 +247,50 @@ pub fn selectRmsNorm(
         layout.rows_per_wg,
     );
     return .{
-        .kernel_id = lookupKernelId(.registers, instance_idx, chosen.size_idx),
-        .engine = .registers,
+        .kernel_id = lookupKernelId(instance_idx, chosen.size_idx),
         .instance_idx = instance_idx,
         .chunks_per_thread = chosen.size.chunks_per_thread,
-        .stages = 0,
         .launch = .{
             .grid = .{ types.ceilDiv(rows, layout.rows_per_wg), 1, 1 },
             .block = .{ layout.threads_per_row, layout.rows_per_wg, 1 },
             .cluster = .{ 1, 1, 1 },
             .shared_bytes = dyn_smem,
             .pdl = false,
+        },
+    };
+}
+
+pub const qk_rope_threads: u32 = 256;
+
+pub const QkRmsNormRopePlan = struct {
+    kernel_id: u16,
+    launch: types.LaunchConfig,
+};
+
+fn qkRmsNormRopeKernelId(head_dim: i64) !u16 {
+    return switch (head_dim) {
+        64 => types.opsKernelId("qk_rms_norm_rope_d64"),
+        128 => types.opsKernelId("qk_rms_norm_rope_d128"),
+        256 => types.opsKernelId("qk_rms_norm_rope_d256"),
+        else => error.UnsupportedHeadDim,
+    };
+}
+
+pub fn selectQkRmsNormRope(
+    dev: types.DeviceInfo,
+    head_dim: i64,
+    rows: u64,
+    attn_dim: u64,
+) !QkRmsNormRopePlan {
+    if (dev.sm_arch < 89) return error.UnsupportedArch;
+    const kernel_id = try qkRmsNormRopeKernelId(head_dim);
+    const gx = types.ceilDiv(rows * 3 * (attn_dim / 8), qk_rope_threads);
+    if (gx > std.math.maxInt(u32)) return error.GridDimOverflow;
+    return .{
+        .kernel_id = kernel_id,
+        .launch = .{
+            .grid = .{ @intCast(gx), 1, 1 },
+            .block = .{ qk_rope_threads, 1, 1 },
         },
     };
 }

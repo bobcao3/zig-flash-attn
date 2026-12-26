@@ -1,4 +1,4 @@
-"""Pure-PyTorch reference implementations for `rms_norm` and `rms_norm_residual`."""
+"""Pure-PyTorch reference implementations for `rms_norm`, `rms_norm_residual`, and `qk_rms_norm_rope`."""
 
 from __future__ import annotations
 
@@ -134,3 +134,50 @@ def ref_rms_norm_residual(
 ) -> dict[str, Tensor]:
     """Reference for `rms_norm_residual`: `Y = rms_norm(X) * (a + W) + R` with optional FP8 quantization."""
     return _rms_norm_core(x, residual, weight, fp8_scale_in, a, eps, fp8_scaling)
+
+
+def ref_qk_rms_norm_rope(
+    z: Tensor,
+    qk_scales: Tensor,
+    rope: Tensor,
+    eps: float,
+    head_dim: int,
+) -> dict[str, Tensor]:
+    """Reference for `qk_rms_norm_rope` matching `zig/kernels/norm/qk_rms_norm_rope.zig`."""
+    orig_shape = z.shape
+    z_cols = orig_shape[-1]
+    attn_dim = z_cols // 3
+    n_heads = attn_dim // head_dim
+    rows = z.numel() // z_cols
+
+    z_2d = z.reshape(rows, 3, n_heads, head_dim)
+    q = z_2d[:, 0, :, :].to(torch.float32)
+    k = z_2d[:, 1, :, :].to(torch.float32)
+    v = z_2d[:, 2, :, :].reshape(rows, attn_dim)
+
+    scales = qk_scales.to(torch.float32).reshape(1, n_heads, 1)
+    rope_width = rope.numel() // rows
+    rope_pairs = rope.reshape(rows, rope_width // 2, 2).to(torch.float32)
+    cos = rope_pairs[:, :, 0].unsqueeze(1)  # (rows, 1, rope_width//2)
+    sin = rope_pairs[:, :, 1].unsqueeze(1)
+
+    def norm_and_rope(t: Tensor) -> Tensor:
+        sq = (t * t).to(torch.bfloat16).to(torch.float32)
+        mean = sq.sum(dim=-1, keepdim=True) * (1.0 / float(head_dim))
+        root = torch.rsqrt(mean + float(eps))
+        coeff = (scales * root).to(torch.bfloat16).to(torch.float32)
+        y = (t * coeff).to(torch.bfloat16).to(torch.float32)
+        if rope_width > 0:
+            y_even = y[:, :, 0:rope_width:2]
+            y_odd = y[:, :, 1:rope_width:2]
+            r_even = (y_even * cos - y_odd * sin).to(torch.bfloat16).to(torch.float32)
+            r_odd = (y_even * sin + y_odd * cos).to(torch.bfloat16).to(torch.float32)
+            y = y.clone()
+            y[:, :, 0:rope_width:2] = r_even
+            y[:, :, 1:rope_width:2] = r_odd
+        return y.to(torch.bfloat16).reshape(rows, attn_dim)
+
+    q_out = norm_and_rope(q).reshape(*orig_shape[:-1], attn_dim)
+    k_out = norm_and_rope(k)
+    kv_out = torch.cat([k_out, v.to(torch.bfloat16)], dim=-1).reshape(*orig_shape[:-1], 2 * attn_dim)
+    return {"q_out": q_out, "kv_out": kv_out}

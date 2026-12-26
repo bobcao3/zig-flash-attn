@@ -458,7 +458,7 @@ pub inline fn optionalMutBytesDL(t: ?MutTensor) u64 {
 
 /// Architecture-independent symbolic upper bound for FP8/MXFP8 GEMM workspaces
 /// across SM89 Stream-K, SM90 decode/split, SM100 decode, and SM120 decode/split.
-pub fn fp8GemmWorkspaceBoundBytes(
+pub fn gemmFp8WorkspaceBoundBytes(
     eval: anytype,
     m: @TypeOf(eval.*).Extent,
     padded_n: @TypeOf(eval.*).Extent,

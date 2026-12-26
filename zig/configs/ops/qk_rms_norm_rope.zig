@@ -12,9 +12,8 @@ pub const modules: []const ops.Module = &.{.{
     .name = "qk_rms_norm_rope_sm89",
     .source = "qk_rms_norm_rope",
     .export_path = "zig/kernels/exports/sm89/qk_rms_norm_rope.zig",
-    .family = .quant,
+    .family = .norm,
     .arch = 89,
-    .targets = &.{ "sm_89", "sm_90", "sm_100", "sm_120" },
     .kernels = kernels(),
 }};
 

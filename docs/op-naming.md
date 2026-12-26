@@ -137,7 +137,7 @@ Every non-attention operator name is strictly verb-first and suffix-composed. Do
 | `rms_norm_residual_quantize_fp8(x, residual, weight=None, *, a=None, granularity="rowwise", scale_dtype=float32, static_scale=None, eps=1e-6, out=None, scale_out=None)` | `(y_fp8, scale)` | `rms_norm_residual` | `Y = rms_norm(X) * (a + W) + R` fused with FP8 quantization (`x` and multi-row `weight`/`residual` in `bf16`, 1D vector `weight`/`residual` in `bf16` or `f32`) |
 | `qk_rms_norm_rope(z, qk_scales, rope, *, head_dim, eps=1e-6)` | `(q, kv)` | `qk_rms_norm_rope` | Standalone Q/K RMSNorm + interleaved RoPE + V passthrough |
 
-### GLU activation, backward, and elementwise
+### GLU
 
 | Python API | Return | Zig C ABI op | Notes |
 | --- | --- | --- | --- |
@@ -145,5 +145,10 @@ Every non-attention operator name is strictly verb-first and suffix-composed. Do
 | `glu_quantize_mxfp8(z, *, activation="swiglu", gate_first=True, clamp_limit=inf, hidden=None)` | `(h, h_scale)` | `glu_quantize` | Standalone GLU + MXFP8 quantization |
 | `glu_bwd(dh, z, *, activation="swiglu", gate_first=True, clamp_limit=inf, out_dz_fp8=None, out_dz_scale=None, out_h=None)` | `dz` | `glu_bwd` | `bf16` GLU backward with optional `out_dz_fp8`/`out_dz_scale` and `out_h` |
 | `glu_quantize_mxfp8_bwd(dh, z, *, activation="swiglu", gate_first=True, clamp_limit=inf)` | `(dz_row, s_row, dz_col, s_col, h_col, s_h)` | `glu_quantize_mxfp8_bwd` | Backward of `glu_quantize_mxfp8`, writing all three MXFP8 backward GEMM operands |
+
+### Elementwise
+
+| Python API | Return | Zig C ABI op | Notes |
+| --- | --- | --- | --- |
 | `axpby(x, y, alpha=1.0, beta=1.0, *, out=None)` | `out` | `axpby` | `alpha * x + beta * y` (`bf16` or `f32`) |
 | `randn(shape, *, key=0, mean=0.0, std=1.0, dtype=bfloat16, device="cuda", out=None)` | `out` | `randn` | Bit-exact CPU/GPU keyed Gaussian (`f32`, `bf16`, `f16`, `fp8_e4m3`, `fp8_e5m2`) |

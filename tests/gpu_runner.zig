@@ -774,7 +774,7 @@ fn buildFp8QuantizedPair(
     const x_parent = try mem.createTensor(shape_slice, null, q.parent_element, false);
     try callTvmRandn(&x_parent.dl, parent_key, 0.0, q.std_dev);
 
-    const QOp = host.launch.quant.quantize_fp8;
+    const QOp = host.launch.quantize.quantize_fp8;
     const q_args: tl.OpOutputLayoutArgs(tl.HostLayoutEvaluator, QOp) = .{
         .x = x_parent.toDescriptor(),
         .granularity = q.granularity,
@@ -832,7 +832,7 @@ fn buildMxfp8QuantizedPair(
     const x_parent = try mem.createTensor(shape_slice, null, q.parent_element, false);
     try callTvmRandn(&x_parent.dl, parent_key, 0.0, q.std_dev);
 
-    const QOp = host.launch.quant.quantize_mxfp8;
+    const QOp = host.launch.quantize.quantize_mxfp8;
     const q_args: tl.OpOutputLayoutArgs(tl.HostLayoutEvaluator, QOp) = .{
         .x = x_parent.toDescriptor(),
         .axis_mode = q.axis_mode,

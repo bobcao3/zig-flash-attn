@@ -7,4 +7,3 @@ pub const pair = @import("pair.zig");
 pub const warp = @import("warp.zig");
 pub const cuda_math = @import("cuda_math.zig");
 pub const fp8 = @import("fp8.zig");
-pub const fp8_pack = @import("fp8_pack.zig");

@@ -38,14 +38,9 @@ pub const Size = struct {
     }
 };
 
-/// The register engine loads each row with `ld.global`. The bulk engine stages the rows in shared
-/// memory with bulk copies and needs `sm_90`.
-pub const Engine = enum { registers, bulk };
-
 pub const values_per_chunk = 8;
 pub const scale_group = 128;
 pub const max_threads = 1024;
-pub const max_stages = 32;
 
 /// One chunk per work item serves only the rows of fewer than 32 chunks, and with at most 256 work
 /// items, each work item has ample registers.
@@ -123,20 +118,11 @@ pub fn instanceName(comptime options: Options) []const u8 {
         @tagName(options.output);
 }
 
-fn engineSuffix(comptime engine: Engine) []const u8 {
-    return switch (engine) {
-        .registers => "",
-        .bulk => "_bulk",
-    };
-}
-
-pub fn kernelName(comptime options: Options, comptime size: Size, comptime engine: Engine) []const u8 {
-    const suffix = engineSuffix(engine);
-    return std.fmt.comptimePrint("{s}_c{d}_max{d}{s}", .{
+pub fn kernelName(comptime options: Options, comptime size: Size) []const u8 {
+    return std.fmt.comptimePrint("{s}_c{d}_max{d}", .{
         instanceName(options),
         size.chunks_per_thread,
         size.maxWidth(),
-        suffix,
     });
 }
 
@@ -153,39 +139,33 @@ pub fn isFp8(output: Output) bool {
 
 pub const modules: []const ops.Module = modules: {
     @setEvalBranchQuota(400_000);
-    var list: [std.enums.values(Engine).len * instances.len]ops.Module = undefined;
-    for (std.enums.values(Engine)) |engine| {
-        for (instances, 0..) |options, index| {
-            const options_sizes = sizesOf(options);
-            var kernels: [options_sizes.len]ops.Kernel = undefined;
-            for (&kernels, options_sizes) |*kernel, size| kernel.* = .{
-                .name = kernelName(options, size, engine),
-                .launch = .{
-                    .threads = size.threads,
-                    .max_width = size.maxWidth(),
-                    .chunks_per_thread = size.chunks_per_thread,
-                },
-            };
-            const final = kernels;
-            const module_arch = if (engine == .bulk) 90 else arch(options);
-            const suffix = engineSuffix(engine);
-            const export_path = switch (engine) {
-                .bulk => "zig/kernels/exports/sm90/rms_norm_bulk.zig",
-                .registers => if (module_arch == 89)
-                    "zig/kernels/exports/sm89/rms_norm.zig"
-                else
-                    "zig/kernels/exports/sm80/rms_norm.zig",
-            };
-            list[@backingInt(engine) * instances.len + index] = .{
-                .name = std.fmt.comptimePrint("{s}{s}_sm{d}", .{ instanceName(options), suffix, module_arch }),
-                .source = "rms_norm",
-                .export_path = export_path,
-                .family = if (engine == .bulk) .norm_bulk else .norm_registers,
-                .variant = index,
-                .arch = module_arch,
-                .kernels = &final,
-            };
-        }
+    var list: [instances.len]ops.Module = undefined;
+    for (instances, 0..) |options, index| {
+        const options_sizes = sizesOf(options);
+        var kernels: [options_sizes.len]ops.Kernel = undefined;
+        for (&kernels, options_sizes) |*kernel, size| kernel.* = .{
+            .name = kernelName(options, size),
+            .launch = .{
+                .threads = size.threads,
+                .max_width = size.maxWidth(),
+                .chunks_per_thread = size.chunks_per_thread,
+            },
+        };
+        const final = kernels;
+        const module_arch = arch(options);
+        const export_path = if (module_arch == 89)
+            "zig/kernels/exports/sm89/rms_norm.zig"
+        else
+            "zig/kernels/exports/sm80/rms_norm.zig";
+        list[index] = .{
+            .name = std.fmt.comptimePrint("{s}_sm{d}", .{ instanceName(options), module_arch }),
+            .source = "rms_norm",
+            .export_path = export_path,
+            .family = .norm,
+            .variant = index,
+            .arch = module_arch,
+            .kernels = &final,
+        };
     }
     const final = list;
     break :modules &final;

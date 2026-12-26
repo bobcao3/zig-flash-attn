@@ -1,5 +1,5 @@
-//! Host validator and CUDA driver launcher for unified `rms_norm`:
-//! `Y = rms_norm(X) * (a + W) [+ R]` (registers + bulk engines).
+//! Host validators and CUDA driver launchers for `rms_norm`, `rms_norm_residual`, and
+//! `qk_rms_norm_rope`.
 
 const std = @import("std");
 const bind = @import("../abi/bind.zig");
@@ -540,7 +540,7 @@ fn launchRmsNormImpl(p: RmsNormArgs, stream: bind.CUstream) !void {
     }
 
     const dev = try device.getInfo(dev_id);
-    const plan = try sel.selectRmsNorm(dev, opts, rows, width, false);
+    const plan = try sel.selectRmsNorm(dev, opts, rows, width);
     const func = try registry.getOpsFunction(dev_id, plan.kernel_id);
     if (plan.launch.shared_bytes > 49152) {
         try registry.ensureDynamicSmem(func, plan.launch.shared_bytes);
@@ -554,9 +554,8 @@ fn launchRmsNormImpl(p: RmsNormArgs, stream: bind.CUstream) !void {
     var width_arg: u32 = width;
     var a_arg: f32 = @floatCast(p.a);
     var eps_arg: f32 = @floatCast(p.eps);
-    var stages_arg: u32 = plan.stages;
 
-    var args: [17]?*anyopaque = .{
+    var args: [16]?*anyopaque = .{
         @ptrCast(&x_ptr),
         @ptrCast(&x_stride),
         @ptrCast(&w_ptr),
@@ -573,9 +572,117 @@ fn launchRmsNormImpl(p: RmsNormArgs, stream: bind.CUstream) !void {
         @ptrCast(&width_arg),
         @ptrCast(&a_arg),
         @ptrCast(&eps_arg),
-        @ptrCast(&stages_arg),
     };
 
-    const launch_args: []?*anyopaque = if (plan.engine == .bulk) args[0..17] else args[0..16];
-    try driver.launch(func, plan.launch, launch_args.ptr, stream);
+    try driver.launch(func, plan.launch, &args, stream);
 }
+
+pub const QkRmsNormRopeParams = struct {
+    z: bind.Tensor,
+    qk_scales: bind.Tensor,
+    rope: bind.Tensor,
+    eps: f64,
+    head_dim: i64,
+    q_out: bind.MutTensor,
+    kv_out: bind.MutTensor,
+};
+
+fn toU32(v: u64) !u32 {
+    if (v > std.math.maxInt(u32)) return error.DimensionOverflow;
+    return @intCast(v);
+}
+
+pub const qk_rms_norm_rope = struct {
+    pub const Params = QkRmsNormRopeParams;
+
+    pub fn outputLayouts(
+        eval: anytype,
+        args: bind.OpOutputLayoutArgs(@TypeOf(eval.*), @This()),
+    ) !bind.OutputLayouts(@TypeOf(eval.*), Params) {
+        try eval.requireCuda(args.z);
+        try eval.requireSameCudaDevice(args.z, args.qk_scales);
+        try eval.requireSameCudaDevice(args.z, args.rope);
+        try eval.requireElement(args.z, .bf16, error.ExpectedBf16);
+        try eval.requireElementIn(args.qk_scales, &.{ .bf16, .f32 });
+        try eval.requireElement(args.rope, .f32, error.ExpectedRopeF32);
+        try eval.requireMinRank(args.z, 2);
+
+        const attn_dim = eval.divExact(eval.lastAxis(args.z), eval.constant(3));
+        const q_out = try eval.leadingAxesWithLast(args.z, attn_dim, eval.elementLit(.bf16), .contiguous);
+        const kv_out = try eval.leadingAxesWithLast(args.z, eval.mul(eval.constant(2), attn_dim), eval.elementLit(.bf16), .contiguous);
+        return .{
+            .q_out = q_out,
+            .kv_out = kv_out,
+        };
+    }
+
+    pub fn workCounts(p: Params) bind.WorkCounts {
+        return .{
+            .flop_count = 6 * p.q_out.dl.numel(),
+            .read_bytes = p.z.dl.nbytes() + p.qk_scales.dl.nbytes() + p.rope.dl.nbytes(),
+            .write_bytes = p.q_out.dl.nbytes() + p.kv_out.dl.nbytes(),
+            .compute_unit = .none,
+        };
+    }
+
+    pub fn launch(p: Params, stream: bind.CUstream) !void {
+        const z = p.z.dl;
+        const qk_scales = p.qk_scales.dl;
+        const rope = p.rope.dl;
+        if (!z.isCuda() or !qk_scales.isCuda() or !rope.isCuda()) return error.ExpectedCudaTensor;
+        if (!z.isContiguous() or !qk_scales.isContiguous() or !rope.isContiguous()) return error.ExpectedContiguous;
+        if (!z.isBf16()) return error.ExpectedBf16;
+        if (!rope.isF32()) return error.ExpectedRopeF32;
+        if (z.ndim < 2) return error.InvalidRank;
+
+        const z_cols = z.dim(@intCast(z.ndim - 1));
+        if (z_cols % 3 != 0) return error.InvalidZWidth;
+        const attn_dim = z_cols / 3;
+        var rows: u64 = 1;
+        for (0..@intCast(z.ndim - 1)) |i| rows *= z.dim(i);
+        if (rows == 0 or attn_dim == 0) return;
+
+        if (p.head_dim != 64 and p.head_dim != 128 and p.head_dim != 256) return error.UnsupportedHeadDim;
+        const head_dim_u: u64 = @intCast(p.head_dim);
+        if (attn_dim % 256 != 0) return error.InvalidAttnDimAlignment;
+        if (attn_dim % head_dim_u != 0) return error.InvalidAttnDimAlignment;
+        const n_heads = attn_dim / head_dim_u;
+        if (n_heads < 1 or n_heads > 64) return error.InvalidHeadCount;
+        if (qk_scales.numel() != n_heads) return error.InvalidScaleCount;
+
+        const scales_bf16: u32 = if (qk_scales.isBf16())
+            1
+        else if (qk_scales.isF32())
+            0
+        else
+            return error.UnsupportedScaleDtype;
+
+        const rope_numel = rope.numel();
+        if (rope_numel == 0 or rope_numel % rows != 0) return error.InvalidRopeShape;
+        const rope_width = rope_numel / rows;
+        if (rope_width == 0 or rope_width > head_dim_u or rope_width % 2 != 0) return error.InvalidRopeWidth;
+
+        const dev = try device.getInfo(z.device.device_id);
+        const plan = try sel.selectQkRmsNormRope(dev, p.head_dim, rows, attn_dim);
+        const func = try registry.getOpsFunction(z.device.device_id, plan.kernel_id);
+
+        var z_addr: u64 = z.addr();
+        var q_addr: u64 = p.q_out.dl.addr();
+        var kv_addr: u64 = p.kv_out.dl.addr();
+        var qk_scales_addr: u64 = qk_scales.addr();
+        var scales_bf16_u: u32 = scales_bf16;
+        var rope_addr: u64 = rope.addr();
+        var rows_u: u32 = try toU32(rows);
+        var attn_dim_u: u32 = try toU32(attn_dim);
+        var rope_width_u: u32 = try toU32(rope_width);
+        var eps_f: f32 = @floatCast(p.eps);
+
+        var args = [_]?*anyopaque{
+            &z_addr,    &q_addr, &kv_addr,    &qk_scales_addr, &scales_bf16_u,
+            &rope_addr, &rows_u, &attn_dim_u, &rope_width_u,   &eps_f,
+        };
+        try driver.launch(func, plan.launch, &args, stream);
+    }
+};
+
+pub const launchQkRmsNormRope = qk_rms_norm_rope.launch;

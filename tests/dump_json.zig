@@ -407,12 +407,12 @@ pub fn opCases(comptime op_name: []const u8) []const kc.KernelCase(ops_table.all
     if (comptime std.mem.eql(u8, op_name, "randn")) return cases.elementwise.randn_cases;
     if (comptime std.mem.eql(u8, op_name, "rms_norm")) return cases.norm.rms_norm_cases;
     if (comptime std.mem.eql(u8, op_name, "rms_norm_residual")) return cases.norm.rms_norm_residual_cases;
-    if (comptime std.mem.eql(u8, op_name, "qk_rms_norm_rope")) return cases.quant.qk_rms_norm_rope_cases;
-    if (comptime std.mem.eql(u8, op_name, "quantize_fp8")) return cases.quant.quantize_fp8_cases;
-    if (comptime std.mem.eql(u8, op_name, "quantize_mxfp8")) return cases.quant.quantize_mxfp8_cases;
-    if (comptime std.mem.eql(u8, op_name, "glu_quantize")) return cases.quant.glu_quantize_cases;
-    if (comptime std.mem.eql(u8, op_name, "glu_bwd")) return cases.quant.glu_bwd_cases;
-    if (comptime std.mem.eql(u8, op_name, "glu_quantize_mxfp8_bwd")) return cases.quant.glu_quantize_mxfp8_bwd_cases;
+    if (comptime std.mem.eql(u8, op_name, "qk_rms_norm_rope")) return cases.norm.qk_rms_norm_rope_cases;
+    if (comptime std.mem.eql(u8, op_name, "quantize_fp8")) return cases.quantize.quantize_fp8_cases;
+    if (comptime std.mem.eql(u8, op_name, "quantize_mxfp8")) return cases.quantize.quantize_mxfp8_cases;
+    if (comptime std.mem.eql(u8, op_name, "glu_quantize")) return cases.glu.glu_quantize_cases;
+    if (comptime std.mem.eql(u8, op_name, "glu_bwd")) return cases.glu.glu_bwd_cases;
+    if (comptime std.mem.eql(u8, op_name, "glu_quantize_mxfp8_bwd")) return cases.glu.glu_quantize_mxfp8_bwd_cases;
     if (comptime std.mem.eql(u8, op_name, "gemm_bf16")) return cases.gemm.gemm_bf16_cases;
     if (comptime std.mem.eql(u8, op_name, "gemm_fp8")) return cases.gemm.gemm_fp8_cases;
     if (comptime std.mem.eql(u8, op_name, "gemm_mxfp8")) return cases.gemm.gemm_mxfp8_cases;

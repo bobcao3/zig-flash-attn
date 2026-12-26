@@ -1,119 +1,191 @@
 # zigfa
 
-FlashAttention-4 forward and backward kernels for SM80, SM90, SM100 and SM120 GPUs,
-with PyTorch interfaces. The kernels are written in Zig and compiled to PTX with
-[this Zig compiler fork](https://forge.bc3.moe/bob/zig-nvptx). The Python host code
-loads and launches kernels through NVIDIA's
-[`cuda-core` bindings](https://nvidia.github.io/cuda-python/cuda-core/latest/).
+`zigfa` is a library of pure-Zig NVIDIA GPU kernels compiled to cubins with the self-hosted Zig NVPTX backend. One pure-Zig shared library, `libzigfa.so`, drives all kernels. It links only against `libc` and loads `libcuda.so.1` and `libtorch.so` dynamically at runtime.
 
-## Install
+All 20 C ABI operators share one Zig host runtime across three entry points:
 
-Download a wheel from [releases](https://github.com/bobcao3/zig-flash-attn/releases)
-and install it with the `cu12` or `cu13` extra to select the CUDA Python dependencies:
+- Apache TVM FFI through `__tvm_ffi_<op>` for framework-agnostic callers.
+- PyTorch Stable C ABI through `torch.ops.zfa.zfa_<op>` for eager execution and `torch.compile`.
+- Direct C-shims through `aoti_torch_cuda_zfa_<op>` for TorchInductor with `cpp_wrapper=True` and AOTInductor `.pt2` packages.
 
-```sh
-pip install './zigfa-2026.10.30-py3-none-any.whl[cu13]'
-```
+## Requirements
 
-Use CUDA-enabled PyTorch for the same CUDA major. Python 3.10 or later is required.
-The NVIDIA driver must support the compiled kernels, regardless of the extra.
+Runtime execution requires the following components:
 
-## Usage
+- Python 3.10 or newer.
+- PyTorch `>=2.6`.
+- An NVIDIA CUDA driver that provides `libcuda.so.1`.
 
-Inputs must be CUDA BF16 tensors. Autograd, grouped-query attention and sliding
-windows are supported; dropout, ALiBi and deterministic backward are not.
+`zigfa` has no other Python runtime dependencies. It does not require `cuda-core`, `numpy`, CUDA package extras, or a C++ compiler.
+
+Source builds require the following tools:
+
+- A Zig compiler with the self-hosted NVPTX backend.
+- The CUDA toolkit tools `ptxas` and `fatbinary`.
+
+## Operators
+
+`zigfa` exports 20 C ABI operators across six families in [`zig/host/abi/ops_table.zig`](zig/host/abi/ops_table.zig). All public Python wrappers live in [`src/zigfa/__init__.py`](src/zigfa/__init__.py) and pass plain `torch.Tensor` values.
+
+### FlashAttention
+
+The attention family implements FlashAttention-4 forward, backward, variable-length, grouped-query, sliding window, and inter-sequence block-sparse attention. It exposes eight functions in [`src/zigfa/attn.py`](src/zigfa/attn.py):
+
+- `flash_attn_func`
+- `flash_attn_varlen_func`
+- `flash_attn_qkvpacked_func`
+- `flash_attn_kvpacked_func`
+- `flash_attn_varlen_kvpacked_func`
+- `flash_attn_inter_sequence_func`
+- `flash_attn_inter_sequence_kvpacked_func`
+- `prepare_inter_sequence_metadata`
+
+### GEMM and fused epilogues
+
+The GEMM family implements BF16, FP8, and MXFP8 matrix multiplication with optional bias, residual, activation, gating, GLU requantization, and QKV normalization epilogues. It exposes 15 functions in [`src/zigfa/gemm.py`](src/zigfa/gemm.py):
+
+- `gemm_bf16` and `gemm_bf16_gated`
+- `gemm_fp8`, `gemm_fp8_fast_accum`, `gemm_fp8_gated`, and `gemm_fp8_gated_fast_accum`
+- `gemm_mxfp8`, `gemm_mxfp8_fast_accum`, and `gemm_mxfp8_tn`
+- `gemm_fp8_glu_quantize` and `gemm_fp8_glu_quantize_fast_accum`
+- `gemm_mxfp8_glu_quantize` and `gemm_mxfp8_glu_quantize_fast_accum`
+- `gemm_mxfp8_qk_rms_norm_rope` and `gemm_mxfp8_qk_rms_norm_rope_fast_accum`
+
+### Normalization and RoPE
+
+The normalization family runs RMSNorm with the register engine only and implements standalone QK RMSNorm with interleaved RoPE. It exposes five functions in [`src/zigfa/norm.py`](src/zigfa/norm.py):
+
+- `rms_norm`
+- `rms_norm_residual`
+- `rms_norm_quantize_fp8`
+- `rms_norm_residual_quantize_fp8`
+- `qk_rms_norm_rope`
+
+### Quantization
+
+The quantization family implements FP8 and MXFP8 quantizers. It exposes four functions in [`src/zigfa/quantize.py`](src/zigfa/quantize.py):
+
+- `quantize_fp8`
+- `quantize_mxfp8`, `quantize_mxfp8_col`, and `quantize_mxfp8_dual`
+
+### GLU
+
+The GLU family implements fused GLU activation with quantization and GLU backward passes. It exposes four functions in [`src/zigfa/glu.py`](src/zigfa/glu.py):
+
+- `glu_quantize_fp8` and `glu_quantize_mxfp8`
+- `glu_bwd` and `glu_quantize_mxfp8_bwd`
+
+### Elementwise
+
+The elementwise family implements linear combination and bit-exact CPU and GPU keyed Gaussian generation. It exposes two functions in [`src/zigfa/elementwise.py`](src/zigfa/elementwise.py):
+
+- `axpby`
+- `randn`
+
+### Quick example
+
+Call `zigfa` functions directly on CUDA tensors:
 
 ```python
 import torch
-from zigfa import flash_attn_func, flash_attn_varlen_func
+import zigfa
 
-q = torch.randn(2, 1024, 8, 128, device="cuda", dtype=torch.bfloat16)
-k = torch.randn(2, 1024, 2, 128, device="cuda", dtype=torch.bfloat16)
-v = torch.randn_like(k)
-out = flash_attn_func(q, k, v, causal=True)
-
-cu_seqlens = torch.tensor([0, 1024, 2048], dtype=torch.int32, device="cuda")
-out = flash_attn_varlen_func(
-    q.flatten(0, 1), k.flatten(0, 1), v.flatten(0, 1),
-    cu_seqlens, cu_seqlens, 1024, 1024, causal=True,
-)
+q = zigfa.randn((2, 1024, 16, 128), key=1, dtype=torch.bfloat16, device="cuda")
+k = zigfa.randn((2, 1024, 16, 128), key=2, dtype=torch.bfloat16, device="cuda")
+v = zigfa.randn((2, 1024, 16, 128), key=3, dtype=torch.bfloat16, device="cuda")
+out = zigfa.flash_attn_func(q, k, v, causal=True)
 ```
 
-The package also exports `flash_attn_qkvpacked_func`, `flash_attn_kvpacked_func`
-and `flash_attn_varlen_kvpacked_func`. See [the public signatures](src/zigfa/torch.py)
-for the supported arguments.
+## Install from source
 
-## Inter-sequence attention
-
-`flash_attn_inter_sequence_func` lets each packed query sequence attend to a chosen
-set of key sequences. This example has a shared prefix of 256 tokens and two
-independent continuations of 64 tokens each. Each continuation sees the prefix and
-itself, but not the other continuation:
-
-```python
-from zigfa import flash_attn_inter_sequence_func, prepare_inter_sequence_metadata
-
-cu_seqlens = torch.tensor([0, 256, 320, 384], dtype=torch.int32, device="cuda")
-visibility_bits = torch.tensor([[0b001], [0b011], [0b101]], dtype=torch.int32, device="cuda")
-metadata = prepare_inter_sequence_metadata(cu_seqlens, cu_seqlens, visibility_bits)
-
-q = torch.randn(384, 8, 128, device="cuda", dtype=torch.bfloat16)
-k = torch.randn(384, 2, 128, device="cuda", dtype=torch.bfloat16)
-v = torch.randn_like(k)
-out = flash_attn_inter_sequence_func(
-    q, k, v,
-    cu_seqlens, cu_seqlens,
-    max_seqlen_q=256,
-    max_seqlen_k=256,
-    visibility_bits=visibility_bits,
-    causal=True,
-    metadata=metadata,
-)
-```
-
-Use `q` of shape `(total_q, heads_q, dim)` and `k` and `v` of shape
-`(total_k, heads_kv, dim)`. For `n` sequences, construct the layout tensors as follows:
-
-- `cu_seqlens_q` and `cu_seqlens_k` each contain `n + 1` cumulative token offsets,
-  starting at zero and ending at the corresponding token total. Both describe
-  the same number of sequences. Query sequences may be empty or shorter than their
-  matching key sequences, for example when using cached keys and values.
-- `visibility_bits` has shape `(n, (n + 31) // 32)`. Bit `j % 32` of word `j // 32`
-  in row `i` lets query sequence `i` attend to key sequence `j`. All other pairs
-  are masked out. Leave unused bits zero. If a word sets bit 31, construct it as
-  `int64` and cast to `int32` to obtain the signed representation.
-- All layout tensors must be contiguous CUDA `int32` tensors on the input device.
-
-Set `max_seqlen_q` and `max_seqlen_k` to the largest individual query and key
-sequence lengths.
-
-Causal and sliding-window masks apply only within a matching query/key sequence.
-Other visible key sequences remain fully visible. For a shorter query sequence,
-the causal mask aligns its queries to the end of the matching key sequence.
-
-Prepare metadata once and reuse the handle with new Q/K/V tensors for the same
-layout. Prepare a new handle when sequence boundaries, visibility contents or the
-device change. Leave the handle's contents unchanged, and keep passing the
-boundaries, visibility and maximum sequence lengths on every call. Omitting
-`metadata` makes each call prepare its own handle.
-
-Inter-sequence attention supports head dimensions 64, 128 and 256, plus 512 for
-forward only. `flash_attn_inter_sequence_kvpacked_func` accepts packed keys and
-values.
-
-## Build and test
-
-Set `ZIG` to the compiler fork's executable. The Pixi build environment supplies
-CUDA 13.4 tools:
+Run `pip` from the repository root to compile `libzigfa.so` and the kernel cubins:
 
 ```sh
-pixi run -e build --locked python -m build --wheel
-pixi run -e cu13 --locked pytest tests --kernel-coverage=require
+pip install .
 ```
 
-Use `-e cu12` to test with CUDA 12 dependencies. The default environment combines
-the build tools and CUDA 13 test dependencies. Development versions append a
-source hash to the base in `VERSION`; tagged builds use the release version.
+For an editable install without build isolation, run this command:
 
-See [the benchmark scripts](benchmarks/) and [performance report](reports/perf_report.html)
-for measurements.
+```sh
+pip install -e . --no-build-isolation
+```
+
+To build a distributable wheel, run this command:
+
+```sh
+python -m build --wheel
+```
+
+[`setup.py`](setup.py) reads the following environment variables during builds:
+
+| Variable | Effect |
+| --- | --- |
+| `ZIG` | Path to the `zig` executable. Defaults to `zig` on `PATH`. |
+| `PTXAS` | Path to `ptxas`. Passes `-Dptxas=<value>` to `zig build`. |
+| `ZIGFA_SM` | Comma-separated GPU targets passed as `-Dsm=<value>`. |
+| `ZIGFA_SOURCE` | Comma-separated kernel sources passed as `-Dsource=<value>`. |
+| `ZIGFA_MODULE` | Comma-separated op modules passed as `-Dmodule=<value>`. |
+| `ZIGFA_HEAD_DIM` | Comma-separated attention head dimensions passed as `-Dhead-dim=<value>`. |
+| `ZIGFA_VARIANT` | Comma-separated attention variants passed as `-Dvariant=<value>`. |
+| `ZIGFA_TARGET` | Host target triple passed as `-Dtarget=<value>`. |
+| `ZIGFA_CPU` | Host CPU model passed as `-Dcpu=<value>`. |
+| `ZIGFA_VERBOSE` | Set to `1` to pass `--verbose` to `zig build`. |
+| `ZIGFA_PROFILE` | Set to `1` to pass `-Dprofile` to `zig build`. |
+| `ZIGFA_ALLOW_PARTIAL` | Set to `1` to package a filtered kernel build. Partial builds fail when this variable is unset. |
+| `ZIGFA_RELEASE_VERSION` | Release tag that must match [`VERSION`](VERSION) for a release package. |
+
+## Build and test with Zig
+
+You can invoke [`build.zig`](build.zig) directly without Python packaging. The build graph defines the following steps:
+
+| Step | Action |
+| --- | --- |
+| `all` | Build all kernels, `libzigfa.so`, and generated Python output allocators. |
+| `host` | Build `libzigfa.so` and generate `src/zigfa/_output_allocators.py`. |
+| `attn` | Build only the FlashAttention kernels and manifests. |
+| `ops` | Build only the GEMM, normalization, quantization, GLU, and elementwise kernels. |
+| `test-host` | Run CPU layout, multi-architecture workspace bound, and TUI unit tests without a GPU. |
+| `test` | Run per-op cached GPU accuracy verification. |
+| `test-torch` | Run per-op cached PyTorch eager, `cpp_wrapper`, and AOTInductor checks. |
+| `bench` | Run live speed-of-light calibration and cold-L2 GPU benchmarks. |
+| `test-bundle` | Package a self-contained `zig-out/test-bundle/` directory for remote GPU tests. |
+
+Run CPU host tests without a GPU:
+
+```sh
+zig build test-host
+```
+
+Run GPU accuracy or PyTorch binding tests for one operator or family with `-Dfilter`:
+
+```sh
+zig build test -Dfilter=rms_norm
+zig build test-torch -Dfilter=gemm
+```
+
+## Target architectures
+
+When you omit `-Dsm`, [`build.zig`](build.zig) and [`zig/configs/ops/root.zig`](zig/configs/ops/root.zig) assemble default cubins for the following module groups:
+
+| Module group | Modules | Default targets |
+| --- | --- | --- |
+| Architecture 80 | Attention SM80, BF16 GEMM, BF16 and FP32 RMSNorm, `axpby`, `randn`, and `sol_bw` | `sm_80`, `sm_89`, `sm_90`, `sm_100f`, `sm_120f`, `ptx_80` |
+| Architecture 89 | FP8 GEMM, quantizers, GLU, `qk_rms_norm_rope`, `gemm_decode_reduce`, and FP8 RMSNorm | `sm_89`, `sm_90`, `sm_100f`, `sm_120f` |
+| Hopper WGMMA | Hopper attention and WGMMA GEMM modules | `sm_90a` |
+| Blackwell 10.x | Blackwell 10.x attention and `tcgen05` GEMM modules | `sm_100f` |
+| Blackwell 12.x | Blackwell 12.x attention and GEMM modules | `sm_120f` |
+
+When you omit `-Dtarget` and `-Dcpu`, [`build.zig`](build.zig) builds `libzigfa.so` for the following host defaults:
+
+- glibc 2.34 on glibc Linux hosts.
+- `x86_64_v3` on `x86_64` hosts.
+- `cortex_a725` on `aarch64` hosts for NVIDIA GB10.
+
+## Documentation and reports
+
+Read the local reference documents for architecture details and measured results:
+
+- [Operator naming and interface conventions](docs/op-naming.md)
+- [Host runtime and kernel selection](docs/host-architecture.md)
+- [PyTorch bindings reference](docs/pytorch-bindings.md)
+- [Performance report](reports/perf_report.html)

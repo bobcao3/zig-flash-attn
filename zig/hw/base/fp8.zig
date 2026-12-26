@@ -377,3 +377,89 @@ inline fn packCodes(quotients: [4]pair.Pair) Codes {
     }
     return result;
 }
+
+/// Shared FP8/MXFP8 quantization helpers for `swizzled_128x4` scale-atom layouts
+/// (used by standalone quantizers, GLU quantizers, and fused GEMM/GLU epilogues).
+pub const swizzled = struct {
+    pub const Element = configs.ops.quantize_fp8_swizzled.Element;
+    pub const chunk_values = configs.ops.quantize_fp8_swizzled.chunk_values;
+    pub const Words = @Vector(4, u32);
+    pub const Values = [chunk_values]f32;
+
+    const inv_448: f32 = @bitCast(@as(u32, 0x3b12_4925));
+    const min_group_scale: f32 = @bitCast(@as(u32, 0x0da2_4260));
+
+    /// `cvt.rn.satfinite.e4m3x2.f32` clamps magnitudes above 448 to 448 (PTX ISA 9.7.10.24).
+    pub inline fn codesOf(quotients: Values) Words {
+        var codes: Words = undefined;
+        inline for (0..4) |word| {
+            const four = quotients[word * 4 ..][0..4];
+            codes[word] = @backingInt(nvptx.E4m3x4.fromF32(four[0], four[1], four[2], four[3]));
+        }
+        return codes;
+    }
+
+    pub inline fn scaledCodes(values: Values, factor: f32) Words {
+        var quotients: Values = undefined;
+        inline for (&quotients, values) |*quotient, value| {
+            quotient.* = nvptx.math.mulF32(.nearest_even, .{}, value, factor);
+        }
+        return codesOf(quotients);
+    }
+
+    /// Returns `e8m0_ceil(amax * fp32(1 / 448))`, or 127 for a zero `amax`.
+    pub inline fn e8m0Of(amax: f32) u8 {
+        const bits: u32 = @bitCast(nvptx.math.mulF32(.nearest_even, .{}, amax, inv_448));
+        const exponent = (bits >> 23) & 0xff;
+        const byte = @min(exponent + @intFromBool(bits & 0x7f_ffff != 0), e8m0_max);
+        return if (amax == 0) e8m0_one else @intCast(byte);
+    }
+
+    pub fn Scaling(comptime format: ScaleFormat) type {
+        return struct {
+            scale: Scale(format),
+            factor: f32,
+
+            pub inline fn init(amax: f32) @This() {
+                switch (format) {
+                    .e8m0 => {
+                        const byte = swizzled.e8m0Of(amax);
+                        return .{ .scale = byte, .factor = e8m0ToF32(e8m0_max - byte) };
+                    },
+                    .f32 => {
+                        const product = nvptx.math.mulF32(.nearest_even, .{}, amax, inv_448);
+                        const scale = maxNan(product, min_group_scale);
+                        return .{
+                            .scale = scale,
+                            .factor = nvptx.math.rcpF32(.nearest_even, false, scale),
+                        };
+                    },
+                }
+            }
+        };
+    }
+
+    /// Returns the scale `round(max(amax, round(1e-12)) * fp32(1 / 448))` of a row, where `round`
+    /// rounds to the element type.
+    pub inline fn rowScale(comptime element: Element, amax: f32) f32 {
+        const amax_min: f32 = @bitCast(@as(u32, switch (element) {
+            .bf16 => 0x2b8d_0000,
+            .f32 => 0x2b8c_bccc,
+        }));
+        const scale = nvptx.math.mulF32(.nearest_even, .{}, maxNan(amax, amax_min), inv_448);
+        return if (element == .bf16) bf16.toF32(@truncate(bf16.pack(scale, scale))) else scale;
+    }
+
+    /// Divides each value by the scale of `divisor` with correct rounding.
+    pub inline fn dividedCodes(divisor: Divisor, values: Values) Words {
+        var pairs: [chunk_values / 2]pair.Pair = undefined;
+        inline for (&pairs, 0..) |*p, index| p.* = .{ values[2 * index], values[2 * index + 1] };
+        const quotients = divisor.divideAllUnbounded(chunk_values / 2, pairs);
+        var flat: Values = undefined;
+        inline for (quotients, 0..) |q, index| {
+            flat[2 * index] = q[0];
+            flat[2 * index + 1] = q[1];
+        }
+        return codesOf(flat);
+    }
+};

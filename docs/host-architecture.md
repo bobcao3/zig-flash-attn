@@ -28,8 +28,9 @@ zig/
     │   ├── types.zig        # DeviceInfo, KernelId, ModuleId, and LaunchPlan
     │   ├── attn.zig         # FlashAttention forward, backward, and inter-sequence selectors
     │   ├── gemm.zig         # SM80, SM89, SM90, SM100, and SM120 GEMM and decode selectors
-    │   ├── norm.zig         # RMSNorm register vs bulk and chunks_per_thread selector
-    │   ├── quant.zig        # FP8/MXFP8 quantization, GLU, and QK-RMSNorm-RoPE selectors
+    │   ├── norm.zig         # RMSNorm and QK-RMSNorm-RoPE selectors
+    │   ├── quantize.zig     # FP8 and MXFP8 quantization selectors
+    │   ├── glu.zig          # GLU activation/quantization and backward selectors
     │   └── elementwise.zig  # Elementwise selectors
     ├── cuda/                # CUDA Driver API runtime (libcuda.so.1 loaded with dlopen and dlsym)
     │   ├── driver.zig       # Dynamic libcuda.so.1 symbols
@@ -40,7 +41,8 @@ zig/
     │   ├── attn.zig
     │   ├── gemm.zig
     │   ├── norm.zig
-    │   ├── quant.zig
+    │   ├── quantize.zig
+    │   ├── glu.zig
     │   └── elementwise.zig
     ├── abi/                 # External C ABI exports and layout evaluation
     │   ├── tensor_layout.zig # Pure CPU HostLayoutEvaluator, WorkCounts, deviceWorkspace, enum(i64)
@@ -103,10 +105,8 @@ pub const RmsNormProblem = struct {
 
 pub fn selectRmsNorm(dev: DeviceInfo, p: RmsNormProblem) !LaunchPlan {
     // 1. Check architecture and width limits from zig/configs/ops/rms_norm.zig.
-    // 2. Pick the bulk engine on sm_90 and later when rows and width cross the threshold.
-    //    Otherwise pick the register engine.
-    // 3. Pick the smallest Size in rms_norm.sizesOf(opts) where maxWidth() >= p.cols.
-    // 4. Compute grid, block, and shared_bytes and return LaunchPlan.
+    // 2. Pick the smallest Size in rms_norm.sizesOf(opts) where maxWidth() >= p.cols.
+    // 3. Compute grid, block, and shared_bytes and return LaunchPlan.
 }
 ```
 
@@ -154,7 +154,7 @@ Store a `[max_devices]DeviceCache` table in `zig/host/cuda/registry.zig`. Each `
 `libzigfa.so` never calls `cuMemAlloc` or `cuMemFree` during op execution. Raw CUDA allocations stall the GPU, bypass caller memory pools such as PyTorch's `CUDACachingAllocator` or JAX's BFC allocator, and break stream-ordered memory safety and graph capture.
 
 - Pass every output tensor and temporary scratch buffer (such as `dq_accum` or split-K partials) as a caller-owned `MutTensor`.
-- Some scratch buffers depend on problem geometry or `sm_count`, such as split-K `decode_reduce` partials or inter-sequence metadata. Declare each workspace buffer through `eval.deviceWorkspace(Policy, policy_args, device)` inside the op's `outputLayouts` function (`Policy.exactBytes` for concrete host sizing and `Policy.boundBytes` for symbolic upper-bound codegen). `ExportRegistry` automatically exports the generic `zig_op_workspace_bytes(op_index, dev_id, flat_args, num_args)` query (and `zig_op_work_counts` for roofline accounting) with no hand-written per-op size exports.
+- Some scratch buffers depend on problem geometry or `sm_count`, such as split-K `gemm_decode_reduce` partials or inter-sequence metadata. Declare each workspace buffer through `eval.deviceWorkspace(Policy, policy_args, device)` inside the op's `outputLayouts` function (`Policy.exactBytes` for concrete host sizing and `Policy.boundBytes` for symbolic upper-bound codegen). `ExportRegistry` automatically exports the generic `zig_op_workspace_bytes(op_index, dev_id, flat_args, num_args)` query (and `zig_op_work_counts` for roofline accounting) with no hand-written per-op size exports.
 - For reusable prepared metadata (such as `prepare_inter_sequence_metadata`), write into a caller-allocated tensor once and pass it back as a read-only `Tensor`.
 
 ## Op launcher sequence

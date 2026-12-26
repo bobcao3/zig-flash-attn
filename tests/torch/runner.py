@@ -60,7 +60,7 @@ _TORCH_TO_ELEMENT_TYPE: dict[torch.dtype, str] = {
 if _E8M0_DTYPE is not None:
     _TORCH_TO_ELEMENT_TYPE[_E8M0_DTYPE] = "e8m0"
 
-# Enum name <-> integer tables mirroring zig/host/select/{norm,quant,gemm}.zig.
+# Enum name <-> integer tables mirroring zig/host/select/{norm,quantize,glu,gemm}.zig.
 _ENUM_NAME_TO_INT: dict[str, dict[str, int]] = {
     "fp8_scaling": {
         "none": 0,
@@ -86,8 +86,8 @@ _ENUM_NAME_TO_INT: dict[str, dict[str, int]] = {
     },
     "format": {
         "mxfp8": 0,
-        "fp8_b128_e8m0": 1,
-        "fp8_b128_fp32": 2,
+        "fp8_block128_e8m0": 1,
+        "fp8_block128_f32": 2,
         "fp8_rowwise": 3,
     },
     "glu_activation": {
@@ -582,7 +582,7 @@ def build_case_inputs(
             if scale_et in ("e8m0", "u8") and s_t.dtype != torch.uint8:
                 s_t = s_t.view(torch.uint8)
         else:
-            from .reference.quant import ref_quantize_fp8
+            from .reference.quantize import ref_quantize_fp8
 
             res = ref_quantize_fp8(
                 parent,
@@ -631,7 +631,7 @@ def build_case_inputs(
             if s_t.dtype != torch.uint8:
                 s_t = s_t.view(torch.uint8)
         else:
-            from .reference.quant import ref_quantize_mxfp8
+            from .reference.quantize import ref_quantize_mxfp8
 
             res = ref_quantize_mxfp8(parent, axis_mode=axis_mode)
             q_t = res["q_out"].to(target_dev)

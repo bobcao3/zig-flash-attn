@@ -1,2 +1,2 @@
-pub const mm_sm120 = @import("mm_sm120.zig");
-pub const decode_sm120 = @import("decode_sm120.zig");
+pub const gemm_fp8_sm120 = @import("gemm_fp8_sm120.zig");
+pub const gemm_decode_sm120 = @import("gemm_decode_sm120.zig");

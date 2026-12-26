@@ -272,140 +272,11 @@ pub fn RmsNorm(comptime options: Options, comptime size: Size) type {
                     inputs.r,
             };
             factors.preload(position);
-            finish(false, operands, position, factors, loaded_x);
-        }
-
-        pub fn Bulk(comptime bulk: type) type {
-            return struct {
-                extern var shared_storage: [0]u8 align(128) addrspace(.shared);
-                var full: [configurations.max_stages]bulk.Mbarrier addrspace(.shared) = undefined;
-
-                /// The kernel of `kernel` for `sm_90` and up, persistent and with the rows of `x`
-                /// staged in shared memory by bulk copies. Work group `g` takes the tiles `g`,
-                /// `g + nctaid` and so on, a tile being `@workGroupSize(1)` consecutive rows. Each
-                /// of the `stages` buffers of the dynamic shared memory holds the `x` rows of a
-                /// tile. Assumes `1 <= stages <= max_stages` besides the assumptions of `kernel`,
-                /// and assumes row strides that are multiples of 16 bytes.
-                pub fn bulkKernel(
-                    x: Input,
-                    x_stride: u32,
-                    w: OptionalInput,
-                    w_stride: u32,
-                    w_group_rows: u32,
-                    r: OptionalInput,
-                    r_stride: u32,
-                    r_group_rows: u32,
-                    y: Output,
-                    y_stride: u32,
-                    y_scales: ScaleOutput,
-                    y_scale_stride: u32,
-                    rows: u32,
-                    width: u32,
-                    a: f32,
-                    epsilon: f32,
-                    stages: u32,
-                ) callconv(.{ .nvptx_kernel = .{
-                    .max_work_group_size = .{ .x = size.threads },
-                } }) void {
-                    @setEvalBranchQuota(20_000);
-                    const tile_rows = @workGroupSize(1);
-                    const tiles = (rows + tile_rows - 1) / tile_rows;
-                    const first = @workGroupId(0);
-                    if (first >= tiles) return;
-                    const step = nvptx.nctaid(0);
-                    const count = (tiles - first + step - 1) / step;
-                    const x_row_bytes = width * bytesOf(options.x);
-                    const stage_bytes = tile_rows * x_row_bytes;
-                    const buffers: [*]addrspace(.shared) u8 = &shared_storage;
-                    const issuer = @workItemId(0) == 0 and @workItemId(1) == 0;
-                    const Loader = struct {
-                        x: Input,
-                        x_stride: u32,
-                        rows: u32,
-                        x_row_bytes: u32,
-
-                        fn issue(loader: @This(), tile: u32, buffer: [*]addrspace(.shared) u8, barrier: *addrspace(.shared) bulk.Mbarrier) void {
-                            const first_row = tile * @workGroupSize(1);
-                            const valid = @min(@workGroupSize(1), loader.rows - first_row);
-                            _ = barrier.arriveExpectTx(valid * loader.x_row_bytes);
-                            const x_bytes: [*]addrspace(.global) const u8 = @ptrCast(loader.x);
-                            const x_pitch: u64 = @as(u64, loader.x_stride) * bytesOf(options.x);
-                            for (0..valid) |idx| {
-                                const row: u64 = first_row + idx;
-                                const offset: u32 = @intCast(idx);
-                                bulk.load(buffer + offset * loader.x_row_bytes, x_bytes + row * x_pitch, loader.x_row_bytes, barrier);
-                            }
-                        }
-                    };
-                    const loader: Loader = .{
-                        .x = x,
-                        .x_stride = x_stride,
-                        .rows = rows,
-                        .x_row_bytes = x_row_bytes,
-                    };
-                    if (issuer) {
-                        bulk.initBarriers(full[0..stages]);
-                        var k: u32 = 0;
-                        while (k < @min(stages, count)) : (k += 1) {
-                            loader.issue(first + k * step, buffers + k * stage_bytes, &full[k]);
-                        }
-                    }
-                    nvptx.barrierSyncAligned(.work_group, null);
-                    var k: u32 = 0;
-                    while (k < count) : (k += 1) {
-                        const tile = first + k * step;
-                        const stage = k % stages;
-                        const buffer = buffers + stage * stage_bytes;
-                        const row = tile * tile_rows + @workItemId(1);
-                        const position = positionOf(row, rows, width);
-                        var factors: Factors = .{
-                            .w = if (options.weight != .none)
-                                broadcastRow(weight_element, w, row, w_stride, w_group_rows)
-                            else
-                                w,
-                            .r = if (options.residual != .none)
-                                broadcastRow(residual_element, r, row, r_stride, r_group_rows)
-                            else
-                                r,
-                        };
-                        factors.preload(position);
-                        bulk.wait(&full[stage], k / stages);
-                        const loaded_x = loadSharedRow(options.x, position, buffer + @workItemId(1) * x_row_bytes);
-                        nvptx.barrierSyncAligned(.work_group, null);
-                        if (issuer and k + stages < count) {
-                            loader.issue(tile + stages * step, buffer, &full[stage]);
-                        }
-                        finish(true, .{
-                            .y = y,
-                            .y_stride = y_stride,
-                            .y_scales = y_scales,
-                            .y_scale_stride = y_scale_stride,
-                            .rows = rows,
-                            .width = width,
-                            .a = a,
-                            .epsilon = epsilon,
-                        }, position, factors, loaded_x);
-                    }
-                }
-            };
-        }
-
-        inline fn loadSharedRow(
-            comptime element: Element,
-            position: anytype,
-            start: [*]addrspace(.shared) const u8,
-        ) Row(element) {
-            const chunks: [*]addrspace(.shared) const Packed(element) = @ptrCast(@alignCast(start));
-            var row: Row(element) = undefined;
-            inline for (&row, 0..) |*bits, slot| {
-                if (position.holds(slot)) bits.* = chunks[position.chunk(slot)];
-            }
-            return row;
+            finish(operands, position, factors, loaded_x);
         }
 
         /// Normalizes `x`, applies `(a + w)` and optional `+ r`, and stores the results of a row.
         inline fn finish(
-            comptime reuse_partials: bool,
             operands: Operands,
             position: anytype,
             factors: Factors,
@@ -420,12 +291,12 @@ pub fn RmsNorm(comptime options: Options, comptime size: Size) type {
             const y_stride = operands.y_stride;
             const y_scales = operands.y_scales;
             const y_scale_stride = operands.y_scale_stride;
-            const need_post_barrier = reuse_partials or options.output == .fp8_rowwise;
+            const need_post_barrier = options.output == .fp8_rowwise;
             const inv_rms = reciprocalRoot(options.x, need_post_barrier, position, loaded_x, width, epsilon);
             if (options.output == .fp8_rowwise) {
                 const row_scale = y_scales + @as(u64, row) * y_scale_stride;
                 const codes = fp8Row(y, row, y_stride);
-                return quantizeRow(reuse_partials, position, loaded_x, inv_rms, a, factors, codes, row_scale, row < rows);
+                return quantizeRow(position, loaded_x, inv_rms, a, factors, codes, row_scale, row < rows);
             }
             const codes = fp8Row(y, row, y_stride);
             if ((options.output == .fp8_blockwise or options.output == .fp8_blockwise_e8m0) and slots >= 2) {
@@ -567,7 +438,6 @@ pub fn RmsNorm(comptime options: Options, comptime size: Size) type {
         /// Every work item of a row needs the scale of the whole row. Each work item therefore
         /// keeps its results in registers until `overRow` returns the row maximum.
         inline fn quantizeRow(
-            comptime need_post_barrier: bool,
             position: anytype,
             loaded_x: Row(options.x),
             inv_rms: f32,
@@ -584,7 +454,7 @@ pub fn RmsNorm(comptime options: Options, comptime size: Size) type {
                 if (position.holds(slot)) result.* = outputBf16(x_bits, inv_rms, a, factors, position, slot);
                 amax = fp8.maxNan(amax, fp8.amaxOfBf16(result.*));
             }
-            const scale = fp8.scaleOf(.f32, overRow(fp8.maxNan, need_post_barrier, position, amax));
+            const scale = fp8.scaleOf(.f32, overRow(fp8.maxNan, false, position, amax));
             if (in_rows and position.lane == 0) row_scale[0] = scale;
             const Quantizer = fp8.Quantizer(.f32);
             storeCodes(Quantizer, position, codes, @splat(.init(scale)), results);
