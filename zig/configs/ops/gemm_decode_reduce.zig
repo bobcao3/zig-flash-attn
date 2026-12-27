@@ -2,7 +2,15 @@ const ops = @import("root.zig");
 
 pub const Recipe = enum { mxfp8, fp8_block128_e8m0, fp8_block128_f32, fp8_rowwise };
 
-pub const Epilogue = enum { store, bias, residual };
+pub const Epilogue = enum {
+    store,
+    bias,
+    residual,
+
+    pub inline fn addsBias(self: Epilogue, bias: u64) bool {
+        return self == .bias or (self == .residual and bias != 0);
+    }
+};
 
 pub const threads = 128;
 pub const tile_columns = 128;

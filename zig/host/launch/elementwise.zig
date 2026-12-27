@@ -239,10 +239,7 @@ pub fn launchAxpby(p: AxpbyParams, stream: bind.CUstream) !void {
         out_ptr == y_ptr,
     );
 
-    const func = try registry.getOpsFunction(dev_id, plan.kernel_id);
-    if (plan.launch.shared_bytes > 49152) {
-        try registry.ensureDynamicSmem(func, plan.launch.shared_bytes);
-    }
+    const func = try registry.getOpsFunctionWithSmem(dev_id, plan.kernel_id, plan.launch.shared_bytes);
 
     var x_arg: u64 = x_ptr;
     var y_arg: u64 = y_ptr;

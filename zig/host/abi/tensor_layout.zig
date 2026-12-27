@@ -466,7 +466,10 @@ pub fn gemmFp8WorkspaceBoundBytes(
     const sm_count = eval.deviceSmCount();
     const sm_term = eval.add(
         eval.add(
-            eval.mul(eval.constant(1048576), sm_count),
+            // SM89 uses at most two 128x256 FP32 partials per SM.
+            // Decode uses at most two 128x128 partials. An SM90 split
+            // has at most one 128x192 partial per SM across both CTAs.
+            eval.mul(eval.constant(2 * 128 * 256 * @sizeOf(f32)), sm_count),
             eval.mul(
                 eval.mul(eval.ceilDiv(m, eval.constant(32)), eval.ceilDiv(padded_n, eval.constant(32))),
                 eval.constant(4),

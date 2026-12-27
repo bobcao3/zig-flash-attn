@@ -733,7 +733,7 @@ test "SM80/SM89 GEMM selectors return valid bounded raster parameters across all
                         for (std.enums.values(sel.GemmFp8Kind)) |kind| {
                             if (scaling == .mxfp8 and kind == .gated) continue;
                             for ([_]bool{ false, true }) |fast| {
-                                const p = sel.selectGemmFp8Sm89(dev, scaling, kind, fast, true, m, n, k);
+                                const p = try sel.selectGemmFp8Sm89(dev, scaling, kind, fast, true, m, n, k);
                                 try std.testing.expect(p.panel >= 1);
                                 try std.testing.expect(p.along_m <= 1);
                                 const major = if (p.along_m == 1) p.tiles_n else p.tiles_m;
@@ -1142,4 +1142,225 @@ test "all configs.ops modules and kernel symbols obey canonical naming (zero leg
             }
         }
     }
+}
+
+test "E8M0 scale decoding preserves both exceptional encodings in FP32 and BF16" {
+    const fp8 = @import("hw_base").fp8;
+    for (0..256) |i| {
+        const byte: u8 = @intCast(i);
+        const bits: u32 = switch (byte) {
+            0 => 0x0040_0000,
+            255 => 0x7fc0_0000,
+            else => @as(u32, byte) << 23,
+        };
+        try std.testing.expectEqual(bits, @as(u32, @bitCast(fp8.e8m0ToF32Fast(byte))));
+        try std.testing.expectEqual(bits >> 16, fp8.e8m0ToBf16Fast(byte));
+    }
+    try std.testing.expectEqual(127, fp8.swizzled.paddingScale(.e8m0));
+    try std.testing.expectEqual(@as(u32, 0x0da2_4260), @as(u32, @bitCast(fp8.swizzled.paddingScale(.f32))));
+}
+
+test "GLU only fuses complete halves and preserves the padded projection in fallback" {
+    const gemm = host.select.gemm;
+    for ([_]u32{ 89, 90, 100, 120 }) |arch| {
+        const dev = DeviceInfo.synthetic(arch, 96);
+        const recipe: gemm.Recipe = if (arch == 90) .fp8_block128_e8m0 else .mxfp8;
+        for ([_]bool{ false, true }) |saved| {
+            const p = try gemm.selectGemmGluQuantize(dev, recipe, .swiglu, 128, 512, 400, 1024, saved, false);
+            try std.testing.expect(!p.fused);
+            try std.testing.expect(p.mm_plan != null);
+            try std.testing.expectEqual(@as(u64, if (saved) 0 else 128 * 1024 * 2), p.z_bytes);
+        }
+        try std.testing.expectError(error.InvalidHiddenAlignment, gemm.selectGemmGluQuantize(dev, recipe, .swiglu, 128, 512, 511, 1024, false, false));
+        try std.testing.expectError(error.HiddenExceedsPadded, gemm.selectGemmGluQuantize(dev, recipe, .swiglu, 128, 512, 528, 1024, false, false));
+    }
+}
+
+test "decode split tiles preserve residual and bias and require compact output" {
+    const gemm = host.select.gemm;
+    try std.testing.expect(gemm.ReduceEpilogue.residual.addsBias(16));
+    try std.testing.expect(!gemm.ReduceEpilogue.residual.addsBias(0));
+    for ([_]u32{ 90, 100, 120 }) |arch| {
+        const dev = DeviceInfo.synthetic(arch, 96);
+        try std.testing.expectError(error.UnsupportedShape, gemm.selectGemmFp8(dev, .fp8_rowwise, 4, 127, 128, 4096, false, false, false, false, false));
+        const p = try gemm.selectGemmFp8(dev, .fp8_rowwise, 4, 120, 128, 4096, true, arch != 90, false, false, false);
+        try std.testing.expect(p.has_reduce);
+        try std.testing.expectEqual(gemm.decodeReduceKernelId(.fp8_rowwise, if (arch == 90) .bias else .residual), p.reduce_kernel_id);
+        try std.testing.expectError(error.InvalidStride, gemm.validateStrides(p, 120, 128, 0));
+        try std.testing.expectError(error.InvalidStride, gemm.validateStrides(p, 120, 120, 128));
+    }
+}
+
+test "Blackwell decode assigns whole tiles without allocating partials when possible" {
+    const gemm = host.select.gemm;
+    for ([_]u32{ 100, 120 }) |arch| {
+        const p = try gemm.selectGemmFp8(DeviceInfo.synthetic(arch, 104), .mxfp8, 16, 12288, 12288, 4096, false, false, false, false, false);
+        try std.testing.expectEqual(96, p.ctas);
+        try std.testing.expect(!p.has_reduce);
+        try std.testing.expectEqual(0, p.total_workspace_bytes);
+    }
+    for (1..17) |tiles| for (1..9) |blocks| for (1..tiles * blocks + 1) |ctas| {
+        var split = false;
+        for (1..ctas) |c| {
+            const boundary = c * tiles * blocks / ctas;
+            if (boundary % blocks != 0) split = true;
+        }
+        try std.testing.expectEqual(split, gemm.hasSharedTiles(@intCast(tiles), @intCast(blocks), @intCast(ctas)));
+    };
+}
+
+test "RoPE width follows the flattened row count for partial and batched angles" {
+    const dev = DeviceInfo.synthetic(89, 96);
+    const plan = try host.select.gemm.selectGemmMxfp8QkRmsNormRope(dev, 128, 384, 1024, 128, false, false);
+    try std.testing.expect(!plan.fused);
+    try std.testing.expectError(error.InvalidAttnDimAlignment, host.select.norm.selectQkRmsNormRope(dev, 128, 128, 320));
+    const width = host.select.norm.ropeWidth;
+    try std.testing.expectEqual(64, try width(10 * 32 * 2, 10, 128));
+    try std.testing.expectEqual(128, try width(2 * 5 * 64 * 2, 2 * 5, 128));
+    try std.testing.expectError(error.InvalidRopeShape, width(99, 10, 128));
+    try std.testing.expectError(error.InvalidRopeWidth, width(630, 10, 128));
+    try std.testing.expectError(error.InvalidRopeWidth, width(1300, 10, 128));
+}
+
+test "SM80 few-row gated CTA covers eight output columns" {
+    const gemm = host.select.gemm;
+    for ([_]u32{ 1, 8, 16, 32 }) |m| {
+        const plan = gemm.selectGemmSm80(DeviceInfo.synthetic(80, 108), .gated, m, 264, 512);
+        try std.testing.expectEqual(33, plan.launch.grid[0]);
+        try std.testing.expectEqual(33, plan.tiles_n);
+    }
+}
+
+test "SM89 Stream-K uses logical N for native and SM100 fallback tiling" {
+    const gemm = host.select.gemm;
+    for ([_]u32{ 89, 100 }) |arch| {
+        const dev = DeviceInfo.synthetic(arch, 84);
+        const p = try gemm.selectGemmFp8(dev, .fp8_block128_f32, 128, 960, 4096, 4096, false, false, false, false, false);
+        const expected = try gemm.selectGemmFp8Sm89(dev, .block128, .store, false, arch == 89, 128, 960, 4096);
+        try std.testing.expectEqual(expected.tiles_n, p.sm89_plan.?.tiles_n);
+        try std.testing.expectEqual(expected.data_parallel_tiles, p.sm89_plan.?.data_parallel_tiles);
+        try std.testing.expectEqual(expected.total_workspace_bytes, p.total_workspace_bytes);
+    }
+}
+
+test "SM100 low rank handles three-step tails and rejects misaligned residual rows" {
+    const gemm = host.select.gemm;
+    const cfg = configs.ops.gemm_fp8_sm100;
+    for ([_]u32{ 16, 32, 48, 64, 112, 176 }) |rank| {
+        const steps = rank / cfg.rank_step;
+        var consumed: u32 = 0;
+        while (consumed < steps) consumed += cfg.rankBlockSteps(steps, consumed);
+        try std.testing.expectEqual(rank, consumed * cfg.rank_step);
+        try std.testing.expectEqual(((rank - 1) % 64) / 16 + 1, cfg.rankBlockSteps(steps, (rank - 1) / 64 * 4));
+    }
+    const p = try gemm.selectGemmFp8(DeviceInfo.synthetic(100, 132), .fp8_rowwise, 512, 256, 256, 512, false, true, false, false, false);
+    try gemm.validateStrides(p, 256, 256, 264);
+    try std.testing.expectError(error.InvalidStride, gemm.validateStrides(p, 256, 256, 260));
+}
+
+test "barrier parity masks wrapped producer and consumer phases" {
+    const parity = @import("mbarrier").phaseParity;
+    for ([_]u32{ 0, 1, 2, 3, 0x8000_0000, 0xffff_ffff }) |phase| {
+        try std.testing.expectEqual(phase % 2, parity(phase));
+        try std.testing.expectEqual(1 - phase % 2, parity(~phase));
+    }
+}
+
+test "FP8 architecture and entry guards reject unsupported ABIs" {
+    const gemm = host.select.gemm;
+    for ([_]u32{ 80, 86 }) |arch| {
+        const dev = DeviceInfo.synthetic(arch, 108);
+        try std.testing.expectError(error.UnsupportedOnArch, gemm.selectGemmFp8(dev, .mxfp8, 8, 128, 128, 512, false, false, false, false, false));
+        try std.testing.expectError(error.UnsupportedOnArch, gemm.selectGemmFp8Sm89(dev, .rowwise, .store, false, true, 8, 128, 512));
+        try std.testing.expectError(error.UnsupportedOnArch, gemm.selectGemmGluQuantize(dev, .mxfp8, .swiglu, 8, 128, 128, 512, false, false));
+        try std.testing.expectError(error.UnsupportedOnArch, gemm.selectGemmMxfp8QkRmsNormRope(dev, 8, 256, 512, 128, false, false));
+    }
+    try std.testing.expectError(error.UnsupportedScaling, gemm.selectGemmFp8Sm89(DeviceInfo.synthetic(89, 128), .mxfp8, .gated, false, true, 8, 128, 512));
+    const scale = HostEval.TensorDescriptor.init(&.{ 1, 4, 32, 16 }, .e8m0);
+    const b = HostEval.TensorDescriptor.init(&.{ 128, 512 }, .fp8_e4m3);
+    try std.testing.expectError(error.UnsupportedScaling, bind.resolveHostOutputLayouts(host.launch.gemm.gemm_fp8, DeviceInfo.synthetic(89, 128), .{
+        .a = HostEval.TensorDescriptor.init(&.{ 8, 512 }, .fp8_e4m3),
+        .b = b,
+        .b_up = b,
+        .a_scale = scale,
+        .b_scale = scale,
+        .up_scale = scale,
+        .activation = .silu,
+        .fast_accum = false,
+    }));
+    const driver = host.cuda.driver;
+    try std.testing.expectEqual(8, @alignOf(driver.CUlaunchAttribute));
+    try std.testing.expectEqual(8, @offsetOf(driver.CUlaunchAttribute, "value"));
+    try std.testing.expectEqual(128, @sizeOf(driver.CUtensorMap));
+    try std.testing.expectEqual(64, @alignOf(driver.CUtensorMap));
+}
+
+test "linear chunk counts validate in u64 before grid narrowing" {
+    const dev = DeviceInfo.synthetic(89, 128);
+    const quant = host.select.quantize;
+    try std.testing.expectEqual(1 << 24, try quant.chunkGrid(std.math.maxInt(u32), 256));
+    try std.testing.expectError(error.GridDimOverflow, quant.chunkGrid(1 << 32, 256));
+    try std.testing.expectError(error.GridDimOverflow, quant.selectQuantizeMxfp8(dev, .row, .bf16, 1, 1 << 20, 1 << 16));
+    try std.testing.expectError(error.GridDimOverflow, host.select.gemm.selectGemmGluQuantize(dev, .mxfp8, .swiglu, 1 << 21, 65536, 32768, 128, false, false));
+    for ([_]u32{ 89, 100, 120 }) |arch| {
+        try std.testing.expectError(error.GridDimOverflow, host.select.gemm.selectGemmGluQuantize(DeviceInfo.synthetic(arch, 96), .mxfp8, .swiglu, 1 << 24, 1 << 24, 1 << 24, 128, false, false));
+    }
+    try std.testing.expectError(error.GridDimOverflow, host.launch.gemm.gemm_glu_quantize.Workspace.exactBytes(dev, .{
+        .format = host.select.gemm.Recipe.mxfp8,
+        .activation = host.select.gemm.GluAct.swiglu,
+        .m = 1 << 21,
+        .half = 65536,
+        .hidden = 32768,
+        .k = 128,
+        .has_z = false,
+        .fast_accum = false,
+    }));
+    try std.testing.expectError(error.GridDimOverflow, host.select.norm.selectQkRmsNormRope(dev, 128, 1 << 24, 4096));
+}
+
+test "unaligned N%8!=0 falls back to tiled on SM89/SM90/SM120, SM120 split enables PDL, and SM89 Stream-K uses 1 slot" {
+    const gemm = host.select.gemm;
+    const quant = host.select.quantize;
+
+    // Even N not divisible by 8 (e.g. N=4092, padded_n=4096) succeeds via tiled on SM89/SM90/SM120,
+    // and skips decode when M<=128 rather than mis-writing 8-column chunks in gemm_decode_reduce.
+    const dev89 = DeviceInfo.synthetic(89, 142);
+    const p89 = try gemm.selectGemmFp8(dev89, .fp8_rowwise, 4, 4092, 4096, 4096, false, false, false, false, false);
+    try std.testing.expectEqual(gemm.ArchPath.sm89_tiled, p89.path);
+
+    const dev90 = DeviceInfo.synthetic(90, 132);
+    const p90 = try gemm.selectGemmFp8(dev90, .fp8_rowwise, 4, 4092, 4096, 4096, false, false, false, false, false);
+    try std.testing.expectEqual(gemm.ArchPath.sm90_tiled, p90.path);
+
+    const dev120 = DeviceInfo.synthetic(120, 170);
+    const p120 = try gemm.selectGemmFp8(dev120, .mxfp8, 4, 4092, 4096, 4096, false, false, false, false, false);
+    try std.testing.expectEqual(gemm.ArchPath.sm120_tiled, p120.path);
+
+    // SM100 tiled rejects N%8!=0 when fp8_rowwise / bias / residual require 16-byte Chunk loads.
+    const dev100 = DeviceInfo.synthetic(100, 148);
+    try std.testing.expectError(error.UnsupportedShape, gemm.selectGemmFp8(dev100, .fp8_rowwise, 256, 4092, 4096, 4096, false, false, false, false, false));
+    try std.testing.expectError(error.UnsupportedShape, gemm.selectGemmFp8(dev100, .mxfp8, 256, 4092, 4096, 4096, true, false, false, false, false));
+    try std.testing.expectError(error.UnsupportedShape, gemm.selectGemmFp8(dev100, .mxfp8, 256, 4092, 4096, 4096, false, true, false, false, false));
+
+    // SM120 split-K sets PDL so gemm_decode_reduce can overlap epilogue tail.
+    const p_split = try gemm.selectGemmFp8(dev120, .mxfp8, 128 * 11, 4096, 4096, 4096, false, false, false, false, false);
+    if (p_split.path == .sm120_split) {
+        try std.testing.expect(p_split.launch.pdl);
+    }
+
+    // SM89 Stream-K uses non-blocking 2-slot workspace per CTA.
+    const p_sk = try gemm.selectGemmFp8Sm89(dev89, .mxfp8, .store, false, true, 128, 1024, 4096);
+    try std.testing.expect(p_sk.data_parallel_tiles < p_sk.tiles_m * p_sk.tiles_n);
+    try std.testing.expectEqual(
+        2 * @as(u64, p_sk.work_groups) * p_sk.tile_m * p_sk.tile_n * 4,
+        p_sk.partials_bytes,
+    );
+
+    // Dynamic tensorwise quantize enables PDL on SM90+ and keeps it off on SM89.
+    const q89 = try quant.selectQuantizeFp8(dev89, .tensorwise, .linear, .bf16, false, true, 1024, 4096);
+    try std.testing.expect(!q89.launch.pdl);
+    try std.testing.expect(!q89.amax_launch.?.pdl);
+    const q90 = try quant.selectQuantizeFp8(dev90, .tensorwise, .linear, .bf16, false, true, 1024, 4096);
+    try std.testing.expect(q90.launch.pdl);
+    try std.testing.expect(q90.amax_launch.?.pdl);
 }

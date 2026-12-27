@@ -36,26 +36,9 @@ pub const Variant = struct {
     /// A promoted kernel adds the product of each 128-deep K block to FP32 sums, and a fast kernel
     /// sums all of K in the `wgmma` accumulator.
     promoted: bool = true,
-    /// An overlapped promoted kernel multiplies the next K block while it adds the previous one.
-    overlapped: bool = false,
-    /// A deferred promoted kernel decodes the scales of a K block after its `wgmma` wait.
-    deferred: bool = true,
-    /// An early kernel tests the full barrier of the next stage right after it issues the `wgmma`
-    /// of a K block, and lane `i` of each consumer warp releases the stage to CTA `i` of the cluster.
-    early: bool = false,
-    /// A hoisted kernel computes the scale addresses of its rows and columns once per tile and
-    /// advances the `wgmma` descriptors with 32-bit adds.
-    hoisted: bool = false,
-    /// The scale loads of an eager kernel run this many K blocks ahead of the block that uses them.
-    scales_ahead: u32 = 1,
-    /// The producer of a kernel with shared scales copies the scales of each K block into its stage.
-    shared_scales: bool = false,
     /// A kernel with a split tail splits the K blocks of the cluster tiles of its last round into
     /// ranges, and the warpgroup that finishes a tile last adds the FP32 sums of all ranges.
     split_tail: bool = false,
-    /// A kernel with a test wait tests the full barrier of the next stage with the non-blocking
-    /// `mbarrier.test_wait`. PTX ISA 9.7.15.16.19.
-    test_wait: bool = false,
     name_suffix: []const u8 = "",
     band_pairs: u32 = 8,
     consumers: u32 = 2,
@@ -93,7 +76,7 @@ pub const Variant = struct {
 
     /// One scale atom of `A` (128 rows by 4 K blocks) and the two column scales of `B` per stage.
     pub fn scaleStageBytes(variant: Variant) u32 {
-        if (!variant.shared_scales) return 0;
+        if (!variant.blockScaled()) return 0;
         const scale_bytes: u32 = if (variant.recipe == .fp8_block128_e8m0) 1 else 4;
         return 512 * scale_bytes + 16;
     }
@@ -107,16 +90,16 @@ pub const Variant = struct {
 pub const Registers = struct { producer: u32, consumer: u32 };
 
 pub const variants = [_]Variant{
-    .{ .recipe = .fp8_block128_e8m0, .epilogue = .store, .n = 192, .stages = 5, .deferred = false, .early = true, .hoisted = true, .shared_scales = true, .test_wait = true },
-    .{ .recipe = .fp8_block128_e8m0, .epilogue = .bias, .n = 192, .stages = 5, .deferred = false },
-    .{ .recipe = .fp8_block128_f32, .epilogue = .store, .n = 192, .stages = 5, .deferred = false, .early = true, .hoisted = true, .shared_scales = true, .test_wait = true },
-    .{ .recipe = .fp8_block128_f32, .epilogue = .bias, .n = 192, .stages = 5, .deferred = false },
-    .{ .recipe = .fp8_rowwise, .epilogue = .store, .n = 192, .stages = 5, .early = true },
+    .{ .recipe = .fp8_block128_e8m0, .epilogue = .store, .n = 192, .stages = 5 },
+    .{ .recipe = .fp8_block128_e8m0, .epilogue = .bias, .n = 192, .stages = 5 },
+    .{ .recipe = .fp8_block128_f32, .epilogue = .store, .n = 192, .stages = 5 },
+    .{ .recipe = .fp8_block128_f32, .epilogue = .bias, .n = 192, .stages = 5 },
+    .{ .recipe = .fp8_rowwise, .epilogue = .store, .n = 192, .stages = 5 },
     .{ .recipe = .fp8_rowwise, .epilogue = .bias, .n = 192, .stages = 5 },
     .{ .recipe = .fp8_rowwise, .epilogue = .store, .n = 256, .stages = 4, .promoted = false },
-    .{ .recipe = .fp8_rowwise, .epilogue = .store, .n = 128, .stages = 5, .deferred = false, .consumers = 3 },
-    .{ .recipe = .fp8_block128_e8m0, .epilogue = .store, .n = 192, .stages = 5, .deferred = false, .early = true, .hoisted = true, .shared_scales = true, .split_tail = true, .test_wait = true, .name_suffix = "_split" },
-    .{ .recipe = .fp8_block128_f32, .epilogue = .store, .n = 192, .stages = 5, .deferred = false, .early = true, .hoisted = true, .shared_scales = true, .split_tail = true, .test_wait = true, .name_suffix = "_split" },
+    .{ .recipe = .fp8_rowwise, .epilogue = .store, .n = 128, .stages = 5, .consumers = 3 },
+    .{ .recipe = .fp8_block128_e8m0, .epilogue = .store, .n = 192, .stages = 5, .split_tail = true, .name_suffix = "_split" },
+    .{ .recipe = .fp8_block128_f32, .epilogue = .store, .n = 192, .stages = 5, .split_tail = true, .name_suffix = "_split" },
 } ++ gluVariants();
 
 fn gluVariants() [6]Variant {

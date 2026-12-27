@@ -10,25 +10,17 @@ pub const commitGroup = nvptx.cp_async_bulk.commitGroup;
 pub const waitGroup = nvptx.cp_async_bulk.waitGroup;
 
 /// A kernel receives a tensor map by value.
-pub const TensorMap = extern struct {
-    bytes: [128]u8 align(64),
-};
+pub const TensorMap = @import("configs").ops.TensorMap;
 
 pub fn prefetch(map: *const TensorMap) void {
     nvptx.cache.prefetchTensormap(map);
 }
 
 /// An opaque L2 eviction policy from `createpolicy` (PTX ISA 9.7.10.21).
-pub const CachePolicy = enum(u64) { _ };
+pub const CachePolicy = nvptx.cache.CachePolicy;
 
-pub const Eviction = enum { evict_first, evict_last, evict_normal, evict_unchanged };
-
-pub inline fn createPolicy(comptime eviction: Eviction) CachePolicy {
-    nvptx.require("createpolicy", .{ .ptx = 74, .sm = .{ .base = 80 }, .threads = .thread });
-    const policy = asm ("createpolicy.fractional.L2::" ++ @tagName(eviction) ++ ".b64 %[policy];"
-        : [policy] "=l" (-> u64),
-    );
-    return @fromBackingInt(@intCast(policy));
+pub inline fn createPolicy(comptime eviction: @TypeOf(.enum_literal)) CachePolicy {
+    return nvptx.cache.createpolicy(eviction, null, 1.0);
 }
 
 pub inline fn sharedAddress(address: anytype) u32 {
@@ -85,30 +77,7 @@ pub inline fn load(
     barrier: *addrspace(.shared) Mbarrier,
     policy: anytype,
 ) void {
-    nvptx.require("cp.async.bulk.tensor.shared::cta", .{
-        .ptx = 86,
-        .sm = .{ .base = 90 },
-        .threads = .thread,
-    });
-    const vector: Coordinates(dimensions) = coordinates;
-    if (comptime hinted(@TypeOf(policy))) {
-        asm volatile (copyText(dimensions, "shared::cta", hint, ", %[policy]")
-            :
-            : [destination] "r" (sharedAddress(destination)),
-              [map] "l" (map),
-              [coordinates] "r" (vector),
-              [barrier] "r" (barrier),
-              [policy] "l" (@backingInt(@as(CachePolicy, policy))),
-            : .{ .memory = true });
-    } else {
-        asm volatile (copyText(dimensions, "shared::cta", "", "")
-            :
-            : [destination] "r" (sharedAddress(destination)),
-              [map] "l" (map),
-              [coordinates] "r" (vector),
-              [barrier] "r" (barrier),
-            : .{ .memory = true });
-    }
+    loadTile(dimensions, .cta, destination, map, coordinates, sharedAddress(barrier), 0, policy);
 }
 
 /// Copies to the same offset in each CTA whose rank has its bit set in `cta_mask`. Each of these
@@ -123,7 +92,7 @@ pub inline fn loadMulticast(
     policy: anytype,
 ) void {
     const address = sharedAddress(barrier);
-    loadCluster(dimensions, "", true, destination, map, coordinates, address, cta_mask, policy);
+    loadTile(dimensions, .multicast, destination, map, coordinates, address, cta_mask, policy);
 }
 
 /// With `.cta_group::2`, `barrier` is a `.shared::cluster` address in the CTA of `destination` or
@@ -136,7 +105,7 @@ pub inline fn loadPair(
     barrier: u32,
     policy: anytype,
 ) void {
-    loadCluster(dimensions, cta_pair, false, destination, map, coordinates, barrier, 0, policy);
+    loadTile(dimensions, .pair, destination, map, coordinates, barrier, 0, policy);
 }
 
 /// For each destination CTA, the copy signals the barrier at the offset of `barrier` in the CTA of
@@ -150,23 +119,12 @@ pub inline fn loadPairMulticast(
     cta_mask: u16,
     policy: anytype,
 ) void {
-    loadCluster(
-        dimensions,
-        cta_pair,
-        true,
-        destination,
-        map,
-        coordinates,
-        barrier,
-        cta_mask,
-        policy,
-    );
+    loadTile(dimensions, .pair_multicast, destination, map, coordinates, barrier, cta_mask, policy);
 }
 
-inline fn loadCluster(
+inline fn loadTile(
     comptime dimensions: usize,
-    comptime cta_group: []const u8,
-    comptime multicast: bool,
+    comptime kind: enum { cta, multicast, pair, pair_multicast },
     destination: anytype,
     map: *const TensorMap,
     coordinates: [dimensions]i32,
@@ -174,22 +132,27 @@ inline fn loadCluster(
     cta_mask: u16,
     policy: anytype,
 ) void {
-    const pair = cta_group.len != 0;
-    if (pair) {
-        nvptx.require("cp.async.bulk.tensor.cta_group::2", .{
-            .ptx = 88,
-            .sm = .{ .family = &.{ 100, 103, 110 } },
+    switch (kind) {
+        .cta => nvptx.require("cp.async.bulk.tensor.shared::cta", .{
+            .ptx = 86,
+            .sm = .{ .base = 90 },
             .threads = .thread,
-        });
-    } else {
-        nvptx.require("cp.async.bulk.tensor.multicast", .{
+        }),
+        .multicast => nvptx.require("cp.async.bulk.tensor.multicast", .{
             .ptx = 80,
             .sm = .{ .base = 90 },
             .threads = .thread,
-        });
+        }),
+        .pair, .pair_multicast => nvptx.require("cp.async.bulk.tensor.cta_group::2", .{
+            .ptx = 88,
+            .sm = .{ .family = &.{ 100, 103, 110 } },
+            .threads = .thread,
+        }),
     }
+    const cta_group = if (kind == .pair or kind == .pair_multicast) cta_pair else "";
+    const multicast = kind == .multicast or kind == .pair_multicast;
     const vector: Coordinates(dimensions) = coordinates;
-    const space = "shared::cluster";
+    const space = if (kind == .cta) "shared::cta" else "shared::cluster";
     const multicast_qualifiers = ".multicast::cluster" ++ cta_group;
     if (multicast) {
         if (comptime hinted(@TypeOf(policy))) {

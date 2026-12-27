@@ -264,7 +264,7 @@ pub fn Kernel(comptime variant: Variant) type {
         ) void {
             const b_offset = rank * b_rows_per_cta;
             const everyone: u16 = (1 << ctas) - 1;
-            const shared_scales = comptime variant.shared_scales;
+            const shared_scales = scale_stage_bytes != 0;
             comptime std.debug.assert(!shared_scales or tile_m == 128);
             var slot: Ring.Slot = .{};
             var cluster_index = walk.first;
@@ -272,7 +272,7 @@ pub fn Kernel(comptime variant: Variant) type {
                 const job = work(walk, cluster_index, problem);
                 const tile = walk.tile(job.cluster_index, rank);
                 const a_row: i32 = @intCast(tile.m * tile_m);
-                const b_row: i32 = @intCast(if (variant.glu())
+                const b_row: i32 = @intCast(if (comptime variant.glu())
                     tile.n * b_rows_per_cta + rank * problem.half
                 else
                     tile.n * n + b_offset);
@@ -306,19 +306,8 @@ pub fn Kernel(comptime variant: Variant) type {
         }
 
         inline fn release(slot: Ring.Slot, thread: u32) void {
-            if (variant.early) {
-                const lane = thread % 32;
-                if (lane < ctas) ring.consumerReleaseRemote(slot, lane);
-                return;
-            }
-            if (thread % 32 != 0) return;
-            inline for (0..ctas) |target| ring.consumerReleaseRemote(slot, target);
-        }
-
-        inline fn rowScale(problem: Problem, row: u32, block: u32) Scale {
-            if (row >= problem.m) return 0;
-            const index = fp8_swizzled.atomIndex(row, block, problem.scale_blocks / 4);
-            return @as([*]addrspace(.global) const Scale, @ptrFromInt(problem.s_a))[index];
+            const lane = thread % 32;
+            if (lane < ctas) ring.consumerReleaseRemote(slot, lane);
         }
 
         inline fn decode(scale: Scale) f32 {
@@ -332,53 +321,6 @@ pub fn Kernel(comptime variant: Variant) type {
         /// The scale products of the rows `row` and `row + 8` for the columns of the tile before
         /// column 64, between columns 64 and 128, and from column 128 on.
         const Scales = [3][2]f32;
-        const ones: Scales = @splat(.{ 1, 1 });
-
-        inline fn loadScales(problem: Problem, row: u32, tile_n: u32, block: u32) Raw {
-            const s_b: [*]addrspace(.global) const Scale = @ptrFromInt(problem.s_b);
-            const column_tile = tile_n * n / 128;
-            const low = s_b[column_tile * problem.scale_blocks + block];
-            const high = if (n > 128) high: {
-                const last = (problem.n - 1) / 128;
-                break :high s_b[@min(column_tile + 1, last) * problem.scale_blocks + block];
-            } else low;
-            return .{
-                .rows = .{ rowScale(problem, row, block), rowScale(problem, row + 8, block) },
-                .low = low,
-                .high = high,
-            };
-        }
-
-        /// The element offsets of the scales of row `row` and of both column tiles at K block 0. A
-        /// row at or past `m` reads the row of the same index in the last 128-row atom and is never
-        /// stored. Row `row + 8` sits 8 · 16 elements after row `row`, because `row % 16 < 8`.
-        const ScaleBases = struct {
-            row: u32,
-            low: u32,
-            high: u32,
-
-            inline fn init(problem: Problem, row: u32, tile_n: u32) ScaleBases {
-                const clamped = if (row < problem.m) row else (problem.m - 1) / 128 * 128 + row % 128;
-                const column_tile = tile_n * n / 128;
-                const high_tile = if (n > 128) @min(column_tile + 1, (problem.n - 1) / 128) else column_tile;
-                return .{
-                    .row = @intCast(fp8_swizzled.atomIndex(clamped, 0, problem.scale_blocks / 4)),
-                    .low = column_tile * problem.scale_blocks,
-                    .high = high_tile * problem.scale_blocks,
-                };
-            }
-
-            inline fn load(bases: ScaleBases, problem: Problem, block: u32) Raw {
-                const s_a: [*]addrspace(.global) const Scale = @ptrFromInt(problem.s_a);
-                const s_b: [*]addrspace(.global) const Scale = @ptrFromInt(problem.s_b);
-                const row_index = bases.row + block / 4 * 512 + block % 4;
-                return .{
-                    .rows = .{ s_a[row_index], s_a[row_index + 8 * 16] },
-                    .low = s_b[bases.low + block],
-                    .high = s_b[bases.high + block],
-                };
-            }
-        };
 
         /// The element offsets of the scales of the two column tiles of `B` at K block 0.
         const ColumnScales = struct {
@@ -386,6 +328,10 @@ pub fn Kernel(comptime variant: Variant) type {
             high: u32,
 
             inline fn init(problem: Problem, tile_n: u32) ColumnScales {
+                if (comptime variant.glu()) return .{
+                    .low = tile_n * problem.scale_blocks,
+                    .high = (problem.half / 128 + tile_n) * problem.scale_blocks,
+                };
                 const column_tile = tile_n * n / 128;
                 const high_tile = if (n > 128) @min(column_tile + 1, (problem.n - 1) / 128) else column_tile;
                 return .{ .low = column_tile * problem.scale_blocks, .high = high_tile * problem.scale_blocks };
@@ -435,14 +381,8 @@ pub fn Kernel(comptime variant: Variant) type {
                         storeGluRowwise(problem, row, column, accumulator);
                     continue;
                 }
-                if (variant.split_tail)
-                    promoteShared(tiles, consumer, thread, tile, row, job.begin, job.end, &slot, &accumulator)
-                else if (variant.promoted and variant.overlapped)
-                    promote(tiles, consumer, thread, tile, problem, row, &slot, &accumulator)
-                else if (variant.promoted and variant.deferred)
-                    promoteEach(tiles, consumer, thread, tile, problem, row, &slot, &accumulator)
-                else if (variant.promoted)
-                    promoteEager(tiles, consumer, thread, tile, problem, row, &slot, &accumulator)
+                if (variant.promoted)
+                    promote(tiles, consumer, thread, tile, row, job.begin, job.end, &slot, &accumulator)
                 else
                     accumulate(tiles, consumer, thread, problem, &slot, &accumulator);
                 if (variant.split_tail and cluster_index >= problem.whole) {
@@ -460,36 +400,15 @@ pub fn Kernel(comptime variant: Variant) type {
             partial: *wgmma.Accumulator(n),
             ready: *bool,
         ) void {
-            waitFull(slot, ready.*);
-            issueFull(tiles, consumer, slot, partial, ready);
-        }
-
-        inline fn waitFull(slot: Ring.Slot, ready: bool) void {
-            if (!variant.early or !ready)
-                mbarrier.waitPhaseBounded(ring.fullBarrier(slot), slot.phase, null, configurations.wait_limit_ns);
-        }
-
-        inline fn issueFull(
-            tiles: u32,
-            consumer: u32,
-            slot: Ring.Slot,
-            partial: *wgmma.Accumulator(n),
-            ready: *bool,
-        ) void {
+            if (!ready.*) mbarrier.waitPhaseBounded(ring.fullBarrier(slot), slot.phase, null, configurations.wait_limit_ns);
             const stage = tiles + slot.index * stage_bytes;
             const a: wgmma.Descriptor = .kMajor(stage + consumer * 64 * k_block, .bytes_128);
             const b: wgmma.Descriptor = .kMajor(stage + a_bytes, .bytes_128);
             wgmma.fence();
-            const advance: wgmma.Advance = if (variant.hoisted) .low else .wide;
-            wgmma.mmaKStepsAdvancing(advance, n, 4, .bytes_128, 64, n, partial, a, b, false);
+            wgmma.mmaKStepsAdvancing(.low, n, 4, .bytes_128, 64, n, partial, a, b, false);
             wgmma.commit();
-            if (variant.early) {
-                const next = slot.next();
-                ready.* = if (variant.test_wait)
-                    ring.fullBarrier(next).testWaitPhase(next.phase)
-                else
-                    ring.fullBarrier(next).tryWaitPhase(next.phase, null, null);
-            }
+            const next = slot.next();
+            ready.* = ring.fullBarrier(next).testWaitPhase(next.phase);
         }
 
         inline fn add(accumulator: *wgmma.Accumulator(n), partial: wgmma.Accumulator(n), scales: Scales) void {
@@ -502,145 +421,9 @@ pub fn Kernel(comptime variant: Variant) type {
             }
         }
 
-        /// Two temporary accumulators alternate between the K blocks, so that the `wgmma` of one
-        /// block runs while the consumer adds the product of the previous block to the sums.
-        inline fn promote(
-            tiles: u32,
-            consumer: u32,
-            thread: u32,
-            tile: Tile,
-            problem: Problem,
-            row: u32,
-            slot: *Ring.Slot,
-            accumulator: *wgmma.Accumulator(n),
-        ) void {
-            const block_scaled = comptime variant.blockScaled();
-            var partials: [2]wgmma.Accumulator(n) = .{ @splat(0), @splat(0) };
-            var raws: [2]Raw = undefined;
-            var previous: Ring.Slot = slot.*;
-            var ready = false;
-            var block: u32 = 0;
-            while (block < problem.k_blocks) : (block += 2) {
-                inline for (0..2) |parity| {
-                    const current = block + @as(u32, parity);
-                    if (current < problem.k_blocks) {
-                        issue(tiles, consumer, slot.*, &partials[parity], &ready);
-                        if (block_scaled) raws[parity] = loadScales(problem, row, tile.n, current);
-                        if (current != 0) {
-                            wgmma.wait(1);
-                            wgmma.fenceOperand(&partials[1 - parity]);
-                            release(previous, thread);
-                            const scales = if (block_scaled) decodeScales(raws[1 - parity], tile.n) else ones;
-                            add(accumulator, partials[1 - parity], scales);
-                        }
-                        previous = slot.*;
-                        slot.* = slot.next();
-                    }
-                }
-            }
-            wgmma.wait(0);
-            release(previous, thread);
-            const last = (problem.k_blocks - 1) % 2;
-            inline for (0..2) |parity| {
-                if (last == parity) {
-                    wgmma.fenceOperand(&partials[parity]);
-                    const scales = if (block_scaled) decodeScales(raws[parity], tile.n) else ones;
-                    add(accumulator, partials[parity], scales);
-                }
-            }
-        }
-
-        /// The scales of each K block load one block ahead and decode after the `wgmma` wait. The
-        /// loop body is unrolled by 2 so that the two sets of scales alternate between fixed
-        /// registers, and each load has one whole block to complete.
-        inline fn promoteEach(
-            tiles: u32,
-            consumer: u32,
-            thread: u32,
-            tile: Tile,
-            problem: Problem,
-            row: u32,
-            slot: *Ring.Slot,
-            accumulator: *wgmma.Accumulator(n),
-        ) void {
-            const block_scaled = comptime variant.blockScaled();
-            var partial: wgmma.Accumulator(n) = @splat(0);
-            var raws: [2]Raw = undefined;
-            if (block_scaled) raws[0] = loadScales(problem, row, tile.n, 0);
-            var ready = false;
-            var block: u32 = 0;
-            while (block < problem.k_blocks) : (block += 2) {
-                inline for (0..2) |parity| {
-                    const current = block + @as(u32, parity);
-                    if (current < problem.k_blocks) {
-                        issue(tiles, consumer, slot.*, &partial, &ready);
-                        const next_block = @min(current + 1, problem.k_blocks - 1);
-                        if (block_scaled) raws[1 - parity] = loadScales(problem, row, tile.n, next_block);
-                        wgmma.wait(0);
-                        wgmma.fenceOperand(&partial);
-                        release(slot.*, thread);
-                        const scales = if (block_scaled) decodeScales(raws[parity], tile.n) else ones;
-                        add(accumulator, partial, scales);
-                        slot.* = slot.next();
-                    }
-                }
-            }
-        }
-
-        inline fn rawScales(problem: Problem, row: u32, tile_n: u32, bases: ScaleBases, block: u32) Raw {
-            return if (variant.hoisted) bases.load(problem, block) else loadScales(problem, row, tile_n, block);
-        }
-
-        inline fn eagerScales(problem: Problem, row: u32, tile_n: u32, bases: ScaleBases, block: u32) Scales {
-            return decodeScales(rawScales(problem, row, tile_n, bases, block), tile_n);
-        }
-
-        inline fn promoteEager(
-            tiles: u32,
-            consumer: u32,
-            thread: u32,
-            tile: Tile,
-            problem: Problem,
-            row: u32,
-            slot: *Ring.Slot,
-            accumulator: *wgmma.Accumulator(n),
-        ) void {
-            const block_scaled = comptime variant.blockScaled();
-            if (comptime variant.shared_scales) {
-                promoteShared(tiles, consumer, thread, tile, row, 0, problem.k_blocks, slot, accumulator);
-                return;
-            }
-            const bases: ScaleBases = if (variant.hoisted) .init(problem, row, tile.n) else undefined;
-            var partial: wgmma.Accumulator(n) = @splat(0);
-            comptime std.debug.assert(variant.scales_ahead == 1 or variant.scales_ahead == 2);
-            const two_ahead = comptime block_scaled and variant.scales_ahead == 2;
-            var scales: Scales = if (block_scaled) eagerScales(problem, row, tile.n, bases, 0) else ones;
-            var ahead: if (two_ahead) Raw else void = if (two_ahead)
-                rawScales(problem, row, tile.n, bases, @min(1, problem.k_blocks - 1))
-            else {};
-            var ready = false;
-            var block: u32 = 0;
-            while (block < problem.k_blocks) : (block += 1) {
-                issue(tiles, consumer, slot.*, &partial, &ready);
-                const next_block = @min(block + 1, problem.k_blocks - 1);
-                const next = if (two_ahead) next: {
-                    const later = rawScales(problem, row, tile.n, bases, @min(block + 2, problem.k_blocks - 1));
-                    const decoded = decodeScales(ahead, tile.n);
-                    ahead = later;
-                    break :next decoded;
-                } else if (block_scaled) eagerScales(problem, row, tile.n, bases, next_block) else scales;
-                wgmma.wait(0);
-                wgmma.fenceOperand(&partial);
-                release(slot.*, thread);
-                add(accumulator, partial, scales);
-                scales = next;
-                slot.* = slot.next();
-            }
-        }
-
         /// The consumer reads the scales of a K block from its stage after the full barrier and
         /// before the `wgmma` wait, so the reads precede the release of the stage.
-        inline fn promoteShared(
+        inline fn promote(
             tiles: u32,
             consumer: u32,
             thread: u32,
@@ -657,7 +440,10 @@ pub fn Kernel(comptime variant: Variant) type {
             var block: u32 = begin;
             while (block < end) : (block += 1) {
                 issue(tiles, consumer, slot.*, &partial, &ready);
-                const scales = decodeScales(sharedScales(tiles, slot.*, atom_offset, block), tile.n);
+                const scales: Scales = if (comptime variant.blockScaled())
+                    decodeScales(sharedScales(tiles, slot.*, atom_offset, block), tile.n)
+                else
+                    undefined;
                 wgmma.wait(0);
                 wgmma.fenceOperand(&partial);
                 release(slot.*, thread);
@@ -738,18 +524,6 @@ pub fn Kernel(comptime variant: Variant) type {
             release(previous, thread);
         }
 
-        /// The scale products of the rows `row` and `row + 8` for the `lo` and `hi` columns.
-        inline fn gluScales(problem: Problem, row: u32, tile_n: u32, block: u32) [2][2]f32 {
-            const s_b: [*]addrspace(.global) const Scale = @ptrFromInt(problem.s_b);
-            const lo = decode(s_b[tile_n * problem.scale_blocks + block]);
-            const hi = decode(s_b[(problem.half / 128 + tile_n) * problem.scale_blocks + block]);
-            const rows: [2]f32 = .{
-                decode(rowScale(problem, row, block)),
-                decode(rowScale(problem, row + 8, block)),
-            };
-            return .{ .{ rows[0] * lo, rows[1] * lo }, .{ rows[0] * hi, rows[1] * hi } };
-        }
-
         /// The `lo` and `hi` halves of a K block run one after the other through one temporary
         /// accumulator, which holds half as many registers as the sums.
         inline fn promoteGlu(
@@ -763,16 +537,17 @@ pub fn Kernel(comptime variant: Variant) type {
             accumulator: *wgmma.Accumulator(n),
         ) void {
             const part_n = n / 2;
+            const atom_offset = (row % 32) * 16 + (row % 128) / 32 * 4;
             var partial: wgmma.Accumulator(part_n) = @splat(0);
             var block: u32 = 0;
             while (block < problem.k_blocks) : (block += 1) {
                 mbarrier.waitPhaseBounded(ring.fullBarrier(slot.*), slot.phase, null, configurations.wait_limit_ns);
                 const stage = tiles + slot.index * stage_bytes;
                 const a: wgmma.Descriptor = .kMajor(stage + consumer * 64 * k_block, .bytes_128);
-                const scales: [2][2]f32 = if (comptime variant.blockScaled())
-                    gluScales(problem, row, tile.n, block)
+                const scales: Scales = if (comptime variant.blockScaled())
+                    decodeScales(sharedScales(tiles, slot.*, atom_offset, block), tile.n)
                 else
-                    @splat(.{ 1, 1 });
+                    undefined;
                 inline for (0..2) |part| {
                     const b_start = stage + a_bytes + @as(u32, part) * part_n * k_block;
                     const b: wgmma.Descriptor = .kMajor(b_start, .bytes_128);
@@ -785,7 +560,7 @@ pub fn Kernel(comptime variant: Variant) type {
                     inline for (0..part_n / 2) |index| {
                         const target = comptime part * part_n / 2 + index;
                         accumulator[target] = if (comptime variant.blockScaled())
-                            @mulAdd(f32, partial[index], scales[part][(index / 2) % 2], accumulator[target])
+                            @mulAdd(f32, partial[index], scales[2 * part][(index / 2) % 2], accumulator[target])
                         else
                             accumulator[target] + partial[index];
                     }
@@ -876,7 +651,6 @@ pub fn Kernel(comptime variant: Variant) type {
             const scales: [*]addrspace(.global) fp8.Scale(format) = @ptrFromInt(problem.h_scales);
             const block = tile_column / 128;
             const atoms_per_row = (problem.half + 511) / 512;
-            const padding_block = block + quad;
             inline for (0..2) |half| {
                 const fragment_row = row + 8 * @as(u32, half);
                 var values: [2 * steps]f32 = undefined;
@@ -909,12 +683,17 @@ pub fn Kernel(comptime variant: Variant) type {
                 }
                 storeCodes(problem, fragment_row, tile_column, quad, words);
                 if (fragment_row < (problem.m + 127) / 128 * 128) {
-                    if (quad == 0) {
-                        const scale = if (fragment_row < problem.m) scaling.scale else 0;
-                        scales[fp8_swizzled.atomIndex(fragment_row, block, atoms_per_row)] = scale;
-                    } else if (block + 1 == problem.half / 128 and padding_block < 4 * atoms_per_row) {
-                        scales[fp8_swizzled.atomIndex(fragment_row, padding_block, atoms_per_row)] = 0;
-                    }
+                    fp8_swizzled.writeBlock128ScaleAndPad(
+                        format,
+                        scales,
+                        fragment_row,
+                        problem.m,
+                        block,
+                        problem.half / 128,
+                        atoms_per_row,
+                        quad,
+                        scaling.scale,
+                    );
                 }
             }
         }
@@ -996,7 +775,7 @@ pub fn Kernel(comptime variant: Variant) type {
         inline fn loadChunk(problem: Problem, column: u32, comptime first_step: u32) Chunk {
             const last_column = problem.n - 1;
             var loaded: Chunk = .{ .scales = @splat(@as(@Vector(2, f32), @splat(1))), .terms = @splat(0) };
-            if (!variant.blockScaled()) {
+            if (comptime !variant.blockScaled()) {
                 const pair_loads = (problem.n & 1) == 0 and (problem.s_b & 7) == 0;
                 const last_pair = last_column / 2;
                 if (pair_loads) {
@@ -1041,7 +820,7 @@ pub fn Kernel(comptime variant: Variant) type {
             const tile_column = column - 2 * quad;
             const aligned = problem.n % 8 == 0;
             var row_scales: [2]f32 = .{ 1, 1 };
-            if (!variant.blockScaled()) {
+            if (comptime !variant.blockScaled()) {
                 const s_a: [*]addrspace(.global) const f32 = @ptrFromInt(problem.s_a);
                 row_scales = .{ s_a[@min(row, problem.m - 1)], s_a[@min(row + 8, problem.m - 1)] };
             }
@@ -1056,7 +835,7 @@ pub fn Kernel(comptime variant: Variant) type {
                         const step = index * chunk_steps + within;
                         var x0 = accumulator[4 * step + 2 * half];
                         var x1 = accumulator[4 * step + 2 * half + 1];
-                        if (!variant.blockScaled()) {
+                        if (comptime !variant.blockScaled()) {
                             x0 = x0 * row_scales[half] * current.scales[within][0];
                             x1 = x1 * row_scales[half] * current.scales[within][1];
                         }

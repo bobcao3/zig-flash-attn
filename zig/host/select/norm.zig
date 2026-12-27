@@ -4,6 +4,7 @@
 const std = @import("std");
 const configs = @import("configs");
 const types = @import("types.zig");
+const chunkGrid = @import("quantize.zig").chunkGrid;
 
 const rms_norm = configs.ops.rms_norm;
 
@@ -228,6 +229,8 @@ pub fn selectRmsNorm(
     const chosen = try pickSizeForInstance(instance_idx, dev.sm_arch, opts, width);
     const layout = rowLayout(width, chosen.size.chunks_per_thread);
 
+    const gx = try types.toGridDim(types.ceilDiv(@as(u64, rows), layout.rows_per_wg));
+    if (@as(u64, gx) * layout.rows_per_wg > std.math.maxInt(u32)) return error.GridDimOverflow;
     const x_bytes: u64 = elementBytes(opts.x);
     const r_bytes: u64 = switch (opts.residual) {
         .none => 0,
@@ -251,7 +254,7 @@ pub fn selectRmsNorm(
         .instance_idx = instance_idx,
         .chunks_per_thread = chosen.size.chunks_per_thread,
         .launch = .{
-            .grid = .{ types.ceilDiv(rows, layout.rows_per_wg), 1, 1 },
+            .grid = .{ gx, 1, 1 },
             .block = .{ layout.threads_per_row, layout.rows_per_wg, 1 },
             .cluster = .{ 1, 1, 1 },
             .shared_bytes = dyn_smem,
@@ -260,7 +263,14 @@ pub fn selectRmsNorm(
     };
 }
 
-pub const qk_rope_threads: u32 = 256;
+pub const qk_rope_threads: u32 = configs.ops.qk_rms_norm_rope.threads;
+
+pub fn ropeWidth(rope_numel: u64, rows: u64, head_dim: u64) !u32 {
+    if (rows == 0 or rope_numel == 0 or rope_numel % rows != 0) return error.InvalidRopeShape;
+    const width = rope_numel / rows;
+    if (width > head_dim or width % 2 != 0) return error.InvalidRopeWidth;
+    return types.toU32(width);
+}
 
 pub const QkRmsNormRopePlan = struct {
     kernel_id: u16,
@@ -284,12 +294,14 @@ pub fn selectQkRmsNormRope(
 ) !QkRmsNormRopePlan {
     if (dev.sm_arch < 89) return error.UnsupportedArch;
     const kernel_id = try qkRmsNormRopeKernelId(head_dim);
-    const gx = types.ceilDiv(rows * 3 * (attn_dim / 8), qk_rope_threads);
-    if (gx > std.math.maxInt(u32)) return error.GridDimOverflow;
+    _ = try types.toU32(rows);
+    _ = try types.toU32(attn_dim);
+    if (attn_dim % @as(u64, @intCast(head_dim)) != 0) return error.InvalidAttnDimAlignment;
+    const gx = try chunkGrid(rows * 3 * (attn_dim / 8), qk_rope_threads);
     return .{
         .kernel_id = kernel_id,
         .launch = .{
-            .grid = .{ @intCast(gx), 1, 1 },
+            .grid = .{ gx, 1, 1 },
             .block = .{ qk_rope_threads, 1, 1 },
         },
     };

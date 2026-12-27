@@ -21,8 +21,12 @@ pub const Scope = enum { cta, cluster, launch };
 
 pub const Waiter = enum { initializer, other };
 
+pub inline fn phaseParity(phase: u32) u32 {
+    return phase & 1;
+}
+
 pub fn wait(comptime order: Order, barrier: *addrspace(.shared) Mbarrier, phase: u32) void {
-    const parity = phase & 1;
+    const parity = phaseParity(phase);
     if (comptime nvptx.gpu.sm < 90) {
         comptime std.debug.assert(order == .cta);
         while (!barrier.testWaitPhase(parity)) {}
@@ -30,7 +34,7 @@ pub fn wait(comptime order: Order, barrier: *addrspace(.shared) Mbarrier, phase:
     }
     switch (order) {
         .cta => while (!barrier.tryWaitPhase(parity, null, null)) {},
-        .cluster => while (!barrier.tryWaitPhase(phase, .{
+        .cluster => while (!barrier.tryWaitPhase(parity, .{
             .semantics = .acquire,
             .scope = .cluster,
         }, null)) {},
@@ -43,7 +47,7 @@ pub fn waitSuspendHint(
     comptime nanoseconds: u32,
 ) void {
     if (nanoseconds == 0) return wait(.cta, barrier, phase);
-    while (!barrier.tryWaitPhase(phase & 1, null, nanoseconds)) {}
+    while (!barrier.tryWaitPhase(phaseParity(phase), null, nanoseconds)) {}
 }
 
 pub fn waitBackoff(
@@ -63,9 +67,10 @@ pub inline fn waitPhaseBounded(
     comptime order: ?nvptx.mbarrier.WaitOrder,
     comptime timeout_ns: u64,
 ) void {
-    if (barrier.tryWaitPhase(phase, order, null)) return;
+    const parity = phaseParity(phase);
+    if (barrier.tryWaitPhase(parity, order, null)) return;
     const start = nvptx.globaltimer();
-    while (!barrier.tryWaitPhase(phase, order, null)) {
+    while (!barrier.tryWaitPhase(parity, order, null)) {
         if (nvptx.globaltimer() -% start > timeout_ns) @trap();
     }
 }

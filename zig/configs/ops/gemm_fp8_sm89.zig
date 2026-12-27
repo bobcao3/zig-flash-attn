@@ -160,7 +160,7 @@ pub const mxfp8_few_rows_warps = 8;
 pub const mxfp8_few_rows_threads = mxfp8_few_rows_warps * 32;
 pub const mxfp8_few_rows_max_m = 16;
 pub const mxfp8_few_rows_b_rows = 16;
-pub const mxfp8_few_rows_partial_stride = 17;
+pub const mxfp8_few_rows_partial_stride = 20;
 pub const mxfp8_few_rows_shared_bytes =
     mxfp8_few_rows_warps * mxfp8_few_rows_max_m * mxfp8_few_rows_partial_stride * @sizeOf(f32);
 pub const mxfp8_few_rows_name = "gemm_mxfp8_sm89_m16";

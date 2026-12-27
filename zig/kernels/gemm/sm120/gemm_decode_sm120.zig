@@ -30,7 +30,6 @@ const row_chunks = block_k / 16;
 const k_steps = block_k / 32;
 const weight_bytes = weight_rows * block_k;
 const zero: mma.Accumulator = @splat(0);
-const unit_e8m0_scale: u32 = 0x7f7f_7f7f;
 
 comptime {
     std.debug.assert(row_chunks == 8);
@@ -57,6 +56,7 @@ pub fn Decode(comptime tokens: u32) type {
         const stages = configurations.stages(tokens);
         const stage_bytes = configurations.stageBytes(tokens);
         const n_tiles = tokens / 8;
+        const scale_groups = (n_tiles + 7) / 8;
         const scale_words = (n_tiles + 3) / 4;
         const Ring = pipeline.Pipeline(stages, .cta);
         const Sums = [n_tiles]mma.Accumulator;
@@ -100,7 +100,7 @@ pub fn Decode(comptime tokens: u32) type {
             return struct {
                 const BlockScales = switch (recipe) {
                     .mxfp8, .fp8_block128_e8m0 => struct { w: u32, x: [scale_words]u32 },
-                    .fp8_block128_f32 => struct { w: f32, x: [n_tiles][2]f32 },
+                    .fp8_block128_f32 => struct { w: f32, x: [scale_groups][2]f32 },
                     .fp8_rowwise => void,
                 };
 
@@ -143,10 +143,13 @@ pub fn Decode(comptime tokens: u32) type {
                             const factors_x: Factors = @ptrFromInt(p.scale_x);
                             var scales: BlockScales = undefined;
                             scales.w = factors_w[weight_index];
-                            inline for (&scales.x, 0..) |*pair, j| {
+                            // Each group of four lanes owns the eight token scales of one
+                            // fragment. Eight groups cooperate through warp shuffles.
+                            inline for (&scales.x, 0..) |*pair, g| {
+                                const j = @as(u32, g * 8) + lane / 4;
                                 inline for (pair, 0..) |*factor, e| {
-                                    const token = @as(u32, j) * 8 + (lane % 4) * 2 + @as(u32, e);
-                                    factor.* = factors_x[fp8_swizzled.atomIndex(token, block, span)];
+                                    const token = j * 8 + (lane % 4) * 2 + @as(u32, e);
+                                    factor.* = if (j < n_tiles) factors_x[fp8_swizzled.atomIndex(token, block, span)] else 0;
                                 }
                             }
                             return scales;
@@ -159,33 +162,62 @@ pub fn Decode(comptime tokens: u32) type {
                     stage: [*]addrspace(.shared) Chunk,
                     a_lane: u32,
                     b_lane: u32,
+                    lane: u32,
                     scales: BlockScales,
                     sums: *Sums,
                 ) void {
                     @setEvalBranchQuota(100_000);
                     const x_stage = stage + weight_bytes / 16;
-                    var partial: Sums = @splat(zero);
-                    const target = if (recipe == .fp8_block128_f32) &partial else sums;
-                    inline for (0..k_steps) |s| {
-                        const a: mma.A = nvptx.ldmatrix(.x4, false, &stage[a_lane ^ (s * 2)]);
-                        var b: [n_tiles]mma.B = undefined;
-                        inline for (0..n_tiles / 2) |j| {
-                            const pair = nvptx.ldmatrix(.x4, false, &x_stage[
-                                (b_lane ^ (s * 2)) + j * 16 * row_chunks
-                            ]);
-                            b[j * 2] = .{ pair[0], pair[1] };
-                            b[j * 2 + 1] = .{ pair[2], pair[3] };
+                    // FP32 block scales need a second accumulator. Pre-multiply scales
+                    // before the K-loop, stream B pairs, and finish four N fragments at a time
+                    // on the widest tile so peak registers stay low with zero spill.
+                    const scaled = recipe == .fp8_block128_f32;
+                    if (scaled) {
+                        const quad = lane % 4;
+                        const width = if (n_tiles > 8) 4 else n_tiles;
+                        const ASource = if (width < n_tiles) [k_steps]mma.A else [*]addrspace(.shared) Chunk;
+                        const a_source: ASource = if (width < n_tiles) blk: {
+                            var cached: [k_steps]mma.A = undefined;
+                            inline for (&cached, 0..) |*a, s| a.* = mma.loadA(stage, a_lane, s, 0);
+                            break :blk cached;
+                        } else stage;
+                        var fx: [scale_groups][2]f32 = undefined;
+                        inline for (0..scale_groups) |g| {
+                            if (n_tiles % 8 == 0 or @as(u32, g * 8) + lane / 4 < n_tiles) {
+                                fx[g] = .{ scales.x[g][0] * scales.w, scales.x[g][1] * scales.w };
+                            } else {
+                                fx[g] = .{ 0, 0 };
+                            }
                         }
-                        inline for (0..n_tiles) |j| {
-                            // Plain `QMMA.16832.F32` (`kind::f8f6f4`) is throttled to 0.5x
-                            // FP32-accum throughput on consumer Blackwell (`sm_120`, GeForce RTX
-                            // 5090), while `QMMA.SF.16832.F32`
-                            // (`kind::mxf8f6f4.block_scale.scale_vec::1X.ue8m0`, PTX ISA
-                            // 9.7.14.5.14; Blackwell `sm_120` microbenchmark analysis / CUTLASS
-                            // `SM120` block-scaled MMA) runs at full unthrottled rate. Unit
-                            // `ue8m0` scale `0x7f` (= 1.0) in all bytes (`0x7f7f_7f7f`, selectors
-                            // 0) preserves exact unscaled products for outer FP32 scaling.
-                            target[j] = switch (recipe) {
+                        inline for (0..n_tiles / width) |group| {
+                            const first = group * width;
+                            var partial: [width]mma.Accumulator = @splat(zero);
+                            inline for (0..k_steps) |s| {
+                                const a: mma.A = if (width < n_tiles) a_source[s] else mma.loadA(a_source, a_lane, s, 0);
+                                inline for (0..width / 2) |j2| {
+                                    const b_pair = mma.loadB(x_stage + (first + j2 * 2) * 8 * row_chunks, b_lane, s, 2);
+                                    inline for (b_pair, 0..) |b_frag, sub| {
+                                        partial[j2 * 2 + sub] = mma.mmaUnitScaled(a, b_frag, partial[j2 * 2 + sub]);
+                                    }
+                                }
+                            }
+                            inline for (partial, first..) |sum, j| {
+                                const owner = @as(u32, (j % 8) * 4) + quad;
+                                const f0 = hw_base.warp.shuffleIdx(fx[j / 8][0], owner);
+                                const f1 = hw_base.warp.shuffleIdx(fx[j / 8][1], owner);
+                                inline for (0..4) |e| {
+                                    const factor = if (e % 2 == 0) f0 else f1;
+                                    sums[j][e] = @mulAdd(f32, sum[e], factor, sums[j][e]);
+                                }
+                            }
+                        }
+                        return;
+                    }
+                    inline for (0..k_steps) |s| {
+                        const a: mma.A = mma.loadA(stage, a_lane, s, 0);
+                        const fragments = mma.loadB(x_stage, b_lane, s, n_tiles);
+                        inline for (fragments, 0..) |b, j| {
+                            sums[j] = switch (recipe) {
                                 .mxfp8, .fp8_block128_e8m0 => mma.mmaBlockScaled(
                                     .{
                                         .a_byte = if (recipe == .mxfp8) s else 0,
@@ -194,33 +226,14 @@ pub fn Decode(comptime tokens: u32) type {
                                         .b_thread = j % 4,
                                     },
                                     a,
-                                    b[j],
-                                    target[j],
+                                    b,
+                                    sums[j],
                                     scales.w,
                                     scales.x[j / 4],
                                 ),
-                                .fp8_block128_f32, .fp8_rowwise => mma.mmaBlockScaled(
-                                    .{
-                                        .a_byte = 0,
-                                        .a_thread = 0,
-                                        .b_byte = 0,
-                                        .b_thread = 0,
-                                    },
-                                    a,
-                                    b[j],
-                                    target[j],
-                                    unit_e8m0_scale,
-                                    unit_e8m0_scale,
-                                ),
+                                .fp8_rowwise => mma.mmaUnitScaled(a, b, sums[j]),
+                                .fp8_block128_f32 => comptime unreachable,
                             };
-                        }
-                    }
-                    if (recipe == .fp8_block128_f32) {
-                        inline for (0..n_tiles) |j| {
-                            inline for (0..4) |e| {
-                                const factor = scales.x[j][e % 2] * scales.w;
-                                sums[j][e] = @mulAdd(f32, partial[j][e], factor, sums[j][e]);
-                            }
                         }
                     }
                 }
@@ -319,7 +332,7 @@ pub fn Decode(comptime tokens: u32) type {
                         );
                         const stage: [*]addrspace(.shared) Chunk =
                             @ptrFromInt(base + slot.index * stage_bytes);
-                        multiply(stage, a_lane, b_lane, scales, &sums);
+                        multiply(stage, a_lane, b_lane, lane, scales, &sums);
                         nvptx.barWarpSync(.all);
                         if (lane == 0) ring.consumerRelease(slot);
                         slot = slot.next();

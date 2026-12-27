@@ -2,6 +2,11 @@
 
 const std = @import("std");
 
+pub const TensorMap = extern struct {
+    bytes: [128]u8 align(64) = @splat(0),
+};
+
+pub const abi = @import("abi.zig");
 pub const raster = @import("raster.zig");
 pub const axpby = @import("axpby.zig");
 pub const randn = @import("randn.zig");

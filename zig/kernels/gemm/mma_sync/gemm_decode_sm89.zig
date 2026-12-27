@@ -9,10 +9,10 @@
 
 const std = @import("std");
 const nvptx = std.nvptx;
-const cache = nvptx.cache;
 const configs = @import("configs");
 const hw_base = @import("hw_base");
 const bf16 = hw_base.bf16;
+const cache = hw_base.cache;
 const fp8 = hw_base.fp8;
 const fp8_swizzled = fp8.swizzled;
 const epilogue = @import("activations").pointwise;
@@ -29,38 +29,6 @@ const mma_options: nvptx.matrix.MmaOptions = .{
     .element = .e4m3,
     .accumulator = .f32,
 };
-
-inline fn loadBStreaming(ptr: [*]addrspace(.global) const u8, policy: cache.CachePolicy) @Vector(4, u32) {
-    var x: u32 = undefined;
-    var y: u32 = undefined;
-    var z: u32 = undefined;
-    var w: u32 = undefined;
-    asm volatile ("ld.global.L1::no_allocate.L2::cache_hint.v4.u32 {%[x], %[y], %[z], %[w]}, [%[p]], %[pol];"
-        : [x] "=r" (x),
-          [y] "=r" (y),
-          [z] "=r" (z),
-          [w] "=r" (w),
-        : [p] "l" (ptr),
-          [pol] "l" (@backingInt(policy)),
-        : .{ .memory = true });
-    return .{ x, y, z, w };
-}
-
-inline fn loadACached(ptr: [*]addrspace(.global) const u8, policy: cache.CachePolicy) @Vector(4, u32) {
-    var x: u32 = undefined;
-    var y: u32 = undefined;
-    var z: u32 = undefined;
-    var w: u32 = undefined;
-    asm volatile ("ld.global.L1::evict_last.L2::cache_hint.v4.u32 {%[x], %[y], %[z], %[w]}, [%[p]], %[pol];"
-        : [x] "=r" (x),
-          [y] "=r" (y),
-          [z] "=r" (z),
-          [w] "=r" (w),
-        : [p] "l" (ptr),
-          [pol] "l" (@backingInt(policy)),
-        : .{ .memory = true });
-    return .{ x, y, z, w };
-}
 
 inline fn loadScale(base: u64, index: u64, is_e8m0: bool) f32 {
     if (is_e8m0) {
@@ -151,54 +119,56 @@ pub fn Decode(comptime scaling: Scaling, comptime max_m: u32, comptime k_warps: 
             const a_row0_valid = group_id < m;
             const a_row1_valid = rows_hi and (group_id + 8 < m);
 
-            const b_base = b + @as(u64, b_row) * b_stride + q * 16;
-            const a0_base = a + @as(u64, @min(group_id, m - 1)) * a_stride + q * 16;
-            const a1_base = if (rows_hi)
-                a + @as(u64, @min(group_id + 8, m - 1)) * a_stride + q * 16
+            const b_chunks: [*]addrspace(.global) const Chunk =
+                @as([*]addrspace(.global) const Chunk, @ptrCast(@alignCast(b + @as(u64, b_row) * b_stride))) + q;
+            const a0_chunks: [*]addrspace(.global) const Chunk =
+                @as([*]addrspace(.global) const Chunk, @ptrCast(@alignCast(a + @as(u64, @min(group_id, m - 1)) * a_stride))) + q;
+            const a1_chunks: [*]addrspace(.global) const Chunk = if (rows_hi)
+                @as([*]addrspace(.global) const Chunk, @ptrCast(@alignCast(a + @as(u64, @min(group_id + 8, m - 1)) * a_stride))) + q
             else
-                a0_base;
+                a0_chunks;
 
             const a_e8m0 = (e8m0 & 1) != 0;
             const b_e8m0 = (e8m0 & 2) != 0;
             const a_atoms = (e8m0 & 16) != 0;
             const b_tile_row: u64 = (n_base / scale_group) * @as(u64, scale_b_rows);
 
-            const evict_first = cache.createpolicy(.evict_first, null, 1.0);
-            const evict_last = cache.createpolicy(.evict_last, null, 1.0);
+            const evict_first = cache.evictFirst();
+            const evict_last = cache.evictLast();
 
             var sums: @Vector(4, f32) = @splat(0);
 
             if (warp_id < k_blocks) {
                 var blk: u32 = warp_id;
-                var cur_k_off: u64 = @as(u64, blk) * scale_group;
-                var cur_b_lo = loadBStreaming(b_base + cur_k_off, evict_first);
-                var cur_b_hi = loadBStreaming(b_base + cur_k_off + 64, evict_first);
+                var cur_k_chunk: u64 = @as(u64, blk) * (scale_group / 16);
+                var cur_b_lo = cache.loadStreaming(b_chunks, cur_k_chunk, evict_first);
+                var cur_b_hi = cache.loadStreaming(b_chunks, cur_k_chunk + 4, evict_first);
 
                 while (true) {
                     const next_blk = blk + k_warps;
                     const has_next = next_blk < k_blocks;
-                    const next_k_off: u64 = @as(u64, next_blk) * scale_group;
-                    var next_b_lo: @Vector(4, u32) = undefined;
-                    var next_b_hi: @Vector(4, u32) = undefined;
+                    const next_k_chunk: u64 = @as(u64, next_blk) * (scale_group / 16);
+                    var next_b_lo: Chunk = undefined;
+                    var next_b_hi: Chunk = undefined;
                     if (has_next) {
-                        next_b_lo = loadBStreaming(b_base + next_k_off, evict_first);
-                        next_b_hi = loadBStreaming(b_base + next_k_off + 64, evict_first);
+                        next_b_lo = cache.loadStreaming(b_chunks, next_k_chunk, evict_first);
+                        next_b_hi = cache.loadStreaming(b_chunks, next_k_chunk + 4, evict_first);
                     }
 
-                    const a0_lo: @Vector(4, u32) = if (a_row0_valid)
-                        loadACached(a0_base + cur_k_off, evict_last)
+                    const a0_lo: Chunk = if (a_row0_valid)
+                        cache.loadCached(a0_chunks, cur_k_chunk, evict_last)
                     else
                         @splat(0);
-                    const a0_hi: @Vector(4, u32) = if (a_row0_valid)
-                        loadACached(a0_base + cur_k_off + 64, evict_last)
+                    const a0_hi: Chunk = if (a_row0_valid)
+                        cache.loadCached(a0_chunks, cur_k_chunk + 4, evict_last)
                     else
                         @splat(0);
-                    const a1_lo: @Vector(4, u32) = if (a_row1_valid)
-                        loadACached(a1_base + cur_k_off, evict_last)
+                    const a1_lo: Chunk = if (a_row1_valid)
+                        cache.loadCached(a1_chunks, cur_k_chunk, evict_last)
                     else
                         @splat(0);
-                    const a1_hi: @Vector(4, u32) = if (a_row1_valid)
-                        loadACached(a1_base + cur_k_off + 64, evict_last)
+                    const a1_hi: Chunk = if (a_row1_valid)
+                        cache.loadCached(a1_chunks, cur_k_chunk + 4, evict_last)
                     else
                         @splat(0);
 
@@ -268,7 +238,7 @@ pub fn Decode(comptime scaling: Scaling, comptime max_m: u32, comptime k_warps: 
 
                     if (!has_next) break;
                     blk = next_blk;
-                    cur_k_off = next_k_off;
+                    cur_k_chunk = next_k_chunk;
                     cur_b_lo = next_b_lo;
                     cur_b_hi = next_b_hi;
                 }
@@ -335,36 +305,6 @@ pub fn Decode(comptime scaling: Scaling, comptime max_m: u32, comptime k_warps: 
     };
 }
 
-inline fn loadGlobalCsV4(ptr: [*]addrspace(.global) const u8) @Vector(4, u32) {
-    var x: u32 = undefined;
-    var y: u32 = undefined;
-    var z: u32 = undefined;
-    var w: u32 = undefined;
-    asm volatile ("ld.global.cs.v4.u32 {%[x], %[y], %[z], %[w]}, [%[p]];"
-        : [x] "=r" (x),
-          [y] "=r" (y),
-          [z] "=r" (z),
-          [w] "=r" (w),
-        : [p] "l" (ptr),
-        : .{ .memory = true });
-    return .{ x, y, z, w };
-}
-
-inline fn loadGlobalCaV4(ptr: [*]addrspace(.global) const u8) @Vector(4, u32) {
-    var x: u32 = undefined;
-    var y: u32 = undefined;
-    var z: u32 = undefined;
-    var w: u32 = undefined;
-    asm volatile ("ld.global.ca.v4.u32 {%[x], %[y], %[z], %[w]}, [%[p]];"
-        : [x] "=r" (x),
-          [y] "=r" (y),
-          [z] "=r" (z),
-          [w] "=r" (w),
-        : [p] "l" (ptr),
-        : .{ .memory = true });
-    return .{ x, y, z, w };
-}
-
 /// Converts four packed E4M3 bytes in one `u32` to `@Vector(4, f32)` using `sm_89`'s
 /// `cvt.rn.f16x2.e4m3x2` + `cvt.f32.f16` (PTX ISA 9.7.10.24). E4M3 max (448) fits exactly in FP16.
 inline fn e4m3x4ToF32x4(word: u32) @Vector(4, f32) {
@@ -398,10 +338,11 @@ inline fn e4m3x4ToF32x4(word: u32) @Vector(4, f32) {
 /// 1-warp-per-row contiguous streaming FP8 decode kernel for `1 <= m <= 4`.
 ///
 /// Caches `A` (`<= 4` rows, up to `k_chunk = 4096` E4M3 bytes) + decoded `scale_a` in 16.5 KiB
-/// bank-conflict-free SMEM so `A` is loaded once per CTA for `K <= 4096`. Each of the 8 warps
-/// streams one contiguous row of `B` via 2x-pipelined 512-byte `ld.global.cs.v4.u32` loads
-/// (1024 contiguous bytes in flight per warp, matching `sol_read_bw`), with low register usage
-/// (`STACK:0`) for 3-5 CTAs/SM occupancy and zero wave tail on `grid = 3 * sm_count`.
+/// bank-conflict-free SMEM (`[max_m][chunks][4][32]u32` so consecutive lanes hit distinct banks)
+/// so `A` is loaded once per CTA for `K <= 4096`. Each of the 8 warps streams one contiguous row
+/// of `B` via 2x-pipelined 512-byte `L1::no_allocate` / `L2::evict_first` loads (1024 contiguous
+/// bytes in flight per warp), with low register usage (`STACK:0`) for 3-5 CTAs/SM occupancy and
+/// zero wave tail on `grid = 3 * sm_count`.
 pub fn DecodeContiguous(comptime scaling: Scaling) type {
     comptime {
         if (scaling == .mxfp8) @compileError("DecodeContiguous handles non-MXFP8 scaling only");
@@ -421,7 +362,7 @@ pub fn DecodeContiguous(comptime scaling: Scaling) type {
             .min_work_groups_per_sm = 3,
         } };
 
-        var a_smem: [max_m][chunks_per_k_chunk][32]@Vector(4, u32) addrspace(.shared) = undefined;
+        var a_smem: [max_m][chunks_per_k_chunk][4][32]u32 addrspace(.shared) = undefined;
         var sa_smem: [max_m][blocks_per_k_chunk]f32 addrspace(.shared) = undefined;
         var out_smem: [max_m][warps]f32 addrspace(.shared) = undefined;
 
@@ -437,7 +378,9 @@ pub fn DecodeContiguous(comptime scaling: Scaling) type {
             k: u32,
             k_base: u32,
             tid: u32,
+            evict_last: cache.Policy,
         ) void {
+            const a_chunks: [*]addrspace(.global) const Chunk = @ptrCast(@alignCast(a));
             const total_vecs = m * (chunks_per_k_chunk * 32);
             var idx: u32 = tid;
             while (idx < total_vecs) : (idx += threads) {
@@ -446,10 +389,13 @@ pub fn DecodeContiguous(comptime scaling: Scaling) type {
                 const s = rem / 32;
                 const l = rem % 32;
                 const k_off = k_base + s * 512 + l * 16;
-                a_smem[r][s][l] = if (k_off < k)
-                    loadGlobalCaV4(a + @as(u64, r) * a_stride + k_off)
+                const vec: Chunk = if (k_off < k)
+                    cache.loadCached(a_chunks, (@as(u64, r) * a_stride + k_off) / 16, evict_last)
                 else
                     @splat(0);
+                inline for (0..4) |w| {
+                    a_smem[r][s][w][l] = vec[w];
+                }
             }
             if (block_scales and tid < m * blocks_per_k_chunk) {
                 const r = tid / blocks_per_k_chunk;
@@ -469,7 +415,7 @@ pub fn DecodeContiguous(comptime scaling: Scaling) type {
 
         inline fn accumChunk512(
             sums: *[max_m]f32,
-            b_vec: @Vector(4, u32),
+            b_vec: Chunk,
             s: u32,
             lb: u32,
             sb: f32,
@@ -481,7 +427,7 @@ pub fn DecodeContiguous(comptime scaling: Scaling) type {
                 const bv = e4m3x4ToF32x4(b_vec[v]);
                 inline for (0..max_m) |r| {
                     if (r < m) {
-                        const av = e4m3x4ToF32x4(a_smem[r][s][lane][v]);
+                        const av = e4m3x4ToF32x4(a_smem[r][s][v][lane]);
                         dots[r] = @mulAdd(f32, av[0], bv[0], dots[r]);
                         dots[r] = @mulAdd(f32, av[1], bv[1], dots[r]);
                         dots[r] = @mulAdd(f32, av[2], bv[2], dots[r]);
@@ -548,9 +494,18 @@ pub fn DecodeContiguous(comptime scaling: Scaling) type {
             const residual_ptr: [*]allowzero addrspace(.global) const Chunk = @ptrFromInt(residual);
             const act: epilogue.Activation = @fromBackingInt(@intCast(activation));
             const single_k_chunk = (k <= k_chunk);
+            const evict_first = cache.evictFirst();
+            const evict_last = cache.evictLast();
+
+            var sa_rows: [max_m]f32 = @splat(1.0);
+            if (!block_scales and lane == 0) {
+                inline for (0..max_m) |r| {
+                    if (r < m) sa_rows[r] = loadRowwiseScale(scale_a, @as(u32, r), scale_a_rows);
+                }
+            }
 
             if (single_k_chunk) {
-                loadAChunk(a, scale_a, a_stride, scale_a_rows, scale_a_blocks, a_e8m0, a_atoms, m, k, 0, tid);
+                loadAChunk(a, scale_a, a_stride, scale_a_rows, scale_a_blocks, a_e8m0, a_atoms, m, k, 0, tid, evict_last);
             }
 
             var group: u32 = cta_id;
@@ -563,15 +518,16 @@ pub fn DecodeContiguous(comptime scaling: Scaling) type {
                 var k_base: u32 = 0;
                 while (k_base < k) : (k_base += k_chunk) {
                     if (!single_k_chunk) {
-                        loadAChunk(a, scale_a, a_stride, scale_a_rows, scale_a_blocks, a_e8m0, a_atoms, m, k, k_base, tid);
+                        loadAChunk(a, scale_a, a_stride, scale_a_rows, scale_a_blocks, a_e8m0, a_atoms, m, k, k_base, tid, evict_last);
                     }
-                    const b_row_ptr = b + @as(u64, b_row) * b_stride + k_base + lane * 16;
+                    const b_row_chunks: [*]addrspace(.global) const Chunk =
+                        @as([*]addrspace(.global) const Chunk, @ptrCast(@alignCast(b + @as(u64, b_row) * b_stride + k_base))) + lane;
                     const rem_k = @min(k_chunk, k - k_base);
                     const full_pairs = rem_k / 1024;
                     var s: u32 = 0;
                     while (s < full_pairs * 2) : (s += 2) {
-                        const b0 = loadGlobalCsV4(b_row_ptr + @as(u64, s) * 512);
-                        const b1 = loadGlobalCsV4(b_row_ptr + @as(u64, s + 1) * 512);
+                        const b0 = cache.loadStreaming(b_row_chunks, @as(u64, s) * 32, evict_first);
+                        const b1 = cache.loadStreaming(b_row_chunks, @as(u64, s + 1) * 32, evict_first);
                         const lb0 = s * 4 + lane_blk;
                         const lb1 = (s + 1) * 4 + lane_blk;
                         const blk0 = k_base / scale_group + lb0;
@@ -590,7 +546,7 @@ pub fn DecodeContiguous(comptime scaling: Scaling) type {
                     while (s < chunks_per_k_chunk) : (s += 1) {
                         const k_off = k_base + s * 512 + lane * 16;
                         if (k_off < k) {
-                            const bv = loadGlobalCsV4(b_row_ptr + @as(u64, s) * 512);
+                            const bv = cache.loadStreaming(b_row_chunks, @as(u64, s) * 32, evict_first);
                             const lb = s * 4 + lane_blk;
                             const blk = k_base / scale_group + lb;
                             const sb: f32 = if (block_scales)
@@ -608,10 +564,14 @@ pub fn DecodeContiguous(comptime scaling: Scaling) type {
                     }
                 }
 
-                const sb_row: f32 = if (!block_scales)
+                const sb_row: f32 = if (!block_scales and lane == 0)
                     loadRowwiseScale(scale_b, b_row, scale_b_rows)
                 else
                     1.0;
+                const bias_val: f32 = if (bias != 0 and lane == 0) blk: {
+                    const b_words: [*]addrspace(.global) const u16 = @ptrFromInt(bias);
+                    break :blk bf16.toF32(b_words[b_row]);
+                } else 0.0;
                 inline for (0..max_m) |r| {
                     if (r < m) {
                         var acc = sums[r];
@@ -622,9 +582,9 @@ pub fn DecodeContiguous(comptime scaling: Scaling) type {
                         acc += warp_functions.shuffleXor(acc, 1);
                         if (lane == 0) {
                             if (!block_scales) {
-                                const sa_row = loadRowwiseScale(scale_a, @as(u32, r), scale_a_rows);
-                                acc *= sa_row * sb_row;
+                                acc *= sa_rows[r] * sb_row;
                             }
+                            if (bias != 0) acc += bias_val;
                             out_smem[r][warp_id] = acc;
                         }
                     }
@@ -634,12 +594,7 @@ pub fn DecodeContiguous(comptime scaling: Scaling) type {
                     const r = tid;
                     var vals: [8]f32 = undefined;
                     inline for (0..8) |c| {
-                        var v = out_smem[r][c];
-                        if (bias != 0) {
-                            const b_words: [*]addrspace(.global) const u16 = @ptrFromInt(bias);
-                            v += bf16.toF32(b_words[n_base + c]);
-                        }
-                        vals[c] = v;
+                        vals[c] = out_smem[r][c];
                     }
                     var chunk = bf16.packChunk(vals);
                     switch (act) {

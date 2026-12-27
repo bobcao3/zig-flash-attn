@@ -19,17 +19,13 @@ const fp8 = hw_base.fp8;
 const fp8_swizzled = hw_base.fp8.swizzled;
 const warp_ops = hw_base.warp;
 const glu_math = @import("activations").glu;
-const qk_rope = @import("norm").qk_rms_norm_rope;
 const quad_store = gemm_common.quad_store;
-const math = nvptx.math;
 
 const Recipe = configurations.Recipe;
 const Tile = configurations.Tile;
 const Epilogue = configurations.Epilogue;
 const Chunk = bf16.Chunk;
-const F32x4 = @Vector(4, f32);
 const zero: mma.Accumulator = @splat(0);
-const unit_e8m0_scale: u32 = 0x7f7f_7f7f;
 
 extern var storage: [0]u8 align(16) addrspace(.shared);
 
@@ -88,7 +84,6 @@ pub inline fn rasterPosition(
 }
 
 const head_dim = configurations.qkv_head_dim;
-const inverse_head_dim: f32 = 1.0 / @as(f32, head_dim);
 
 const bf16_mma: nvptx.matrix.MmaOptions = .{
     .shape = .m16n8k16,
@@ -300,69 +295,78 @@ pub fn Gemm(comptime tile: Tile, comptime epilogue: Epilogue) type {
                     @setEvalBranchQuota(100_000);
                     const b_stage = stage + a_bytes / 16;
                     if (recipe == .fp8_block128_f32) {
-                        // Single-row chain across all N fragments: preload B once for all K-steps,
-                        // accumulate each A row into a 1-row partial (halving partial regs 64 -> 32
-                        // and eliminating duplicate A `ldmatrix` reads), then promote once per
-                        // 128-K block into FP32 `sums`.
-                        var b: [k_steps][n_tiles]mma.B = undefined;
-                        inline for (&b, 0..) |*b_step, s| {
-                            inline for (0..n_tiles / 2) |j| {
-                                const pair = nvptx.ldmatrix(.x4, false, &b_stage[
-                                    (b_lane ^ (s * 2)) + j * 16 * row_chunks
-                                ]);
-                                b_step[j * 2] = .{ pair[0], pair[1] };
-                                b_step[j * 2 + 1] = .{ pair[2], pair[3] };
-                            }
-                        }
                         const quad_base = lane & ~@as(u32, 3);
-                        inline for (0..m_tiles) |i| {
-                            var partial: [n_tiles]mma.Accumulator = @splat(zero);
-                            inline for (b, 0..) |b_step, s| {
-                                const a = nvptx.ldmatrix(.x4, false, &stage[
-                                    (a_lane ^ (s * 2)) + i * 16 * row_chunks
-                                ]);
-                                inline for (0..n_tiles) |j| {
-                                    // Plain `QMMA.16832.F32` (`kind::f8f6f4`) is throttled to 0.5x
-                                    // FP32-accum throughput on consumer Blackwell (`sm_120`), while
-                                    // `QMMA.SF.16832.F32`
-                                    // (`kind::mxf8f6f4.block_scale.scale_vec::1X.ue8m0`, PTX ISA
-                                    // 9.7.14.5.14) runs at full unthrottled rate with unit `ue8m0`
-                                    // scale `0x7f7f_7f7f` (= 1.0).
-                                    partial[j] = mma.mmaBlockScaled(
-                                        .{
-                                            .a_byte = 0,
-                                            .a_thread = 0,
-                                            .b_byte = 0,
-                                            .b_thread = 0,
-                                        },
-                                        a,
-                                        b_step[j],
-                                        partial[j],
-                                        unit_e8m0_scale,
-                                        unit_e8m0_scale,
-                                    );
+                        if (n_tiles == 4 and !glu) {
+                            // On 128x128x128 (`m_tiles=4, n_tiles=4`), load B per K-step (4 regs
+                            // instead of 32) and serialize M-row partials with `bar.warp.sync` so
+                            // peak registers drop below 168 with 0 stack spill.
+                            inline for (0..m_tiles) |i| {
+                                var partial: [n_tiles]mma.Accumulator = @splat(zero);
+                                inline for (0..k_steps) |s| {
+                                    const a = mma.loadA(stage, a_lane, s, i);
+                                    inline for (0..n_tiles / 2) |jp| {
+                                        const pair = mma.loadB(b_stage + jp * 16 * row_chunks, b_lane, s, 2);
+                                        partial[jp * 2] = mma.mmaUnitScaled(a, pair[0], partial[jp * 2]);
+                                        partial[jp * 2 + 1] = mma.mmaUnitScaled(a, pair[1], partial[jp * 2 + 1]);
+                                    }
                                 }
-                            }
-                            const owner = quad_base | @as(u32, i % 4);
-                            const sa0 = warp_ops.shuffleIdx(scales.a[i / 4][0], owner);
-                            const sa1 = warp_ops.shuffleIdx(scales.a[i / 4][1], owner);
-                            if (glu) {
-                                const f0_lo = sa0 * scales.b[0];
-                                const f1_lo = sa1 * scales.b[0];
-                                const f0_hi = sa0 * scales.b[1];
-                                const f1_hi = sa1 * scales.b[1];
-                                const factor_lo: mma.Accumulator = .{ f0_lo, f0_lo, f1_lo, f1_lo };
-                                const factor_hi: mma.Accumulator = .{ f0_hi, f0_hi, f1_hi, f1_hi };
-                                inline for (0..n_tiles) |j| {
-                                    const factor = if (j < n_tiles / 2) factor_lo else factor_hi;
-                                    sums[i][j] = @mulAdd(mma.Accumulator, partial[j], factor, sums[i][j]);
-                                }
-                            } else {
+                                const owner = quad_base | @as(u32, i % 4);
+                                const sa0 = warp_ops.shuffleIdx(scales.a[i / 4][0], owner);
+                                const sa1 = warp_ops.shuffleIdx(scales.a[i / 4][1], owner);
                                 const f0 = sa0 * scales.b;
                                 const f1 = sa1 * scales.b;
                                 const factor: mma.Accumulator = .{ f0, f0, f1, f1 };
                                 inline for (0..n_tiles) |j| {
                                     sums[i][j] = @mulAdd(mma.Accumulator, partial[j], factor, sums[i][j]);
+                                }
+                                if (i + 1 < m_tiles) nvptx.barWarpSync(.all);
+                            }
+                        } else {
+                            // Single-row chain across all N fragments: preload B once for all K-steps,
+                            // accumulate each A row into a 1-row partial (halving partial regs 64 -> 32
+                            // and eliminating duplicate A `ldmatrix` reads), then promote once per
+                            // 128-K block into FP32 `sums`.
+                            var b: [k_steps][n_tiles]mma.B = undefined;
+                            inline for (&b, 0..) |*b_step, s| {
+                                inline for (0..n_tiles / 2) |j| {
+                                    const pair = nvptx.ldmatrix(.x4, false, &b_stage[
+                                        (b_lane ^ (s * 2)) + j * 16 * row_chunks
+                                    ]);
+                                    b_step[j * 2] = .{ pair[0], pair[1] };
+                                    b_step[j * 2 + 1] = .{ pair[2], pair[3] };
+                                }
+                            }
+                            inline for (0..m_tiles) |i| {
+                                var partial: [n_tiles]mma.Accumulator = @splat(zero);
+                                inline for (b, 0..) |b_step, s| {
+                                    const a = nvptx.ldmatrix(.x4, false, &stage[
+                                        (a_lane ^ (s * 2)) + i * 16 * row_chunks
+                                    ]);
+                                    inline for (0..n_tiles) |j| {
+                                        partial[j] = mma.mmaUnitScaled(a, b_step[j], partial[j]);
+                                    }
+                                }
+                                const owner = quad_base | @as(u32, i % 4);
+                                const sa0 = warp_ops.shuffleIdx(scales.a[i / 4][0], owner);
+                                const sa1 = warp_ops.shuffleIdx(scales.a[i / 4][1], owner);
+                                if (glu) {
+                                    const f0_lo = sa0 * scales.b[0];
+                                    const f1_lo = sa1 * scales.b[0];
+                                    const f0_hi = sa0 * scales.b[1];
+                                    const f1_hi = sa1 * scales.b[1];
+                                    const factor_lo: mma.Accumulator = .{ f0_lo, f0_lo, f1_lo, f1_lo };
+                                    const factor_hi: mma.Accumulator = .{ f0_hi, f0_hi, f1_hi, f1_hi };
+                                    inline for (0..n_tiles) |j| {
+                                        const factor = if (j < n_tiles / 2) factor_lo else factor_hi;
+                                        sums[i][j] = @mulAdd(mma.Accumulator, partial[j], factor, sums[i][j]);
+                                    }
+                                } else {
+                                    const f0 = sa0 * scales.b;
+                                    const f1 = sa1 * scales.b;
+                                    const factor: mma.Accumulator = .{ f0, f0, f1, f1 };
+                                    inline for (0..n_tiles) |j| {
+                                        sums[i][j] = @mulAdd(mma.Accumulator, partial[j], factor, sums[i][j]);
+                                    }
                                 }
                             }
                         }
@@ -370,29 +374,11 @@ pub fn Gemm(comptime tile: Tile, comptime epilogue: Epilogue) type {
                         inline for (0..k_steps) |s| {
                             var a: [m_tiles]mma.A = undefined;
                             inline for (&a, 0..) |*fragment, i| {
-                                fragment.* = nvptx.ldmatrix(.x4, false, &stage[
-                                    (a_lane ^ (s * 2)) + i * 16 * row_chunks
-                                ]);
+                                fragment.* = mma.loadA(stage, a_lane, s, i);
                             }
-                            var b: [n_tiles]mma.B = undefined;
-                            inline for (0..n_tiles / 2) |j| {
-                                const pair = nvptx.ldmatrix(.x4, false, &b_stage[
-                                    (b_lane ^ (s * 2)) + j * 16 * row_chunks
-                                ]);
-                                b[j * 2] = .{ pair[0], pair[1] };
-                                b[j * 2 + 1] = .{ pair[2], pair[3] };
-                            }
+                            const b = mma.loadB(b_stage, b_lane, s, n_tiles);
                             inline for (0..m_tiles) |i| {
                                 inline for (0..n_tiles) |j| {
-                                    // Plain `QMMA.16832.F32` (`kind::f8f6f4`) is throttled to 0.5x
-                                    // FP32-accum throughput on consumer Blackwell (`sm_120`,
-                                    // GeForce RTX 5090), while `QMMA.SF.16832.F32`
-                                    // (`kind::mxf8f6f4.block_scale.scale_vec::1X.ue8m0`, PTX ISA
-                                    // 9.7.14.5.14; Blackwell `sm_120` microbenchmark analysis /
-                                    // CUTLASS `SM120` block-scaled MMA) runs at full unthrottled
-                                    // rate. Unit `ue8m0` scale `0x7f` (= 1.0) in all bytes
-                                    // (`0x7f7f_7f7f`, selectors 0) preserves exact unscaled products
-                                    // for outer FP32 scaling.
                                     sums[i][j] = switch (recipe) {
                                         .mxfp8, .fp8_block128_e8m0 => mma.mmaBlockScaled(
                                             .{
@@ -407,19 +393,7 @@ pub fn Gemm(comptime tile: Tile, comptime epilogue: Epilogue) type {
                                             scales.a[i / 2],
                                             scales.b[j / 4],
                                         ),
-                                        .fp8_rowwise => mma.mmaBlockScaled(
-                                            .{
-                                                .a_byte = 0,
-                                                .a_thread = 0,
-                                                .b_byte = 0,
-                                                .b_thread = 0,
-                                            },
-                                            a[i],
-                                            b[j],
-                                            sums[i][j],
-                                            unit_e8m0_scale,
-                                            unit_e8m0_scale,
-                                        ),
+                                        .fp8_rowwise => mma.mmaUnitScaled(a[i], b[j], sums[i][j]),
                                         .fp8_block128_f32 => comptime unreachable,
                                     };
                                 }
@@ -521,190 +495,13 @@ pub fn Gemm(comptime tile: Tile, comptime epilogue: Epilogue) type {
                     if (glu) {
                         storeGlu(p, base, row0, column0, warp, lane, &sums);
                     } else if (epilogue == .qk_rms_norm_rope) {
-                        storeQkv(p, base, row0, column0, warp, lane, &sums);
+                        comptime std.debug.assert(head_dim == 128);
+                        quad_store.storeQkv(.pipeline, m_tiles, p, @ptrFromInt(base), row0, column0, warp, lane, &sums);
                     } else if (split_k and p.partials != 0) {
                         storePartial(p, row0, column0, lane, &sums);
+                        nvptx.griddepcontrol(.launch_dependents);
                     } else {
                         store(p, row0, column0, lane, &sums);
-                    }
-                }
-
-                /// Writes the q, k and v columns of `Z` that start at `column0` to `Q` and `KV`
-                /// with the order of `qk_rms_norm_rope.zig`: after `quad_store.transposeQuad`,
-                /// each lane holds 8 contiguous columns of a head, sums its 8 squares from lowest
-                /// column up, butterfly-reduces over the 4-lane quad, combines the warp's two
-                /// 32-column groups, and exchanges the 64-column half-head sums with warp
-                /// `warp ^ 1` through the first 2 KB of the ring buffer.
-                inline fn storeQkv(
-                    p: Problem,
-                    base: u32,
-                    row0: u32,
-                    column0: u32,
-                    warp: u32,
-                    lane: u32,
-                    sums: *const Accumulators,
-                ) void {
-                    const quad = lane % 4;
-                    const lane_row = lane / 4;
-                    const q_ptr: [*]addrspace(.global) Chunk = @ptrFromInt(p.q);
-                    const kv_ptr: [*]addrspace(.global) Chunk = @ptrFromInt(p.kv);
-                    const partials: [*]addrspace(.shared) f32 = @ptrFromInt(base);
-                    const plane = column0 / p.attn_dim;
-                    const attn_chunks: u64 = p.attn_dim / 8;
-                    const z_row_chunks: u64 = 3 * attn_chunks;
-                    const kv_row_chunks: u64 = 2 * attn_chunks;
-                    const col_in_plane_base = column0 - plane * p.attn_dim + quad * 8;
-                    const col_z_base = column0 + quad * 8;
-
-                    if (plane == 2) {
-                        inline for (0..m_tiles) |i| {
-                            inline for (0..2) |h| {
-                                var v_chunks: [2]Chunk = undefined;
-                                inline for (0..2) |grp| {
-                                    var words: [4]u32 = undefined;
-                                    inline for (&words, grp * 4..) |*word, j| {
-                                        word.* = bf16.pack(sums[i][j][h * 2], sums[i][j][h * 2 + 1]);
-                                    }
-                                    v_chunks[grp] = quad_store.transposeQuad(words, quad);
-                                }
-                                const row = fragmentRow(row0, i, h, lane);
-                                if (row < p.m) {
-                                    const row64: u64 = row;
-                                    if (p.z != 0) {
-                                        const z_ptr: [*]addrspace(.global) Chunk = @ptrFromInt(p.z);
-                                        const z_base = row64 * z_row_chunks + col_z_base / 8;
-                                        quad_store.storeChunkCs(z_ptr, z_base, v_chunks[0]);
-                                        quad_store.storeChunkCs(z_ptr, z_base + 4, v_chunks[1]);
-                                    }
-                                    const kv_base = row64 * kv_row_chunks + attn_chunks +
-                                        col_in_plane_base / 8;
-                                    quad_store.storeChunkCs(kv_ptr, kv_base, v_chunks[0]);
-                                    quad_store.storeChunkCs(kv_ptr, kv_base + 4, v_chunks[1]);
-                                }
-                            }
-                        }
-                        return;
-                    }
-
-                    var chunks: [m_tiles][2][2]Chunk = undefined;
-                    var halves: [m_tiles][2]f32 = undefined;
-                    inline for (0..m_tiles) |i| {
-                        inline for (0..2) |h| {
-                            inline for (0..2) |grp| {
-                                var words: [4]u32 = undefined;
-                                inline for (&words, grp * 4..) |*word, j| {
-                                    word.* = bf16.pack(sums[i][j][h * 2], sums[i][j][h * 2 + 1]);
-                                }
-                                chunks[i][h][grp] = quad_store.transposeQuad(words, quad);
-                            }
-                            const row = fragmentRow(row0, i, h, lane);
-                            if (row < p.m and p.z != 0) {
-                                const z_ptr: [*]addrspace(.global) Chunk = @ptrFromInt(p.z);
-                                const z_base = @as(u64, row) * z_row_chunks + col_z_base / 8;
-                                quad_store.storeChunkCs(z_ptr, z_base, chunks[i][h][0]);
-                                quad_store.storeChunkCs(z_ptr, z_base + 4, chunks[i][h][1]);
-                            }
-                            const sq0 = qk_rope.sumOfSquares(4, bf16.unpackChunk(chunks[i][h][0]));
-                            const sq1 = qk_rope.sumOfSquares(4, bf16.unpackChunk(chunks[i][h][1]));
-                            halves[i][h] = math.addF32(.nearest_even, .{}, sq0, sq1);
-                        }
-                    }
-                    nvptx.barrierSyncAligned(.work_group, null);
-                    if (quad == 0) {
-                        inline for (0..m_tiles) |i| {
-                            inline for (0..2) |h| {
-                                const slot = i * 16 + h * 8 + lane_row;
-                                partials[warp * warp_m + slot] = halves[i][h];
-                            }
-                        }
-                    }
-                    nvptx.barrierSyncAligned(.work_group, null);
-
-                    const head = (column0 % p.attn_dim) / head_dim;
-                    const scale = if (p.scales_bf16) blk: {
-                        const scale_halves: [*]addrspace(.global) const u16 =
-                            @ptrFromInt(p.qk_scales);
-                        break :blk bf16.toF32(scale_halves[head]);
-                    } else blk: {
-                        const scale_floats: [*]addrspace(.global) const f32 =
-                            @ptrFromInt(p.qk_scales);
-                        break :blk scale_floats[head];
-                    };
-                    const pair_base = warp & ~@as(u32, 1);
-                    const rope_v2: [*]addrspace(.global) const @Vector(2, f32) = @ptrFromInt(p.rope);
-                    const rope_vec4 = (p.rope_width % 4 == 0) and (p.rope % 16 == 0);
-
-                    inline for (0..m_tiles) |i| {
-                        inline for (0..2) |h| {
-                            const row = fragmentRow(row0, i, h, lane);
-                            if (row < p.m) {
-                                const row64: u64 = row;
-                                const slot = i * 16 + h * 8 + lane_row;
-                                const total_sq = math.addF32(
-                                    .nearest_even,
-                                    .{},
-                                    partials[pair_base * warp_m + slot],
-                                    partials[(pair_base + 1) * warp_m + slot],
-                                );
-                                const mean = math.mulF32(.nearest_even, .{}, total_sq, inverse_head_dim);
-                                const root = math.rsqrtApproxF32(
-                                    true,
-                                    math.addF32(.nearest_even, .{}, mean, p.eps),
-                                );
-                                const coeff = bf16.round(math.mulF32(.nearest_even, .{}, scale, root));
-                                inline for (0..2) |grp| {
-                                    const col_plane = col_in_plane_base + @as(u32, grp) * 32;
-                                    const x = bf16.unpackChunk(chunks[i][h][grp]);
-                                    var y: [8]f32 = undefined;
-                                    inline for (&y, x) |*dst, input| {
-                                        dst.* = bf16.round(math.mulF32(.nearest_even, .{}, input, coeff));
-                                    }
-                                    const first = col_plane % head_dim;
-                                    if (rope_vec4 and first + 8 <= p.rope_width) {
-                                        const rope_v4: [*]addrspace(.global) const F32x4 =
-                                            @ptrFromInt(p.rope);
-                                        const rbase = (row64 * p.rope_width + first) / 4;
-                                        const r0 = rope_v4[rbase];
-                                        const r1 = rope_v4[rbase + 1];
-                                        const p0 = qk_rope.applyRopePair(y[0], y[1], r0[0], r0[1]);
-                                        const p1 = qk_rope.applyRopePair(y[2], y[3], r0[2], r0[3]);
-                                        const p2 = qk_rope.applyRopePair(y[4], y[5], r1[0], r1[1]);
-                                        const p3 = qk_rope.applyRopePair(y[6], y[7], r1[2], r1[3]);
-                                        y = .{ p0[0], p0[1], p1[0], p1[1], p2[0], p2[1], p3[0], p3[1] };
-                                    } else {
-                                        inline for (0..4) |pair_idx| {
-                                            if (first + @as(u32, 2 * pair_idx + 1) < p.rope_width) {
-                                                const turn = rope_v2[
-                                                    (row64 * p.rope_width + first) / 2 + @as(u64, pair_idx)
-                                                ];
-                                                const rotated = qk_rope.applyRopePair(
-                                                    y[2 * pair_idx],
-                                                    y[2 * pair_idx + 1],
-                                                    turn[0],
-                                                    turn[1],
-                                                );
-                                                y[2 * pair_idx] = rotated[0];
-                                                y[2 * pair_idx + 1] = rotated[1];
-                                            }
-                                        }
-                                    }
-                                    const out_chunk = bf16.packChunk(y);
-                                    if (plane == 0) {
-                                        quad_store.storeChunkCs(
-                                            q_ptr,
-                                            row64 * attn_chunks + col_plane / 8,
-                                            out_chunk,
-                                        );
-                                    } else {
-                                        quad_store.storeChunkCs(
-                                            kv_ptr,
-                                            row64 * kv_row_chunks + col_plane / 8,
-                                            out_chunk,
-                                        );
-                                    }
-                                }
-                            }
-                        }
                     }
                 }
 
@@ -912,9 +709,6 @@ pub fn Gemm(comptime tile: Tile, comptime epilogue: Epilogue) type {
                             const first_warp = warp / tile.warps_n * tile.warps_n;
                             const block = column0 / 128;
                             const atoms_per_row = (p.half + 511) / 512;
-                            const padding_block = block + warp % tile.warps_n;
-                            const pads = block + 1 == p.half / 128 and
-                                padding_block < 4 * atoms_per_row;
                             inline for (rows, 0..) |chunk, r| {
                                 const row = fragmentRow(row0, r / 2, r % 2, lane);
                                 const slot = r * 8 + lane / 4;
@@ -927,17 +721,17 @@ pub fn Gemm(comptime tile: Tile, comptime epilogue: Epilogue) type {
                                 }
                                 const scaling: fp8_swizzled.Scaling(format) = .init(amax);
                                 storeCodes(p, row, column0, quad, chunk, scaling.factor);
-                                if (quad == 0) {
-                                    if (warp == first_warp) {
-                                        const scale = if (row < p.m) scaling.scale else 0;
-                                        scales[fp8_swizzled.atomIndex(row, block, atoms_per_row)] =
-                                            scale;
-                                    } else if (pads) {
-                                        scales[
-                                            fp8_swizzled.atomIndex(row, padding_block, atoms_per_row)
-                                        ] = 0;
-                                    }
-                                }
+                                if (quad == 0) fp8_swizzled.writeBlock128ScaleAndPad(
+                                    format,
+                                    scales,
+                                    row,
+                                    p.m,
+                                    block,
+                                    p.half / 128,
+                                    atoms_per_row,
+                                    warp % tile.warps_n,
+                                    scaling.scale,
+                                );
                             }
                         },
                     }

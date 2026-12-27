@@ -9,6 +9,7 @@ const math = nvptx.math;
 const configs = @import("configs");
 const hw_base = @import("hw_base");
 const bf16 = hw_base.bf16;
+const cache = hw_base.cache;
 const fp8 = hw_base.fp8;
 const fp8_swizzled = hw_base.fp8.swizzled;
 const glu_activations = @import("glu.zig");
@@ -52,10 +53,6 @@ inline fn mul(a: f32, b: f32) f32 {
 
 inline fn fma(a: f32, b: f32, c: f32) f32 {
     return math.fmaF32(.nearest_even, .{}, a, b, c);
-}
-
-inline fn loadChunkStreaming(ptr: [*]addrspace(.global) const Chunk, index: u64, policy: nvptx.cache.CachePolicy) Chunk {
-    return nvptx.cache.loadWithPolicy(.{ .l1_eviction_priority = .no_allocate }, &ptr[index], policy);
 }
 
 inline fn swigluBackward(dh: f32, up_raw: f32, gate_raw: f32, limit: f32) Gradients {
@@ -350,7 +347,7 @@ pub fn GluBackward(comptime activation: Activation) type {
             const amax_v4: *addrspace(.shared) [3][16][32]Chunk = @ptrCast(@alignCast(&smem_col_amax));
             const factor_v4: *addrspace(.shared) [3][64]F32x4 = @ptrCast(@alignCast(&smem_col_factor));
             const is_gate_first = gate_first != 0;
-            const evict_first = nvptx.cache.createpolicy(.evict_first, null, 1.0);
+            const evict_first = cache.evictFirst();
 
             var h0: Chunk = @splat(0);
             var f0: Chunk = @splat(0);
@@ -360,20 +357,20 @@ pub fn GluBackward(comptime activation: Activation) type {
             var s1: Chunk = @splat(0);
 
             if (row0 < rows and inside_col) {
-                const dh_c = loadChunkStreaming(dh_v4, (@as(u64, row0) * hidden + col) / 8, evict_first);
+                const dh_c = cache.loadStreaming(dh_v4, (@as(u64, row0) * hidden + col) / 8, evict_first);
                 const z_base = (@as(u64, row0) * width + col) / 8;
-                const lo_c = loadChunkStreaming(z_v4, z_base, evict_first);
-                const hi_c = loadChunkStreaming(z_v4, z_base + hidden / 8, evict_first);
+                const lo_c = cache.loadStreaming(z_v4, z_base, evict_first);
+                const hi_c = cache.loadStreaming(z_v4, z_base + hidden / 8, evict_first);
                 const res0 = compute8(dh_c, lo_c, hi_c, is_gate_first, limit);
                 h0 = res0.h;
                 f0 = res0.first;
                 s0 = res0.second;
             }
             if (row1 < rows and inside_col) {
-                const dh_c = loadChunkStreaming(dh_v4, (@as(u64, row1) * hidden + col) / 8, evict_first);
+                const dh_c = cache.loadStreaming(dh_v4, (@as(u64, row1) * hidden + col) / 8, evict_first);
                 const z_base = (@as(u64, row1) * width + col) / 8;
-                const lo_c = loadChunkStreaming(z_v4, z_base, evict_first);
-                const hi_c = loadChunkStreaming(z_v4, z_base + hidden / 8, evict_first);
+                const lo_c = cache.loadStreaming(z_v4, z_base, evict_first);
+                const hi_c = cache.loadStreaming(z_v4, z_base + hidden / 8, evict_first);
                 const res1 = compute8(dh_c, lo_c, hi_c, is_gate_first, limit);
                 h1 = res1.h;
                 f1 = res1.first;

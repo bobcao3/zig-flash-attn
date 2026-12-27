@@ -39,6 +39,18 @@ inline fn barWarpSync() void {
     asm volatile ("bar.warp.sync 0xffffffff;" ::: .{ .memory = true });
 }
 
+inline fn loadWordsBlock(ptr: [*]addrspace(.global) const Words, index: u64) Words {
+    return if (comptime nvptx.gpu.sm == 89) cache.loadWordsCs(ptr, index) else ptr[index];
+}
+
+inline fn storeWordsBlock(ptr: [*]addrspace(.global) Words, index: u64, value: Words) void {
+    if (comptime nvptx.gpu.sm == 89) {
+        cache.storeWordsCs(ptr, index, value);
+    } else {
+        ptr[index] = value;
+    }
+}
+
 inline fn load(
     comptime element: Element,
     input: [*]addrspace(.global) const Words,
@@ -47,11 +59,11 @@ inline fn load(
     var values: Values = undefined;
     switch (element) {
         .bf16 => inline for (0..2) |half| {
-            const eight = bf16.unpackChunk(input[first / 8 + half]);
+            const eight = bf16.unpackChunk(loadWordsBlock(input, first / 8 + half));
             inline for (0..8) |i| values[half * 8 + i] = eight[i];
         },
         .f32 => inline for (0..4) |quarter| {
-            const words = input[first / 4 + quarter];
+            const words = loadWordsBlock(input, first / 4 + quarter);
             inline for (0..4) |i| values[quarter * 4 + i] = @bitCast(words[i]);
         },
     }
@@ -64,12 +76,11 @@ const rowScale = fp8_swizzled.rowScale;
 
 /// Each matrix of the input holds `rows` rows of `width` values, and `block` values of a row
 /// share a scale. The scale atoms cover `scale_width` columns, and a block outside the input gets
-/// the scale of zero values, or 0 with `fill_padding`.
+/// the scale of zero values. The grid covers whole scale atoms, including all padding.
 pub fn BlockQuantizer(
     comptime element: Element,
     comptime block: u32,
     comptime format: ScaleFormat,
-    comptime fill_padding: bool,
 ) type {
     return struct {
         const lanes = block / chunk_values;
@@ -91,20 +102,21 @@ pub fn BlockQuantizer(
             const row = i / chunks_per_row;
             const column = (i % chunks_per_row) * chunk_values;
             const inside = row < rows and column < width;
-            var values: Values = @splat(0);
+            const mixed = comptime element == .bf16 and format == .e8m0 and bf16.mixed_fma;
+            var values: Values = if (mixed) undefined else @splat(0);
+            var words: [2]Words = @splat(@splat(0));
             var local_amax: f32 = 0;
             if (inside) {
                 const first = (matrix * rows + row) * width + column;
                 switch (element) {
                     .bf16 => {
-                        const w0 = input[first / 8];
-                        const w1 = input[first / 8 + 1];
+                        const w0 = loadWordsBlock(input, first / 8);
+                        const w1 = loadWordsBlock(input, first / 8 + 1);
                         local_amax = fp8.amaxOfTwoBf16Chunks(w0, w1);
-                        const e0 = bf16.unpackChunk(w0);
-                        const e1 = bf16.unpackChunk(w1);
-                        inline for (0..8) |k| {
-                            values[k] = e0[k];
-                            values[8 + k] = e1[k];
+                        if (mixed) {
+                            words = .{ w0, w1 };
+                        } else {
+                            values = bf16.unpackChunk(w0) ++ bf16.unpackChunk(w1);
                         }
                     },
                     .f32 => {
@@ -116,13 +128,18 @@ pub fn BlockQuantizer(
             const amax = fp8.maxNanOverLanes(local_amax, lanes);
             const scaling: Scaling(format) = .init(amax);
             if (row < code_rows and column < code_width) {
-                codes[((matrix * code_rows + row) * code_width + column) / chunk_values] =
-                    scaledCodes(values, scaling.factor);
+                const out_codes: Words = if (mixed) blk: {
+                    const q = fp8.Quantizer(.e8m0).init(scaling.scale);
+                    const a = q.codes(words[0]);
+                    const b = q.codes(words[1]);
+                    break :blk .{ a[0], a[1], b[0], b[1] };
+                } else scaledCodes(values, scaling.factor);
+                storeWordsBlock(codes, ((matrix * code_rows + row) * code_width + column) / chunk_values, out_codes);
             }
             const blocks_per_row = scale_width / block;
             const atoms_per_row = blocks_per_row / atom_blocks;
             if (format == .e8m0) {
-                const byte: u8 = if (fill_padding and !inside) 0 else scaling.scale;
+                const byte: u8 = if (block == tile and !inside) fp8_swizzled.paddingScale(format) else scaling.scale;
                 const s0123 = fp8_swizzled.packE8m0Quad(byte, lanes);
                 if (row >= scale_rows or i % (atom_blocks * lanes) != 0) return;
                 const offset = fp8_swizzled.atomIndex(row, column / block, atoms_per_row);
@@ -132,7 +149,7 @@ pub fn BlockQuantizer(
                 if (row >= scale_rows or i % lanes != 0) return;
                 const offset = fp8_swizzled.atomIndex(row, column / block, atoms_per_row);
                 scales[matrix * scale_rows * blocks_per_row + offset] =
-                    if (fill_padding and !inside) 0 else scaling.scale;
+                    if (block == tile and !inside) fp8_swizzled.paddingScale(format) else scaling.scale;
             }
         }
     };

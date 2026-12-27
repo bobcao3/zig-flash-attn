@@ -100,21 +100,20 @@ pub inline fn e8m0ToF32(byte: u8) f32 {
     return @bitCast(bits);
 }
 
-/// Decodes an E8M0 scale byte to FP32 with a single range check on the common normal path
-/// (`1 <= byte <= 254`), preserving `0 -> 2^-127` and `255 -> NaN`.
-pub inline fn e8m0ToF32Fast(byte: u8) f32 {
-    if (byte -% 1 >= e8m0_max) {
-        return @bitCast(if (byte == 0) smallest_e8m0_bits else canonical_nan_bits);
-    }
-    return @bitCast(@as(u32, byte) << mantissa_bits);
+/// The same bit sets 2^-127 for zero and the quiet NaN bit for 255.
+/// Select in u32 so each decode in a tensor-core inner loop is branchless.
+inline fn e8m0Bits(byte: u8, comptime shift: u5) u32 {
+    const b: u32 = byte;
+    const bits = b << shift;
+    return if (b -% 1 >= e8m0_max) bits | (@as(u32, 1) << (shift - 1)) else bits;
 }
 
-/// Decodes an E8M0 scale byte to BF16 bits (`0 -> 2^-127`, `255 -> NaN`, else `byte << 7`).
+pub inline fn e8m0ToF32Fast(byte: u8) f32 {
+    return @bitCast(e8m0Bits(byte, mantissa_bits));
+}
+
 pub inline fn e8m0ToBf16Fast(byte: u8) u16 {
-    if (byte -% 1 >= e8m0_max) {
-        return if (byte == 0) 0x0040 else 0x7fff;
-    }
-    return @as(u16, byte) << 7;
+    return @truncate(e8m0Bits(byte, 7));
 }
 
 /// The product `x * 2^(127 - byte)` rounds the exact quotient `x / 2^(byte - 127)`, and
@@ -402,7 +401,7 @@ pub fn Quantizer(comptime format: ScaleFormat) type {
     };
 }
 
-inline fn packCodes(quotients: [4]pair.Pair) Codes {
+pub inline fn packCodes(quotients: [4]pair.Pair) Codes {
     var result: Codes = undefined;
     inline for (0..2) |half| {
         const low = quotients[2 * half];
@@ -424,7 +423,14 @@ pub const swizzled = struct {
     pub const atom_bytes = 512;
 
     const inv_448: f32 = @bitCast(@as(u32, 0x3b12_4925));
-    const min_group_scale: f32 = @bitCast(@as(u32, 0x0da2_4260));
+
+    /// A standalone quantizer treats padded blocks as all-zero input.
+    pub inline fn paddingScale(comptime format: ScaleFormat) Scale(format) {
+        return switch (format) {
+            .e8m0 => e8m0_one,
+            .f32 => @bitCast(@as(u32, 0x0da2_4260)),
+        };
+    }
 
     /// Byte/element index of `(row, block)` in a `swizzled_128x4` scale tensor whose 128-row
     /// bands hold `atoms_per_row` 512-element atoms (32x16 layout).
@@ -436,6 +442,46 @@ pub const swizzled = struct {
     pub inline fn atomOffset(atom: u64, row: u32, block_index: u32) u64 {
         return atom * atom_bytes + (row % 32) * 16 + (row % atom_rows) / 32 * atom_blocks +
             block_index % atom_blocks;
+    }
+
+    /// GEMM+GLU uses zero padding. The final active block owns the rest of its atom.
+    pub inline fn writeBlock128ScaleAndPad(
+        comptime format: ScaleFormat,
+        scales: [*]addrspace(.global) Scale(format),
+        row: u32,
+        m: u32,
+        block: u32,
+        hidden_blocks: u32,
+        atoms_per_row: u32,
+        quad: u32,
+        scale: Scale(format),
+    ) void {
+        if (block >= hidden_blocks) return;
+        if (quad == 0) {
+            scales[atomIndex(row, block, atoms_per_row)] = if (row < m) scale else 0;
+        } else if (block + 1 == hidden_blocks and block % atom_blocks + quad < atom_blocks) {
+            scales[atomIndex(row, block + quad, atoms_per_row)] = 0;
+        }
+    }
+
+    /// A full scale atom is covered by 8 or 32 lanes. Gather its four E8M0
+    /// bytes before selecting the lane responsible for the aligned store.
+    pub inline fn storeScale(
+        comptime format: ScaleFormat,
+        comptime lanes: u32,
+        scales: [*]addrspace(.global) Scale(format),
+        i: u32,
+        index: u64,
+        scale: Scale(format),
+    ) void {
+        if (format == .e8m0) {
+            const bytes = packE8m0Quad(scale, lanes);
+            if (i % (atom_blocks * lanes) != 0) return;
+            const words: [*]addrspace(.global) u32 = @ptrCast(@alignCast(scales));
+            words[index / 4] = bytes;
+        } else if (i % lanes == 0) {
+            scales[index] = scale;
+        }
     }
 
     /// Gathers four E8M0 scale bytes held at stride `lane_stride` across a warp into one `u32`
@@ -482,7 +528,7 @@ pub const swizzled = struct {
         const bits: u32 = @bitCast(nvptx.math.mulF32(.nearest_even, .{}, amax, inv_448));
         const exponent = (bits >> 23) & 0xff;
         const byte = @min(exponent + @intFromBool(bits & 0x7f_ffff != 0), e8m0_max);
-        return if (amax == 0) e8m0_one else @intCast(byte);
+        return if (amax == 0) paddingScale(.e8m0) else @intCast(byte);
     }
 
     pub fn Scaling(comptime format: ScaleFormat) type {
@@ -498,7 +544,7 @@ pub const swizzled = struct {
                     },
                     .f32 => {
                         const product = nvptx.math.mulF32(.nearest_even, .{}, amax, inv_448);
-                        const scale = maxNan(product, min_group_scale);
+                        const scale = maxNan(product, paddingScale(.f32));
                         return .{
                             .scale = scale,
                             .factor = nvptx.math.rcpF32(.nearest_even, false, scale),
@@ -518,19 +564,6 @@ pub const swizzled = struct {
         }));
         const scale = nvptx.math.mulF32(.nearest_even, .{}, maxNan(amax, amax_min), inv_448);
         return if (element == .bf16) bf16.round(scale) else scale;
-    }
-
-    /// Divides each value by the scale of `divisor` with correct rounding for any input range.
-    pub inline fn dividedCodes(divisor: Divisor, values: Values) Words {
-        var pairs: [chunk_values / 2]pair.Pair = undefined;
-        inline for (&pairs, 0..) |*p, index| p.* = .{ values[2 * index], values[2 * index + 1] };
-        const quotients = divisor.divideAllUnbounded(chunk_values / 2, pairs);
-        var flat: Values = undefined;
-        inline for (quotients, 0..) |q, index| {
-            flat[2 * index] = q[0];
-            flat[2 * index + 1] = q[1];
-        }
-        return codesOf(flat);
     }
 
     /// Divides values whose magnitudes are bounded by `448 * scale` with exact rounding, avoiding

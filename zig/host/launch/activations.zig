@@ -1,6 +1,8 @@
 //! Host launchers for `glu_quantize`, `glu_bwd`, and `glu_quantize_mxfp8_bwd`.
 
 const std = @import("std");
+const abi = @import("configs").ops.abi;
+const quantize = @import("quantize.zig");
 const bind = @import("../abi/bind.zig");
 const driver = @import("../cuda/driver.zig");
 const device = @import("../cuda/device.zig");
@@ -45,15 +47,6 @@ pub const GluBwdParams = struct {
     out_dz_scale: ?bind.MutTensor,
     out_h: ?bind.MutTensor,
 };
-
-fn toU32(v: u64) !u32 {
-    if (v > std.math.maxInt(u32)) return error.DimensionOverflow;
-    return @intCast(v);
-}
-
-fn isAligned(addr: u64, alignment: u64) bool {
-    return addr % alignment == 0;
-}
 
 fn validateGegluParams(gate_first: bool, clamp_limit: f64) !void {
     if (!gate_first) return error.GegluRequiresGateFirst;
@@ -146,6 +139,14 @@ pub const glu_quantize = struct {
     }
 
     pub fn launch(p: Params, stream: bind.CUstream) !void {
+        try run(p, stream, false);
+    }
+
+    pub fn launchComposed(p: Params, stream: bind.CUstream) !void {
+        try run(p, stream, true);
+    }
+
+    fn run(p: Params, stream: bind.CUstream, zero_pad: bool) !void {
         const z = p.z.dl;
         if (!z.isCuda()) return error.ExpectedCudaTensor;
         if (!z.isContiguous()) return error.ExpectedContiguous;
@@ -162,72 +163,59 @@ pub const glu_quantize = struct {
         const padded = z_cols / 2;
         if (p.hidden <= 0) return error.InvalidHidden;
         const hidden: u64 = @intCast(p.hidden);
-        if (hidden > padded) return error.HiddenExceedsPadded;
         if (rows == 0) return;
+        if (!types.isAligned(z.addr(), 16)) return error.UnalignedInput;
 
-        if (padded % select.glu_chunk_values != 0) return error.InvalidPaddedAlignment;
-        if (hidden % select.glu_chunk_values != 0) return error.InvalidHiddenAlignment;
-        if ((format == .fp8_block128_e8m0 or format == .fp8_block128_f32) and hidden % select.block128_tile != 0) {
-            return error.InvalidHiddenAlignment;
-        }
-        if (!isAligned(z.addr(), 16)) return error.UnalignedInput;
-
-        const dev = try device.getInfo(z.device.device_id);
+        const dev_id = z.device.device_id;
+        const dev = try device.getInfo(dev_id);
         const plan = try select.selectGluQuantize(dev, format, act, rows, padded, hidden);
+        const func = try registry.getOpsFunction(dev_id, plan.kernel_id);
+        const codes = p.h_out.dl.addr();
+        const scales = p.h_scale_out.dl.addr();
+        const m = try types.toU32(rows);
+        const half = try types.toU32(padded);
+        const n = try types.toU32(hidden);
+        const gate: u32 = @intFromBool(p.gate_first);
+        const limit = clampLimitF32(p.clamp_limit);
 
-        var z_addr: u64 = z.addr();
-        var h_codes_addr: u64 = p.h_out.dl.addr();
-        var h_scales_addr: u64 = p.h_scale_out.dl.addr();
-        var rows_u: u32 = try toU32(rows);
-        var padded_u: u32 = try toU32(padded);
-        var hidden_u: u32 = try toU32(hidden);
-        var gate_first_u: u32 = @intFromBool(p.gate_first);
-        var limit_f: f32 = clampLimitF32(p.clamp_limit);
-
-        switch (format) {
-            .mxfp8, .fp8_block128_e8m0, .fp8_block128_f32 => {
-                const code_width: u64 = if (format == .mxfp8) types.alignUp(hidden, select.atom_rows) else hidden;
-                const scale_width: u64 = if (format == .mxfp8)
-                    types.alignUp(hidden, select.atom_blocks * select.mxfp8_block)
-                else
-                    types.alignUp(hidden, select.atom_blocks * select.block128_tile);
-                var code_width_u: u32 = try toU32(code_width);
-                var scale_width_u: u32 = try toU32(scale_width);
-                const func = try registry.getOpsFunction(z.device.device_id, plan.kernel_id);
-                var args = [_]?*anyopaque{
-                    &z_addr,   &h_codes_addr, &h_scales_addr, &rows_u,       &padded_u,
-                    &hidden_u, &code_width_u, &scale_width_u, &gate_first_u, &limit_f,
-                };
-                try driver.launch(func, plan.launch, &args, stream);
-            },
-            .fp8_rowwise => {
-                if (plan.second_kernel_id == null) {
-                    const func = try registry.getOpsFunction(z.device.device_id, plan.kernel_id);
-                    var args = [_]?*anyopaque{
-                        &z_addr, &h_codes_addr, &h_scales_addr, &padded_u, &hidden_u, &gate_first_u, &limit_f,
-                    };
-                    try driver.launch(func, plan.launch, &args, stream);
-                } else {
-                    const ws = (p.workspace orelse return error.MissingWorkspace).dl;
-                    if (ws.nbytes() < plan.workspace_bytes) return error.WorkspaceTooSmall;
-                    var ws_addr: u64 = ws.addr();
-
-                    const glu_func = try registry.getOpsFunction(z.device.device_id, plan.kernel_id);
-                    var glu_args = [_]?*anyopaque{
-                        &z_addr, &ws_addr, &rows_u, &padded_u, &hidden_u, &gate_first_u, &limit_f,
-                    };
-                    try driver.launch(glu_func, plan.launch, &glu_args, stream);
-
-                    const row_func = try registry.getOpsFunction(z.device.device_id, plan.second_kernel_id.?);
-                    if (plan.second_held) {
-                        var row_args = [_]?*anyopaque{ &ws_addr, &h_codes_addr, &h_scales_addr, &hidden_u };
-                        try driver.launch(row_func, plan.second_launch.?, &row_args, stream);
-                    } else {
-                        var row_args = [_]?*anyopaque{ &ws_addr, &h_codes_addr, &h_scales_addr, &rows_u, &hidden_u };
-                        try driver.launch(row_func, plan.second_launch.?, &row_args, stream);
-                    }
-                }
-            },
+        if (format != .fp8_rowwise) {
+            const block = if (format == .mxfp8) select.mxfp8_block else select.block128_tile;
+            const scale_width = try types.toU32(types.alignUp(hidden, select.atom_blocks * block));
+            try driver.launchArgs(abi.GluBlock, func, plan.launch, stream, .{
+                .z = z.addr(),
+                .codes = codes,
+                .scales = scales,
+                .rows = m,
+                .padded = half,
+                .hidden = n,
+                .zero_pad = @intFromBool(zero_pad),
+                .scale_width = scale_width,
+                .gate_first = gate,
+                .limit = limit,
+            });
+        } else if (plan.second) |second| {
+            const ws = (p.workspace orelse return error.MissingWorkspace).dl;
+            if (ws.nbytes() < plan.workspace_bytes) return error.WorkspaceTooSmall;
+            try driver.launchArgs(abi.GluRow, func, plan.launch, stream, .{
+                .z = z.addr(),
+                .out = ws.addr(),
+                .rows = m,
+                .padded = half,
+                .hidden = n,
+                .gate_first = gate,
+                .limit = limit,
+            });
+            try quantize.launchRowwise(dev_id, second, ws.addr(), codes, scales, m, n, stream);
+        } else {
+            try driver.launchArgs(abi.GluRowQuant, func, plan.launch, stream, .{
+                .z = z.addr(),
+                .codes = codes,
+                .scales = scales,
+                .padded = half,
+                .hidden = n,
+                .gate_first = gate,
+                .limit = limit,
+            });
         }
     }
 };
@@ -299,29 +287,24 @@ pub const glu_bwd = struct {
         const hidden = dh.dim(1);
         if (rows == 0 or hidden == 0) return;
         if (z.dim(0) != rows or z.dim(1) != 2 * hidden) return error.ShapeMismatch;
-        if (hidden % 64 != 0) return error.InvalidHiddenAlignment;
         if ((p.out_dz_fp8 == null) != (p.out_dz_scale == null)) return error.InvalidOptionalDzQuantize;
 
         const dev = try device.getInfo(dh.device.device_id);
         const plan = try select.selectGluBwd(dev, .bf16, act, rows, hidden);
         const func = try registry.getOpsFunction(dh.device.device_id, plan.kernel_id);
 
-        var dh_addr: u64 = dh.addr();
-        var z_addr: u64 = z.addr();
-        var dz_addr: u64 = p.dz.dl.addr();
-        var dz_q_addr: u64 = if (p.out_dz_fp8) |t| t.dl.addr() else 0;
-        var s_dz_addr: u64 = if (p.out_dz_scale) |t| t.dl.addr() else 0;
-        var h_addr: u64 = if (p.out_h) |t| t.dl.addr() else 0;
-        var rows_u: u32 = try toU32(rows);
-        var hidden_u: u32 = try toU32(hidden);
-        var gate_first_u: u32 = @intFromBool(p.gate_first);
-        var limit_f: f32 = clampLimitF32(p.clamp_limit);
-
-        var args = [_]?*anyopaque{
-            &dh_addr, &z_addr,   &dz_addr,      &dz_q_addr, &s_dz_addr, &h_addr,
-            &rows_u,  &hidden_u, &gate_first_u, &limit_f,
-        };
-        try driver.launch(func, plan.launch, &args, stream);
+        try driver.launchArgs(abi.GluBackward, func, plan.launch, stream, .{
+            .dh = dh.addr(),
+            .z = z.addr(),
+            .dz = p.dz.dl.addr(),
+            .dz_q = if (p.out_dz_fp8) |t| t.dl.addr() else 0,
+            .s_dz = if (p.out_dz_scale) |t| t.dl.addr() else 0,
+            .h = if (p.out_h) |t| t.dl.addr() else 0,
+            .rows = try types.toU32(rows),
+            .hidden = try types.toU32(hidden),
+            .gate_first = @intFromBool(p.gate_first),
+            .limit = clampLimitF32(p.clamp_limit),
+        });
     }
 };
 
@@ -380,32 +363,26 @@ pub const glu_quantize_mxfp8_bwd = struct {
         const hidden = dh.dim(1);
         if (rows == 0 or hidden == 0) return;
         if (z.dim(0) != rows or z.dim(1) != 2 * hidden) return error.ShapeMismatch;
-        if (hidden % 64 != 0) return error.InvalidHiddenAlignment;
 
         const dev = try device.getInfo(dh.device.device_id);
         const plan = try select.selectGluBwd(dev, .mxfp8_operands, act, rows, hidden);
         const func = try registry.getOpsFunction(dh.device.device_id, plan.kernel_id);
 
-        var dh_addr: u64 = dh.addr();
-        var z_addr: u64 = z.addr();
-        var dz_rw_addr: u64 = p.dz_row.dl.addr();
-        var s_dz_rw_addr: u64 = p.dz_row_scale.dl.addr();
-        var dz_cw_addr: u64 = p.dz_col.dl.addr();
-        var s_dz_cw_addr: u64 = p.dz_col_scale.dl.addr();
-        var h_cw_addr: u64 = p.h_col.dl.addr();
-        var s_h_cw_addr: u64 = p.h_col_scale.dl.addr();
-        var rows_u: u32 = try toU32(rows);
-        var hidden_u: u32 = try toU32(hidden);
-        var padded_u: u32 = try toU32(types.alignUp(hidden, select.atom_rows));
-        var gate_first_u: u32 = @intFromBool(p.gate_first);
-        var limit_f: f32 = clampLimitF32(p.clamp_limit);
-
-        var args = [_]?*anyopaque{
-            &dh_addr,   &z_addr,      &dz_rw_addr, &s_dz_rw_addr, &dz_cw_addr, &s_dz_cw_addr,
-            &h_cw_addr, &s_h_cw_addr, &rows_u,     &hidden_u,     &padded_u,   &gate_first_u,
-            &limit_f,
-        };
-        try driver.launch(func, plan.launch, &args, stream);
+        try driver.launchArgs(abi.GluOperands, func, plan.launch, stream, .{
+            .dh = dh.addr(),
+            .z = z.addr(),
+            .dz_rw = p.dz_row.dl.addr(),
+            .s_dz_rw = p.dz_row_scale.dl.addr(),
+            .dz_cw = p.dz_col.dl.addr(),
+            .s_dz_cw = p.dz_col_scale.dl.addr(),
+            .h_cw = p.h_col.dl.addr(),
+            .s_h_cw = p.h_col_scale.dl.addr(),
+            .rows = try types.toU32(rows),
+            .hidden = try types.toU32(hidden),
+            .padded = try types.toU32(types.alignUp(hidden, select.atom_rows)),
+            .gate_first = @intFromBool(p.gate_first),
+            .limit = clampLimitF32(p.clamp_limit),
+        });
     }
 };
 

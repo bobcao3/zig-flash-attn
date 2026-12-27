@@ -231,7 +231,7 @@ pub fn opsKernelId(comptime symbol_name: []const u8) u16 {
 
 pub fn ceilDiv(a: anytype, b: anytype) @TypeOf(a) {
     if (a == 0) return 0;
-    return (a + b - 1) / b;
+    return (a - 1) / b + 1;
 }
 
 pub fn alignUp(a: anytype, alignment: anytype) @TypeOf(a) {
@@ -243,4 +243,18 @@ pub fn findOpsKernelByName(symbol_name: []const u8) ?u16 {
         if (std.mem.eql(u8, k.name, symbol_name)) return @intCast(i);
     }
     return null;
+}
+
+pub fn toU32(v: u64) !u32 {
+    if (v > std.math.maxInt(u32)) return error.DimensionOverflow;
+    return @intCast(v);
+}
+
+pub fn toGridDim(v: u64) !u32 {
+    if (v > std.math.maxInt(i32)) return error.GridDimOverflow;
+    return @intCast(v);
+}
+
+pub fn isAligned(addr: u64, alignment: u64) bool {
+    return addr % alignment == 0;
 }

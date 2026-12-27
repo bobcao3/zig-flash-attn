@@ -4,129 +4,22 @@
 
 const std = @import("std");
 const nvptx = std.nvptx;
+const tmem = @import("tmem.zig");
 
-pub const capacity = 512;
-
-pub const CtaGroup = enum(u2) {
-    one = 1,
-    two = 2,
-
-    fn text(comptime group: CtaGroup) []const u8 {
-        return std.fmt.comptimePrint(".cta_group::{d}", .{@backingInt(group)});
-    }
-};
-
-pub const Swizzle = enum(u3) {
-    none = 0,
-    bytes_128_atom_32 = 1,
-    bytes_128 = 2,
-    bytes_64 = 4,
-    bytes_32 = 6,
-
-    pub fn fromBytes(comptime bytes: u32) Swizzle {
-        return switch (bytes) {
-            128 => .bytes_128,
-            64 => .bytes_64,
-            32 => .bytes_32,
-            0 => .none,
-            else => @compileError("swizzle widths are 0, 32, 64 or 128 bytes"),
-        };
-    }
-};
-
-pub const Major = enum(u1) { k = 0, mn = 1 };
-
-/// The fields follow Table 49 of PTX ISA 9.7.18.4.1.
-const SharedDescriptor = bitpack struct(u64) {
-    start: u15 = 0,
-    reserved_15: u1 = 0,
-    leading_byte_offset: u15,
-    reserved_31: u1 = 0,
-    stride_byte_offset: u14,
-    fixed: u3 = 0b001,
-    base_offset: u3,
-    leading_absolute: bool = false,
-    lut_b_offset: u1 = 0,
-    reserved_54: u7 = 0,
-    swizzle: Swizzle,
-};
-
-fn encode(bytes: u32) u64 {
-    return (bytes & 0x3ffff) >> 4;
-}
-
-pub const SharedLayout = struct {
-    leading_byte_offset: u32,
-    stride_byte_offset: u32,
-    swizzle: Swizzle,
-    base_offset: u3 = 0,
-
-    fn bits(comptime layout: SharedLayout) u64 {
-        if (layout.leading_byte_offset % 16 != 0 or layout.stride_byte_offset % 16 != 0) {
-            @compileError("descriptor byte offsets must be multiples of 16");
-        }
-        const descriptor: SharedDescriptor = .{
-            .leading_byte_offset = @intCast(encode(layout.leading_byte_offset)),
-            .stride_byte_offset = @intCast(encode(layout.stride_byte_offset)),
-            .base_offset = layout.base_offset,
-            .swizzle = layout.swizzle,
-        };
-        return @bitCast(descriptor);
-    }
-
-    pub fn kMajor(comptime swizzle_bytes: u32) SharedLayout {
-        return .{
-            .leading_byte_offset = 16,
-            .stride_byte_offset = 8 * swizzle_bytes,
-            .swizzle = .fromBytes(swizzle_bytes),
-        };
-    }
-
-    /// The layout that ThunderKittens gives `tcgen05.cp` for 32 contiguous rows of 16 bytes.
-    pub const scale_atom: SharedLayout = .{
-        .leading_byte_offset = 128,
-        .stride_byte_offset = 128,
-        .swizzle = .none,
-    };
-
-    /// Zero offsets make a `32x128b` copy repeat the first 8 rows of 16 bytes over all 32 rows.
-    pub const repeated_scale_rows: SharedLayout = .{
-        .leading_byte_offset = 0,
-        .stride_byte_offset = 0,
-        .swizzle = .none,
-    };
-};
-
-pub fn sharedDescriptor(start: u32, comptime layout: SharedLayout) u64 {
-    const fixed = comptime layout.bits();
-    return fixed | encode(start);
-}
-
-pub fn kMajorDescriptor(start: u32, comptime swizzle_bytes: u32) u64 {
-    return sharedDescriptor(start, comptime .kMajor(swizzle_bytes));
-}
-
-/// The bytes that one MMA step covers along K in a K-major row: 32 one-byte elements for
-/// `.kind::f8f6f4` and `.kind::mxf8f6f4`, or 16 two-byte elements for `.kind::f16`.
-pub const k_step_bytes = 32;
-
-pub fn advance(descriptor: u64, comptime bytes: u32) u64 {
-    return descriptor + (bytes >> 4);
-}
-
-pub fn kMajorOffsets(
-    comptime steps: u32,
-    comptime rows: u32,
-    comptime swizzle_bytes: u32,
-) [steps]u32 {
-    const steps_per_box = swizzle_bytes / k_step_bytes;
-    var offsets: [steps]u32 = undefined;
-    for (&offsets, 0..) |*offset, step| {
-        const box_bytes = step / steps_per_box * rows * swizzle_bytes;
-        offset.* = (box_bytes + (step % steps_per_box) * k_step_bytes) >> 4;
-    }
-    return offsets;
-}
+pub const CtaGroup = tmem.CtaGroup;
+pub const Major = tmem.Major;
+pub const SharedLayout = tmem.SharedLayout;
+pub const sharedDescriptor = tmem.sharedDescriptor;
+pub const kMajorDescriptor = tmem.kMajorDescriptor;
+pub const kMajorOffsets = tmem.kMajorOffsets;
+pub const k_step_bytes = tmem.k_step_bytes;
+pub const address = tmem.address;
+pub const allocate = tmem.allocate;
+pub const relinquishAllocPermit = tmem.relinquishAllocPermit;
+pub const deallocate = tmem.deallocate;
+pub const load = tmem.load;
+pub const fence = tmem.fence;
+pub const waitSyncAligned = tmem.waitSyncAligned;
 
 pub const Element = enum(u3) { e4m3 = 0, e5m2 = 1, e2m3 = 3, e3m2 = 4, e2m1 = 5 };
 
@@ -239,121 +132,37 @@ pub fn mxf8f6f4StepDescriptors(comptime shape: Shape, comptime steps: u32) [step
     return descriptors;
 }
 
-pub fn address(lane: u32, column: u32) u32 {
-    return (lane << 16) | column;
-}
-
-fn checkColumns(comptime columns: u32) void {
-    if (columns < 32 or columns > capacity or !std.math.isPowerOfTwo(columns)) {
-        @compileError("tcgen05.alloc takes a power of two from 32 to 512 columns");
-    }
-}
-
-pub fn allocate(
-    comptime cta_group: CtaGroup,
-    slot: *addrspace(.shared) u32,
-    comptime columns: u32,
-) void {
-    comptime checkColumns(columns);
-    asm volatile (std.fmt.comptimePrint(
-            "tcgen05.alloc{s}.sync.aligned.shared::cta.b32 [%[slot]], {d};",
-            .{ cta_group.text(), columns },
-        )
-        :
-        : [slot] "r" (slot),
-        : .{ .memory = true });
-}
-
-pub fn relinquishAllocPermit(comptime cta_group: CtaGroup) void {
-    const text = comptime "tcgen05.relinquish_alloc_permit" ++ cta_group.text() ++ ".sync.aligned;";
-    asm volatile (text ::: .{ .memory = true });
-}
-
-pub fn deallocate(comptime cta_group: CtaGroup, base: u32, comptime columns: u32) void {
-    comptime checkColumns(columns);
-    asm volatile (std.fmt.comptimePrint(
-            "tcgen05.dealloc{s}.sync.aligned.b32 %[base], {d};",
-            .{ cta_group.text(), columns },
-        )
-        :
-        : [base] "r" (base),
-        : .{ .memory = true });
-}
-
-const enable_input =
-    "{\n.reg .pred accumulate;\nsetp.ne.b32 accumulate, %[accumulate], 0;\n";
-
-pub fn mma(
-    comptime cta_group: CtaGroup,
-    d: u32,
-    a: u64,
-    b: u64,
-    instruction: u32,
-    accumulate: bool,
-) void {
-    asm volatile (enable_input ++ "tcgen05.mma" ++ cta_group.text() ++
-            ".kind::f8f6f4 [%[d]], %[a], %[b], %[instruction], accumulate;\n}"
-        :
-        : [d] "r" (d),
-          [a] "l" (a),
-          [b] "l" (b),
-          [instruction] "r" (instruction),
-          [accumulate] "r" (@as(u32, @intFromBool(accumulate))),
-        : .{ .memory = true });
-}
+const Scaling = union(enum) { rowwise, mxfp8, block128: u2 };
 
 /// The `.block32` qualifier works on `sm_100f`, while its alias `.scale_vec::1X` needs `sm_100a`
 /// (PTX ISA 9.7.18.10.10, target notes).
-pub fn mmaBlockScaled(
-    comptime cta_group: CtaGroup,
-    d: u32,
-    a: u64,
-    b: u64,
-    instruction: u32,
-    scale_a: u32,
-    scale_b: u32,
-    accumulate: bool,
-) void {
-    asm volatile (enable_input ++ "tcgen05.mma" ++ cta_group.text() ++
-            ".kind::mxf8f6f4.block_scale.block32 [%[d]], %[a], %[b], %[instruction], " ++
-            "[%[scale_a]], [%[scale_b]], accumulate;\n}"
-        :
-        : [d] "r" (d),
-          [a] "l" (a),
-          [b] "l" (b),
-          [instruction] "r" (instruction),
-          [scale_a] "r" (scale_a),
-          [scale_b] "r" (scale_b),
-          [accumulate] "r" (@as(u32, @intFromBool(accumulate))),
-        : .{ .memory = true });
-}
-
 fn stepsText(
-    comptime cta_group: CtaGroup,
-    comptime block_scaled: bool,
-    comptime a_offsets: []const u32,
-    comptime b_offsets: []const u32,
-    comptime instructions: []const u32,
+    comptime shape: Shape,
+    comptime offsets: []const u32,
+    comptime scaling: Scaling,
 ) []const u8 {
-    if (a_offsets.len != b_offsets.len or a_offsets.len != instructions.len) {
-        @compileError("each MMA step needs an A offset, a B offset and a descriptor");
-    }
+    const block_scaled = scaling != .rowwise;
     const kind = if (block_scaled) ".kind::mxf8f6f4.block_scale.block32" else ".kind::f8f6f4";
     const scales = if (block_scaled) "[%[scale_a]], [%[scale_b]], " else "";
-    var text: []const u8 = enable_input ++
+    var text: []const u8 = "{\n.reg .pred accumulate;\nsetp.ne.b32 accumulate, %[accumulate], 0;\n" ++
         ".reg .b32 a_low, a_high, b_low, b_high, a_step, b_step, instruction;\n" ++
         ".reg .b64 a, b;\nmov.b64 {a_low, a_high}, %[a];\nmov.b64 {b_low, b_high}, %[b];\n";
-    for (a_offsets, b_offsets, instructions, 0..) |a_offset, b_offset, instruction, step| {
+    for (offsets, 0..) |offset, step| {
+        const instruction = switch (scaling) {
+            .rowwise => f8f6f4Descriptor(shape),
+            .mxfp8 => mxf8f6f4Descriptor(shape, step, step),
+            .block128 => |byte| mxf8f6f4Descriptor(shape, byte, byte),
+        };
         text = text ++ std.fmt.comptimePrint(
             "add.u32 a_step, a_low, {d};\nmov.b64 a, {{a_step, a_high}};\n" ++
                 "add.u32 b_step, b_low, {d};\nmov.b64 b, {{b_step, b_high}};\n" ++
                 "mov.b32 instruction, {d};\n" ++
                 "tcgen05.mma{s}{s} [%[d]], a, b, instruction, {s}{s};\n",
             .{
-                a_offset,
-                b_offset,
+                offset,
+                offset,
                 instruction,
-                cta_group.text(),
+                shape.cta_group.text(),
                 kind,
                 scales,
                 if (step == 0) "accumulate" else "1",
@@ -363,20 +172,17 @@ fn stepsText(
     return text ++ "}";
 }
 
-/// Issues one MMA per step from the calling thread. Step `i` adds `a_offsets[i]` and
-/// `b_offsets[i]` (in 16-byte units) to the start addresses of the descriptors and uses
-/// `instructions[i]`. Only the first step reads `accumulate`; the later steps accumulate.
+/// A and B advance by the same offsets (in 16-byte units). Only the first
+/// step reads `accumulate`. The subsequent steps always accumulate.
 pub fn mmaSteps(
-    comptime cta_group: CtaGroup,
-    comptime a_offsets: []const u32,
-    comptime b_offsets: []const u32,
-    comptime instructions: []const u32,
+    comptime shape: Shape,
+    comptime offsets: []const u32,
     d: u32,
     a: u64,
     b: u64,
     accumulate: bool,
 ) void {
-    asm volatile (stepsText(cta_group, false, a_offsets, b_offsets, instructions)
+    asm volatile (stepsText(shape, offsets, .rowwise)
         :
         : [d] "r" (d),
           [a] "l" (a),
@@ -386,10 +192,9 @@ pub fn mmaSteps(
 }
 
 pub fn mmaBlockScaledSteps(
-    comptime cta_group: CtaGroup,
-    comptime a_offsets: []const u32,
-    comptime b_offsets: []const u32,
-    comptime instructions: []const u32,
+    comptime shape: Shape,
+    comptime offsets: []const u32,
+    comptime scaling: Scaling,
     d: u32,
     a: u64,
     b: u64,
@@ -397,7 +202,8 @@ pub fn mmaBlockScaledSteps(
     scale_b: u32,
     accumulate: bool,
 ) void {
-    asm volatile (stepsText(cta_group, true, a_offsets, b_offsets, instructions)
+    comptime std.debug.assert(scaling != .rowwise);
+    asm volatile (stepsText(shape, offsets, scaling)
         :
         : [d] "r" (d),
           [a] "l" (a),
@@ -406,6 +212,28 @@ pub fn mmaBlockScaledSteps(
           [scale_b] "r" (scale_b),
           [accumulate] "r" (@as(u32, @intFromBool(accumulate))),
         : .{ .memory = true });
+}
+
+/// Block128 takes one E8M0 byte per K block, shared by all four MMA steps.
+/// The byte selector is an instruction field, so specialize it at compile time.
+pub inline fn mmaBlock128Steps(
+    comptime shape: Shape,
+    comptime offsets: []const u32,
+    block: u32,
+    d: u32,
+    a: u64,
+    b: u64,
+    scale_a: u32,
+    scale_b: u32,
+    accumulate: bool,
+) void {
+    switch (block % 4) {
+        inline 0...3 => |id| {
+            const scaling: Scaling = .{ .block128 = @intCast(id) };
+            mmaBlockScaledSteps(shape, offsets, scaling, d, a, b, scale_a, scale_b, accumulate);
+        },
+        else => unreachable,
+    }
 }
 
 /// Copies 32 rows of 128 bits from shared memory to each of the four 32-lane quarters of tensor
@@ -441,79 +269,3 @@ pub fn commitMulticast(
           [mask] "r" (@as(u32, cta_mask)),
         : .{ .memory = true });
 }
-
-pub const LoadShape = enum {
-    @"32x32b",
-    @"16x256b",
-
-    fn registers(comptime shape: LoadShape, comptime repeat: u32) u32 {
-        const per_repeat: u32 = switch (shape) {
-            .@"32x32b" => 1,
-            .@"16x256b" => 4,
-        };
-        if (!std.math.isPowerOfTwo(repeat) or repeat * per_repeat > 128) {
-            @compileError("tcgen05.ld takes .x1 to .x128 and at most 128 registers");
-        }
-        return repeat * per_repeat;
-    }
-};
-
-pub const Pack = enum { none, pack_16b };
-
-/// The backend prints a vector of one element as a bare register, and ptxas expects braces.
-fn registerList(comptime operand: []const u8, comptime count: u32) []const u8 {
-    return if (count == 1) "{%[" ++ operand ++ "]}" else "%[" ++ operand ++ "]";
-}
-
-/// Loads `.shape.x{repeat}` into registers of type `T` (`f32` or `u32`). With `.pack_16b`, each
-/// register holds the 16-bit elements of two adjacent columns (PTX ISA 9.7.18.8.2).
-pub fn load(
-    comptime T: type,
-    comptime shape: LoadShape,
-    comptime repeat: u32,
-    comptime pack: Pack,
-    tensor_address: u32,
-) @Vector(shape.registers(repeat), T) {
-    const text = std.fmt.comptimePrint("tcgen05.ld.sync.aligned.{t}.x{d}{s}.b32 {s}, [%[a]];", .{
-        shape,
-        repeat,
-        if (pack == .pack_16b) ".pack::16b" else "",
-        comptime registerList("d", shape.registers(repeat)),
-    });
-    const Values = @Vector(shape.registers(repeat), T);
-    return switch (T) {
-        f32 => asm volatile (text
-            : [d] "=f" (-> Values),
-            : [a] "r" (tensor_address),
-            : .{ .memory = true }),
-        u32 => asm volatile (text
-            : [d] "=r" (-> Values),
-            : [a] "r" (tensor_address),
-            : .{ .memory = true }),
-        else => @compileError("tcgen05.ld fills f32 or u32 registers"),
-    };
-}
-
-pub fn store(tensor_address: u32, values: anytype) void {
-    const count = @typeInfo(@TypeOf(values)).vector.len;
-    const text = std.fmt.comptimePrint(
-        "tcgen05.st.sync.aligned.32x32b.x{d}.b32 [%[a]], {s};",
-        .{ count, comptime registerList("v", count) },
-    );
-    switch (@typeInfo(@TypeOf(values)).vector.child) {
-        f32 => asm volatile (text
-            :
-            : [a] "r" (tensor_address),
-              [v] "f" (values),
-            : .{ .memory = true }),
-        u32 => asm volatile (text
-            :
-            : [a] "r" (tensor_address),
-              [v] "r" (values),
-            : .{ .memory = true }),
-        else => @compileError("tcgen05.st takes f32 or u32 vectors"),
-    }
-}
-
-pub const fence = nvptx.tcgen05.fence;
-pub const waitSyncAligned = nvptx.tcgen05.waitSyncAligned;

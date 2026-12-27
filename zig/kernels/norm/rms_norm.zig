@@ -3,6 +3,7 @@ const nvptx = std.nvptx;
 const configs = @import("configs");
 const hw_base = @import("hw_base");
 const bf16 = hw_base.bf16;
+const cache = hw_base.cache;
 const fp8 = hw_base.fp8;
 const warp = hw_base.warp;
 const configurations = configs.ops.rms_norm;
@@ -51,6 +52,9 @@ pub fn RmsNorm(comptime options: Options, comptime size: Size) type {
         /// A work item of four or more chunks spends enough instructions per row that removing the
         /// bounds checks of whole rows pays.
         const whole_path = size.chunks_per_thread >= 4;
+        // Creating a cache policy per load avoids keeping a 64-bit policy handle
+        // live across register-tight f32/residual normalization loops.
+        const share_policy = false;
 
         fn Packed(comptime element: Element) type {
             return switch (values_per_slot * bytesOf(element)) {
@@ -91,10 +95,10 @@ pub fn RmsNorm(comptime options: Options, comptime size: Size) type {
             inline fn preload(factors: *Factors, position: anytype) void {
                 if (!preloaded) return;
                 if (options.weight != .none) {
-                    factors.weights = loadRow(weight_element, position, factors.w);
+                    factors.weights = loadRow(weight_element, false, position, factors.w);
                 }
                 if (options.residual != .none) {
-                    factors.residuals = loadRowStreaming(residual_element, position, factors.r);
+                    factors.residuals = loadRow(residual_element, true, position, factors.r);
                 }
             }
 
@@ -125,10 +129,7 @@ pub fn RmsNorm(comptime options: Options, comptime size: Size) type {
                 comptime slot: u32,
             ) Packed(element) {
                 if (preloaded) return row[slot];
-                return if (streaming)
-                    loadStreaming(element, base, position.chunk(slot))
-                else
-                    load(element, base, position.chunk(slot));
+                return load(element, streaming, base, position.chunk(slot), position.policy);
             }
         };
 
@@ -138,6 +139,7 @@ pub fn RmsNorm(comptime options: Options, comptime size: Size) type {
             return struct {
                 row: u32,
                 lane: u32,
+                policy: cache.Policy,
                 threads_per_row: u32,
                 /// The number of chunks of the row of `x`, or 0 past the last row.
                 chunks: u32,
@@ -155,6 +157,7 @@ pub fn RmsNorm(comptime options: Options, comptime size: Size) type {
                     return .{
                         .row = position.row,
                         .lane = position.lane,
+                        .policy = position.policy,
                         .threads_per_row = position.threads_per_row,
                         .chunks = position.chunks,
                     };
@@ -192,6 +195,7 @@ pub fn RmsNorm(comptime options: Options, comptime size: Size) type {
             return .{
                 .row = row,
                 .lane = @workItemId(0),
+                .policy = if (share_policy) cache.evictFirst() else undefined,
                 .threads_per_row = @workGroupSize(0),
                 .chunks = if (row < rows) width / values_per_slot else 0,
             };
@@ -260,7 +264,7 @@ pub fn RmsNorm(comptime options: Options, comptime size: Size) type {
 
         inline fn processRow(position: anytype, inputs: Inputs, operands: Operands) void {
             const row = position.row;
-            const loaded_x = loadRowStreaming(options.x, position, rowOf(options.x, inputs.x, row, inputs.x_stride));
+            const loaded_x = loadRow(options.x, true, position, rowOf(options.x, inputs.x, row, inputs.x_stride));
             var factors: Factors = .{
                 .w = if (options.weight != .none)
                     broadcastRow(weight_element, inputs.w, row, inputs.w_stride, inputs.w_group_rows)
@@ -533,35 +537,18 @@ pub fn RmsNorm(comptime options: Options, comptime size: Size) type {
                 const vals = bf16.unpack(words[word]);
                 q.* = pair.mul(if (with_prescale) pair.mul(vals, ps_pair) else vals, inv_pair);
             }
-            var result: fp8.Codes = undefined;
-            inline for (0..2) |half| {
-                const low = quotients[2 * half];
-                const high = quotients[2 * half + 1];
-                result[half] = @backingInt(nvptx.E4m3x4.fromF32(low[0], low[1], high[0], high[1]));
-            }
-            return result;
+            return fp8.packCodes(quotients);
         }
 
         inline fn loadRow(
             comptime element: Element,
+            comptime streaming: bool,
             position: anytype,
             start: anytype,
         ) Row(element) {
             var row: Row(element) = undefined;
             inline for (&row, 0..) |*bits, slot| {
-                if (position.holds(slot)) bits.* = load(element, start, position.chunk(slot));
-            }
-            return row;
-        }
-
-        inline fn loadRowStreaming(
-            comptime element: Element,
-            position: anytype,
-            start: anytype,
-        ) Row(element) {
-            var row: Row(element) = undefined;
-            inline for (&row, 0..) |*bits, slot| {
-                if (position.holds(slot)) bits.* = loadStreaming(element, start, position.chunk(slot));
+                if (position.holds(slot)) bits.* = load(element, streaming, start, position.chunk(slot), position.policy);
             }
             return row;
         }
@@ -669,33 +656,23 @@ pub fn RmsNorm(comptime options: Options, comptime size: Size) type {
             return results;
         }
 
-        /// Loads the values of chunk `chunk` from a row of `element` values at `start`, bypassing
-        /// L1 (`L1::no_allocate`) and marking L2 `evict_first` (PTX ISA 9.7.8.8) so read-once
-        /// inputs do not evict reusable weights from L1 or output scale lines from L2.
-        inline fn loadStreaming(comptime element: Element, start: anytype, chunk: u32) Packed(element) {
-            const evict_first = nvptx.cache.createpolicy(.evict_first, null, 1.0);
-            switch (Packed(element)) {
-                HalfChunk => {
-                    const halves: [*]allowzero addrspace(.global) const HalfChunk = @ptrCast(start);
-                    return nvptx.cache.loadWithPolicy(.{ .l1_eviction_priority = .no_allocate }, &halves[chunk], evict_first);
-                },
-                Chunk => return nvptx.cache.loadWithPolicy(.{ .l1_eviction_priority = .no_allocate }, &start[chunk], evict_first),
-                else => return .{
-                    nvptx.cache.loadWithPolicy(.{ .l1_eviction_priority = .no_allocate }, &start[2 * chunk], evict_first),
-                    nvptx.cache.loadWithPolicy(.{ .l1_eviction_priority = .no_allocate }, &start[2 * chunk + 1], evict_first),
-                },
-            }
+        /// Read-once inputs bypass L1 and use L2 evict-first.
+        inline fn loadPart(comptime streaming: bool, start: anytype, i: u32, policy: cache.Policy) std.meta.Elem(@TypeOf(start)) {
+            return if (streaming) cache.loadStreaming(start, i, policy) else start[i];
         }
 
-        /// Loads the values of chunk `chunk` from a row of `element` values at `start`.
-        inline fn load(comptime element: Element, start: anytype, chunk: u32) Packed(element) {
+        inline fn load(comptime element: Element, comptime streaming: bool, start: anytype, chunk: u32, shared: cache.Policy) Packed(element) {
+            const policy = if (streaming and !share_policy) cache.evictFirst() else shared;
             switch (Packed(element)) {
                 HalfChunk => {
                     const halves: [*]allowzero addrspace(.global) const HalfChunk = @ptrCast(start);
-                    return halves[chunk];
+                    return loadPart(streaming, halves, chunk, policy);
                 },
-                Chunk => return start[chunk],
-                else => return .{ start[2 * chunk], start[2 * chunk + 1] },
+                Chunk => return loadPart(streaming, start, chunk, policy),
+                else => return .{
+                    loadPart(streaming, start, 2 * chunk, policy),
+                    loadPart(streaming, start, 2 * chunk + 1, policy),
+                },
             }
         }
 

@@ -51,12 +51,13 @@ const Shared = struct {
     extern var storage: [0]u8 align(16) addrspace(.shared);
 };
 
-fn Layout(comptime tokens: u32) type {
+fn Layout(comptime recipe: Recipe, comptime tokens: u32) type {
     return struct {
         base: u32,
 
-        const stages = configurations.stages(tokens);
+        const stages = configurations.stages(recipe, tokens);
         const value_bytes = configurations.valueStageBytes(tokens);
+        const scale_slot_bytes = configurations.scaleSlotBytes(recipe);
 
         fn weight(layout: @This(), slot: u32) u32 {
             return layout.base + slot * value_bytes;
@@ -67,7 +68,7 @@ fn Layout(comptime tokens: u32) type {
         }
 
         fn weightScales(layout: @This(), slot: u32) u32 {
-            return layout.base + stages * value_bytes + slot * configurations.scale_slot_bytes;
+            return layout.base + stages * value_bytes + slot * scale_slot_bytes;
         }
 
         fn activationScales(layout: @This(), slot: u32) u32 {
@@ -117,55 +118,57 @@ fn writeWeightWord(target: u32, weight_words: [*]addrspace(.global) const u32, i
 fn produce(
     comptime recipe: Recipe,
     comptime tokens: u32,
-    layout: Layout(tokens),
+    layout: Layout(recipe, tokens),
     range: UnitRange,
     maps: Maps,
     weight_words: [*]addrspace(.global) const u32,
     sizes: Sizes,
 ) void {
-    const stages = Layout(tokens).stages;
+    const stages = Layout(recipe, tokens).stages;
     const weight_policy = tma.createPolicy(.evict_first);
     const activation_policy = tma.createPolicy(.evict_last);
     var position: pipeline.Position(stages) = .{};
-    var unit = range.begin;
-    while (unit < range.end) : (unit += 1) {
-        const tile = unit / sizes.k_blocks;
-        const g = unit % sizes.k_blocks;
-        const slot = position.index;
-        mbarrier.waitPhaseBounded(&Shared.empty[slot], ~position.phase, null, wait_limit_ns);
-        if (recipe == .fp8_block128) {
-            const index = tile * sizes.scale_blocks + g / 4;
-            writeWeightWord(layout.weightScales(slot), weight_words, index);
-        }
-        if (nvptx.electSync(.all)) {
-            const full = &Shared.full[slot];
-            _ = full.arriveExpectTx(stageBytes(recipe, tokens));
-            const k: i32 = @intCast(g * k_block);
-            const row: i32 = @intCast(tile * tile_rows);
-            tma.load(2, layout.weight(slot), maps.weight, .{ k, row }, full, weight_policy);
-            tma.load(2, layout.activation(slot), maps.activation, .{ k, 0 }, full, activation_policy);
-            const scales = layout.activationScales(slot);
-            switch (recipe) {
-                .mxfp8 => {
-                    const weight_atom: i32 = @intCast(tile * sizes.scale_blocks + g);
-                    const target = layout.weightScales(slot);
-                    tma.load(2, target, maps.weight_scales, .{ 0, weight_atom }, full, weight_policy);
-                    const coordinates: [2]i32 = .{ 0, @intCast(g) };
-                    tma.load(2, scales, maps.activation_scales, coordinates, full, activation_policy);
-                },
-                .fp8_block128 => {
-                    const coordinates: [2]i32 = .{ 0, @intCast(g / 4) };
-                    tma.load(2, scales, maps.activation_scales, coordinates, full, activation_policy);
-                },
-                .fp8_rowwise => {},
+    var tile = range.firstTile();
+    while (tile < range.endTile()) : (tile += 1) {
+        const segment: Segment = range.segment(tile);
+        const row: i32 = @intCast(tile * tile_rows);
+        var g = segment.first;
+        while (g < segment.last) : (g += 1) {
+            const slot = position.index;
+            mbarrier.waitPhaseBounded(&Shared.empty[slot], ~position.phase, null, wait_limit_ns);
+            if (recipe == .fp8_block128) {
+                const index = tile * sizes.scale_blocks + g / 4;
+                writeWeightWord(layout.weightScales(slot), weight_words, index);
             }
+            if (nvptx.electSync(.all)) {
+                const full = &Shared.full[slot];
+                _ = full.arriveExpectTx(stageBytes(recipe, tokens));
+                const k: i32 = @intCast(g * k_block);
+                tma.load(2, layout.weight(slot), maps.weight, .{ k, row }, full, weight_policy);
+                tma.load(2, layout.activation(slot), maps.activation, .{ k, 0 }, full, activation_policy);
+                const scales = layout.activationScales(slot);
+                switch (recipe) {
+                    .mxfp8 => {
+                        const weight_atom: i32 = @intCast(tile * sizes.scale_blocks + g);
+                        const target = layout.weightScales(slot);
+                        tma.load(2, target, maps.weight_scales, .{ 0, weight_atom }, full, weight_policy);
+                        const coordinates: [2]i32 = .{ 0, @intCast(g) };
+                        tma.load(2, scales, maps.activation_scales, coordinates, full, activation_policy);
+                    },
+                    .fp8_block128 => {
+                        const coordinates: [2]i32 = .{ 0, @intCast(g / 4) };
+                        tma.load(2, scales, maps.activation_scales, coordinates, full, activation_policy);
+                    },
+                    .fp8_rowwise => {},
+                }
+            }
+            position = position.next();
         }
-        position = position.next();
     }
 }
 
-fn issue(comptime recipe: Recipe, comptime tokens: u32, layout: Layout(tokens), tensor: u32, range: UnitRange) void {
-    const stages = Layout(tokens).stages;
+fn issue(comptime recipe: Recipe, comptime tokens: u32, layout: Layout(recipe, tokens), tensor: u32, range: UnitRange) void {
+    const stages = Layout(recipe, tokens).stages;
     const shape: tcgen05.Shape = .{ .cta_group = .one, .m = tile_rows, .n = tokens };
     const offsets = comptime tcgen05.kMajorOffsets(steps, tile_rows, swizzle);
     var position: pipeline.Position(stages) = .{};
@@ -194,53 +197,19 @@ fn issue(comptime recipe: Recipe, comptime tokens: u32, layout: Layout(tokens), 
             const scale_b = scale_a + scale_columns;
             const b_source = tcgen05.sharedDescriptor(layout.activationScales(slot), .scale_atom);
             if (nvptx.electSync(.all)) switch (recipe) {
-                .fp8_rowwise => {
-                    const instructions: [steps]u32 = comptime @splat(tcgen05.f8f6f4Descriptor(shape));
-                    tcgen05.mmaSteps(.one, &offsets, &offsets, &instructions, target, a, b, accumulate);
-                },
+                .fp8_rowwise => tcgen05.mmaSteps(shape, &offsets, target, a, b, accumulate),
                 .mxfp8 => {
                     const a_source = tcgen05.sharedDescriptor(layout.weightScales(slot), .scale_atom);
                     tcgen05.copyWarpx4(.one, scale_a, a_source);
                     tcgen05.copyWarpx4(.one, scale_b, b_source);
-                    const instructions = comptime tcgen05.mxf8f6f4StepDescriptors(shape, steps);
-                    tcgen05.mmaBlockScaledSteps(
-                        .one,
-                        &offsets,
-                        &offsets,
-                        &instructions,
-                        target,
-                        a,
-                        b,
-                        scale_a,
-                        scale_b,
-                        accumulate,
-                    );
+                    tcgen05.mmaBlockScaledSteps(shape, &offsets, .mxfp8, target, a, b, scale_a, scale_b, accumulate);
                 },
                 .fp8_block128 => {
                     const repeated = tcgen05.SharedLayout.repeated_scale_rows;
                     const a_source = tcgen05.sharedDescriptor(layout.weightScales(slot), repeated);
                     tcgen05.copyWarpx4(.one, scale_a, a_source);
                     tcgen05.copyWarpx4(.one, scale_b, b_source);
-                    switch (g % 4) {
-                        inline 0...3 => |id| {
-                            const byte: u2 = @intCast(id);
-                            const descriptor = comptime tcgen05.mxf8f6f4Descriptor(shape, byte, byte);
-                            const instructions: [steps]u32 = comptime @splat(descriptor);
-                            tcgen05.mmaBlockScaledSteps(
-                                .one,
-                                &offsets,
-                                &offsets,
-                                &instructions,
-                                target,
-                                a,
-                                b,
-                                scale_a,
-                                scale_b,
-                                accumulate,
-                            );
-                        },
-                        else => unreachable,
-                    }
+                    tcgen05.mmaBlock128Steps(shape, &offsets, g, target, a, b, scale_a, scale_b, accumulate);
                 },
             };
             if (nvptx.electSync(.all)) tcgen05.commit(.one, &Shared.empty[slot]);
@@ -323,7 +292,7 @@ fn drain(
     }
 }
 
-fn mmAbt(
+inline fn mmAbt(
     comptime recipe: Recipe,
     comptime tokens: u32,
     maps: Maps,
@@ -335,7 +304,7 @@ fn mmAbt(
     const warp = thread / 32;
     const range: UnitRange = .of(sizes.k_blocks, sizes.tiles, @workGroupId(0), nvptx.nctaid(0));
     const storage = tma.sharedAddress(&Shared.storage);
-    const layout: Layout(tokens) = .{
+    const layout: Layout(recipe, tokens) = .{
         .base = std.mem.alignForward(u32, storage, configurations.tile_alignment),
     };
     if (thread == 0) {

@@ -6,6 +6,7 @@ const nvptx = std.nvptx;
 const configs = @import("configs");
 const hw_base = @import("hw_base");
 const gemm_common = @import("gemm_common");
+const pair = hw_base.pair;
 const bf16 = hw_base.bf16;
 const decode_schedule = gemm_common.decode_schedule;
 const configurations = configs.ops.gemm_decode_reduce;
@@ -19,7 +20,7 @@ const rows_per_work_group = configurations.rows_per_work_group;
 const columns_per_thread = configurations.columns_per_thread;
 const threads_per_row = tile_columns / columns_per_thread;
 const block_depth = 128;
-const partials_per_batch = 8;
+const partials_per_batch = 6;
 
 const Quad = @Vector(columns_per_thread, f32);
 
@@ -29,8 +30,8 @@ pub fn Reduce(comptime recipe: Recipe, comptime epilogue: Epilogue) type {
         /// of `(padded_n / 128, ceil(m / 4))` work groups.
         pub fn kernel(
             partials: [*]addrspace(.global) const Quad,
-            y: [*]addrspace(.global) [2]u32,
-            bias: [*]addrspace(.global) const [2]u32,
+            y: [*]addrspace(.global) hw_base.cache.Codes,
+            bias_addr: u64,
             residual: [*]addrspace(.global) const [2]u32,
             scale_a: [*]addrspace(.global) const f32,
             scale_w: [*]addrspace(.global) const f32,
@@ -80,11 +81,16 @@ pub fn Reduce(comptime recipe: Recipe, comptime epilogue: Epilogue) type {
             if (epilogue == .residual) {
                 sum = addRounded(sum, unpack(residual[(row * n + column) / columns_per_thread]));
             }
-            if (epilogue == .bias) sum = addRounded(sum, unpack(bias[column / columns_per_thread]));
-            y[(row * n + column) / columns_per_thread] = .{
+            // The residual entry also accepts a bias. Match the whole-tile
+            // rounding order and keep the no-bias path free of global reads.
+            if (epilogue.addsBias(bias_addr)) {
+                const bias: [*]addrspace(.global) const [2]u32 = @ptrFromInt(bias_addr);
+                sum = addRounded(sum, unpack(bias[column / columns_per_thread]));
+            }
+            hw_base.cache.storeCodesCs(y, (row * n + column) / columns_per_thread, .{
                 bf16.pack(sum[0], sum[1]),
                 bf16.pack(sum[2], sum[3]),
-            };
+            });
         }
 
         inline fn unpack(pairs: [2]u32) Quad {
@@ -93,22 +99,16 @@ pub fn Reduce(comptime recipe: Recipe, comptime epilogue: Epilogue) type {
             return .{ low[0], low[1], high[0], high[1] };
         }
 
-        /// The epilogue rounds each operation on its own, so ptxas does not contract a product
-        /// and a sum into one `fma` (PTX ISA 9.7.3.5).
         inline fn addRounded(a: Quad, b: Quad) Quad {
-            var result: Quad = undefined;
-            inline for (0..columns_per_thread) |e| {
-                result[e] = nvptx.math.addF32(.nearest_even, .{}, a[e], b[e]);
-            }
-            return result;
+            const x = pair.add(.{ a[0], a[1] }, .{ b[0], b[1] });
+            const y2 = pair.add(.{ a[2], a[3] }, .{ b[2], b[3] });
+            return .{ x[0], x[1], y2[0], y2[1] };
         }
 
         inline fn mulRounded(a: Quad, b: Quad) Quad {
-            var result: Quad = undefined;
-            inline for (0..columns_per_thread) |e| {
-                result[e] = nvptx.math.mulF32(.nearest_even, .{}, a[e], b[e]);
-            }
-            return result;
+            const x = pair.mul(.{ a[0], a[1] }, .{ b[0], b[1] });
+            const y2 = pair.mul(.{ a[2], a[3] }, .{ b[2], b[3] });
+            return .{ x[0], x[1], y2[0], y2[1] };
         }
     };
 }

@@ -9,9 +9,7 @@ const thread = hw_base.thread;
 const Chunk = fragments.Chunk;
 const Sm80FwdTiling = configs.Sm80FwdTiling;
 
-pub const TensorMap = extern struct {
-    bytes: [128]u8 align(64),
-};
+pub const TensorMap = configs.ops.TensorMap;
 
 pub fn Layout(comptime row_chunks: comptime_int) type {
     return SwizzledLayout(row_chunks, configs.swizzleBytes(row_chunks));

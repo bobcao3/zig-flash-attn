@@ -550,6 +550,12 @@ fn buildTestHost(
     meta_mod: *std.Build.Module,
     kit_mod: *std.Build.Module,
 ) void {
+    const hw_base = b.createModule(.{
+        .root_source_file = b.path("zig/hw/base/root.zig"),
+        .target = host_target,
+        .optimize = host_optimize,
+        .imports = &.{.{ .name = "configs", .module = configs_mod }},
+    });
     const host_tests = b.addTest(.{
         .name = "host_tests",
         .root_module = b.createModule(.{
@@ -559,6 +565,13 @@ fn buildTestHost(
             .link_libc = true,
             .imports = &.{
                 .{ .name = "configs", .module = configs_mod },
+                .{ .name = "hw_base", .module = hw_base },
+                .{ .name = "mbarrier", .module = b.createModule(.{
+                    .root_source_file = b.path("zig/hw/async/mbarrier.zig"),
+                    .target = host_target,
+                    .optimize = host_optimize,
+                    .imports = &.{.{ .name = "hw_base", .module = hw_base }},
+                }) },
                 .{ .name = "host", .module = meta_mod },
             },
         }),
@@ -597,6 +610,14 @@ fn buildTestHost(
     step.dependOn(&b.addRunArtifact(tui_tests).step);
 }
 
+/// Mixed-architecture bundles include a separate ELF image for each target.
+/// Keep single-target development builds on the fast default packer.
+fn opsPack(b: *std.Build, fatbinary: []const u8, multi: bool) *std.Build.Step.Run {
+    const pack = b.addSystemCommand(&.{ fatbinary, "-64" });
+    if (multi) pack.addArgs(&.{ "--compress-all", "--compress-mode=size" });
+    return pack;
+}
+
 fn buildSolCubin(
     b: *std.Build,
     step: *std.Build.Step,
@@ -622,7 +643,7 @@ fn buildSolCubin(
     const ptx = kernel.getEmittedBin();
     step.dependOn(&b.addInstallFile(ptx, "ptx/sol_bw.ptx").step);
 
-    const pack = b.addSystemCommand(&.{ fatbinary, "-64" });
+    const pack = opsPack(b, fatbinary, targets == null or targets.?.len > 1);
     const cubin = pack.addOutputFileArg2("sol_bw.cubin", .{ .prefix = "--create=" });
     var images: u32 = 0;
     const sol_targets = if (targets == null) defaultSolTargets() else solCubinTargets();
@@ -1042,6 +1063,10 @@ fn opsModulePtx(
         }),
         else => {},
     };
+    switch (module.family) {
+        .gemm_mma_sync, .gemm_tcgen05, .gemm_sm120 => device_gemm_common.addImport("norm", device_norm),
+        else => {},
+    }
     const root_mod = b.createModule(.{
         .root_source_file = b.path(module.export_path),
         .target = device_target,
@@ -1231,7 +1256,7 @@ fn addOpsModule(
         installs.append(b.allocator, &ptx_install.step) catch @panic("OOM");
         return;
     }
-    const pack = b.addSystemCommand(&.{ fatbinary, "-64" });
+    const pack = opsPack(b, fatbinary, targets.len > 1);
     const cubin = pack.addOutputFileArg2(b.fmt("{s}.cubin", .{module.name}), .{ .prefix = "--create=" });
     var cpus: [8][]const u8 = undefined;
     var ptxs: [8]std.Build.LazyPath = undefined;

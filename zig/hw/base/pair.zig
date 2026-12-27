@@ -6,7 +6,7 @@ const nvptx = std.nvptx;
 
 pub const Pair = @Vector(2, f32);
 
-const packed_instructions = nvptx.gpu.sm >= 100;
+const packed_instructions = nvptx.gpu.sm == 100 or nvptx.gpu.sm == 103 or nvptx.gpu.sm == 110;
 
 pub inline fn splat(x: f32) Pair {
     return @splat(x);

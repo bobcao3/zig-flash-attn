@@ -21,7 +21,6 @@ const chunk_values = configurations.chunk_values;
 const threads = configurations.threads;
 const warps = threads / 32;
 const row_chunks = configurations.row_chunks;
-const atom_rows = fp8_swizzled.atom_rows;
 const atom_blocks = fp8_swizzled.atom_blocks;
 const kernel_convention: std.builtin.CallingConvention = .{ .nvptx_kernel = .{
     .required_work_group_size = .{ .x = threads },
@@ -74,12 +73,11 @@ const Glu = struct {
 
 /// The output has `code_width` columns, of which those past `hidden` hold zeros, and `block`
 /// values of a row share a scale. The scale atoms cover `scale_width` columns and a multiple of
-/// 128 rows. A block outside the product gets the scale of zero values, or 0 with `fill_padding`.
+/// 128 rows. Only composed GEMM+GLU uses literal zero padding for block128 scales.
 pub fn BlockGlu(
     comptime activation: Activation,
     comptime block: u32,
     comptime format: ScaleFormat,
-    comptime fill_padding: bool,
 ) type {
     return struct {
         const lanes = block / chunk_values;
@@ -91,12 +89,12 @@ pub fn BlockGlu(
             rows: u32,
             padded: u32,
             hidden: u32,
-            code_width: u32,
+            zero_pad: u32,
             scale_width: u32,
             gate_first: u32,
             limit: f32,
         ) callconv(kernel_convention) void {
-            const scale_rows = std.mem.alignForward(u32, rows, atom_rows);
+            const code_width = if (block == 32) scale_width else hidden;
             const chunks_per_row = scale_width / chunk_values;
             const i = @workGroupId(0) * threads + @workItemId(0);
             const row = i / chunks_per_row;
@@ -117,22 +115,10 @@ pub fn BlockGlu(
                 const index = (@as(u64, row) * code_width + column) / chunk_values;
                 codes[index] = fp8_swizzled.scaledCodes(values, scaling.factor);
             }
-            const blocks_per_row = scale_width / block;
-            const atoms_per_row = blocks_per_row / atom_blocks;
-            const padding = !(row < rows and column < code_width);
-            if (format == .e8m0) {
-                // Pack 4 contiguous E8M0 scales (one row of an atom) into one aligned u32 store.
-                const byte: u8 = if (fill_padding and padding) 0 else scaling.scale;
-                const s0123 = fp8_swizzled.packE8m0Quad(byte, lanes);
-                if (row >= scale_rows or i % (atom_blocks * lanes) != 0) return;
-                const offset = fp8_swizzled.atomIndex(row, column / block, atoms_per_row);
-                const scales_u32: [*]addrspace(.global) u32 = @ptrCast(@alignCast(scales));
-                scales_u32[offset / 4] = s0123;
-            } else {
-                if (row >= scale_rows or i % lanes != 0) return;
-                const offset = fp8_swizzled.atomIndex(row, column / block, atoms_per_row);
-                scales[offset] = if (fill_padding and padding) 0 else scaling.scale;
-            }
+            const atoms_per_row = scale_width / (block * atom_blocks);
+            const offset = fp8_swizzled.atomIndex(row, column / block, atoms_per_row);
+            const padding = block == 128 and zero_pad != 0 and !inside;
+            fp8_swizzled.storeScale(format, lanes, scales, i, offset, if (padding) 0 else scaling.scale);
         }
     };
 }

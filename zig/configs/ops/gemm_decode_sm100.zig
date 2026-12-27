@@ -11,21 +11,27 @@ pub const tile_rows = 128;
 pub const k_block = 128;
 pub const tile_alignment = 1024;
 pub const scale_atom_bytes = 512;
-pub const scale_slot_bytes = 2 * scale_atom_bytes;
 pub const max_stages = 12;
 pub const max_shared_bytes = 232448;
+
+pub fn scaleSlotBytes(comptime recipe: Recipe) u32 {
+    return switch (recipe) {
+        .mxfp8, .fp8_block128 => 2 * scale_atom_bytes,
+        .fp8_rowwise => 0,
+    };
+}
 
 pub fn valueStageBytes(comptime tokens: u32) u32 {
     return tile_rows * k_block + tokens * k_block;
 }
 
-pub fn stages(comptime tokens: u32) u32 {
-    const per_stage = valueStageBytes(tokens) + scale_slot_bytes;
+pub fn stages(comptime recipe: Recipe, comptime tokens: u32) u32 {
+    const per_stage = valueStageBytes(tokens) + scaleSlotBytes(recipe);
     return @min(max_stages, (max_shared_bytes - tile_alignment) / per_stage);
 }
 
-pub fn sharedBytes(comptime tokens: u32) u32 {
-    return tile_alignment + stages(tokens) * (valueStageBytes(tokens) + scale_slot_bytes);
+pub fn sharedBytes(comptime recipe: Recipe, comptime tokens: u32) u32 {
+    return tile_alignment + stages(recipe, tokens) * (valueStageBytes(tokens) + scaleSlotBytes(recipe));
 }
 
 pub fn name(comptime recipe: Recipe, comptime tokens: u32) []const u8 {
@@ -34,15 +40,15 @@ pub fn name(comptime recipe: Recipe, comptime tokens: u32) []const u8 {
 
 fn kernels() [recipes.len * token_tiles.len]ops.Kernel {
     var list: [recipes.len * token_tiles.len]ops.Kernel = undefined;
-    for (recipes, 0..) |recipe, r| {
-        for (token_tiles, 0..) |tokens, t| {
+    inline for (recipes, 0..) |recipe, r| {
+        inline for (token_tiles, 0..) |tokens, t| {
             list[r * token_tiles.len + t] = .{ .name = name(recipe, tokens), .launch = .{
                 .threads = threads,
-                .shared_bytes = sharedBytes(tokens),
+                .shared_bytes = sharedBytes(recipe, tokens),
                 .tile_m = tile_rows,
                 .tile_n = tokens,
                 .tile_k = k_block,
-                .stages = stages(tokens),
+                .stages = stages(recipe, tokens),
             } };
         }
     }

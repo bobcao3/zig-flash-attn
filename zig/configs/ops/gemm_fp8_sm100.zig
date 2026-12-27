@@ -21,6 +21,12 @@ pub const tile = 256;
 pub const half = tile / 2;
 pub const k_block = 128;
 pub const rank_block = 64;
+pub const rank_step = 16;
+
+pub inline fn rankBlockSteps(rank_steps: u32, first: u32) u32 {
+    return @min(rank_steps - first, rank_block / rank_step);
+}
+
 pub const chunk_columns = 64;
 pub const tile_alignment = 1024;
 pub const value_stage_bytes = 2 * half * k_block;

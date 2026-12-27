@@ -1,7 +1,7 @@
 //! Pure CPU kernel selection and launch configuration for GLU activation/quantization and backward ops.
 //! Zero CUDA driver imports; all kernel symbols are verified at compile time via `opsKernelId`.
 
-const std = @import("std");
+const ops = @import("configs").ops;
 const types = @import("types.zig");
 const quantize = @import("quantize.zig");
 
@@ -22,13 +22,13 @@ pub const GluBwdMode = enum {
     bf16,
 };
 
-pub const glu_threads: u32 = 256;
-pub const glu_chunk_values: u64 = 16;
-pub const glu_row_chunks: u64 = 6;
+pub const glu_threads: u32 = ops.glu_quantize.threads;
+pub const glu_chunk_values: u64 = ops.glu_quantize.chunk_values;
+pub const glu_row_chunks: u64 = ops.glu_quantize.row_chunks;
 pub const glu_one_pass_max_hidden: u64 = glu_threads * glu_row_chunks * glu_chunk_values; // 24576
 
-pub const glu_bwd_threads: u32 = 128;
-pub const glu_bwd_operands_threads: u32 = 512;
+pub const glu_bwd_threads: u32 = ops.glu_bwd.threads;
+pub const glu_bwd_operands_threads: u32 = ops.glu_bwd.operands_threads;
 
 pub const atom_rows: u64 = quantize.atom_rows;
 pub const atom_blocks: u64 = quantize.atom_blocks;
@@ -43,54 +43,13 @@ pub const Plan = struct {
 pub const GluQuantizePlan = struct {
     kernel_id: u16,
     launch: types.LaunchConfig,
-    second_kernel_id: ?u16 = null,
-    second_launch: ?types.LaunchConfig = null,
-    second_held: bool = false,
+    second: ?quantize.QuantizeFp8Plan = null,
     workspace_bytes: u64 = 0,
 };
 
-fn requireSm89(dev: types.DeviceInfo) !void {
-    if (dev.sm_arch < 89) return error.UnsupportedArch;
-}
-
-fn toGridDim(v: u64) !u32 {
-    if (v > std.math.maxInt(u32)) return error.GridDimOverflow;
-    return @intCast(v);
-}
-
-fn gluQuantizeKernelId(format: GluFormat, act: GluAct, one_pass: bool) u16 {
-    return switch (format) {
-        .mxfp8 => switch (act) {
-            .swiglu => types.opsKernelId("glu_quantize_mxfp8_swiglu"),
-            .geglu_tanh => types.opsKernelId("glu_quantize_mxfp8_geglu_tanh"),
-        },
-        .fp8_block128_e8m0 => switch (act) {
-            .swiglu => types.opsKernelId("glu_quantize_fp8_block128_e8m0_swiglu"),
-            .geglu_tanh => types.opsKernelId("glu_quantize_fp8_block128_e8m0_geglu_tanh"),
-        },
-        .fp8_block128_f32 => switch (act) {
-            .swiglu => types.opsKernelId("glu_quantize_fp8_block128_f32_swiglu"),
-            .geglu_tanh => types.opsKernelId("glu_quantize_fp8_block128_f32_geglu_tanh"),
-        },
-        .fp8_rowwise => if (one_pass)
-            types.opsKernelId("glu_quantize_fp8_rowwise_swiglu")
-        else switch (act) {
-            .swiglu => types.opsKernelId("glu_bf16_swiglu"),
-            .geglu_tanh => types.opsKernelId("glu_bf16_geglu_tanh"),
-        },
-    };
-}
-
-fn gluBwdKernelId(mode: GluBwdMode, act: GluAct) u16 {
-    return switch (mode) {
-        .mxfp8_operands => switch (act) {
-            .swiglu => types.opsKernelId("glu_quantize_mxfp8_bwd_swiglu"),
-            .geglu_tanh => types.opsKernelId("glu_quantize_mxfp8_bwd_geglu_tanh"),
-        },
-        .bf16 => switch (act) {
-            .swiglu => types.opsKernelId("glu_bwd_swiglu"),
-            .geglu_tanh => types.opsKernelId("glu_bwd_geglu_tanh"),
-        },
+fn gluId(comptime format: ops.glu_quantize.Format, act: GluAct) u16 {
+    return switch (act) {
+        inline else => |a| types.opsKernelId(ops.glu_quantize.kernelName(format, @field(ops.glu_quantize.Activation, @tagName(a)))),
     };
 }
 
@@ -109,56 +68,34 @@ pub fn selectGluQuantize(
     padded: u64,
     hidden: u64,
 ) !GluQuantizePlan {
-    try requireSm89(dev);
-    _ = padded;
-    const scale_rows = types.alignUp(rows, atom_rows);
-    return switch (format) {
-        .mxfp8 => blk: {
-            const scale_width = types.alignUp(hidden, atom_blocks * mxfp8_block);
-            const gx = types.ceilDiv(scale_rows * (scale_width / glu_chunk_values), glu_threads);
-            break :blk .{
-                .kernel_id = gluQuantizeKernelId(format, act, false),
-                .launch = .{
-                    .grid = .{ try toGridDim(gx), 1, 1 },
-                    .block = .{ glu_threads, 1, 1 },
-                },
-            };
-        },
-        .fp8_block128_e8m0, .fp8_block128_f32 => blk: {
-            const scale_width = types.alignUp(hidden, atom_blocks * block128_tile);
-            const gx = types.ceilDiv(scale_rows * (scale_width / glu_chunk_values), glu_threads);
-            break :blk .{
-                .kernel_id = gluQuantizeKernelId(format, act, false),
-                .launch = .{
-                    .grid = .{ try toGridDim(gx), 1, 1 },
-                    .block = .{ glu_threads, 1, 1 },
-                },
-            };
-        },
+    if (dev.sm_arch < 89) return error.UnsupportedArch;
+    _ = try types.toU32(rows);
+    _ = try types.toU32(padded);
+    if (hidden == 0) return error.InvalidHidden;
+    if (hidden > padded) return error.HiddenExceedsPadded;
+    if (padded % glu_chunk_values != 0) return error.InvalidPaddedAlignment;
+    if (hidden % glu_chunk_values != 0) return error.InvalidHiddenAlignment;
+
+    var second: ?quantize.QuantizeFp8Plan = null;
+    const gx = switch (format) {
+        .mxfp8 => try quantize.swizzledGrid(rows, hidden, mxfp8_block),
+        .fp8_block128_e8m0, .fp8_block128_f32 => try quantize.swizzledGrid(rows, hidden, block128_tile),
         .fp8_rowwise => blk: {
-            if (act == .swiglu and hidden <= glu_one_pass_max_hidden) {
-                break :blk .{
-                    .kernel_id = gluQuantizeKernelId(.fp8_rowwise, .swiglu, true),
-                    .launch = .{
-                        .grid = .{ try toGridDim(rows), 1, 1 },
-                        .block = .{ glu_threads, 1, 1 },
-                    },
-                };
-            }
-            const glu_gx = types.ceilDiv(rows * (hidden / glu_chunk_values), glu_threads);
-            const row_plan = try quantize.selectQuantizeFp8(dev, .rowwise, .linear, .bf16, false, false, rows, hidden);
-            break :blk .{
-                .kernel_id = gluQuantizeKernelId(.fp8_rowwise, act, false),
-                .launch = .{
-                    .grid = .{ try toGridDim(glu_gx), 1, 1 },
-                    .block = .{ glu_threads, 1, 1 },
-                },
-                .second_kernel_id = row_plan.kernel_id,
-                .second_launch = row_plan.launch,
-                .second_held = row_plan.held,
-                .workspace_bytes = gluQuantizeWorkspaceBytes(format, act, rows, hidden),
-            };
+            if (act == .swiglu and hidden <= glu_one_pass_max_hidden) break :blk try types.toGridDim(rows);
+            second = try quantize.selectQuantizeFp8(dev, .rowwise, .linear, .bf16, false, false, rows, hidden);
+            break :blk try quantize.chunkGrid(rows * (hidden / glu_chunk_values), glu_threads);
         },
+    };
+    return .{
+        .kernel_id = switch (format) {
+            .mxfp8 => gluId(.mxfp8, act),
+            .fp8_block128_e8m0 => gluId(.block128_e8m0, act),
+            .fp8_block128_f32 => gluId(.block128_f32, act),
+            .fp8_rowwise => if (second != null) gluId(.rowwise, act) else types.opsKernelId(ops.glu_quantize.kernelName(.rowwise_one_pass, .swiglu)),
+        },
+        .launch = .{ .grid = .{ gx, 1, 1 }, .block = .{ glu_threads, 1, 1 } },
+        .second = second,
+        .workspace_bytes = gluQuantizeWorkspaceBytes(format, act, rows, hidden),
     };
 }
 
@@ -169,24 +106,29 @@ pub fn selectGluBwd(
     rows: u64,
     hidden: u64,
 ) !Plan {
-    try requireSm89(dev);
-    const scale_rows = types.alignUp(rows, atom_rows);
-    if (mode == .mxfp8_operands) {
-        const padded = types.alignUp(hidden, atom_rows);
-        return .{
-            .kernel_id = gluBwdKernelId(mode, act),
-            .launch = .{
-                .grid = .{ try toGridDim(types.ceilDiv(padded, 2 * atom_rows)), try toGridDim(scale_rows / mxfp8_block), 1 },
-                .block = .{ glu_bwd_operands_threads, 1, 1 },
-            },
-        };
-    }
-    const gx = types.ceilDiv((scale_rows / mxfp8_block) * (hidden / 2), glu_bwd_threads);
+    if (dev.sm_arch < 89) return error.UnsupportedArch;
+    _ = try types.toU32(rows);
+    _ = try types.toU32(hidden);
+    _ = try types.toU32(2 * hidden);
+    if (hidden % 64 != 0) return error.InvalidHiddenAlignment;
+    const scale_rows: u64 = try types.toU32(types.alignUp(rows, atom_rows));
+    const operands = mode == .mxfp8_operands;
     return .{
-        .kernel_id = gluBwdKernelId(mode, act),
+        .kernel_id = switch (act) {
+            inline else => |a| blk: {
+                const activation = @field(ops.glu_bwd.Activation, @tagName(a));
+                break :blk if (operands)
+                    types.opsKernelId(ops.glu_bwd.kernelName(.operands, activation))
+                else
+                    types.opsKernelId(ops.glu_bwd.kernelName(.bf16, activation));
+            },
+        },
         .launch = .{
-            .grid = .{ try toGridDim(gx), 1, 1 },
-            .block = .{ glu_bwd_threads, 1, 1 },
+            .grid = if (operands)
+                .{ try types.toGridDim(types.ceilDiv(hidden, 2 * atom_rows)), try quantize.gridY(scale_rows / mxfp8_block), 1 }
+            else
+                .{ try quantize.chunkGrid((scale_rows / mxfp8_block) * (hidden / 2), glu_bwd_threads), 1, 1 },
+            .block = .{ if (operands) glu_bwd_operands_threads else glu_bwd_threads, 1, 1 },
         },
     };
 }

@@ -5,25 +5,15 @@ const hw_base = @import("hw_base");
 
 const thread = hw_base.thread;
 
-pub const capacity = 512;
+const tmem = @import("tmem.zig");
 
-pub const Swizzle = enum(u3) {
-    none = 0,
-    bytes_128 = 2,
-    bytes_64 = 4,
-    bytes_32 = 6,
-
-    pub fn fromBytes(bytes: u32) Swizzle {
-        return switch (bytes) {
-            128 => .bytes_128,
-            64 => .bytes_64,
-            32 => .bytes_32,
-            else => .none,
-        };
-    }
-};
-
-pub const Major = enum(u1) { k = 0, mn = 1 };
+pub const capacity = tmem.capacity;
+pub const Swizzle = tmem.Swizzle;
+pub const Major = tmem.Major;
+pub const kMajorDescriptor = tmem.kMajorDescriptor;
+pub const kMajorOffsets = tmem.kMajorOffsets;
+pub const address = tmem.address;
+pub const store = tmem.store;
 
 pub fn sharedAddress(pointer: anytype) u32 {
     return @intCast(@intFromPtr(pointer));
@@ -31,41 +21,15 @@ pub fn sharedAddress(pointer: anytype) u32 {
 
 pub fn sharedDescriptor(
     start: u32,
-    leading_byte_offset: u32,
-    stride_byte_offset: u32,
-    swizzle: Swizzle,
+    comptime leading_byte_offset: u32,
+    comptime stride_byte_offset: u32,
+    comptime swizzle: Swizzle,
 ) u64 {
-    return encode(start) |
-        (encode(leading_byte_offset) << 16) |
-        (encode(stride_byte_offset) << 32) |
-        (1 << 46) |
-        (@as(u64, @backingInt(swizzle)) << 61);
-}
-
-fn encode(bytes: u32) u64 {
-    return (bytes & 0x3ffff) >> 4;
-}
-
-pub fn kMajorDescriptor(start: u32, comptime swizzle_bytes: u32) u64 {
-    return sharedDescriptor(
-        start,
-        16,
-        8 * swizzle_bytes,
-        comptime Swizzle.fromBytes(swizzle_bytes),
-    );
-}
-
-pub fn kMajorOffsets(
-    comptime steps: u32,
-    comptime rows: u32,
-    comptime swizzle_bytes: u32,
-) [steps]u32 {
-    const steps_per_box = swizzle_bytes / 32;
-    var offsets: [steps]u32 = undefined;
-    for (&offsets, 0..) |*offset, step| {
-        offset.* = (step / steps_per_box * rows * swizzle_bytes + (step % steps_per_box) * 32) >> 4;
-    }
-    return offsets;
+    return tmem.sharedDescriptor(start, .{
+        .leading_byte_offset = leading_byte_offset,
+        .stride_byte_offset = stride_byte_offset,
+        .swizzle = swizzle,
+    });
 }
 
 pub fn rowOffsets(comptime steps: u32, comptime row_bytes: u32) [steps]u32 {
@@ -90,10 +54,6 @@ pub fn instructionDescriptor(
         ((m >> 4) << 24);
 }
 
-pub fn address(lane: u32, column: u32) u32 {
-    return (lane << 16) | column;
-}
-
 pub fn datapathRow() u32 {
     return (thread.warp() % 4) * 32 + thread.lane();
 }
@@ -103,53 +63,25 @@ pub fn warpAddress(base: u32, column: u32) u32 {
 }
 
 pub fn allocate(slot: *addrspace(.shared) u32, comptime columns: u32) void {
-    asm volatile (std.fmt.comptimePrint(
-            "tcgen05.alloc.cta_group::1.sync.aligned.shared::cta.b32 [%[slot]], {d};\n" ++
-                "tcgen05.relinquish_alloc_permit.cta_group::1.sync.aligned;",
-            .{columns},
-        )
-        :
-        : [slot] "r" (slot),
-        : .{ .memory = true });
+    tmem.allocate(.one, slot, columns);
+    tmem.relinquishAllocPermit(.one);
 }
 
 pub fn deallocate(base: u32, comptime columns: u32) void {
-    asm volatile (std.fmt.comptimePrint(
-            "tcgen05.dealloc.cta_group::1.sync.aligned.b32 %[base], {d};",
-            .{columns},
-        )
-        :
-        : [base] "r" (base),
-        : .{ .memory = true });
+    tmem.deallocate(.one, base, columns);
+}
+
+pub fn allocate2Sm(slot: *addrspace(.shared) u32, comptime columns: u32) void {
+    tmem.allocate(.two, slot, columns);
+    tmem.relinquishAllocPermit(.two);
+}
+
+pub fn deallocate2Sm(base: u32, comptime columns: u32) void {
+    tmem.deallocate(.two, base, columns);
 }
 
 pub fn load(comptime count: u32, tensor_address: u32) @Vector(count, f32) {
-    return asm volatile (std.fmt.comptimePrint(
-            "tcgen05.ld.sync.aligned.32x32b.x{d}.b32 %[d], [%[a]];",
-            .{count},
-        )
-        : [d] "=f" (-> @Vector(count, f32)),
-        : [a] "r" (tensor_address),
-        : .{ .memory = true });
-}
-
-pub fn store(tensor_address: u32, values: anytype) void {
-    const count = @typeInfo(@TypeOf(values)).vector.len;
-    const text =
-        std.fmt.comptimePrint("tcgen05.st.sync.aligned.32x32b.x{d}.b32 [%[a]], %[v];", .{count});
-    switch (@typeInfo(@TypeOf(values)).vector.child) {
-        f32 => asm volatile (text
-            :
-            : [a] "r" (tensor_address),
-              [v] "f" (values),
-            : .{ .memory = true }),
-        u32 => asm volatile (text
-            :
-            : [a] "r" (tensor_address),
-              [v] "r" (values),
-            : .{ .memory = true }),
-        else => @compileError("tcgen05.st takes f32 or u32 vectors"),
-    }
+    return tmem.load(f32, .@"32x32b", count, .none, tensor_address);
 }
 
 pub const piece_columns = 32;
@@ -303,27 +235,6 @@ pub fn mmaTs(d: u32, a: u32, b: u64, instruction: u32, accumulate: bool) void {
           [b] "l" (b),
           [instruction] "r" (instruction),
           [accumulate] "r" (@as(u32, @intFromBool(accumulate))),
-        : .{ .memory = true });
-}
-
-pub fn allocate2Sm(slot: *addrspace(.shared) u32, comptime columns: u32) void {
-    asm volatile (std.fmt.comptimePrint(
-            "tcgen05.alloc.cta_group::2.sync.aligned.shared::cta.b32 [%[slot]], {d};\n" ++
-                "tcgen05.relinquish_alloc_permit.cta_group::2.sync.aligned;",
-            .{columns},
-        )
-        :
-        : [slot] "r" (slot),
-        : .{ .memory = true });
-}
-
-pub fn deallocate2Sm(base: u32, comptime columns: u32) void {
-    asm volatile (std.fmt.comptimePrint(
-            "tcgen05.dealloc.cta_group::2.sync.aligned.b32 %[base], {d};",
-            .{columns},
-        )
-        :
-        : [base] "r" (base),
         : .{ .memory = true });
 }
 

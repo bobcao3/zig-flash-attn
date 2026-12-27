@@ -380,7 +380,7 @@ def allocate_gemm_fp8_outputs(a, b, a_scale, b_scale, *, b_up=None, up_scale=Non
             _ws_bytes = _ops.query_ws_bytes(11, _dev_id, _ops.dtype_id(a.dtype), a.ndim, *a.shape, _ops.dtype_id(b.dtype), b.ndim, *b.shape, *_opt_tensor_flat(b_up), _ops.dtype_id(a_scale.dtype), a_scale.ndim, *a_scale.shape, _ops.dtype_id(b_scale.dtype), b_scale.ndim, *b_scale.shape, *_opt_tensor_flat(up_scale), *_opt_tensor_flat(bias), *_opt_tensor_flat(bias_up), *_opt_tensor_flat(residual), int(activation), 1 if fast_accum else 0, 2, _ops.dtype_id(out.dtype), 1, _n, 0)
         else:
             _DEV_CC_MAJOR, _DEV_SM_COUNT = _ops.device_cc_and_sm(_dev_id)
-            _ws_bytes = torch.sym_max((((1048576 * _DEV_SM_COUNT) + ((((math.prod(a.shape[:-1]) + 31) // 32) * ((b.shape[0] + 31) // 32)) * 4)) + 4096), ((((b.shape[0] + 127) // 128) * 1048576) + 4096))
+            _ws_bytes = torch.sym_max((((262144 * _DEV_SM_COUNT) + ((((math.prod(a.shape[:-1]) + 31) // 32) * ((b.shape[0] + 31) // 32)) * 4)) + 4096), ((((b.shape[0] + 127) // 128) * 1048576) + 4096))
         workspace = None if _ws_bytes == 0 else torch.empty((_ws_bytes,), dtype=torch.uint8, device=a.device)
     return (out, workspace)
 
@@ -396,7 +396,7 @@ def allocate_gemm_mxfp8_outputs(a, b, a_scale, b_scale, *, bias=None, residual=N
                 _ws_bytes = _ops.query_ws_bytes(12, _dev_id, _ops.dtype_id(a.dtype), a.ndim, *a.shape, _ops.dtype_id(b.dtype), b.ndim, *b.shape, _ops.dtype_id(a_scale.dtype), a_scale.ndim, *a_scale.shape, _ops.dtype_id(b_scale.dtype), b_scale.ndim, *b_scale.shape, *_opt_tensor_flat(bias), *_opt_tensor_flat(residual), *_opt_tensor_flat(low), *_opt_tensor_flat(up), 1 if transpose_a else 0, 1 if fast_accum else 0, 2, _ops.dtype_id(out.dtype), 1, _n, 0)
             else:
                 _DEV_CC_MAJOR, _DEV_SM_COUNT = _ops.device_cc_and_sm(_dev_id)
-                _ws_bytes = torch.sym_max((((1048576 * _DEV_SM_COUNT) + ((((math.prod(a.shape[:-1]) + 31) // 32) * ((b.shape[0] + 31) // 32)) * 4)) + 4096), ((((b.shape[0] + 127) // 128) * 1048576) + 4096))
+                _ws_bytes = torch.sym_max((((262144 * _DEV_SM_COUNT) + ((((math.prod(a.shape[:-1]) + 31) // 32) * ((b.shape[0] + 31) // 32)) * 4)) + 4096), ((((b.shape[0] + 127) // 128) * 1048576) + 4096))
             workspace = None if _ws_bytes == 0 else torch.empty((_ws_bytes,), dtype=torch.uint8, device=a.device)
         return (out, workspace)
     else:
@@ -422,7 +422,7 @@ def allocate_gemm_glu_quantize_outputs(a, w1, a_scale, w1_scale, *, format=0, ac
                 else:
                     _DEV_CC_MAJOR, _DEV_SM_COUNT = _ops.device_cc_and_sm(_dev_id)
                     _w0 = (2 * (w1.shape[0] // 2))
-                    _ws_bytes = torch.sym_max((((1048576 * _DEV_SM_COUNT) + ((((a.shape[0] + 31) // 32) * ((_w0 + 31) // 32)) * 4)) + 4096), ((((_w0 + 127) // 128) * 1048576) + 4096))
+                    _ws_bytes = torch.sym_max((((262144 * _DEV_SM_COUNT) + ((((a.shape[0] + 31) // 32) * ((_w0 + 31) // 32)) * 4)) + 4096), ((((_w0 + 127) // 128) * 1048576) + 4096))
                 workspace = None if _ws_bytes == 0 else torch.empty((_ws_bytes,), dtype=torch.uint8, device=a.device)
             return (h_out, h_scale_out, z_out, workspace)
         else:
@@ -439,7 +439,7 @@ def allocate_gemm_glu_quantize_outputs(a, w1, a_scale, w1_scale, *, format=0, ac
                     _DEV_CC_MAJOR, _DEV_SM_COUNT = _ops.device_cc_and_sm(_dev_id)
                     _w0 = (w1.shape[0] // 2)
                     _w1 = (2 * _w0)
-                    _ws_bytes = (((((a.shape[0] * (4 * _w0)) + 15) // 16) * 16) + torch.sym_max((((1048576 * _DEV_SM_COUNT) + ((((a.shape[0] + 31) // 32) * ((_w1 + 31) // 32)) * 4)) + 4096), ((((_w1 + 127) // 128) * 1048576) + 4096)))
+                    _ws_bytes = (((((a.shape[0] * (4 * _w0)) + 15) // 16) * 16) + torch.sym_max((((262144 * _DEV_SM_COUNT) + ((((a.shape[0] + 31) // 32) * ((_w1 + 31) // 32)) * 4)) + 4096), ((((_w1 + 127) // 128) * 1048576) + 4096)))
                 workspace = None if _ws_bytes == 0 else torch.empty((_ws_bytes,), dtype=torch.uint8, device=a.device)
             return (h_out, h_scale_out, None, workspace)
     elif format == 1:
@@ -457,7 +457,7 @@ def allocate_gemm_glu_quantize_outputs(a, w1, a_scale, w1_scale, *, format=0, ac
                 else:
                     _DEV_CC_MAJOR, _DEV_SM_COUNT = _ops.device_cc_and_sm(_dev_id)
                     _w0 = (2 * (w1.shape[0] // 2))
-                    _ws_bytes = torch.sym_max((((1048576 * _DEV_SM_COUNT) + ((((a.shape[0] + 31) // 32) * ((_w0 + 31) // 32)) * 4)) + 4096), ((((_w0 + 127) // 128) * 1048576) + 4096))
+                    _ws_bytes = torch.sym_max((((262144 * _DEV_SM_COUNT) + ((((a.shape[0] + 31) // 32) * ((_w0 + 31) // 32)) * 4)) + 4096), ((((_w0 + 127) // 128) * 1048576) + 4096))
                 workspace = None if _ws_bytes == 0 else torch.empty((_ws_bytes,), dtype=torch.uint8, device=a.device)
             return (h_out, h_scale_out, z_out, workspace)
         else:
@@ -473,7 +473,7 @@ def allocate_gemm_glu_quantize_outputs(a, w1, a_scale, w1_scale, *, format=0, ac
                     _DEV_CC_MAJOR, _DEV_SM_COUNT = _ops.device_cc_and_sm(_dev_id)
                     _w0 = (w1.shape[0] // 2)
                     _w1 = (2 * _w0)
-                    _ws_bytes = (((((a.shape[0] * (4 * _w0)) + 15) // 16) * 16) + torch.sym_max((((1048576 * _DEV_SM_COUNT) + ((((a.shape[0] + 31) // 32) * ((_w1 + 31) // 32)) * 4)) + 4096), ((((_w1 + 127) // 128) * 1048576) + 4096)))
+                    _ws_bytes = (((((a.shape[0] * (4 * _w0)) + 15) // 16) * 16) + torch.sym_max((((262144 * _DEV_SM_COUNT) + ((((a.shape[0] + 31) // 32) * ((_w1 + 31) // 32)) * 4)) + 4096), ((((_w1 + 127) // 128) * 1048576) + 4096)))
                 workspace = None if _ws_bytes == 0 else torch.empty((_ws_bytes,), dtype=torch.uint8, device=a.device)
             return (h_out, h_scale_out, None, workspace)
     elif format == 2:
@@ -491,7 +491,7 @@ def allocate_gemm_glu_quantize_outputs(a, w1, a_scale, w1_scale, *, format=0, ac
                 else:
                     _DEV_CC_MAJOR, _DEV_SM_COUNT = _ops.device_cc_and_sm(_dev_id)
                     _w0 = (2 * (w1.shape[0] // 2))
-                    _ws_bytes = torch.sym_max((((1048576 * _DEV_SM_COUNT) + ((((a.shape[0] + 31) // 32) * ((_w0 + 31) // 32)) * 4)) + 4096), ((((_w0 + 127) // 128) * 1048576) + 4096))
+                    _ws_bytes = torch.sym_max((((262144 * _DEV_SM_COUNT) + ((((a.shape[0] + 31) // 32) * ((_w0 + 31) // 32)) * 4)) + 4096), ((((_w0 + 127) // 128) * 1048576) + 4096))
                 workspace = None if _ws_bytes == 0 else torch.empty((_ws_bytes,), dtype=torch.uint8, device=a.device)
             return (h_out, h_scale_out, z_out, workspace)
         else:
@@ -507,7 +507,7 @@ def allocate_gemm_glu_quantize_outputs(a, w1, a_scale, w1_scale, *, format=0, ac
                     _DEV_CC_MAJOR, _DEV_SM_COUNT = _ops.device_cc_and_sm(_dev_id)
                     _w0 = (w1.shape[0] // 2)
                     _w1 = (2 * _w0)
-                    _ws_bytes = (((((a.shape[0] * (4 * _w0)) + 15) // 16) * 16) + torch.sym_max((((1048576 * _DEV_SM_COUNT) + ((((a.shape[0] + 31) // 32) * ((_w1 + 31) // 32)) * 4)) + 4096), ((((_w1 + 127) // 128) * 1048576) + 4096)))
+                    _ws_bytes = (((((a.shape[0] * (4 * _w0)) + 15) // 16) * 16) + torch.sym_max((((262144 * _DEV_SM_COUNT) + ((((a.shape[0] + 31) // 32) * ((_w1 + 31) // 32)) * 4)) + 4096), ((((_w1 + 127) // 128) * 1048576) + 4096)))
                 workspace = None if _ws_bytes == 0 else torch.empty((_ws_bytes,), dtype=torch.uint8, device=a.device)
             return (h_out, h_scale_out, None, workspace)
     elif format == 3:
@@ -525,7 +525,7 @@ def allocate_gemm_glu_quantize_outputs(a, w1, a_scale, w1_scale, *, format=0, ac
                 else:
                     _DEV_CC_MAJOR, _DEV_SM_COUNT = _ops.device_cc_and_sm(_dev_id)
                     _w0 = (2 * (w1.shape[0] // 2))
-                    _ws_bytes = (((((a.shape[0] * (2 * hidden)) + 15) // 16) * 16) + torch.sym_max((((1048576 * _DEV_SM_COUNT) + ((((a.shape[0] + 31) // 32) * ((_w0 + 31) // 32)) * 4)) + 4096), ((((_w0 + 127) // 128) * 1048576) + 4096)))
+                    _ws_bytes = (((((a.shape[0] * (2 * hidden)) + 15) // 16) * 16) + torch.sym_max((((262144 * _DEV_SM_COUNT) + ((((a.shape[0] + 31) // 32) * ((_w0 + 31) // 32)) * 4)) + 4096), ((((_w0 + 127) // 128) * 1048576) + 4096)))
                 workspace = None if _ws_bytes == 0 else torch.empty((_ws_bytes,), dtype=torch.uint8, device=a.device)
             return (h_out, h_scale_out, z_out, workspace)
         else:
@@ -541,7 +541,7 @@ def allocate_gemm_glu_quantize_outputs(a, w1, a_scale, w1_scale, *, format=0, ac
                     _DEV_CC_MAJOR, _DEV_SM_COUNT = _ops.device_cc_and_sm(_dev_id)
                     _w0 = (w1.shape[0] // 2)
                     _w1 = (2 * _w0)
-                    _ws_bytes = ((((((a.shape[0] * (4 * _w0)) + 15) // 16) * 16) + ((((a.shape[0] * (2 * hidden)) + 15) // 16) * 16)) + torch.sym_max((((1048576 * _DEV_SM_COUNT) + ((((a.shape[0] + 31) // 32) * ((_w1 + 31) // 32)) * 4)) + 4096), ((((_w1 + 127) // 128) * 1048576) + 4096)))
+                    _ws_bytes = ((((((a.shape[0] * (4 * _w0)) + 15) // 16) * 16) + ((((a.shape[0] * (2 * hidden)) + 15) // 16) * 16)) + torch.sym_max((((262144 * _DEV_SM_COUNT) + ((((a.shape[0] + 31) // 32) * ((_w1 + 31) // 32)) * 4)) + 4096), ((((_w1 + 127) // 128) * 1048576) + 4096)))
                 workspace = None if _ws_bytes == 0 else torch.empty((_ws_bytes,), dtype=torch.uint8, device=a.device)
             return (h_out, h_scale_out, None, workspace)
     raise ValueError(f"Invalid format for gemm_glu_quantize: {format}")
@@ -563,7 +563,7 @@ def allocate_gemm_mxfp8_qk_rms_norm_rope_outputs(a, b, a_scale, b_scale, qk_scal
             else:
                 _DEV_CC_MAJOR, _DEV_SM_COUNT = _ops.device_cc_and_sm(_dev_id)
                 _w0 = (3 * (b.shape[0] // 3))
-                _ws_bytes = torch.sym_max((((1048576 * _DEV_SM_COUNT) + ((((a.shape[0] + 31) // 32) * ((_w0 + 31) // 32)) * 4)) + 4096), ((((_w0 + 127) // 128) * 1048576) + 4096))
+                _ws_bytes = torch.sym_max((((262144 * _DEV_SM_COUNT) + ((((a.shape[0] + 31) // 32) * ((_w0 + 31) // 32)) * 4)) + 4096), ((((_w0 + 127) // 128) * 1048576) + 4096))
             workspace = None if _ws_bytes == 0 else torch.empty((_ws_bytes,), dtype=torch.uint8, device=a.device)
         return (q_out, kv_out, z_out, workspace)
     else:
@@ -580,7 +580,7 @@ def allocate_gemm_mxfp8_qk_rms_norm_rope_outputs(a, b, a_scale, b_scale, qk_scal
                 _DEV_CC_MAJOR, _DEV_SM_COUNT = _ops.device_cc_and_sm(_dev_id)
                 _w0 = (b.shape[0] // 3)
                 _w1 = (3 * _w0)
-                _ws_bytes = (((((a.shape[0] * (6 * _w0)) + 15) // 16) * 16) + torch.sym_max((((1048576 * _DEV_SM_COUNT) + ((((a.shape[0] + 31) // 32) * ((_w1 + 31) // 32)) * 4)) + 4096), ((((_w1 + 127) // 128) * 1048576) + 4096)))
+                _ws_bytes = (((((a.shape[0] * (6 * _w0)) + 15) // 16) * 16) + torch.sym_max((((262144 * _DEV_SM_COUNT) + ((((a.shape[0] + 31) // 32) * ((_w1 + 31) // 32)) * 4)) + 4096), ((((_w1 + 127) // 128) * 1048576) + 4096)))
             workspace = None if _ws_bytes == 0 else torch.empty((_ws_bytes,), dtype=torch.uint8, device=a.device)
         return (q_out, kv_out, None, workspace)
 

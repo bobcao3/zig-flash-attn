@@ -2,6 +2,8 @@
 //! `qk_rms_norm_rope`.
 
 const std = @import("std");
+const abi = @import("configs").ops.abi;
+const types = @import("../select/types.zig");
 const bind = @import("../abi/bind.zig");
 const driver = @import("../cuda/driver.zig");
 const device = @import("../cuda/device.zig");
@@ -541,40 +543,25 @@ fn launchRmsNormImpl(p: RmsNormArgs, stream: bind.CUstream) !void {
 
     const dev = try device.getInfo(dev_id);
     const plan = try sel.selectRmsNorm(dev, opts, rows, width);
-    const func = try registry.getOpsFunction(dev_id, plan.kernel_id);
-    if (plan.launch.shared_bytes > 49152) {
-        try registry.ensureDynamicSmem(func, plan.launch.shared_bytes);
-    }
-
-    var x_ptr: u64 = x_dl.addr();
-    var x_stride: u32 = x_view.row_stride;
-    var y_ptr: u64 = out_dl.addr();
-    var y_stride: u32 = out_view.row_stride;
-    var rows_arg: u32 = rows;
-    var width_arg: u32 = width;
-    var a_arg: f32 = @floatCast(p.a);
-    var eps_arg: f32 = @floatCast(p.eps);
-
-    var args: [16]?*anyopaque = .{
-        @ptrCast(&x_ptr),
-        @ptrCast(&x_stride),
-        @ptrCast(&w_ptr),
-        @ptrCast(&w_stride),
-        @ptrCast(&w_group_rows),
-        @ptrCast(&r_ptr),
-        @ptrCast(&r_stride),
-        @ptrCast(&r_group_rows),
-        @ptrCast(&y_ptr),
-        @ptrCast(&y_stride),
-        @ptrCast(&y_scales_ptr),
-        @ptrCast(&y_scale_stride),
-        @ptrCast(&rows_arg),
-        @ptrCast(&width_arg),
-        @ptrCast(&a_arg),
-        @ptrCast(&eps_arg),
-    };
-
-    try driver.launch(func, plan.launch, &args, stream);
+    const func = try registry.getOpsFunctionWithSmem(dev_id, plan.kernel_id, plan.launch.shared_bytes);
+    try driver.launchArgs(abi.RmsNorm, func, plan.launch, stream, .{
+        .x = x_dl.addr(),
+        .x_stride = x_view.row_stride,
+        .w = w_ptr,
+        .w_stride = w_stride,
+        .w_group_rows = w_group_rows,
+        .r = r_ptr,
+        .r_stride = r_stride,
+        .r_group_rows = r_group_rows,
+        .y = out_dl.addr(),
+        .y_stride = out_view.row_stride,
+        .y_scales = y_scales_ptr,
+        .y_scale_stride = y_scale_stride,
+        .rows = rows,
+        .width = width,
+        .a = @floatCast(p.a),
+        .eps = @floatCast(p.eps),
+    });
 }
 
 pub const QkRmsNormRopeParams = struct {
@@ -586,11 +573,6 @@ pub const QkRmsNormRopeParams = struct {
     q_out: bind.MutTensor,
     kv_out: bind.MutTensor,
 };
-
-fn toU32(v: u64) !u32 {
-    if (v > std.math.maxInt(u32)) return error.DimensionOverflow;
-    return @intCast(v);
-}
 
 pub const qk_rms_norm_rope = struct {
     pub const Params = QkRmsNormRopeParams;
@@ -644,10 +626,8 @@ pub const qk_rms_norm_rope = struct {
 
         if (p.head_dim != 64 and p.head_dim != 128 and p.head_dim != 256) return error.UnsupportedHeadDim;
         const head_dim_u: u64 = @intCast(p.head_dim);
-        if (attn_dim % 256 != 0) return error.InvalidAttnDimAlignment;
         if (attn_dim % head_dim_u != 0) return error.InvalidAttnDimAlignment;
         const n_heads = attn_dim / head_dim_u;
-        if (n_heads < 1 or n_heads > 64) return error.InvalidHeadCount;
         if (qk_scales.numel() != n_heads) return error.InvalidScaleCount;
 
         const scales_bf16: u32 = if (qk_scales.isBf16())
@@ -657,31 +637,24 @@ pub const qk_rms_norm_rope = struct {
         else
             return error.UnsupportedScaleDtype;
 
-        const rope_numel = rope.numel();
-        if (rope_numel == 0 or rope_numel % rows != 0) return error.InvalidRopeShape;
-        const rope_width = rope_numel / rows;
-        if (rope_width == 0 or rope_width > head_dim_u or rope_width % 2 != 0) return error.InvalidRopeWidth;
+        const rope_width = try sel.ropeWidth(rope.numel(), rows, head_dim_u);
 
         const dev = try device.getInfo(z.device.device_id);
         const plan = try sel.selectQkRmsNormRope(dev, p.head_dim, rows, attn_dim);
         const func = try registry.getOpsFunction(z.device.device_id, plan.kernel_id);
 
-        var z_addr: u64 = z.addr();
-        var q_addr: u64 = p.q_out.dl.addr();
-        var kv_addr: u64 = p.kv_out.dl.addr();
-        var qk_scales_addr: u64 = qk_scales.addr();
-        var scales_bf16_u: u32 = scales_bf16;
-        var rope_addr: u64 = rope.addr();
-        var rows_u: u32 = try toU32(rows);
-        var attn_dim_u: u32 = try toU32(attn_dim);
-        var rope_width_u: u32 = try toU32(rope_width);
-        var eps_f: f32 = @floatCast(p.eps);
-
-        var args = [_]?*anyopaque{
-            &z_addr,    &q_addr, &kv_addr,    &qk_scales_addr, &scales_bf16_u,
-            &rope_addr, &rows_u, &attn_dim_u, &rope_width_u,   &eps_f,
-        };
-        try driver.launch(func, plan.launch, &args, stream);
+        try driver.launchArgs(abi.QkRope, func, plan.launch, stream, .{
+            .z = z.addr(),
+            .q = p.q_out.dl.addr(),
+            .kv = p.kv_out.dl.addr(),
+            .qk_scales = qk_scales.addr(),
+            .scales_bf16 = scales_bf16,
+            .rope = rope.addr(),
+            .rows = try types.toU32(rows),
+            .attn_dim = try types.toU32(attn_dim),
+            .rope_width = rope_width,
+            .eps = @floatCast(p.eps),
+        });
     }
 };
 

@@ -1,6 +1,7 @@
 //! Host launchers for `quantize_fp8` and `quantize_mxfp8`.
 
 const std = @import("std");
+const abi = @import("configs").ops.abi;
 const bind = @import("../abi/bind.zig");
 const driver = @import("../cuda/driver.zig");
 const device = @import("../cuda/device.zig");
@@ -33,13 +34,39 @@ fn parseElem(dl: *const bind.DLTensor) !select.Element {
     return error.UnsupportedDtype;
 }
 
-fn toU32(v: u64) !u32 {
-    if (v > std.math.maxInt(u32)) return error.DimensionOverflow;
-    return @intCast(v);
+pub fn launchRowwise(
+    dev_id: i32,
+    plan: select.QuantizeFp8Plan,
+    input: u64,
+    codes: u64,
+    scales: u64,
+    rows: u32,
+    width: u32,
+    stream: bind.CUstream,
+) !void {
+    const func = try registry.getOpsFunction(dev_id, plan.kernel_id);
+    if (plan.held) {
+        try driver.launchArgs(abi.QuantizeHeld, func, plan.launch, stream, .{
+            .input = input,
+            .codes = codes,
+            .scales = scales,
+            .width = width,
+        });
+    } else {
+        try driver.launchArgs(abi.QuantizeRow, func, plan.launch, stream, .{
+            .input = input,
+            .codes = codes,
+            .scales = scales,
+            .rows = rows,
+            .width = width,
+        });
+    }
 }
 
-fn isAligned(addr: u64, alignment: u64) bool {
-    return addr % alignment == 0;
+pub fn launchQuantizeFp8RowwiseBf16(dev_id: i32, input: u64, codes: u64, scales: u64, rows: u32, width: u32, stream: bind.CUstream) !void {
+    const dev = try device.getInfo(dev_id);
+    const plan = try select.selectQuantizeFp8(dev, .rowwise, .linear, .bf16, false, false, rows, width);
+    try launchRowwise(dev_id, plan, input, codes, scales, rows, width, stream);
 }
 
 pub const quantize_fp8 = struct {
@@ -157,11 +184,11 @@ pub const quantize_fp8 = struct {
                 if (!x.isContiguous()) return error.ExpectedContiguous;
                 if (ndim < 2 or ndim > 8) return error.InvalidRank;
                 rows = 1;
-                for (0..ndim - 1) |i| rows *= x.dim(i);
+                for (0..ndim - 1) |i| rows = try std.math.mul(u64, rows, x.dim(i));
                 width = x.dim(ndim - 1);
                 if (rows == 0 or width == 0) return;
                 if (width % select.swizzled_chunk_values != 0) return error.InvalidWidthAlignment;
-                if (!isAligned(x.addr(), 16)) return error.UnalignedInput;
+                if (!types.isAligned(x.addr(), 16)) return error.UnalignedInput;
                 if (x.numel() > std.math.maxInt(u32)) return error.TensorTooLarge;
             },
             .tensorwise, .block128, .tile128 => {
@@ -169,7 +196,7 @@ pub const quantize_fp8 = struct {
                 rows = x.dim(0);
                 width = x.dim(1);
                 if (rows == 0 or width == 0) return;
-                if (!isAligned(x.addr(), 16)) return error.UnalignedInput;
+                if (!types.isAligned(x.addr(), 16)) return error.UnalignedInput;
                 if (granularity != .tensorwise and width % select.block128_tile != 0) return error.InvalidWidthAlignment;
                 if (granularity == .tile128 and scale_layout == .swizzled_128x4 and rows % select.block128_tile != 0) {
                     return error.InvalidShapeAlignment;
@@ -181,7 +208,6 @@ pub const quantize_fp8 = struct {
                     if (width % 8 != 0) return error.InvalidWidthAlignment;
                     if (x.stride(1) != 1) return error.ExpectedRowMajor;
                     if ((x.stride(0) * x.elemBytes()) % 16 != 0) return error.UnalignedRowStride;
-                    if (rows * (width / 8) > std.math.maxInt(u32)) return error.TensorTooLarge;
                 }
             },
         }
@@ -195,85 +221,73 @@ pub const quantize_fp8 = struct {
         const dev = try device.getInfo(x.device.device_id);
         const plan = try select.selectQuantizeFp8(dev, granularity, scale_layout, elem, e8m0, dynamic_tw, rows, width);
 
-        var input_addr: u64 = x.addr();
-        var codes_addr: u64 = p.q_out.dl.addr();
-        var rows_u: u32 = try toU32(rows);
-        var width_u: u32 = try toU32(width);
+        const dev_id = x.device.device_id;
+        const input = x.addr();
+        const codes = p.q_out.dl.addr();
+        const m = try types.toU32(rows);
+        const n = try types.toU32(width);
+        const sc = if (p.static_scale != null and granularity == .tensorwise)
+            p.static_scale.?.dl
+        else
+            (p.scale_out orelse return error.MissingScalesOut).dl;
+        if (granularity == .rowwise) return launchRowwise(dev_id, plan, input, codes, sc.addr(), m, n, stream);
 
-        switch (granularity) {
-            .rowwise => {
-                const sc = (p.scale_out orelse return error.MissingScalesOut).dl;
-                const func = try registry.getOpsFunction(x.device.device_id, plan.kernel_id);
-                var scales_addr: u64 = sc.addr();
-                if (plan.held) {
-                    var args = [_]?*anyopaque{ &input_addr, &codes_addr, &scales_addr, &width_u };
-                    try driver.launch(func, plan.launch, &args, stream);
-                } else {
-                    var args = [_]?*anyopaque{ &input_addr, &codes_addr, &scales_addr, &rows_u, &width_u };
-                    try driver.launch(func, plan.launch, &args, stream);
-                }
-            },
-            .tensorwise => {
-                var input_stride_u: u32 = try toU32(x.stride(0));
-                var scale_addr: u64 = 0;
-                var amax_addr: u64 = 0;
-                if (dynamic_tw) {
-                    const sc = (p.scale_out orelse return error.MissingScalesOut).dl;
-                    const amax = (p.amax_scratch orelse return error.MissingAmaxScratch).dl;
-                    scale_addr = sc.addr();
-                    amax_addr = amax.addr();
-                    try driver.memsetD32Async(amax_addr, 0, 1, stream);
-
-                    const amax_func = try registry.getOpsFunction(x.device.device_id, plan.amax_kernel_id.?);
-                    var amax_args = [_]?*anyopaque{ &input_addr, &input_stride_u, &rows_u, &width_u, &amax_addr };
-                    try driver.launch(amax_func, plan.amax_launch.?, &amax_args, stream);
-                } else {
-                    scale_addr = p.static_scale.?.dl.addr();
-                }
-                const q_func = try registry.getOpsFunction(x.device.device_id, plan.kernel_id);
-                var q_args = [_]?*anyopaque{
-                    &input_addr, &input_stride_u, &codes_addr, &rows_u, &width_u, &scale_addr, &amax_addr,
-                };
-                try driver.launch(q_func, plan.launch, &q_args, stream);
-            },
-            .block128 => {
-                const sc = (p.scale_out orelse return error.MissingScalesOut).dl;
-                const func = try registry.getOpsFunction(x.device.device_id, plan.kernel_id);
-                var scales_addr: u64 = sc.addr();
-                if (scale_layout == .linear) {
-                    var input_stride_u: u32 = try toU32(x.stride(0));
-                    var scale_stride_u: u32 = try toU32(sc.stride(1));
-                    var args = [_]?*anyopaque{
-                        &input_addr, &input_stride_u, &codes_addr, &scales_addr, &scale_stride_u, &rows_u, &width_u,
-                    };
-                    try driver.launch(func, plan.launch, &args, stream);
-                } else {
-                    var code_rows_u: u32 = rows_u;
-                    var code_width_u: u32 = width_u;
-                    var scale_width_u: u32 = try toU32(types.alignUp(width, select.atom_blocks * select.block128_tile));
-                    var args = [_]?*anyopaque{
-                        &input_addr, &codes_addr, &scales_addr, &rows_u, &width_u, &code_rows_u, &code_width_u, &scale_width_u,
-                    };
-                    try driver.launch(func, plan.launch, &args, stream);
-                }
-            },
-            .tile128 => {
-                const sc = (p.scale_out orelse return error.MissingScalesOut).dl;
-                const func = try registry.getOpsFunction(x.device.device_id, plan.kernel_id);
-                var scales_addr: u64 = sc.addr();
-                if (scale_layout == .linear) {
-                    var input_stride_u: u32 = try toU32(x.stride(0));
-                    var scale_stride_u: u32 = try toU32(sc.stride(0));
-                    var args = [_]?*anyopaque{
-                        &input_addr, &input_stride_u, &codes_addr, &scales_addr, &scale_stride_u, &rows_u, &width_u,
-                    };
-                    try driver.launch(func, plan.launch, &args, stream);
-                } else {
-                    var scale_width_u: u32 = try toU32(select.atom_blocks * types.ceilDiv(width, select.atom_blocks * select.block128_tile));
-                    var args = [_]?*anyopaque{ &input_addr, &codes_addr, &scales_addr, &width_u, &scale_width_u };
-                    try driver.launch(func, plan.launch, &args, stream);
-                }
-            },
+        const func = try registry.getOpsFunction(dev_id, plan.kernel_id);
+        if (granularity == .tensorwise) {
+            const stride = try types.toU32(x.stride(0));
+            var amax: u64 = 0;
+            if (dynamic_tw) {
+                amax = (p.amax_scratch orelse return error.MissingAmaxScratch).dl.addr();
+                try driver.memsetD32Async(amax, 0, 1, stream);
+                const reduce = try registry.getOpsFunction(dev_id, plan.amax_kernel_id.?);
+                try driver.launchArgs(abi.Amax, reduce, plan.amax_launch.?, stream, .{
+                    .input = input,
+                    .input_stride = stride,
+                    .rows = m,
+                    .width = n,
+                    .amax = amax,
+                });
+            }
+            try driver.launchArgs(abi.QuantizeTensor, func, plan.launch, stream, .{
+                .input = input,
+                .input_stride = stride,
+                .codes = codes,
+                .rows = m,
+                .width = n,
+                .scale = sc.addr(),
+                .amax = amax,
+            });
+        } else if (scale_layout == .linear) {
+            const scale_stride = try types.toU32(sc.stride(if (granularity == .block128) 1 else 0));
+            try driver.launchArgs(abi.QuantizeLinear, func, plan.launch, stream, .{
+                .input = input,
+                .input_stride = try types.toU32(x.stride(0)),
+                .codes = codes,
+                .scales = sc.addr(),
+                .scale_stride = scale_stride,
+                .rows = m,
+                .width = n,
+            });
+        } else if (granularity == .block128) {
+            const scale_width = try types.toU32(types.alignUp(width, select.atom_blocks * select.block128_tile));
+            try driver.launchArgs(abi.QuantizeBlock, func, plan.launch, stream, .{
+                .input = input,
+                .codes = codes,
+                .scales = sc.addr(),
+                .rows = m,
+                .width = n,
+                .code_rows = m,
+                .code_width = n,
+                .scale_width = scale_width,
+            });
+        } else {
+            try driver.launchArgs(abi.QuantizeTile, func, plan.launch, stream, .{
+                .input = input,
+                .codes = codes,
+                .scales = sc.addr(),
+                .width = n,
+                .scale_width = plan.launch.grid[0],
+            });
         }
     }
 };
@@ -363,99 +377,50 @@ pub const quantize_mxfp8 = struct {
         const axis = p.axis_mode;
         const ndim: usize = @intCast(x.ndim);
 
-        var matrices: u64 = 1;
-        var rows: u64 = 0;
-        var width: u64 = 0;
-        switch (axis) {
-            .row => {
-                if (ndim == 2) {
-                    rows = x.dim(0);
-                    width = x.dim(1);
-                } else if (ndim == 3) {
-                    matrices = x.dim(0);
-                    rows = x.dim(1);
-                    width = x.dim(2);
-                } else {
-                    return error.InvalidRank;
-                }
-            },
-            .col, .dual => {
-                if (ndim != 2) return error.InvalidRank;
-                rows = x.dim(0);
-                width = x.dim(1);
-            },
-        }
-
+        if (ndim != 2 and !(axis == .row and ndim == 3)) return error.InvalidRank;
+        const matrices = if (ndim == 3) x.dim(0) else 1;
+        const rows = x.dim(ndim - 2);
+        const width = x.dim(ndim - 1);
         if (matrices == 0 or rows == 0 or width == 0) return;
         if (width % select.swizzled_chunk_values != 0) return error.InvalidWidthAlignment;
-        if (!isAligned(x.addr(), 16)) return error.UnalignedInput;
+        if (!types.isAligned(x.addr(), 16)) return error.UnalignedInput;
         if (x.numel() > std.math.maxInt(u32)) return error.TensorTooLarge;
 
         const dev = try device.getInfo(x.device.device_id);
         const plan = try select.selectQuantizeMxfp8(dev, axis, elem, matrices, rows, width);
         const func = try registry.getOpsFunction(x.device.device_id, plan.kernel_id);
 
-        var input_addr: u64 = x.addr();
-        var rows_u: u32 = try toU32(rows);
-        var width_u: u32 = try toU32(width);
-        var code_width_u: u32 = try toU32(types.alignUp(width, select.atom_rows));
-
-        switch (axis) {
-            .row => {
-                var codes_addr: u64 = p.q_out.dl.addr();
-                var scales_addr: u64 = p.scale_out.dl.addr();
-                const code_rows: u64 = if (ndim == 3) types.alignUp(rows, select.atom_rows) else rows;
-                const scale_width: u64 = types.alignUp(width, select.atom_blocks * select.mxfp8_block);
-                var code_rows_u: u32 = try toU32(code_rows);
-                var scale_width_u: u32 = try toU32(scale_width);
-                var args = [_]?*anyopaque{
-                    &input_addr,
-                    &codes_addr,
-                    &scales_addr,
-                    &rows_u,
-                    &width_u,
-                    &code_rows_u,
-                    &code_width_u,
-                    &scale_width_u,
-                };
-                try driver.launch(func, plan.launch, &args, stream);
-            },
-            .col => {
-                var row_codes_addr: u64 = 0;
-                var row_scales_addr: u64 = 0;
-                var col_codes_addr: u64 = p.q_out.dl.addr();
-                var col_scales_addr: u64 = p.scale_out.dl.addr();
-                var args = [_]?*anyopaque{
-                    &input_addr,
-                    &row_codes_addr,
-                    &row_scales_addr,
-                    &col_codes_addr,
-                    &col_scales_addr,
-                    &rows_u,
-                    &width_u,
-                    &code_width_u,
-                };
-                try driver.launch(func, plan.launch, &args, stream);
-            },
-            .dual => {
-                const cq = p.col_q_out orelse return error.MissingColumnValuesOut;
-                const cs = p.col_scale_out orelse return error.MissingColumnScalesOut;
-                var row_codes_addr: u64 = p.q_out.dl.addr();
-                var row_scales_addr: u64 = p.scale_out.dl.addr();
-                var col_codes_addr: u64 = cq.dl.addr();
-                var col_scales_addr: u64 = cs.dl.addr();
-                var args = [_]?*anyopaque{
-                    &input_addr,
-                    &row_codes_addr,
-                    &row_scales_addr,
-                    &col_codes_addr,
-                    &col_scales_addr,
-                    &rows_u,
-                    &width_u,
-                    &code_width_u,
-                };
-                try driver.launch(func, plan.launch, &args, stream);
-            },
+        const m = try types.toU32(rows);
+        const n = try types.toU32(width);
+        const code_width = try types.toU32(types.alignUp(width, select.atom_rows));
+        const codes = p.q_out.dl.addr();
+        const scales = p.scale_out.dl.addr();
+        if (axis == .row) {
+            const code_rows = if (ndim == 3) try types.toU32(types.alignUp(rows, select.atom_rows)) else m;
+            try driver.launchArgs(abi.QuantizeBlock, func, plan.launch, stream, .{
+                .input = x.addr(),
+                .codes = codes,
+                .scales = scales,
+                .rows = m,
+                .width = n,
+                .code_rows = code_rows,
+                .code_width = code_width,
+                .scale_width = code_width,
+            });
+        } else {
+            const dual = axis == .dual;
+            const col_codes = if (dual) (p.col_q_out orelse return error.MissingColumnValuesOut).dl.addr() else codes;
+            const col_scales = if (dual) (p.col_scale_out orelse return error.MissingColumnScalesOut).dl.addr() else scales;
+            try driver.launchArgs(abi.QuantizeColumn, func, plan.launch, stream, .{
+                .input = x.addr(),
+                .row_codes = if (dual) codes else 0,
+                .row_scales = if (dual) scales else 0,
+                .col_codes = col_codes,
+                .col_scales = col_scales,
+                .rows = m,
+                .width = n,
+                .code_width = code_width,
+            });
         }
     }
 };

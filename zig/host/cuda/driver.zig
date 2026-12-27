@@ -38,7 +38,7 @@ pub const CUlaunchAttribute = extern struct {
         cluster_dim: extern struct { x: u32, y: u32, z: u32 },
         programmatic_stream_serialization_allowed: i32,
         pad: [64]u8,
-    },
+    } align(8),
 };
 
 pub const CUlaunchConfig = extern struct {
@@ -54,9 +54,12 @@ pub const CUlaunchConfig = extern struct {
     num_attrs: u32,
 };
 
-pub const CUtensorMap = extern struct {
-    bytes: [128]u8 align(64) = @splat(0),
-};
+pub const CUtensorMap = @import("configs").ops.TensorMap;
+
+comptime {
+    if (@alignOf(CUlaunchAttribute) != 8 or @offsetOf(CUlaunchAttribute, "value") != 8 or @sizeOf(CUlaunchAttribute) != 72)
+        @compileError("CUlaunchAttribute layout mismatch");
+}
 
 const FnCuInit = *const fn (u32) callconv(.c) CUresult;
 const FnCuDeviceGetAttribute = *const fn (*i32, i32, CUdevice) callconv(.c) CUresult;
@@ -191,6 +194,15 @@ pub fn get() !*const Driver {
     g_driver = drv;
     init_state.store(2, .release);
     return &g_driver;
+}
+
+pub fn launchArgs(comptime Args: type, func: CUfunction, cfg: types.LaunchConfig, stream: CUstream, args: Args) !void {
+    const field_names = @typeInfo(Args).@"struct".field_names;
+    var params: [field_names.len]?*anyopaque = undefined;
+    inline for (field_names, 0..) |fname, i| {
+        params[i] = @ptrCast(@constCast(&@field(args, fname)));
+    }
+    try launch(func, cfg, &params, stream);
 }
 
 pub fn launch(

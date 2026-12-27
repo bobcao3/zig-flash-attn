@@ -267,7 +267,7 @@ inline fn storeChunk(
         chunk = epilogue.addChunk(chunk, residual[index]);
     }
     const out: [*]addrspace(.global) Chunk = @ptrFromInt(output.out);
-    out[(@as(u64, row) * output.out_stride + column) / 8] = chunk;
+    hw_base.cache.storeWordsCs(out, (@as(u64, row) * output.out_stride + column) / 8, chunk);
 }
 
 pub fn Tiled(comptime kind: Kind, comptime tiling: Tiling) type {
@@ -415,7 +415,7 @@ pub fn Tiled(comptime kind: Kind, comptime tiling: Tiling) type {
                             initial_col,
                         );
                         inline for (0..tiling.stages - 1) |stage| {
-                            if (stage < k_tiles) fast_copy.tilePrologue(stage);
+                            if (stage < k_tiles) fast_copy.tile(stage);
                             cp_async.commitGroup();
                         }
                         cp_async.waitGroup(tiling.stages - 2);
@@ -590,16 +590,6 @@ pub fn Tiled(comptime kind: Kind, comptime tiling: Tiling) type {
         inline fn liveFragments(rows: u32, warp_row: u32) u32 {
             const row_fragments = (rows + 15) / 16;
             return @min(tiling.warp_m / 16, (row_fragments -| warp_row + warps_m - 1) / warps_m);
-        }
-
-        inline fn tileOf(problem: Problem) Position {
-            return rasterPosition(
-                problem.panel,
-                problem.by_columns != 0,
-                @workGroupId(0) / problem.splits,
-                (problem.m + tiling.tile_m - 1) / tiling.tile_m,
-                (problem.columns + block_columns - 1) / block_columns,
-            );
         }
 
         /// A long chain of `mma` instructions into one FP32 accumulator loses precision, so
@@ -799,18 +789,6 @@ pub fn Tiled(comptime kind: Kind, comptime tiling: Tiling) type {
                 return res;
             }
 
-            inline fn tilePrologue(copy: *@This(), comptime stage: u32) void {
-                const src_off = stage * tiling.tile_k * 2;
-                inline for (0..a_passes) |pass| {
-                    const source: *addrspace(.global) const Chunk = @ptrCast(@alignCast(copy.a_rows[pass]));
-                    cpAsyncCg128BOff(copy.a_smem, stage * a_stage_bytes + pass * pass_bytes, source, src_off);
-                }
-                inline for (0..b_passes) |pass| {
-                    const source: *addrspace(.global) const Chunk = @ptrCast(@alignCast(copy.b_rows[pass]));
-                    cpAsyncCg128BOff(copy.b_smem, stage * b_stage_bytes + pass * pass_bytes, source, src_off);
-                }
-            }
-
             inline fn tile(copy: *@This(), comptime refill_stage: u32) void {
                 const src_off = refill_stage * tiling.tile_k * 2;
                 inline for (0..a_passes) |pass| {
@@ -996,15 +974,26 @@ pub fn Tiled(comptime kind: Kind, comptime tiling: Tiling) type {
             return chunk.*;
         }
 
-        inline fn storeStreamingChunk(dst: *addrspace(.global) Chunk, chunk: Chunk) void {
-            asm volatile ("st.global.cs.v4.u32 [%[p]], {%[x], %[y], %[z], %[w]};"
-                :
-                : [p] "l" (dst),
-                  [x] "r" (chunk[0]),
-                  [y] "r" (chunk[1]),
-                  [z] "r" (chunk[2]),
-                  [w] "r" (chunk[3]),
-                : .{ .memory = true });
+        inline fn storePass(
+            comptime activation: Activation,
+            staged: *addrspace(.shared) const Staged,
+            output: Output,
+            m: u32,
+            columns: u32,
+            tile_row: u32,
+            tile_column: u32,
+            index: u32,
+        ) void {
+            const chunk_columns = block_columns / 8;
+            const local_row = index / chunk_columns;
+            const local_column = (index % chunk_columns) * 8;
+            const row = tile_row + local_row;
+            const column = tile_column + local_column;
+            if (row < m and column < columns) {
+                const values = chunkAt(staged, local_row, local_column);
+                const gates = if (kind == .gated) chunkAt(staged, local_row, half + local_column) else undefined;
+                storeChunk(kind, activation, output, values, gates, row, column);
+            }
         }
 
         inline fn store(
@@ -1020,26 +1009,22 @@ pub fn Tiled(comptime kind: Kind, comptime tiling: Tiling) type {
             const passes = tiling.tile_m * chunk_columns / threads;
             comptime std.debug.assert(passes * threads == tiling.tile_m * chunk_columns);
             const tid = @workItemId(0);
-            const out: [*]addrspace(.global) Chunk = @ptrFromInt(output.out);
-            inline for (0..passes) |pass| {
-                const index = tid + @as(u32, pass) * threads;
-                const local_row = index / chunk_columns;
-                const local_column = (index % chunk_columns) * 8;
-                const row = tile_row + local_row;
-                const column = tile_column + local_column;
-                if (row < m and column < columns) {
-                    var chunk = chunkAt(staged, local_row, local_column);
-                    chunk = if (kind == .gated) epilogue.gateChunk(
-                        activation,
-                        chunkAt(staged, local_row, half + local_column),
-                        chunk,
-                    ) else epilogue.activateChunk(activation, chunk);
-                    if (output.residual != 0) {
-                        const residual: [*]addrspace(.global) const Chunk = @ptrFromInt(output.residual);
-                        const res_chunk = residual[(@as(u64, row) * output.residual_stride + column) / 8];
-                        chunk = epilogue.addChunk(chunk, res_chunk);
+            // A GELU expands to many instructions. Keep the cheap store fully
+            // unrolled, and overlap two independent chunks for activations.
+            // On Hopper (`sm_90`), omitting the single-trip loop header on
+            // `.none` preserves `LDSM`/`HMMA` overlap in `ptxas`.
+            if (comptime activation == .none and nvptx.gpu.sm == 90) {
+                inline for (0..passes) |pass| {
+                    storePass(activation, staged, output, m, columns, tile_row, tile_column, tid + @as(u32, pass) * threads);
+                }
+            } else {
+                const batch = if (activation == .none) passes else if (passes % 2 == 0) 2 else 1;
+                comptime std.debug.assert(passes % batch == 0);
+                var first: u32 = 0;
+                while (first < passes) : (first += batch) {
+                    inline for (0..batch) |offset| {
+                        storePass(activation, staged, output, m, columns, tile_row, tile_column, tid + (first + @as(u32, offset)) * threads);
                     }
-                    storeStreamingChunk(&out[(@as(u64, row) * output.out_stride + column) / 8], chunk);
                 }
             }
         }
@@ -1084,10 +1069,10 @@ pub fn FewRowsGemm(comptime kind: Kind, comptime shape: FewRows) type {
                     const column = k_turn * warp_k + sources.thread_in_group * (warp_k / 4) +
                         @as(u32, h) * 8;
                     const in_k = column < sources.k;
-                    loaded.low[h] = loadChunk(sources.low, column, in_k, sources.low_valid);
-                    loaded.high[h] = loadChunk(sources.high, column, in_k, sources.high_valid);
+                    loaded.low[h] = loadChunk(true, sources.low, column, in_k, sources.low_valid);
+                    loaded.high[h] = loadChunk(true, sources.high, column, in_k, sources.high_valid);
                     inline for (&loaded.a, sources.a, sources.a_valid) |*chunks, row, valid| {
-                        chunks[h] = loadChunk(row, column, in_k, valid);
+                        chunks[h] = loadChunk(false, row, column, in_k, valid);
                     }
                 }
                 return loaded;
@@ -1123,10 +1108,10 @@ pub fn FewRowsGemm(comptime kind: Kind, comptime shape: FewRows) type {
             }
         };
 
-        inline fn loadChunk(row: Global, column: u32, in_k: bool, valid: bool) Chunk {
+        inline fn loadChunk(comptime streaming: bool, row: Global, column: u32, in_k: bool, valid: bool) Chunk {
             const chunk: *addrspace(.global) const Chunk =
                 @ptrCast(@alignCast(row + if (in_k) column else 0));
-            const loaded = chunk.*;
+            const loaded = if (streaming) nvptx.cache.load(.{ .operator = .cache_streaming }, chunk) else chunk.*;
             return if (in_k and valid) loaded else @splat(0);
         }
 
