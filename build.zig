@@ -121,6 +121,11 @@ pub fn build(b: *std.Build) void {
         "bundle-bitwise-hashes-only",
         "Ship only SHA-256 hashes (omit .bin files) for .bitwise cases in test-bundle",
     ) orelse false;
+    const report_runs = b.option([]const []const u8, "runs", "JSONL run directories or files for `zig build report` (priority order)");
+    const report_baseline = b.option([]const []const u8, "baseline", "Baseline JSONL directories or files for delta computation in `zig build report`");
+    const report_cubins = b.option([]const u8, "cubins", "Cubin directory for SHA-256 freshness checking in `zig build report`");
+    const report_out_json = b.option([]const u8, "out-json", "Output JSON path for `zig build report` (default: reports/ops_perf_data.json)");
+    const report_out_html = b.option([]const u8, "out-html", "Output HTML path for `zig build report` (default: reports/ops_perf.html)");
 
     const ptxas = ptxas_option orelse b.findProgram(.{ .names = &.{"ptxas"} }) orelse
         b.findProgram(.{ .names = &.{"/usr/local/cuda/bin/ptxas"} }) orelse "ptxas";
@@ -164,6 +169,7 @@ pub fn build(b: *std.Build) void {
     const kit_mod = kit_dep.module("kit");
 
     const dump_json_exe = buildDumpJson(b, native_target, host_optimize, host_artifacts.native_configs_mod, host_artifacts.native_meta_mod);
+    const report_gen_exe = buildReportGen(b, native_target, host_optimize, host_artifacts.native_configs_mod, host_artifacts.native_meta_mod);
     const gpu_runner_exe = buildGpuRunner(
         b,
         host_target,
@@ -346,6 +352,23 @@ pub fn build(b: *std.Build) void {
     bench_run.stdio = .inherit;
     bench_run.has_side_effects = true;
     bench_step.dependOn(&bench_run.step);
+
+    // Report step: aggregate multi-GPU JSONL runs into Platinum JSON + offline HTML
+    const report_step = b.step("report", "Compile multi-GPU JSONL runs into reports/ops_perf_data.json and reports/ops_perf.html");
+    const report_gen_run = b.addRunArtifact(report_gen_exe);
+    if (report_runs) |runs_list| {
+        for (runs_list) |r| report_gen_run.addArg(b.fmt("--runs={s}", .{r}));
+    }
+    if (report_baseline) |base_list| {
+        for (base_list) |bl| report_gen_run.addArg(b.fmt("--baseline={s}", .{bl}));
+    }
+    if (report_cubins) |rc| report_gen_run.addArg(b.fmt("--cubins={s}", .{rc}));
+    if (report_out_json) |oj| report_gen_run.addArg(b.fmt("--out-json={s}", .{oj}));
+    if (report_out_html) |oh| report_gen_run.addArg(b.fmt("--out-html={s}", .{oh}));
+    report_gen_run.addPassthruArgs();
+    report_gen_run.stdio = .inherit;
+    report_gen_run.has_side_effects = true;
+    report_step.dependOn(&report_gen_run.step);
 }
 
 fn matchesFilter(filter: ?[]const u8, op_name: []const u8, family: []const u8) bool {
@@ -513,6 +536,28 @@ fn buildDumpJson(
     });
 }
 
+fn buildReportGen(
+    b: *std.Build,
+    host_target: std.Build.ResolvedTarget,
+    host_optimize: std.lang.Optimize,
+    configs_mod: *std.Build.Module,
+    meta_mod: *std.Build.Module,
+) *std.Build.Step.Compile {
+    return b.addExecutable(.{
+        .name = "report_gen",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/report_gen.zig"),
+            .target = host_target,
+            .optimize = host_optimize,
+            .link_libc = true,
+            .imports = &.{
+                .{ .name = "configs", .module = configs_mod },
+                .{ .name = "host", .module = meta_mod },
+            },
+        }),
+    });
+}
+
 fn buildGpuRunner(
     b: *std.Build,
     host_target: std.Build.ResolvedTarget,
@@ -608,6 +653,21 @@ fn buildTestHost(
         }),
     });
     step.dependOn(&b.addRunArtifact(tui_tests).step);
+
+    const report_gen_tests = b.addTest(.{
+        .name = "report_gen_tests",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/report_gen.zig"),
+            .target = host_target,
+            .optimize = host_optimize,
+            .link_libc = true,
+            .imports = &.{
+                .{ .name = "configs", .module = configs_mod },
+                .{ .name = "host", .module = meta_mod },
+            },
+        }),
+    });
+    step.dependOn(&b.addRunArtifact(report_gen_tests).step);
 }
 
 /// Mixed-architecture bundles include a separate ELF image for each target.

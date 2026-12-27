@@ -1,0 +1,372 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>[zigfa] Cross-Device Operator Performance</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Chivo:wght@600;700&family=IBM+Plex+Mono:wght@400;500;600&family=IBM+Plex+Sans:wght@400;500;600&display=swap">
+<style>
+:root {
+  color-scheme: light dark;
+  --ink-900: #0c1115; --ink-500: #46515d;
+  --paper-100: #f7f4e8; --paper-200: #e7e1cf;
+  --violet-300: #d8d2f2; --violet-500: #9189cc; --violet-700: #514a86;
+  --rose-300: #f2c9d9; --rose-700: #7a405d;
+  --amber-300: #ffd58a; --amber-500: #b5681f; --amber-700: #754214;
+  --sage-300: #c8dfce; --sage-700: #3d6a4c;
+  --teal-300: #c3dedd; --teal-700: #2f6566;
+  --orchid-300: #e6cfe3;
+  --charcoal-950: #0c0c0e; --charcoal-800: #25232c; --charcoal-500: #736c82; --charcoal-300: #b5adba;
+  --lavender: #d2cbf0; --rose: #f0c1d3; --amber: #ffcf78; --sage: #add1ad; --teal: #a2cfc7; --orchid: #d4aacf;
+
+  --canvas: light-dark(var(--paper-100), var(--charcoal-950));
+  --ink: light-dark(var(--ink-900), var(--paper-100));
+  --muted: light-dark(var(--ink-500), var(--charcoal-300));
+  --grid: light-dark(var(--paper-200), var(--charcoal-800));
+  --line: light-dark(var(--ink-900), var(--charcoal-500));
+  --band: light-dark(var(--violet-300), var(--charcoal-800));
+  --pane: color-mix(in srgb, var(--grid) 40%, var(--canvas));
+  --selected: light-dark(var(--violet-700), var(--lavender));
+  --selection: light-dark(var(--violet-300), #444153);
+  --row-hover: color-mix(in srgb, var(--selection) 60%, var(--canvas));
+  --focus: light-dark(var(--amber-500), var(--lavender));
+  --positive: light-dark(var(--violet-700), var(--sage));
+  --negative: light-dark(var(--rose-700), var(--rose));
+  --neutral: light-dark(var(--amber-700), var(--amber));
+
+  --tone-1: light-dark(var(--violet-700), var(--lavender));
+  --tone-2: light-dark(var(--rose-700), var(--rose));
+  --tone-3: light-dark(var(--amber-500), var(--amber));
+  --tone-4: light-dark(var(--sage-700), var(--sage));
+  --tone-5: light-dark(var(--teal-700), var(--teal));
+  --tone-6: light-dark(var(--violet-500), var(--orchid));
+  --block-2: light-dark(var(--rose-300), color-mix(in srgb, var(--rose) 18%, var(--charcoal-950)));
+  --block-3: light-dark(var(--amber-300), color-mix(in srgb, var(--amber) 16%, var(--charcoal-950)));
+  --block-4: light-dark(var(--sage-300), color-mix(in srgb, var(--sage) 18%, var(--charcoal-950)));
+  --series-1: var(--tone-1); --series-2: var(--tone-3); --series-3: var(--tone-5);
+  --series-4: var(--tone-4); --series-5: var(--tone-2); --series-6: var(--tone-6);
+
+  --font-sans: "IBM Plex Sans", ui-sans-serif, system-ui, sans-serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, Consolas, monospace;
+  --font-title: "Chivo", var(--font-sans);
+}
+:root[data-theme="light"] { color-scheme: light; }
+:root[data-theme="dark"] { color-scheme: dark; }
+* { box-sizing: border-box; }
+html, body { margin: 0; padding: 0; background: var(--canvas); color: var(--ink); font: 14px/1.45 var(--font-sans); font-variant-numeric: tabular-nums; }
+button, input, select { font: inherit; color: inherit; border-radius: 0; }
+button { cursor: pointer; }
+:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+.masthead { background: var(--band); border-bottom: 1px solid var(--grid); padding: 0 clamp(12px, 2.5vw, 32px); }
+.masthead-inner { max-width: 1480px; margin: 0 auto; min-height: 48px; display: flex; align-items: center; gap: 16px; flex-wrap: wrap; padding: 6px 0; }
+.brand { font-family: var(--font-mono); font-weight: 600; font-size: 13px; }
+.masthead-title { font-family: var(--font-title); font-weight: 700; font-size: 16px; letter-spacing: -0.02em; }
+.masthead-meta { font-size: 13px; color: var(--muted); margin-left: auto; display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+.theme-btn { background: transparent; border: 1px solid var(--line); padding: 3px 10px; font-size: 12px; font-family: var(--font-mono); }
+.theme-btn:hover { background: var(--row-hover); }
+.workspace { max-width: 1480px; margin: 0 auto; padding: 16px clamp(12px, 2.5vw, 32px) 40px; }
+.toolbar { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; border-bottom: 1px solid var(--grid); padding-bottom: 8px; margin-bottom: 12px; }
+.tabs { display: flex; align-items: center; gap: 2px; flex-wrap: wrap; }
+.tab { background: transparent; border: none; border-bottom: 2px solid transparent; padding: 5px 10px; font-size: 13px; font-weight: 500; color: var(--muted); }
+.tab:hover { color: var(--ink); background: var(--row-hover); }
+.tab.active { color: var(--ink); background: var(--selection); border-bottom-color: var(--selected); font-weight: 600; }
+.controls { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; font-size: 13px; }
+.seg { display: inline-flex; border: 1px solid var(--grid); }
+.seg button { background: transparent; border: none; border-right: 1px solid var(--grid); padding: 4px 10px; font-size: 12px; color: var(--muted); }
+.seg button:last-child { border-right: none; }
+.seg button.active { background: var(--selection); color: var(--ink); font-weight: 600; }
+.filter-input { border: 1px solid var(--line); background: var(--canvas); padding: 4px 8px; font-size: 12px; font-family: var(--font-mono); width: 165px; }
+.select-input { border: 1px solid var(--line); background: var(--canvas); padding: 4px 8px; font-size: 12px; }
+.subbar { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; margin-bottom: 12px; font-size: 13px; }
+.fam-tabs { display: flex; gap: 2px; flex-wrap: wrap; }
+.fam-btn { background: transparent; border: 1px solid transparent; padding: 3px 9px; font-size: 12px; color: var(--muted); }
+.fam-btn:hover { background: var(--row-hover); color: var(--ink); }
+.fam-btn.active { background: var(--selection); color: var(--ink); font-weight: 600; }
+.legend-inline { display: flex; align-items: center; gap: 14px; flex-wrap: wrap; font-size: 12px; color: var(--muted); }
+.dot { display: inline-block; width: 7px; height: 7px; margin-right: 4px; vertical-align: middle; }
+.table-wrap { overflow-x: auto; border-top: 1px solid var(--line); }
+table.matrix { width: 100%; border-collapse: collapse; font-size: 12px; }
+table.matrix th { text-align: left; font-weight: 600; padding: 7px 6px; border-bottom: 1px solid var(--line); background: var(--canvas); position: sticky; top: 0; z-index: 2; vertical-align: bottom; }
+table.matrix th.num, table.matrix td.num { text-align: right; }
+.dev-th-name { font-family: var(--font-title); font-size: 12.5px; display: block; }
+.dev-th-meta { font-family: var(--font-mono); font-size: 10.5px; font-weight: 400; color: var(--muted); display: block; margin-top: 1px; }
+tr.fam-sep td { background: var(--pane); border-top: 1px solid var(--grid); border-bottom: 1px solid var(--grid); padding: 4px 6px; font-family: var(--font-title); font-size: 12px; font-weight: 700; }
+tr.fam-sep .fam-count { font-family: var(--font-mono); font-weight: 400; color: var(--muted); margin-left: 8px; }
+tr.data-row { border-bottom: 1px solid var(--grid); cursor: pointer; }
+tr.data-row:hover { background: var(--row-hover); }
+tr.data-row.selected { background: var(--selection); }
+tr.data-row td { padding: 5px 6px; vertical-align: middle; }
+.op-name { font-family: var(--font-mono); font-weight: 600; font-size: 11.5px; white-space: nowrap; }
+.op-variant { font-family: var(--font-mono); font-size: 10.5px; color: var(--muted); display: block; max-width: 195px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.shape-cell { font-family: var(--font-mono); font-size: 11.5px; white-space: nowrap; }
+.ai-cell { font-family: var(--font-mono); font-size: 11px; color: var(--muted); white-space: nowrap; }
+.perf-cell { min-width: 104px; white-space: nowrap; }
+.perf-top { display: flex; align-items: baseline; justify-content: flex-end; gap: 4px; font-family: var(--font-mono); }
+.perf-primary { font-weight: 600; font-size: 11.5px; }
+.perf-unit { font-size: 10px; color: var(--muted); }
+.perf-sub { display: flex; align-items: center; justify-content: flex-end; gap: 4px; margin-top: 2px; }
+.sol-track { width: 44px; height: 5px; background: var(--grid); flex-shrink: 0; }
+.sol-fill { height: 100%; }
+.sol-pct { font-family: var(--font-mono); font-size: 10.5px; width: 31px; text-align: right; }
+.src-mark { font-family: var(--font-mono); font-size: 10px; color: var(--muted); }
+.cell-empty { color: var(--muted); font-family: var(--font-mono); font-size: 11px; text-align: right; opacity: 0.55; }
+tr.detail-row td { background: var(--pane); border-bottom: 1px solid var(--line); padding: 12px 16px; }
+.detail-head { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; flex-wrap: wrap; margin-bottom: 10px; }
+.detail-id { font-family: var(--font-mono); font-size: 12.5px; font-weight: 600; }
+.detail-stats { font-family: var(--font-mono); font-size: 11.5px; color: var(--muted); }
+table.detail-tbl { width: 100%; border-collapse: collapse; font-size: 11.5px; font-family: var(--font-mono); }
+table.detail-tbl th { text-align: left; font-weight: 600; color: var(--muted); padding: 4px 6px; border-bottom: 1px solid var(--grid); white-space: nowrap; }
+table.detail-tbl th.num, table.detail-tbl td.num { text-align: right; }
+table.detail-tbl td { padding: 4px 6px; border-bottom: 1px solid var(--grid); }
+table.detail-tbl td:not(:first-child) { white-space: nowrap; }
+.pos { color: var(--positive); font-weight: 600; }
+.neg { color: var(--negative); font-weight: 600; }
+.neu { color: var(--neutral); font-weight: 600; }
+.section-head { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; flex-wrap: wrap; border-bottom: 1px solid var(--grid); padding-bottom: 6px; margin: 20px 0 12px; }
+.section-head h2 { font-family: var(--font-title); font-size: 16px; font-weight: 700; margin: 0; }
+.section-sub { font-size: 12.5px; color: var(--muted); }
+.roofline-grid { display: grid; grid-template-columns: minmax(0, 1fr) 310px; gap: 20px; align-items: start; }
+@media (max-width: 980px) { .roofline-grid { grid-template-columns: 1fr; } }
+.roofline-svg-wrap { border: 1px solid var(--grid); background: var(--canvas); padding: 12px 12px 6px; }
+.roofline-side { border-left: 1px solid var(--grid); padding-left: 16px; font-size: 12.5px; }
+.kv-list { display: grid; grid-template-columns: auto 1fr; gap: 4px 12px; font-family: var(--font-mono); font-size: 12px; margin: 8px 0 14px; }
+.kv-k { color: var(--muted); }
+.kv-v { text-align: right; font-weight: 500; }
+.multiples-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(320px, 1fr)); gap: 16px 20px; }
+.mult-item { border-top: 1px solid var(--grid); padding-top: 8px; min-width: 0; overflow: hidden; }
+.mult-title { font-family: var(--font-mono); font-size: 12px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.mult-sub { font-size: 11.5px; color: var(--muted); margin-bottom: 6px; }
+.status-tag { font-family: var(--font-mono); font-size: 11px; padding: 1px 6px; border: 1px solid var(--grid); display: inline-block; white-space: nowrap; }
+.status-tag.warn { background: var(--block-2); border-color: var(--tone-2); font-weight: 600; }
+.status-tag.stale { background: var(--block-3); border-color: var(--tone-3); font-weight: 600; }
+.status-tag.ok { background: var(--block-4); border-color: var(--tone-4); }
+.footnote { margin-top: 20px; padding-top: 10px; border-top: 1px solid var(--grid); font-size: 12px; color: var(--muted); display: flex; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+</style>
+</head>
+<body>
+<div id="root"></div>
+<script id="report-data" type="application/json">__REPORT_DATA_JSON__</script>
+<script>
+(() => {
+  const DATA = JSON.parse(document.getElementById("report-data").textContent);
+  const FAM_ORDER = ["gemm", "attn", "norm", "quantize", "activations", "elementwise"];
+  const FAM_LABELS = { gemm: "GEMM & fused projections", attn: "FlashAttention", norm: "Normalization & RoPE", quantize: "FP8 / MXFP8 quantization", activations: "GLU activations", elementwise: "Elementwise & RNG" };
+  const FAM_SHORT = { gemm: "GEMM", attn: "Attention", norm: "Norm", quantize: "Quantize", activations: "Activations", elementwise: "Elementwise" };
+  const SERIES = ["var(--series-1)", "var(--series-2)", "var(--series-3)", "var(--series-4)", "var(--series-5)", "var(--series-6)"];
+  const FAM_COL = { gemm: SERIES[0], attn: SERIES[1], norm: SERIES[2], quantize: SERIES[3], activations: SERIES[4], elementwise: SERIES[5] };
+  const devCol = (idx) => SERIES[idx % SERIES.length];
+
+  const hashParts = location.hash.replace(/^#/, "").toLowerCase().split(",").filter(Boolean);
+  const state = {
+    theme: hashParts.includes("dark") ? "dark" : hashParts.includes("light") ? "light" : (matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light"),
+    view: ["matrix", "roofline", "scaling", "coverage"].find((v) => hashParts.includes(v)) || "matrix",
+    family: "all",
+    query: "",
+    metric: "throughput_sol",
+    selectedCase: DATA.cases.length ? DATA.cases[0].case_id : null,
+    roofDev: DATA.devices.length ? DATA.devices[DATA.devices.length - 1].id : "",
+    cmpDev: DATA.devices.length > 1 ? DATA.devices[DATA.devices.length - 2].id : "none",
+    activePt: null,
+  };
+
+  const esc = (s) => String(s == null ? "" : s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+  const solCol = (p) => (p >= 65 ? "var(--tone-1)" : p >= 40 ? "var(--tone-3)" : "var(--tone-2)");
+  const fmtUs = (u) => (u >= 1000 ? `${(u / 1000).toFixed(2)} ms` : u >= 100 ? `${u.toFixed(1)} us` : `${u.toFixed(2)} us`);
+  const fmtPrim = (c) => c.regime === "mem_bw"
+    ? { v: c.gbps >= 1000 ? Math.round(c.gbps).toLocaleString("en-US") : c.gbps.toFixed(0), u: "GB/s" }
+    : { v: c.tflops >= 1000 ? Math.round(c.tflops).toLocaleString("en-US") : c.tflops.toFixed(1), u: "TF/s" };
+  const regLabel = (r) => ({ mem_bw: "BW", bf16_tc: "BF16 TC", fp8_tc: "FP8 TC", mxfp8_tc: "MXFP8 TC" }[r] || r);
+  const cleanVar = (r) => r.variant.replace("block128_swizzled_e8m0", "blk128·e8m0").replace("quantize_fp8_block128_f32", "quant·blk128·f32").replace("fast_accum_", "fast_accum · ");
+  const med = (arr) => { if (!arr.length) return 0; const s = [...arr].sort((a, b) => a - b); const m = s.length >> 1; return s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2; };
+
+  function renderMatrix() {
+    const q = state.query.trim().toLowerCase();
+    const rows = DATA.cases.filter((r) => (state.family === "all" || r.family === state.family) && (!q || r.op.toLowerCase().includes(q) || r.case_id.toLowerCase().includes(q) || r.shape.toLowerCase().includes(q)));
+    const famBtns = [`<button class="fam-btn${state.family === "all" ? " active" : ""}" data-fam="all">All (${DATA.cases.length})</button>`];
+    for (const f of FAM_ORDER) {
+      const n = DATA.cases.filter((c) => c.family === f).length;
+      if (n) famBtns.push(`<button class="fam-btn${state.family === f ? " active" : ""}" data-fam="${f}">${FAM_SHORT[f]} (${n})</button>`);
+    }
+    const devThs = DATA.devices.map((d) => {
+      const bw = d.bw >= 1000 ? `${(d.bw / 1000).toFixed(1)}T` : `${d.bw.toFixed(0)}G`;
+      const tc = d.fp8 > 0 ? (d.fp8 >= 1000 ? `${(d.fp8 / 1000).toFixed(1)}P` : `${d.fp8.toFixed(0)}T`) : `${d.bf16.toFixed(0)}T`;
+      return `<th class="num perf-cell"><span class="dev-th-name">${esc(d.short)}</span><span class="dev-th-meta">${esc(d.arch)} · ${bw}/${tc}</span></th>`;
+    }).join("");
+
+    let tbody = "";
+    for (const f of FAM_ORDER) {
+      const items = rows.filter((r) => r.family === f);
+      if (!items.length) continue;
+      tbody += `<tr class="fam-sep"><td colspan="${3 + DATA.devices.length}">${FAM_LABELS[f]}<span class="fam-count">${items.length} shapes</span></td></tr>`;
+      for (const r of items) {
+        const open = state.selectedCase === r.case_id;
+        const cells = DATA.devices.map((d) => {
+          const c = r.results[d.id];
+          if (!c) return `<td class="cell-empty">${d.mxfp8 === 0 && r.compute_unit === "mxfp8_tensor_core" ? "n/a" : "—"}</td>`;
+          const p = fmtPrim(c);
+          const w = Math.min(100, Math.max(2, c.pct_sol));
+          if (state.metric === "latency") {
+            return `<td class="num perf-cell"><div class="perf-top"><span class="perf-primary">${fmtUs(c.us)}</span></div><div class="perf-sub"><span class="src-mark">SoL ${fmtUs(c.t_sol_us)}</span><span class="sol-pct">${c.pct_sol.toFixed(0)}%</span></div></td>`;
+          }
+          if (state.metric === "sol_only") {
+            return `<td class="num perf-cell"><div class="perf-top"><span class="perf-primary">${c.pct_sol.toFixed(1)}%</span><span class="perf-unit">${c.regime === "mem_bw" ? "BW" : "TC"}</span></div><div class="perf-sub"><div class="sol-track" style="width:92px"><div class="sol-fill" style="width:${w}%;background:${solCol(c.pct_sol)}"></div></div></div></td>`;
+          }
+          return `<td class="num perf-cell"><div class="perf-top"><span class="perf-primary">${p.v}</span><span class="perf-unit">${p.u}</span></div><div class="perf-sub"><span class="src-mark">${c.regime === "mem_bw" ? "BW" : "TC"}</span><div class="sol-track"><div class="sol-fill" style="width:${w}%;background:${solCol(c.pct_sol)}"></div></div><span class="sol-pct">${c.pct_sol.toFixed(0)}%</span></div></td>`;
+        }).join("");
+        tbody += `<tr class="data-row${open ? " selected" : ""}" data-case="${esc(r.case_id)}"><td><span class="op-name">${esc(r.op)}</span><span class="op-variant" title="${esc(r.case_id)}">${esc(cleanVar(r))}</span></td><td class="shape-cell">${esc(r.shape)}</td><td class="num ai-cell">${r.ai >= 10 ? r.ai.toFixed(0) : r.ai.toFixed(1)}</td>${cells}</tr>`;
+        if (open) {
+          const drows = DATA.devices.filter((d) => r.results[d.id]).map((d) => {
+            const c = r.results[d.id];
+            const dstr = c.delta == null ? '<span style="color:var(--muted)">—</span>' : `<span class="${c.delta > 0.2 ? "pos" : c.delta < -0.5 ? "neg" : ""}">${c.delta >= 0 ? "+" : ""}${c.delta.toFixed(2)}%</span>`;
+            const fcls = c.freshness === "stale" ? "neu" : "";
+            return `<tr><td>${esc(d.name)}</td><td>${esc(d.arch)}</td><td class="num">${fmtUs(c.us)}</td><td class="num">${fmtUs(c.t_sol_us)}</td><td class="num">${c.tflops > 0 ? c.tflops.toFixed(2) : "—"}</td><td class="num">${c.gbps.toFixed(1)}</td><td class="num" style="font-weight:600">${c.pct_sol.toFixed(1)}%</td><td>${regLabel(c.regime)}</td><td class="num">${dstr}</td><td class="${fcls}">${esc(c.freshness)}${c.git_rev ? ` (${esc(c.git_rev)})` : ""}</td></tr>`;
+          }).join("");
+          tbody += `<tr class="detail-row"><td colspan="${3 + DATA.devices.length}"><div class="detail-head"><span class="detail-id">${esc(r.case_id)}</span><span class="detail-stats">shape ${esc(r.shape)} · ${(r.bytes / 1e6).toFixed(2)} MB · ${r.flops > 0 ? `${(r.flops / 1e9).toFixed(1)} GFLOP` : "0 FLOP"} · AI ${r.ai} FLOP/B</span></div><table class="detail-tbl"><thead><tr><th>Device</th><th>Arch</th><th class="num">Median</th><th class="num">Spec floor</th><th class="num">TF/s</th><th class="num">GB/s</th><th class="num">% SoL</th><th>Regime</th><th class="num">Δ vs base</th><th>Freshness</th></tr></thead><tbody>${drows}</tbody></table></td></tr>`;
+        }
+      }
+    }
+    return `<div class="subbar"><div class="fam-tabs">${famBtns.join("")}</div><div class="legend-inline"><span><span class="dot" style="background:var(--tone-1)"></span>≥65% Spec SoL</span><span><span class="dot" style="background:var(--tone-3)"></span>40–64%</span><span><span class="dot" style="background:var(--tone-2)"></span>&lt;40%</span><span>Click row for detail</span></div></div><div class="table-wrap"><table class="matrix"><thead><tr><th style="min-width:180px">Operation &amp; variant</th><th style="min-width:108px">Shape</th><th class="num" style="min-width:42px">AI</th>${devThs}</tr></thead><tbody>${tbody}</tbody></table></div>`;
+  }
+
+  function renderRoofline() {
+    if (!DATA.devices.length) return "<p>No device runs loaded.</p>";
+    const spec = DATA.devices.find((d) => d.id === state.roofDev) || DATA.devices[0];
+    const cmp = state.cmpDev === "none" ? null : DATA.devices.find((d) => d.id === state.cmpDev && d.id !== spec.id) || null;
+    const pts = DATA.cases.filter((r) => r.results[spec.id] && r.flops > 0 && r.ai > 0).map((r) => ({ r, c: r.results[spec.id] }));
+    const bwOnly = DATA.cases.filter((r) => r.results[spec.id] && (r.flops === 0 || r.ai === 0)).map((r) => ({ r, c: r.results[spec.id] }));
+    const active = pts.find((p) => p.r.case_id === state.activePt) || [...pts].sort((a, b) => b.c.tflops - a.c.tflops)[0] || null;
+
+    const W = 820, H = 430, pad = { l: 58, r: 152, t: 20, b: 48 }, pw = W - pad.l - pad.r, ph = H - pad.t - pad.b;
+    const minAI = 0.1, maxAI = 10000, minTF = 0.05, maxTF = Math.max(spec.fp8 || spec.bf16, cmp ? (cmp.fp8 || cmp.bf16) : 0, 400) * 1.45;
+    const xOf = (ai) => pad.l + ((Math.log10(Math.max(minAI, Math.min(maxAI, ai))) - Math.log10(minAI)) / (Math.log10(maxAI) - Math.log10(minAI))) * pw;
+    const yOf = (tf) => pad.t + ph - ((Math.log10(Math.max(minTF, Math.min(maxTF, tf))) - Math.log10(minTF)) / (Math.log10(maxTF) - Math.log10(minTF))) * ph;
+    const rPath = (s, ceil) => { const bw = s.bw / 1000; const rd = ceil / bw; return `M ${xOf(minAI).toFixed(1)} ${yOf(Math.min(ceil, minAI * bw)).toFixed(1)} L ${xOf(rd).toFixed(1)} ${yOf(ceil).toFixed(1)} L ${xOf(maxAI).toFixed(1)} ${yOf(ceil).toFixed(1)}`; };
+
+    const rBf16 = spec.bf16 / (spec.bw / 1000), rFp8 = spec.fp8 > 0 ? spec.fp8 / (spec.bw / 1000) : null;
+    let svg = "";
+    for (const t of [0.1, 1, 10, 100, 1000, 10000]) svg += `<line x1="${xOf(t)}" y1="${pad.t}" x2="${xOf(t)}" y2="${pad.t + ph}" stroke="var(--grid)"/><text x="${xOf(t)}" y="${pad.t + ph + 16}" text-anchor="middle" fill="var(--muted)" font-size="11" font-family="var(--font-mono)">${t}</text>`;
+    for (const t of [0.1, 1, 10, 100, 1000, 5000].filter((v) => v <= maxTF)) svg += `<line x1="${pad.l}" y1="${yOf(t)}" x2="${pad.l + pw}" y2="${yOf(t)}" stroke="var(--grid)"/><text x="${pad.l - 8}" y="${yOf(t) + 4}" text-anchor="end" fill="var(--muted)" font-size="11" font-family="var(--font-mono)">${t}</text>`;
+    svg += `<line x1="${pad.l}" y1="${pad.t}" x2="${pad.l}" y2="${pad.t + ph}" stroke="var(--line)"/><line x1="${pad.l}" y1="${pad.t + ph}" x2="${pad.l + pw}" y2="${pad.t + ph}" stroke="var(--line)"/>`;
+    const rightLabels = [];
+    if (cmp) {
+      const cc = cmp.fp8 > 0 ? cmp.fp8 : cmp.bf16;
+      svg += `<path d="${rPath(cmp, cc)}" fill="none" stroke="var(--muted)" stroke-width="1.25" stroke-dasharray="4 4" opacity="0.75"/>`;
+      rightLabels.push({ y: yOf(cc) + 3.5, text: `${cmp.short} ${cc.toFixed(0)}T`, fill: "var(--muted)", size: 10 });
+    }
+    svg += `<path d="${rPath(spec, spec.bf16)}" fill="none" stroke="var(--series-3)" stroke-width="1.75"/>`;
+    rightLabels.push({ y: yOf(spec.bf16) + 3.5, text: `BF16 ${spec.bf16.toFixed(0)}T (r=${rBf16.toFixed(0)})`, fill: "var(--series-3)", size: 10 });
+    if (spec.fp8 > 0) {
+      svg += `<path d="${rPath(spec, spec.fp8)}" fill="none" stroke="var(--series-1)" stroke-width="2"/>`;
+      rightLabels.push({ y: yOf(spec.fp8) + 3.5, text: `FP8 ${spec.fp8.toFixed(0)}T (r=${rFp8.toFixed(0)})`, fill: "var(--series-1)", size: 10 });
+    }
+    if (spec.meas_fp8) {
+      svg += `<line x1="${xOf(spec.meas_fp8 / (spec.bw / 1000))}" y1="${yOf(spec.meas_fp8)}" x2="${pad.l + pw}" y2="${yOf(spec.meas_fp8)}" stroke="var(--series-1)" stroke-dasharray="2 3" opacity="0.75"/>`;
+      rightLabels.push({ y: yOf(spec.meas_fp8) + 3.5, text: `cuBLASLt ${spec.meas_fp8.toFixed(0)}T`, fill: "var(--muted)", size: 9.5 });
+    }
+    rightLabels.sort((a, b) => a.y - b.y);
+    for (let li = 1; li < rightLabels.length; li++) {
+      if (rightLabels[li].y - rightLabels[li - 1].y < 13) rightLabels[li].y = rightLabels[li - 1].y + 13;
+    }
+    for (const lb of rightLabels) {
+      svg += `<text x="${pad.l + pw + 6}" y="${lb.y.toFixed(1)}" fill="${lb.fill}" font-size="${lb.size}" font-family="var(--font-mono)">${esc(lb.text)}</text>`;
+    }
+    svg += `<text x="${xOf(0.8)}" y="${yOf(0.8 * (spec.bw / 1000)) - 14}" fill="var(--ink)" font-size="10.5" font-family="var(--font-mono)" style="paint-order:stroke;stroke:var(--canvas);stroke-width:4">HBM ${spec.bw.toFixed(0)} GB/s</text>`;
+    for (const p of pts) {
+      const cx = xOf(p.r.ai), cy = yOf(Math.max(minTF, p.c.tflops)), sel = active && active.r.case_id === p.r.case_id, col = FAM_COL[p.r.family] || SERIES[0];
+      const fill = sel ? col : "var(--canvas)", sw = sel ? 2.2 : 1.7;
+      if (p.r.family === "gemm") svg += `<rect data-pt="${esc(p.r.case_id)}" x="${cx - (sel ? 5.5 : 4)}" y="${cy - (sel ? 5.5 : 4)}" width="${sel ? 11 : 8}" height="${sel ? 11 : 8}" fill="${fill}" stroke="${col}" stroke-width="${sw}" style="cursor:pointer"><title>${esc(p.r.case_id)}: ${p.c.tflops} TF/s (${p.c.pct_sol}% SoL)</title></rect>`;
+      else if (p.r.family === "attn") svg += `<polygon data-pt="${esc(p.r.case_id)}" points="${cx},${cy - (sel ? 6 : 4.8)} ${cx + (sel ? 6 : 4.8)},${cy} ${cx},${cy + (sel ? 6 : 4.8)} ${cx - (sel ? 6 : 4.8)},${cy}" fill="${fill}" stroke="${col}" stroke-width="${sw}" style="cursor:pointer"><title>${esc(p.r.case_id)}: ${p.c.tflops} TF/s (${p.c.pct_sol}% SoL)</title></polygon>`;
+      else svg += `<circle data-pt="${esc(p.r.case_id)}" cx="${cx}" cy="${cy}" r="${sel ? 5.2 : 3.6}" fill="${fill}" stroke="${col}" stroke-width="${sw}" style="cursor:pointer"><title>${esc(p.r.case_id)}: ${p.c.gbps} GB/s (${p.c.pct_sol}% SoL)</title></circle>`;
+    }
+
+    const devBtns = DATA.devices.map((d) => `<button class="fam-btn${d.id === spec.id ? " active" : ""}" data-rdev="${esc(d.id)}">${esc(d.short)} (${esc(d.arch)})</button>`).join("");
+    const cmpOpts = `<option value="none">None</option>` + DATA.devices.filter((d) => d.id !== spec.id).map((d) => `<option value="${esc(d.id)}"${state.cmpDev === d.id ? " selected" : ""}>${esc(d.short)} (${esc(d.arch)})</option>`).join("");
+    const sideDetail = active ? `<div style="border-top:1px solid var(--grid);padding-top:10px"><div class="op-name">${esc(active.r.op)}</div><div class="op-variant" style="max-width:none">${esc(cleanVar(active.r))} · ${esc(active.r.shape)}</div><div class="kv-list"><span class="kv-k">Median</span><span class="kv-v">${fmtUs(active.c.us)}</span><span class="kv-k">Spec floor</span><span class="kv-v">${fmtUs(active.c.t_sol_us)}</span><span class="kv-k">% Spec SoL</span><span class="kv-v" style="color:${solCol(active.c.pct_sol)};font-weight:700">${active.c.pct_sol.toFixed(1)}%</span><span class="kv-k">Achieved TF/s</span><span class="kv-v">${active.c.tflops.toFixed(2)}</span><span class="kv-k">Achieved GB/s</span><span class="kv-v">${active.c.gbps.toFixed(1)}</span><span class="kv-k">AI</span><span class="kv-v">${active.r.ai} FLOP/B</span><span class="kv-k">Regime</span><span class="kv-v">${regLabel(active.c.regime)}</span></div></div>` : "";
+    const bwList = bwOnly.slice(0, 8).map((x) => `<div style="display:flex;justify-content:space-between;font:11.5px var(--font-mono);padding:2px 0;border-bottom:1px solid var(--grid)"><span>${esc(x.r.op)} ${esc(x.r.shape)}</span><span>${x.c.gbps.toFixed(0)}G (${x.c.pct_sol.toFixed(0)}%)</span></div>`).join("");
+
+    const specRows = DATA.devices.map((d) => {
+      const cs = DATA.cases.filter((r) => r.results[d.id]).map((r) => ({ r, c: r.results[d.id] }));
+      const pBW = Math.max(0, ...cs.filter((x) => x.c.regime === "mem_bw").map((x) => x.c.gbps));
+      const pBF = Math.max(0, ...cs.filter((x) => x.r.compute_unit === "bf16_tensor_core").map((x) => x.c.tflops));
+      const pF8 = Math.max(0, ...cs.filter((x) => x.r.compute_unit === "fp8_tensor_core" || x.r.compute_unit === "mxfp8_tensor_core").map((x) => x.c.tflops));
+      const sols = cs.map((x) => x.c.pct_sol);
+      return `<tr class="data-row${d.id === spec.id ? " selected" : ""}" data-rdev="${esc(d.id)}"><td><span class="op-name">${esc(d.name)}</span><span class="op-variant">${esc(d.env)} · ${cs.length}/${DATA.cases.length} shapes</span></td><td class="shape-cell">${esc(d.arch)}</td><td class="num shape-cell">${d.sms}</td><td class="num shape-cell">${Math.round(d.bw).toLocaleString("en-US")} GB/s</td><td class="num shape-cell">${d.bf16.toFixed(0)} TF/s</td><td class="num shape-cell">${d.fp8 > 0 ? `${d.fp8.toFixed(0)} TF/s` : "n/a"}</td><td class="num shape-cell">${pBW > 0 ? `${pBW.toFixed(0)}G` : "—"} / ${pBF > 0 ? `${pBF.toFixed(0)}T` : "—"} / ${pF8 > 0 ? `${pF8.toFixed(0)}T` : "—"}</td><td class="num shape-cell" style="font-weight:600">${med(sols).toFixed(1)}% / ${Math.max(0, ...sols).toFixed(1)}%</td></tr>`;
+    }).join("");
+
+    return `<div class="subbar"><div class="fam-tabs">${devBtns}</div><div class="controls"><label style="font-size:12px;color:var(--muted)">Overlay: <select id="cmp-sel" class="select-input">${cmpOpts}</select></label></div></div><div class="roofline-grid"><div class="roofline-svg-wrap"><svg viewBox="0 0 ${W} ${H}" width="100%" style="display:block">${svg}</svg><div class="legend-inline" style="padding:6px"><span><span class="dot" style="background:${FAM_COL.gemm}"></span>GEMM (■)</span><span><span class="dot" style="background:${FAM_COL.attn}"></span>Attention (◆)</span><span><span class="dot" style="background:${FAM_COL.norm}"></span>Norm (●)</span><span><span class="dot" style="background:${FAM_COL.activations}"></span>Activations (●)</span><span><span class="dot" style="background:${FAM_COL.elementwise}"></span>Elementwise (●)</span></div></div><div class="roofline-side"><div style="font-family:var(--font-title);font-weight:700;font-size:14px">${esc(spec.name)}</div><div style="color:var(--muted);font-size:12px;margin-bottom:8px">${esc(spec.arch)} · ${spec.sms} SMs · ${esc(spec.env)}${spec.git_rev ? ` · ${esc(spec.git_rev)}` : ""}</div>${sideDetail}${bwList ? `<div style="border-top:1px solid var(--grid);padding-top:8px"><div style="font-weight:600;font-size:12px;margin-bottom:4px">Zero-FLOP BW ops (AI = 0)</div>${bwList}</div>` : ""}</div></div><div class="section-head"><h2>Device spec-sheet ceilings &amp; achieved peaks</h2><span class="section-sub">Evaluated against sol_bench.known_device_specs</span></div><div class="table-wrap"><table class="matrix"><thead><tr><th>Device</th><th>Arch</th><th class="num">SMs</th><th class="num">Spec BW</th><th class="num">Spec BF16</th><th class="num">Spec FP8</th><th class="num">Peak (BW / BF16 / FP8)</th><th class="num">Med / Max % SoL</th></tr></thead><tbody>${specRows}</tbody></table></div>`;
+  }
+
+  function renderScaling() {
+    const groups = new Map();
+    for (const c of DATA.cases) {
+      if (!c.dynamic_group) continue;
+      if (!groups.has(c.dynamic_group)) groups.set(c.dynamic_group, []);
+      groups.get(c.dynamic_group).push(c);
+    }
+    const multi = [...groups.entries()].filter(([, arr]) => arr.length >= 2);
+    const leg = DATA.devices.map((d, idx) => `<span><span class="dot" style="background:${devCol(idx)}"></span>${esc(d.short)} (${esc(d.arch)})</span>`).join("");
+    const W = 310, H = 148, pad = { l: 34, r: 16, t: 10, b: 24 }, pw = W - pad.l - pad.r, ph = H - pad.t - pad.b;
+    const cards = multi.map(([gname, raw]) => {
+      const arr = [...raw].sort((a, b) => a.dynamic_extent - b.dynamic_extent);
+      const xAt = (i) => arr.length === 1 ? pad.l + pw / 2 : pad.l + (i / (arr.length - 1)) * pw;
+      const yAt = (p) => pad.t + ph - (Math.min(100, Math.max(0, p)) / 100) * ph;
+      let svg = "";
+      for (const v of [0, 25, 50, 75, 100]) {
+        svg += `<line x1="${pad.l}" y1="${yAt(v)}" x2="${pad.l + pw}" y2="${yAt(v)}" stroke="var(--grid)"/>`;
+        if (v % 50 === 0) svg += `<text x="${pad.l - 6}" y="${yAt(v) + 3.5}" text-anchor="end" fill="var(--muted)" font-size="10" font-family="var(--font-mono)">${v}%</text>`;
+      }
+      arr.forEach((r, i) => { svg += `<text x="${xAt(i)}" y="${H - 6}" text-anchor="middle" fill="var(--muted)" font-size="10" font-family="var(--font-mono)">${r.dynamic_extent}</text>`; });
+      DATA.devices.forEach((d, di) => {
+        const pts = arr.map((r, i) => r.results[d.id] ? { i, p: r.results[d.id].pct_sol } : null).filter(Boolean);
+        if (!pts.length) return;
+        const path = pts.map((pt, k) => `${k === 0 ? "M" : "L"} ${xAt(pt.i).toFixed(1)} ${yAt(pt.p).toFixed(1)}`).join(" ");
+        svg += `<path d="${path}" fill="none" stroke="${devCol(di)}" stroke-width="1.75"/>`;
+        for (const pt of pts) svg += `<circle cx="${xAt(pt.i)}" cy="${yAt(pt.p)}" r="2.6" fill="${devCol(di)}"><title>${esc(d.short)} @ ${arr[pt.i].shape}: ${pt.p.toFixed(1)}% SoL</title></circle>`;
+      });
+      return `<div class="mult-item"><div class="mult-title" title="${esc(gname)}">${esc(gname)}</div><div class="mult-sub">${esc(arr[0].op)} · ${arr.map((x) => x.dynamic_extent).join(" → ")}</div><svg viewBox="0 0 ${W} ${H}" width="100%" style="display:block">${svg}</svg></div>`;
+    }).join("");
+    return `<div class="subbar"><div class="legend-inline">${leg}</div><span style="font-size:12px;color:var(--muted)">Shared Y-axis: 0–100% Spec SoL</span></div><div class="multiples-grid">${cards}</div>`;
+  }
+
+  function renderCoverage() {
+    const totT = DATA.coverage.reduce((s, o) => s + o.tests, 0);
+    const totB = DATA.coverage.reduce((s, o) => s + o.benchmarks, 0);
+    const zero = DATA.coverage.filter((o) => o.benchmarks === 0).length;
+    const devMap = new Map(DATA.devices.map((d) => [d.id, d.short]));
+    const rows = DATA.coverage.map((o) => {
+      const devs = o.devices_benched.length ? o.devices_benched.map((id) => devMap.get(id) || id).join(" · ") : "—";
+      const st = o.benchmarks === 0 ? '<span class="status-tag warn">no bench</span>' : '<span class="status-tag ok">test + bench</span>';
+      return `<tr class="data-row" style="cursor:default"><td class="op-name">${esc(o.op)}</td><td class="shape-cell" style="color:var(--muted)">${esc(FAM_SHORT[o.family] || o.family)}</td><td class="num shape-cell">${o.tests}</td><td class="num shape-cell" style="font-weight:${o.benchmarks === 0 ? 700 : 400}">${o.benchmarks}</td><td>${st}</td><td class="ai-cell">${esc(devs)}</td></tr>`;
+    }).join("");
+    return `<div class="subbar"><div><strong>${DATA.coverage.length} / ${DATA.coverage.length} ops have verify tests</strong> (${totT} total) · <span class="${zero ? "neg" : "pos"}">${zero} ops missing benchmarks</span> (${totB} benchmark shapes)</div></div><div class="table-wrap"><table class="matrix"><thead><tr><th>Registered Op (ops_table.zig)</th><th>Family</th><th class="num">Tests</th><th class="num">Benchmarks</th><th>Status</th><th>Devices measured in this report</th></tr></thead><tbody>${rows}</tbody></table></div>`;
+  }
+
+  function render() {
+    document.documentElement.dataset.theme = state.theme;
+    const zeroBench = DATA.coverage.filter((o) => o.benchmarks === 0).length;
+    const totTests = DATA.coverage.reduce((s, o) => s + o.tests, 0);
+    const matrixControls = state.view === "matrix" ? `<div class="controls"><div class="seg"><button data-metric="throughput_sol" class="${state.metric === "throughput_sol" ? "active" : ""}">Throughput + SoL</button><button data-metric="latency" class="${state.metric === "latency" ? "active" : ""}">Latency (us)</button><button data-metric="sol_only" class="${state.metric === "sol_only" ? "active" : ""}">% SoL bar</button></div><input id="q-in" class="filter-input" type="search" placeholder="Filter op or shape..." value="${esc(state.query)}"></div>` : "";
+    const body = state.view === "matrix" ? renderMatrix() : state.view === "roofline" ? renderRoofline() : state.view === "scaling" ? renderScaling() : renderCoverage();
+    document.getElementById("root").innerHTML = `<div class="app"><header class="masthead"><div class="masthead-inner"><span class="brand">[zigfa]</span><span class="masthead-title">Operator Performance Across Tested GPUs</span><div class="masthead-meta"><span>${DATA.devices.length} GPUs · ${DATA.coverage.length} ops · ${DATA.cases.length} shapes · ${totTests} verify tests</span><button id="theme-toggle" class="theme-btn">${state.theme === "light" ? "Dark" : "Light"}</button></div></div></header><main class="workspace"><div class="toolbar"><nav class="tabs"><button class="tab${state.view === "matrix" ? " active" : ""}" data-view="matrix">Matrix</button><button class="tab${state.view === "roofline" ? " active" : ""}" data-view="roofline">Roofline</button><button class="tab${state.view === "scaling" ? " active" : ""}" data-view="scaling">Shape Scaling</button><button class="tab${state.view === "coverage" ? " active" : ""}" data-view="coverage">Coverage${zeroBench ? ` (${zeroBench} gaps)` : " (20/20)"}</button></nav>${matrixControls}</div>${body}<footer class="footnote"><span>Generated by zig build report (tests/report_gen.zig) · % SoL evaluated against official dense NVIDIA datasheet ceilings (tests/sol_bench.zig).</span><span>${DATA.cubins_checked ? `${DATA.cubins_checked} cubin hashes checked` : "cubin freshness unchecked"}</span></footer></main></div>`;
+
+    document.getElementById("theme-toggle").onclick = () => { state.theme = state.theme === "light" ? "dark" : "light"; render(); };
+    document.querySelectorAll("[data-view]").forEach((b) => (b.onclick = () => { state.view = b.dataset.view; render(); }));
+    document.querySelectorAll("[data-metric]").forEach((b) => (b.onclick = () => { state.metric = b.dataset.metric; render(); }));
+    document.querySelectorAll("[data-fam]").forEach((b) => (b.onclick = () => { state.family = b.dataset.fam; render(); }));
+    document.querySelectorAll("[data-case]").forEach((tr) => (tr.onclick = () => { state.selectedCase = state.selectedCase === tr.dataset.case ? null : tr.dataset.case; render(); }));
+    document.querySelectorAll("[data-rdev]").forEach((el) => (el.onclick = () => { state.roofDev = el.dataset.rdev; state.activePt = null; render(); }));
+    document.querySelectorAll("[data-pt]").forEach((el) => (el.onclick = () => { state.activePt = el.dataset.pt; render(); }));
+    const cmpSel = document.getElementById("cmp-sel");
+    if (cmpSel) cmpSel.onchange = (e) => { state.cmpDev = e.target.value; render(); };
+    const qIn = document.getElementById("q-in");
+    if (qIn) {
+      qIn.oninput = (e) => { state.query = e.target.value; render(); const el = document.getElementById("q-in"); if (el) { el.focus(); el.setSelectionRange(el.value.length, el.value.length); } };
+    }
+  }
+  render();
+})();
+</script>
+</body>
+</html>

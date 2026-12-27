@@ -1942,6 +1942,52 @@ fn quantileSorted(sorted: []const f64, q: f64) f64 {
     return sorted[lo] * (1.0 - frac) + sorted[hi] * frac;
 }
 
+fn isUnsupportedError(err: anyerror) bool {
+    return err == error.UnsupportedOnArch or err == error.UnsupportedRecipe;
+}
+
+fn lastErrorIsUnsupported() bool {
+    const msg = std.mem.span(zig_last_error());
+    return std.mem.indexOf(u8, msg, "Unsupported") != null;
+}
+
+fn cubinHashLessThan(_: void, a: tui_report.CubinHash, b: tui_report.CubinHash) bool {
+    return std.mem.lessThan(u8, a.name, b.name);
+}
+
+fn hashCubinsDir(
+    arena: std.mem.Allocator,
+    io: std.Io,
+    cubins_dir: []const u8,
+) ![]tui_report.CubinHash {
+    var dir = std.Io.Dir.cwd().openDir(io, cubins_dir, .{ .iterate = true }) catch return &.{};
+    defer dir.close(io);
+
+    var list: std.ArrayList(tui_report.CubinHash) = .empty;
+    var it = dir.iterate();
+    while (try it.next(io)) |entry| {
+        if (entry.kind != .file) continue;
+        if (!std.mem.endsWith(u8, entry.name, ".cubin")) continue;
+        const stem = entry.name[0 .. entry.name.len - ".cubin".len];
+        const contents = dir.readFileAlloc(io, entry.name, arena, .limited(256 * 1024 * 1024)) catch continue;
+        defer arena.free(contents);
+        try list.append(arena, .{
+            .name = try arena.dupe(u8, stem),
+            .sha256 = hash_keys.sha256Hex(contents),
+        });
+    }
+    std.mem.sortUnstable(tui_report.CubinHash, list.items, {}, cubinHashLessThan);
+    return list.toOwnedSlice(arena);
+}
+
+fn detectGitRev(arena: std.mem.Allocator, io: std.Io) []const u8 {
+    const res = std.process.run(arena, io, .{
+        .argv = &.{ "git", "rev-parse", "--short=8", "HEAD" },
+    }) catch return "";
+    if (res.term != .exited or res.term.exited != 0) return "";
+    return std.mem.trim(u8, res.stdout, " \t\r\n");
+}
+
 fn benchOneCase(
     comptime Op: type,
     comptime op_name: [:0]const u8,
@@ -1953,18 +1999,23 @@ fn benchOneCase(
     flusher: ?*const L2Flusher,
     start_ev: CUevent,
     stop_ev: CUevent,
+    skip_unsupported: bool,
     gpa: std.mem.Allocator,
     report_arena: std.mem.Allocator,
-) !tui_report.BenchCaseReport {
+) !?tui_report.BenchCaseReport {
     var mem = CaseMem.init(gpa, cuda);
     defer mem.deinit();
 
-    var prepared = try prepareOpCase(Op, op_name, case, dev, &mem);
+    var prepared = prepareOpCase(Op, op_name, case, dev, &mem) catch |err| {
+        if (skip_unsupported and (isUnsupportedError(err) or lastErrorIsUnsupported())) return null;
+        return err;
+    };
     const fn_op = try resolveTvmOp(op_name);
     var res = bind.TVMFFIAny{ .type_index = bind.kTVMFFINone, .zero_padding = 0, .payload = .{ .v_uint64 = 0 } };
 
     for (0..bench_warmup_iters) |_| {
         if (fn_op(null, &prepared.ffi_args, @intCast(prepared.ffi_args.len), &res) != 0) {
+            if (skip_unsupported and lastErrorIsUnsupported()) return null;
             std.debug.print("bench warmup failed for {s}/{s}: {s}\n", .{ op_name, case.id, std.mem.span(zig_last_error()) });
             return error.BenchLaunchFailed;
         }
@@ -2019,6 +2070,13 @@ fn benchOneCase(
         .regime = roof.regime,
         .pct_sol = roof.pct_sol,
         .suspect = roof.suspect,
+        .flop_count = work.flop_count,
+        .read_bytes = work.read_bytes,
+        .write_bytes = work.write_bytes,
+        .compute_unit = @tagName(work.compute_unit),
+        .t_mem_us = roof.t_mem_us,
+        .t_compute_us = roof.t_compute_us,
+        .t_sol_us = roof.t_sol_us,
         .num_regs = 0,
         .smem_bytes = 0,
         .delta_pct = null,
@@ -2034,8 +2092,11 @@ fn runBench(init: std.process.Init, args: []const []const u8) !u8 {
     var substr_filter: ?[]const u8 = null;
     var cubins_dir: ?[]const u8 = null;
     var lock_file: ?[]const u8 = null;
+    var git_rev_opt: ?[]const u8 = null;
+    var env_label: []const u8 = "local";
     var opts: tui_report.ReportOptions = .{};
     var warm_l2 = false;
+    var skip_unsupported = false;
 
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
@@ -2046,6 +2107,8 @@ fn runBench(init: std.process.Init, args: []const []const u8) !u8 {
             opts.fullscreen = true;
         } else if (std.mem.eql(u8, a, "--warm-l2")) {
             warm_l2 = true;
+        } else if (std.mem.eql(u8, a, "--skip-unsupported")) {
+            skip_unsupported = true;
         } else if (parseOptValue(args, &i, "--op")) |v| {
             op_filter = v;
         } else if (parseOptValue(args, &i, "--filter")) |v| {
@@ -2062,6 +2125,10 @@ fn runBench(init: std.process.Init, args: []const []const u8) !u8 {
             opts.save_png_dir = v;
         } else if (parseOptValue(args, &i, "--trace")) |v| {
             opts.trace_path = v;
+        } else if (parseOptValue(args, &i, "--git-rev")) |v| {
+            git_rev_opt = v;
+        } else if (parseOptValue(args, &i, "--env")) |v| {
+            env_label = v;
         } else {
             return error.InvalidArguments;
         }
@@ -2109,6 +2176,19 @@ fn runBench(init: std.process.Init, args: []const []const u8) !u8 {
     var report_arena = std.heap.ArenaAllocator.init(gpa);
     defer report_arena.deinit();
 
+    const cubin_hashes = if (opts.jsonl_path != null)
+        try hashCubinsDir(report_arena.allocator(), io, cubins)
+    else
+        &.{};
+    const now_s: i64 = @intCast(@divTrunc(std.Io.Clock.real.now(io).nanoseconds, std.time.ns_per_s));
+    opts.run_meta = .{
+        .schema_version = 2,
+        .git_rev = git_rev_opt orelse detectGitRev(report_arena.allocator(), io),
+        .env = env_label,
+        .timestamp_unix_s = now_s,
+        .cubin_hashes = cubin_hashes,
+    };
+
     var rows: std.ArrayList(tui_report.BenchCaseReport) = .empty;
     defer rows.deinit(gpa);
 
@@ -2117,6 +2197,7 @@ fn runBench(init: std.process.Init, args: []const []const u8) !u8 {
         defer progress.deinit();
 
         var done: u64 = 0;
+        var skipped_unsupported: u64 = 0;
         inline for (ops_table.all_ops) |entry| {
             const fam = comptime cases.familyForOp(entry.name);
             if (op_filter == null or std.mem.eql(u8, entry.name, op_filter.?)) {
@@ -2126,7 +2207,7 @@ fn runBench(init: std.process.Init, args: []const []const u8) !u8 {
                     if (!matchesFilter(substr_filter, entry.name, fam.label(), case.id)) continue;
 
                     try progress.update(done, case.id);
-                    const row = try benchOneCase(
+                    const maybe_row = try benchOneCase(
                         entry.Op,
                         entry.name,
                         fam.label(),
@@ -2137,16 +2218,24 @@ fn runBench(init: std.process.Init, args: []const []const u8) !u8 {
                         if (warm_l2) null else &flusher,
                         start_ev,
                         stop_ev,
+                        skip_unsupported,
                         gpa,
                         report_arena.allocator(),
                     );
-                    try rows.append(gpa, row);
+                    if (maybe_row) |row| {
+                        try rows.append(gpa, row);
+                    } else {
+                        skipped_unsupported += 1;
+                    }
                     done += 1;
                 }
             }
         }
 
         try progress.finish();
+        if (skipped_unsupported > 0) {
+            std.debug.print("note: skipped {d} unsupported benchmark case(s) on sm_{d}\n", .{ skipped_unsupported, dev.sm_arch });
+        }
     }
 
     const baselines: []tui_report.BaselineEntry = if (opts.compare_path) |cp|

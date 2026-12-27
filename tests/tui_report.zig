@@ -111,6 +111,19 @@ pub const TestCaseReport = struct {
     heatmap: ?ref_compare.Heatmap2D = null,
 };
 
+pub const CubinHash = struct {
+    name: []const u8,
+    sha256: [64]u8,
+};
+
+pub const RunMeta = struct {
+    schema_version: u32 = 2,
+    git_rev: []const u8 = "",
+    env: []const u8 = "local",
+    timestamp_unix_s: i64 = 0,
+    cubin_hashes: []const CubinHash = &.{},
+};
+
 pub const BenchCaseReport = struct {
     op_name: []const u8,
     family: []const u8,
@@ -128,6 +141,13 @@ pub const BenchCaseReport = struct {
     regime: sol_bench.RooflineRegime,
     pct_sol: f64,
     suspect: bool,
+    flop_count: u64 = 0,
+    read_bytes: u64 = 0,
+    write_bytes: u64 = 0,
+    compute_unit: []const u8 = "none",
+    t_mem_us: f64 = 0.0,
+    t_compute_us: f64 = 0.0,
+    t_sol_us: f64 = 0.0,
     num_regs: i32 = 0,
     smem_bytes: i32 = 0,
     delta_pct: ?f64 = null,
@@ -147,6 +167,7 @@ pub const ReportOptions = struct {
     compare_path: ?[]const u8 = null,
     save_png_dir: ?[]const u8 = null,
     trace_path: ?[]const u8 = null,
+    run_meta: RunMeta = .{},
 };
 
 // ============================================================================
@@ -1170,7 +1191,7 @@ pub fn renderBenchReport(
     baselines: []const BaselineEntry,
     opts: ReportOptions,
 ) !void {
-    if (opts.jsonl_path) |p| try writeBenchJsonl(io, p, sol, rows);
+    if (opts.jsonl_path) |p| try writeBenchJsonlWithMeta(io, p, opts.run_meta, sol, rows);
     if (opts.trace_path) |p| try writeChromeTrace(gpa, io, p, rows);
 
     const pal = Palette.forMode(opts.light);
@@ -1898,6 +1919,16 @@ pub fn writeBenchJsonl(
     sol: sol_bench.SolCalibration,
     rows: []const BenchCaseReport,
 ) !void {
+    try writeBenchJsonlWithMeta(io, path, .{}, sol, rows);
+}
+
+pub fn writeBenchJsonlWithMeta(
+    io: std.Io,
+    path: []const u8,
+    meta: RunMeta,
+    sol: sol_bench.SolCalibration,
+    rows: []const BenchCaseReport,
+) !void {
     if (std.fs.path.dirname(path)) |parent| {
         if (parent.len > 0) try std.Io.Dir.cwd().createDirPath(io, parent);
     }
@@ -1906,6 +1937,20 @@ pub fn writeBenchJsonl(
     var buf: [16 * 1024]u8 = undefined;
     var fw = file.writer(io, &buf);
     const w = &fw.interface;
+
+    // Schema v2 provenance & cubin-freshness record
+    try w.print("{{\"kind\":\"run_meta\",\"schema_version\":{d},\"git_rev\":", .{meta.schema_version});
+    try writeJsonString(w, meta.git_rev);
+    try w.writeAll(",\"env\":");
+    try writeJsonString(w, meta.env);
+    try w.print(",\"timestamp_unix_s\":{d},\"cubin_hashes\":{{", .{meta.timestamp_unix_s});
+    for (meta.cubin_hashes, 0..) |ch, idx| {
+        if (idx > 0) try w.writeByte(',');
+        try writeJsonString(w, ch.name);
+        try w.writeByte(':');
+        try writeJsonString(w, &ch.sha256);
+    }
+    try w.writeAll("}}\n");
 
     // Header record: authoritative spec-sheet SoL ceilings + informational live microbenchmarks
     try w.writeAll("{\"kind\":\"sol_calibration\",\"device_name\":");
@@ -1947,7 +1992,7 @@ pub fn writeBenchJsonl(
         try w.writeAll(",\"shape\":");
         try writeJsonString(w, r.shape_str);
         try w.print(
-            ",\"dynamic_extent\":{d},\"median_us\":{d:.4},\"p95_us\":{d:.4},\"achieved_tflops\":{d:.4},\"achieved_gbps\":{d:.4},\"arithmetic_intensity\":{d:.4},\"regime\":\"{s}\",\"pct_sol\":{d:.3},\"suspect\":{},\"num_regs\":{d},\"smem_bytes\":{d}}}\n",
+            ",\"dynamic_extent\":{d},\"median_us\":{d:.4},\"p95_us\":{d:.4},\"achieved_tflops\":{d:.4},\"achieved_gbps\":{d:.4},\"arithmetic_intensity\":{d:.4},\"regime\":\"{s}\",\"pct_sol\":{d:.3},\"suspect\":{},\"flop_count\":{d},\"read_bytes\":{d},\"write_bytes\":{d},\"compute_unit\":",
             .{
                 r.dynamic_extent,
                 r.median_us,
@@ -1958,6 +2003,18 @@ pub fn writeBenchJsonl(
                 r.regime.label(),
                 r.pct_sol,
                 r.suspect,
+                r.flop_count,
+                r.read_bytes,
+                r.write_bytes,
+            },
+        );
+        try writeJsonString(w, r.compute_unit);
+        try w.print(
+            ",\"t_mem_us\":{d:.4},\"t_compute_us\":{d:.4},\"t_sol_us\":{d:.4},\"num_regs\":{d},\"smem_bytes\":{d}}}\n",
+            .{
+                r.t_mem_us,
+                r.t_compute_us,
+                r.t_sol_us,
                 r.num_regs,
                 r.smem_bytes,
             },
@@ -1998,7 +2055,7 @@ pub fn loadCompareJsonl(
         if (parsed.value != .object) continue;
         const obj = parsed.value.object;
         if (obj.get("kind")) |k| {
-            if (k == .string and std.mem.eql(u8, k.string, "sol_calibration")) continue;
+            if (k == .string and !std.mem.eql(u8, k.string, "bench_case")) continue;
         }
         const id_val = obj.get("case_id") orelse continue;
         if (id_val != .string) continue;

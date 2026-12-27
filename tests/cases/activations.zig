@@ -112,6 +112,7 @@ pub const glu_quantize_cases: []const KernelCase(glu_launch.GluQuantizeParams) =
 pub const glu_bwd_cases: []const KernelCase(glu_launch.GluBwdParams) = &.{
     .{
         .id = "glu_bwd_swiglu_130x512",
+        .benchmark = true,
         .min_sm_arch = 89,
         .inputs = .{
             .dh = ib.gaussian(.{ Axis.fixed(130), Axis.fixed(512) }, .bf16, 1.0),

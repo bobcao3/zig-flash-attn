@@ -268,6 +268,7 @@ pub const prepare_inter_seq_meta_cases = [_]kc.KernelCase(attn.prepare_inter_seq
     },
     .{
         .id = "prepare_inter_seq_meta_causal_64",
+        .benchmark = true,
         .min_sm_arch = 80,
         .inputs = .{
             .cu_seqlens_q = ib.varlenSeqlens(&lengths_64),
@@ -307,9 +308,11 @@ fn interSeqFwdCase(
     comptime d: u64,
     comptime wl: i64,
     comptime wr: i64,
+    comptime benchmark: bool,
 ) kc.KernelCase(attn.inter_seq_attn_fwd.Params) {
     return .{
         .id = id,
+        .benchmark = benchmark,
         .min_sm_arch = 80,
         .inputs = .{
             .q = ib.gaussian(.{ Axis.fixed(inter_seq_total), Axis.fixed(hq), Axis.fixed(d) }, .bf16, 0.5),
@@ -332,9 +335,9 @@ fn interSeqFwdCase(
 }
 
 pub const inter_seq_attn_fwd_cases = [_]kc.KernelCase(attn.inter_seq_attn_fwd.Params){
-    interSeqFwdCase("inter_seq_attn_fwd_mha_hd128_384", 8, 8, 128, -1, -1),
-    interSeqFwdCase("inter_seq_attn_fwd_gqa_hd128_384", 8, 2, 128, -1, -1),
-    interSeqFwdCase("inter_seq_attn_fwd_causal_hd128_384", 8, 8, 128, -1, 0),
+    interSeqFwdCase("inter_seq_attn_fwd_mha_hd128_384", 8, 8, 128, -1, -1, false),
+    interSeqFwdCase("inter_seq_attn_fwd_gqa_hd128_384", 8, 2, 128, -1, -1, false),
+    interSeqFwdCase("inter_seq_attn_fwd_causal_hd128_384", 8, 8, 128, -1, 0, true),
 };
 
 fn interSeqBwdCase(
@@ -344,9 +347,11 @@ fn interSeqBwdCase(
     comptime d: u64,
     comptime wl: i64,
     comptime wr: i64,
+    comptime benchmark: bool,
 ) kc.KernelCase(attn.inter_seq_attn_bwd.Params) {
     return .{
         .id = id,
+        .benchmark = benchmark,
         .min_sm_arch = 80,
         .inputs = .{
             .q = ib.gaussian(.{ Axis.fixed(inter_seq_total), Axis.fixed(hq), Axis.fixed(d) }, .bf16, 0.2),
@@ -373,7 +378,7 @@ fn interSeqBwdCase(
 }
 
 pub const inter_seq_attn_bwd_cases = [_]kc.KernelCase(attn.inter_seq_attn_bwd.Params){
-    interSeqBwdCase("inter_seq_attn_bwd_mha_hd128_384", 8, 8, 128, -1, -1),
-    interSeqBwdCase("inter_seq_attn_bwd_gqa_hd128_384", 8, 2, 128, -1, -1),
-    interSeqBwdCase("inter_seq_attn_bwd_causal_hd128_384", 8, 8, 128, -1, 0),
+    interSeqBwdCase("inter_seq_attn_bwd_mha_hd128_384", 8, 8, 128, -1, -1, false),
+    interSeqBwdCase("inter_seq_attn_bwd_gqa_hd128_384", 8, 2, 128, -1, -1, false),
+    interSeqBwdCase("inter_seq_attn_bwd_causal_hd128_384", 8, 8, 128, -1, 0, true),
 };

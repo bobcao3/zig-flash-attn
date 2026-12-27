@@ -1,6 +1,7 @@
 .pixi/
 .zig-cache/
 .zigfa-ref-cache/
+reports/runs/
 zig-out/
 zig-pkg/
 __pycache__/

@@ -115,8 +115,10 @@ test "all 20 ops have cases and valid BindOp contracts" {
     inline for (host.ops_table.all_ops) |entry| {
         const op_cases = cases.casesForOp(entry.name);
         try std.testing.expect(op_cases.len > 0);
+        var bench_count: usize = 0;
         const prefixes = comptime canonicalCasePrefixes(entry.name);
         for (op_cases) |c| {
+            if (c.benchmark) bench_count += 1;
             // Globally unique across all 20 ops (prevents JSONL / table key collisions).
             const gop = try seen_ids.getOrPut(alloc, c.id);
             try std.testing.expect(!gop.found_existing);
@@ -132,6 +134,7 @@ test "all 20 ops have cases and valid BindOp contracts" {
                 }
             }
         }
+        try std.testing.expect(bench_count > 0);
         comptime {
             if (!@hasDecl(entry.Op, "Params")) @compileError("missing Params");
             if (!@hasDecl(entry.Op, "outputLayouts")) @compileError("missing outputLayouts");
