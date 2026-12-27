@@ -5,10 +5,12 @@ const std = @import("std");
 const nvptx = std.nvptx;
 const configs = @import("configs");
 const hw_base = @import("hw_base");
+const arch = hw_base.arch;
 const bf16 = hw_base.bf16;
-const cache = hw_base.cache;
 const fp8 = hw_base.fp8;
 const pair = hw_base.pair;
+const vec256 = hw_base.vec256;
+const warp = hw_base.warp;
 const configurations = configs.ops.quantize_fp8_linear;
 
 const Chunk = bf16.Chunk;
@@ -23,16 +25,27 @@ const kernel_convention: std.builtin.CallingConvention = .{ .nvptx_kernel = .{
     .required_work_group_size = .{ .x = threads },
 } };
 
+inline fn loadStreaming128(ptr: *addrspace(.global) const Chunk) Chunk {
+    if (comptime arch.prefer_l2_evict_first) {
+        const evict_first = nvptx.cache.createpolicy(.evict_first, null, 1.0);
+        return nvptx.cache.loadWithPolicy(.{ .l1_eviction_priority = .no_allocate }, ptr, evict_first);
+    }
+    return nvptx.cache.load(.{ .l1_eviction_priority = .no_allocate }, ptr);
+}
+
 inline fn loadF32(
     input: [*]addrspace(.global) const Chunk,
     first: u64,
+    aligned32: bool,
 ) [8]f32 {
-    const low = cache.loadWordsCs(input, first / 4);
-    const high = cache.loadWordsCs(input, first / 4 + 1);
+    const raw = if (comptime arch.prefer_l2_evict_first) blk: {
+        const evict_first = nvptx.cache.createpolicy(.evict_first, null, 1.0);
+        break :blk vec256.loadWithPolicy(.{ .l1_eviction_priority = .no_allocate }, input + first / 4, evict_first, aligned32);
+    } else vec256.load(.{ .l1_eviction_priority = .no_allocate }, input + first / 4, aligned32);
     var values: [8]f32 = undefined;
     inline for (0..4) |i| {
-        values[i] = @bitCast(low[i]);
-        values[4 + i] = @bitCast(high[i]);
+        values[i] = @bitCast(raw[0][i]);
+        values[4 + i] = @bitCast(raw[1][i]);
     }
     return values;
 }
@@ -41,17 +54,6 @@ inline fn pairsOf(values: [8]f32) [4]pair.Pair {
     var pairs: [4]pair.Pair = undefined;
     inline for (&pairs, 0..) |*p, k| p.* = .{ values[2 * k], values[2 * k + 1] };
     return pairs;
-}
-
-inline fn quantizeF32Bounded(
-    comptime format: ScaleFormat,
-    values: [8]f32,
-    scale: fp8.Scale(format),
-) Codes {
-    return switch (format) {
-        .f32 => fp8.packCodes(fp8.Divisor.init(scale).divideAll(4, pairsOf(values))),
-        .e8m0 => fp8.quantize(.e8m0, values, scale),
-    };
 }
 
 /// Scale group `g` of row `r` gets the scale `scales[g * scale_stride + r]`.
@@ -72,27 +74,71 @@ pub fn QuantizeRows(comptime element: Element, comptime format: ScaleFormat) typ
             const row = @min(i / chunks, rows - 1);
             const chunk = i % chunks;
             const first = @as(u64, row) * input_stride + chunk * 8;
+            const leader_lane = (@workItemId(0) % 32) & ~@as(u32, scale_group_chunks - 1);
+            const is_leader = (@workItemId(0) % scale_group_chunks) == 0;
+            const aligned32 = if (comptime element == .f32)
+                ((@intFromPtr(input) & 31) == 0) and ((input_stride & 7) == 0)
+            else
+                false;
+            if (comptime arch.has_pdl) nvptx.griddepcontrol(.wait);
             switch (element) {
                 .bf16 => {
-                    const words = cache.loadWordsCs(input, first / 8);
+                    const words = loadStreaming128(&input[first / 8]);
                     const amax = fp8.maxNanOverLanes(fp8.amaxOfBf16(words), scale_group_chunks);
-                    const scale = if (format == .e8m0)
-                        fp8.e8m0OfBf16Amax(amax)
-                    else
-                        fp8.scaleOf(format, amax);
-                    if (!valid) return;
-                    cache.storeCodesCs(codes, @as(u64, row) * chunks + chunk, fp8.Quantizer(format).init(scale).codes(words));
-                    if (chunk % scale_group_chunks == 0) {
-                        scales[@as(u64, chunk / scale_group_chunks) * scale_stride + row] = scale;
+                    if (format == .e8m0) {
+                        const scale = fp8.e8m0OfBf16Amax(amax);
+                        if (comptime arch.has_pdl) nvptx.griddepcontrol(.launch_dependents);
+                        if (!valid) return;
+                        nvptx.cache.store(
+                            .{ .operator = .cache_streaming },
+                            &codes[@as(u64, row) * chunks + chunk],
+                            fp8.Quantizer(.e8m0).init(scale).codes(words),
+                        );
+                        if (is_leader) {
+                            scales[@as(u64, chunk / scale_group_chunks) * scale_stride + row] = scale;
+                        }
+                    } else {
+                        var scale: f32 = 0;
+                        var shared: u32 = 0;
+                        if (is_leader) {
+                            scale = fp8.scaleOf(.f32, amax);
+                            shared = fp8.Quantizer(.f32).sharedPart(scale);
+                        }
+                        scale = warp.shuffleIdx(scale, leader_lane);
+                        shared = warp.shuffleIdx(shared, leader_lane);
+                        if (comptime arch.has_pdl) nvptx.griddepcontrol(.launch_dependents);
+                        if (!valid) return;
+                        nvptx.cache.store(
+                            .{ .operator = .cache_streaming },
+                            &codes[@as(u64, row) * chunks + chunk],
+                            fp8.Quantizer(.f32).fromShared(scale, shared).codes(words),
+                        );
+                        if (is_leader) {
+                            scales[@as(u64, chunk / scale_group_chunks) * scale_stride + row] = scale;
+                        }
                     }
                 },
                 .f32 => {
-                    const values = loadF32(input, first);
+                    const values = loadF32(input, first, aligned32);
                     const amax = fp8.maxNanOverLanes(fp8.amaxOf(values), scale_group_chunks);
-                    const scale = fp8.scaleOf(format, amax);
+                    var scale_bits: u32 = 0;
+                    var shared: u32 = 0;
+                    if (is_leader) {
+                        const s = fp8.scaleOf(format, amax);
+                        scale_bits = if (format == .f32) @bitCast(s) else s;
+                        if (format == .f32) shared = fp8.Quantizer(.f32).sharedPart(s);
+                    }
+                    scale_bits = warp.shuffleIdx(scale_bits, leader_lane);
+                    if (format == .f32) shared = warp.shuffleIdx(shared, leader_lane);
+                    const scale: fp8.Scale(format) = if (format == .f32) @bitCast(scale_bits) else @truncate(scale_bits);
+                    if (comptime arch.has_pdl) nvptx.griddepcontrol(.launch_dependents);
                     if (!valid) return;
-                    cache.storeCodesCs(codes, @as(u64, row) * chunks + chunk, quantizeF32Bounded(format, values, scale));
-                    if (chunk % scale_group_chunks == 0) {
+                    const out_codes: Codes = switch (format) {
+                        .f32 => fp8.packCodes(fp8.Divisor.withReciprocal(scale, @bitCast(shared)).divideAll(4, pairsOf(values))),
+                        .e8m0 => fp8.quantize(.e8m0, values, scale),
+                    };
+                    nvptx.cache.store(.{ .operator = .cache_streaming }, &codes[@as(u64, row) * chunks + chunk], out_codes);
+                    if (is_leader) {
                         scales[@as(u64, chunk / scale_group_chunks) * scale_stride + row] = scale;
                     }
                 },
@@ -125,6 +171,11 @@ pub fn QuantizeTiles(comptime element: Element, comptime format: ScaleFormat) ty
             const tile_column = @workGroupId(0) % tiles_k;
             const first_row = tile_row * scale_group + tid / scale_group_chunks;
             const chunk = tile_column * scale_group_chunks + tid % scale_group_chunks;
+            const aligned32 = if (comptime element == .f32)
+                ((@intFromPtr(input) & 31) == 0) and ((input_stride & 7) == 0)
+            else
+                false;
+            if (comptime arch.has_pdl) nvptx.griddepcontrol(.wait);
             switch (element) {
                 .bf16 => {
                     var words: [passes]Chunk = undefined;
@@ -132,7 +183,7 @@ pub fn QuantizeTiles(comptime element: Element, comptime format: ScaleFormat) ty
                     inline for (&words, 0..) |*pass_words, pass| {
                         const row = first_row + pass * rows_per_pass;
                         if (row < rows) {
-                            const w = input[(@as(u64, row) * input_stride + chunk * 8) / 8];
+                            const w = loadStreaming128(&input[(@as(u64, row) * input_stride + chunk * 8) / 8]);
                             pass_words.* = w;
                             inline for (0..4) |k| max_words[k] = fp8.maxMagnitudes(max_words[k], w[k]);
                         }
@@ -140,6 +191,7 @@ pub fn QuantizeTiles(comptime element: Element, comptime format: ScaleFormat) ty
                     var amax = fp8.maxNanOverLanes(fp8.amaxOfBf16(max_words), 32);
                     if (tid % 32 == 0) partials[tid / 32] = amax;
                     nvptx.barrierSyncAligned(.work_group, null);
+                    if (comptime arch.has_pdl) nvptx.griddepcontrol(.launch_dependents);
                     inline for (0..warps) |w| amax = fp8.maxNan(amax, partials[w]);
                     const scale = if (format == .e8m0)
                         fp8.e8m0OfBf16Amax(amax)
@@ -150,14 +202,22 @@ pub fn QuantizeTiles(comptime element: Element, comptime format: ScaleFormat) ty
                         inline for (words, 0..) |pass_words, pass| {
                             const row = first_row + pass * rows_per_pass;
                             if (row < rows) {
-                                codes[@as(u64, row) * (width / 8) + chunk] = quantizer.plainCodes(pass_words);
+                                nvptx.cache.store(
+                                    .{ .operator = .cache_streaming },
+                                    &codes[@as(u64, row) * (width / 8) + chunk],
+                                    quantizer.plainCodes(pass_words),
+                                );
                             }
                         }
                     } else {
                         inline for (words, 0..) |pass_words, pass| {
                             const row = first_row + pass * rows_per_pass;
                             if (row < rows) {
-                                codes[@as(u64, row) * (width / 8) + chunk] = quantizer.codes(pass_words);
+                                nvptx.cache.store(
+                                    .{ .operator = .cache_streaming },
+                                    &codes[@as(u64, row) * (width / 8) + chunk],
+                                    quantizer.codes(pass_words),
+                                );
                             }
                         }
                     }
@@ -169,13 +229,14 @@ pub fn QuantizeTiles(comptime element: Element, comptime format: ScaleFormat) ty
                     inline for (&values, 0..) |*pass_values, pass| {
                         const row = first_row + pass * rows_per_pass;
                         if (row < rows) {
-                            pass_values.* = loadF32(input, @as(u64, row) * input_stride + chunk * 8);
+                            pass_values.* = loadF32(input, @as(u64, row) * input_stride + chunk * 8, aligned32);
                             amax = fp8.maxNan(amax, fp8.amaxOf(pass_values.*));
                         }
                     }
                     amax = fp8.maxNanOverLanes(amax, 32);
                     if (tid % 32 == 0) partials[tid / 32] = amax;
                     nvptx.barrierSyncAligned(.work_group, null);
+                    if (comptime arch.has_pdl) nvptx.griddepcontrol(.launch_dependents);
                     inline for (0..warps) |w| amax = fp8.maxNan(amax, partials[w]);
                     const scale = fp8.scaleOf(format, amax);
                     const divisor: if (format == .f32) fp8.Divisor else void =
@@ -183,10 +244,14 @@ pub fn QuantizeTiles(comptime element: Element, comptime format: ScaleFormat) ty
                     inline for (values, 0..) |pass_values, pass| {
                         const row = first_row + pass * rows_per_pass;
                         if (row < rows) {
-                            codes[@as(u64, row) * (width / 8) + chunk] = switch (format) {
-                                .f32 => fp8.packCodes(divisor.divideAll(4, pairsOf(pass_values))),
-                                .e8m0 => fp8.quantize(.e8m0, pass_values, scale),
-                            };
+                            nvptx.cache.store(
+                                .{ .operator = .cache_streaming },
+                                &codes[@as(u64, row) * (width / 8) + chunk],
+                                switch (format) {
+                                    .f32 => fp8.packCodes(divisor.divideAll(4, pairsOf(pass_values))),
+                                    .e8m0 => fp8.quantize(.e8m0, pass_values, scale),
+                                },
+                            );
                         }
                     }
                     if (tid == 0) scales[@as(u64, tile_row) * scale_stride + tile_column] = scale;
@@ -212,33 +277,37 @@ pub fn QuantizeTensorwise(comptime element: Element) type {
             amax: u64,
         ) callconv(kernel_convention) void {
             const chunks = width / 8;
-            if (amax != 0) {
-                if (comptime nvptx.gpu.sm >= 90) nvptx.griddepcontrol(.wait);
-            }
             const block = if (amax == 0) @workGroupId(0) else nvptx.nctaid(0) - 1 - @workGroupId(0);
             const i = block * threads + @workItemId(0);
-            const value_scale = if (amax == 0) scale[0] else dynamic: {
+            if (i >= rows * chunks) return;
+            const row = i / chunks;
+            const chunk = i % chunks;
+            const first = @as(u64, row) * input_stride + chunk * 8;
+            if (comptime arch.has_pdl) nvptx.griddepcontrol(.wait);
+            const value_scale = if (amax == 0)
+                nvptx.cache.loadNonCoherent(.cache_all_levels, &scale[0])
+            else dynamic: {
                 const bits: *addrspace(.global) const u32 = @ptrFromInt(amax);
                 const computed = fp8.scaleOf(.f32, @bitCast(bits.*));
                 if (i == 0) scale[0] = computed;
                 break :dynamic computed;
             };
-            if (i >= rows * chunks) return;
-            const row = i / chunks;
-            const chunk = i % chunks;
-            const first = @as(u64, row) * input_stride + chunk * 8;
             const out_codes: Codes = switch (element) {
                 .bf16 => blk: {
-                    const words = cache.loadWordsCs(input, first / 8);
+                    const words = loadStreaming128(&input[first / 8]);
                     const quantizer: fp8.TensorwiseQuantizer = .init(value_scale);
                     break :blk if (quantizer.isPlainUpTo(fp8.amaxOfBf16(words)))
                         quantizer.plainCodes(words)
                     else
                         quantizer.codes(words);
                 },
-                .f32 => fp8.packCodes(fp8.Divisor.init(value_scale).divideAllUnbounded(4, pairsOf(loadF32(input, first)))),
+                .f32 => blk: {
+                    const aligned32 = ((@intFromPtr(input) & 31) == 0) and ((input_stride & 7) == 0);
+                    break :blk fp8.packCodes(fp8.Divisor.init(value_scale).divideAllUnbounded(4, pairsOf(loadF32(input, first, aligned32))));
+                },
             };
-            cache.storeCodesCs(codes, i, out_codes);
+            if (comptime arch.has_pdl) nvptx.griddepcontrol(.launch_dependents);
+            nvptx.cache.store(.{ .operator = .cache_streaming }, &codes[i], out_codes);
         }
     };
 }
@@ -259,6 +328,14 @@ pub fn Amax(comptime element: Element) type {
             const tid = @workItemId(0);
             const step = @as(u64, nvptx.nctaid(0)) * threads;
             var i = @as(u64, @workGroupId(0)) * threads + tid;
+            const aligned32 = if (comptime element == .f32)
+                ((@intFromPtr(input) & 31) == 0) and ((input_stride & 7) == 0)
+            else
+                false;
+            if (comptime arch.has_pdl) {
+                nvptx.griddepcontrol(.wait);
+                nvptx.griddepcontrol(.launch_dependents);
+            }
             var result: f32 = 0;
             switch (element) {
                 .bf16 => {
@@ -266,7 +343,7 @@ pub fn Amax(comptime element: Element) type {
                     while (i < @as(u64, rows) * chunks) : (i += step) {
                         const index: u32 = @intCast(i);
                         const first = @as(u64, index / chunks) * input_stride + (index % chunks) * 8;
-                        const w = input[first / 8];
+                        const w = loadStreaming128(&input[first / 8]);
                         inline for (0..4) |k| max_words[k] = fp8.maxMagnitudes(max_words[k], w[k]);
                     }
                     result = fp8.amaxOfBf16(max_words);
@@ -275,7 +352,7 @@ pub fn Amax(comptime element: Element) type {
                     while (i < @as(u64, rows) * chunks) : (i += step) {
                         const index: u32 = @intCast(i);
                         const first = @as(u64, index / chunks) * input_stride + (index % chunks) * 8;
-                        result = fp8.maxNan(result, fp8.amaxOf(loadF32(input, first)));
+                        result = fp8.maxNan(result, fp8.amaxOf(loadF32(input, first, aligned32)));
                     }
                 },
             }
@@ -286,7 +363,6 @@ pub fn Amax(comptime element: Element) type {
                 inline for (0..warps) |w| result = fp8.maxNan(result, partials[w]);
                 nvptx.red(.gpu, .monotonic, .max, amax, @as(u32, @bitCast(result)));
             }
-            if (comptime nvptx.gpu.sm >= 90) nvptx.griddepcontrol(.launch_dependents);
         }
     };
 }

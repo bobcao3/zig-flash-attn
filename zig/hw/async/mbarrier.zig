@@ -27,7 +27,7 @@ pub inline fn phaseParity(phase: u32) u32 {
 
 pub fn wait(comptime order: Order, barrier: *addrspace(.shared) Mbarrier, phase: u32) void {
     const parity = phaseParity(phase);
-    if (comptime nvptx.gpu.sm < 90) {
+    if (comptime hw_base.arch.sm < 90) {
         comptime std.debug.assert(order == .cta);
         while (!barrier.testWaitPhase(parity)) {}
         return;
@@ -84,13 +84,17 @@ pub fn arrive(comptime arrival: Arrival, barrier: *addrspace(.shared) Mbarrier) 
             if (elect.oneSync()) switch (arrival) {
                 .warp, .warp_synced => _ = barrier.arrive(),
                 .leader_cta => nvptx.mbarrier.arriveCluster(cluster.leaderAddress(barrier), null),
-                .leader_release_cluster => cluster.arriveReleaseCluster(
+                .leader_release_cluster => nvptx.mbarrier.arriveCluster(
                     cluster.leaderAddress(barrier),
+                    .{ .semantics = .release, .scope = .cluster },
                 ),
-                .peer_release_cluster => cluster.arriveReleaseCluster(cluster.peerAddress(barrier)),
+                .peer_release_cluster => nvptx.mbarrier.arriveCluster(
+                    cluster.peerAddress(barrier),
+                    .{ .semantics = .release, .scope = .cluster },
+                ),
                 else => comptime unreachable,
             };
-            elect.reconverge();
+            nvptx.barWarpSync(.all);
         },
     }
 }
@@ -104,7 +108,7 @@ pub fn arrivals(comptime arrival: Arrival, comptime warps: u32, ctas: u32) u32 {
 }
 
 pub fn pipelineInitFence() void {
-    if (nvptx.gpu.sm < 90) return;
+    if (hw_base.arch.sm < 90) return;
     nvptx.fenceMbarrierInit();
     nvptx.fenceProxyAsync(.shared);
 }

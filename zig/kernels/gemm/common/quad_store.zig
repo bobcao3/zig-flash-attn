@@ -5,9 +5,7 @@ const nvptx = @import("std").nvptx;
 const qk_rope = @import("norm").qk_rms_norm_rope;
 const hw_base = @import("hw_base");
 const bf16 = hw_base.bf16;
-const fp8 = hw_base.fp8;
 const warp = hw_base.warp;
-const cache = hw_base.cache;
 
 /// Transposes four packed BF16x2 words across a 4-lane quad: lane `q` receives word `q` from
 /// each lane `0..3` of the quad, forming one contiguous 16-byte `bf16.Chunk` of 8 columns.
@@ -27,22 +25,6 @@ pub inline fn transposeQuad(words: [4]u32, quad: u32) bf16.Chunk {
         if (odd) pairs[base] = got else pairs[base + 1] = got;
     }
     return pairs;
-}
-
-pub inline fn storeChunkCs(base: [*]addrspace(.global) bf16.Chunk, index: u64, value: bf16.Chunk) void {
-    cache.storeWordsCs(base, index, value);
-}
-
-pub inline fn storeChunkCsAddr(address: u64, value: bf16.Chunk) void {
-    cache.storeWordsCsAddr(address, value);
-}
-
-pub inline fn storeCodesCsAddr(address: u64, value: fp8.Codes) void {
-    cache.storeCodesCsAddr(address, value);
-}
-
-pub inline fn biasPair(bias: [*]addrspace(.global) const u32, column: usize) @Vector(2, f32) {
-    return bf16.unpack(bias[column / 2]);
 }
 
 const Scratch = enum { dedicated, pipeline };
@@ -95,11 +77,12 @@ pub inline fn storeQkv(
             const row = row0 + @as(u32, r) * 8 + lane / 4;
             if (row < p.m) {
                 if (p.z != 0) {
+                    const z: [*]addrspace(.global) bf16.Chunk = @ptrFromInt(p.z);
                     const z_base = @as(u64, row) * (3 * stride) + column0 / 8 + quad;
-                    inline for (0..2) |g| storeChunkCs(@ptrFromInt(p.z), z_base + g * 4, pair[g]);
+                    inline for (0..2) |g| nvptx.cache.store(.{ .operator = .cache_streaming }, &z[z_base + g * 4], pair[g]);
                 }
                 const v_base = @as(u64, row) * (2 * stride) + stride + column / 8;
-                inline for (0..2) |g| storeChunkCs(kv, v_base + g * 4, pair[g]);
+                inline for (0..2) |g| nvptx.cache.store(.{ .operator = .cache_streaming }, &kv[v_base + g * 4], pair[g]);
             }
         }
         return;
@@ -111,8 +94,9 @@ pub inline fn storeQkv(
         pair.* = packHeadRow(sums[r / 2], r % 2, quad, scratch);
         const row = row0 + @as(u32, r) * 8 + lane / 4;
         if (row < p.m and p.z != 0) {
+            const z: [*]addrspace(.global) bf16.Chunk = @ptrFromInt(p.z);
             const z_base = @as(u64, row) * (3 * stride) + column0 / 8 + quad;
-            inline for (0..2) |g| storeChunkCs(@ptrFromInt(p.z), z_base + g * 4, pair[g]);
+            inline for (0..2) |g| nvptx.cache.store(.{ .operator = .cache_streaming }, &z[z_base + g * 4], pair[g]);
         }
         const lo = qk_rope.sumOfSquaresChunk(4, pair[0]);
         const hi = qk_rope.sumOfSquaresChunk(4, pair[1]);
@@ -126,9 +110,15 @@ pub inline fn storeQkv(
 
     const head = column / 128;
     const scale = if (p.scales_bf16)
-        bf16.toF32(@as([*]addrspace(.global) const u16, @ptrFromInt(p.qk_scales))[head])
+        bf16.toF32(nvptx.cache.loadNonCoherent(
+            .cache_all_levels,
+            &@as([*]addrspace(.global) const u16, @ptrFromInt(p.qk_scales))[head],
+        ))
     else
-        @as([*]addrspace(.global) const f32, @ptrFromInt(p.qk_scales))[head];
+        nvptx.cache.loadNonCoherent(
+            .cache_all_levels,
+            &@as([*]addrspace(.global) const f32, @ptrFromInt(p.qk_scales))[head],
+        );
     const first_warp = warp_id & ~@as(u32, 1);
     const out = if (plane == 0) @as([*]addrspace(.global) bf16.Chunk, @ptrFromInt(p.q)) else kv;
     const row_stride = if (plane == 0) stride else 2 * stride;
@@ -142,8 +132,8 @@ pub inline fn storeQkv(
             const coeff = bf16.round(math.mulF32(.nearest_even, .{}, scale, root));
             inline for (pair, 0..) |chunk, g| {
                 const col = column + @as(u32, g) * 32;
-                const result = qk_rope.applyRopeChunk(chunk, coeff, p.rope, row, col % 128, p.rope_width);
-                storeChunkCs(out, @as(u64, row) * row_stride + col / 8, result);
+                const result = qk_rope.applyRopeChunk(false, chunk, coeff, p.rope, row, col % 128, p.rope_width);
+                nvptx.cache.store(.{ .operator = .cache_streaming }, &out[@as(u64, row) * row_stride + col / 8], result);
             }
         }
     }

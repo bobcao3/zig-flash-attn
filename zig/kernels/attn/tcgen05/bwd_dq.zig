@@ -72,8 +72,6 @@ pub fn FlashAttnBwdSm100Dq(comptime tiling: configurations.Sm100BwdTiling) type 
         pub const tmem_warps: u32 = ((1 << compute_warps) - 1) | (1 << other_warp);
         pub const tmem_allocator_warp: u32 = other_warp;
         pub const tmem_barrier: nvptx.NamedBarrier = @fromBackingInt(1);
-        pub const fenceTmemBeforeSync = tcgen05.fenceBeforeSync;
-        pub const fenceTmemAfterSync = tcgen05.fenceAfterSync;
         pub const roles = .{
             .{ runCompute, compute_warps, num_regs.compute },
             .{ runEmpty, empty_warps, num_regs.empty },
@@ -149,15 +147,15 @@ pub fn FlashAttnBwdSm100Dq(comptime tiling: configurations.Sm100BwdTiling) type 
                 ds_ready.init(2 * compute_warps);
                 mbarrier.pipelineInitFence();
             }
-            elect.reconverge();
+            nvptx.barWarpSync(.all);
         }
 
         pub fn finish() void {
-            tcgen05.fenceBeforeSync();
+            nvptx.tcgen05.fence(.before_thread_sync);
             cluster.sync();
             if (thread.warp() == other_warp) {
-                tcgen05.fenceAfterSync();
-                tcgen05.deallocate2Sm(tmem_base, tcgen05.capacity);
+                nvptx.tcgen05.fence(.after_thread_sync);
+                tcgen05.deallocate(.two, tmem_base, tcgen05.capacity);
             }
         }
 
@@ -250,7 +248,7 @@ pub fn FlashAttnBwdSm100Dq(comptime tiling: configurations.Sm100BwdTiling) type 
                     ),
                 });
             }
-            elect.reconverge();
+            nvptx.barWarpSync(.all);
             mbarrier.wait(.cta, &kt_tma_full, index);
             const valid = SeqlenInfoQK.rowsBeforeEnd(
                 params.cu_seqlens_k,
@@ -283,7 +281,7 @@ pub fn FlashAttnBwdSm100Dq(comptime tiling: configurations.Sm100BwdTiling) type 
                     &q_full,
                 ), .{ 0, work.head, own_row, batch });
             }
-            elect.reconverge();
+            nvptx.barWarpSync(.all);
             var index: u32 = 0;
             while (index < count) : (index += 1) {
                 const first_key = work.sequence.offset_k + (work.n_block_min + index) * key_rows;
@@ -313,7 +311,7 @@ pub fn FlashAttnBwdSm100Dq(comptime tiling: configurations.Sm100BwdTiling) type 
                         ), .{ 0, work.head, own_row, batch });
                     }
                 }
-                elect.reconverge();
+                nvptx.barWarpSync(.all);
                 mbarrier.wait(.cta, &v_empty, index ^ 1);
                 if (elect.oneSync()) {
                     if (cluster.rankIn2Cta() == 0) _ =
@@ -327,7 +325,7 @@ pub fn FlashAttnBwdSm100Dq(comptime tiling: configurations.Sm100BwdTiling) type 
                         &v_full,
                     ), .{ 0, work.kv_head, own_key, batch });
                 }
-                elect.reconverge();
+                nvptx.barWarpSync(.all);
                 copyTransposed(params, args, work, first_key, index);
             }
         }
@@ -348,7 +346,7 @@ pub fn FlashAttnBwdSm100Dq(comptime tiling: configurations.Sm100BwdTiling) type 
         fn mmaDq(tmem: u32, index: u32) void {
             mbarrier.wait(.cta, &ds_ready, index);
             mbarrier.wait(.cta, &kt_full, index);
-            tcgen05.fenceAfterSync();
+            nvptx.tcgen05.fence(.after_thread_sync);
             tcgen05.mmaTsSteps2Sm(
                 &comptime operandOffsets(),
                 &comptime tcgen05.rowOffsets(key_rows / 16, swizzle_bytes),
@@ -370,21 +368,21 @@ pub fn FlashAttnBwdSm100Dq(comptime tiling: configurations.Sm100BwdTiling) type 
             const work = Work.decode(params) orelse return;
             const count = work.n_block_max - work.n_block_min;
             if (cluster.rankIn2Cta() != 0 or count == 0) return;
-            tcgen05.fenceAfterSync();
+            nvptx.tcgen05.fence(.after_thread_sync);
             const tmem = tmem_base;
             mbarrier.wait(.cta, &q_full, 0);
             var index: u32 = 0;
             while (index < count) : (index += 1) {
                 mbarrier.wait(.cta, &k_full, index);
                 if (index > 0) mbarrier.wait(.cta, &s_empty, index - 1);
-                tcgen05.fenceAfterSync();
+                nvptx.tcgen05.fence(.after_thread_sync);
                 mmaScores(tmem, s_column, &tiles.q, &tiles.k);
                 tcgen05.commit(.cta_group_2, &s_full);
                 tcgen05.commit(.cta_group_2, &k_empty);
                 if (index > 0) mmaDq(tmem, index - 1);
                 if (index == 0) mbarrier.wait(.cta, &do_full, 0);
                 mbarrier.wait(.cta, &v_full, index);
-                tcgen05.fenceAfterSync();
+                nvptx.tcgen05.fence(.after_thread_sync);
                 mmaScores(tmem, dp_column, &tiles.do, &tiles.v);
                 tcgen05.commit(.cta_group_2, &dp_full);
                 tcgen05.commit(.cta_group_2, &v_empty);
@@ -406,14 +404,14 @@ pub fn FlashAttnBwdSm100Dq(comptime tiling: configurations.Sm100BwdTiling) type 
             upper: i32,
         ) f32x2.Pair {
             const dp = tcgen05.loadPieces(pieces, dp_address);
-            tcgen05.waitLoad();
-            var sum = f32x2.splat(0);
+            nvptx.tcgen05.waitSyncAligned(.ld);
+            var sum: f32x2.Pair = @splat(0);
             inline for (0..pieces) |piece_index| {
                 const piece: u32 = piece_index;
                 const words =
                     dsPiece(piece, probabilities, dp, dpsum_negated, interior, lower, upper);
                 tcgen05.store(dp_address + piece * 16, words);
-                sum = f32x2.addKeepingSubnormals(sum, f32x2.sumBf16(words));
+                sum = nvptx.math.addF32x2(.nearest_even, false, sum, f32x2.sumBf16(words));
             }
             return sum;
         }
@@ -452,16 +450,18 @@ pub fn FlashAttnBwdSm100Dq(comptime tiling: configurations.Sm100BwdTiling) type 
                 work.kv_head * params.k_head_stride + column;
             // `pivot.sum` can be an FP32 subnormal number, and `fma.ftz` flushes subnormal inputs
             // to zero (PTX ISA, fma).
-            const weight = f32x2.splat(-pivot.sum);
+            const weight: f32x2.Pair = @splat(-pivot.sum);
             var result = values;
             inline for (0..4) |chunk| {
                 if (column + chunk * 8 < head_dim) {
                     const words = keys[element / 8 + chunk];
                     inline for (0..4) |word| {
                         const first = chunk * 8 + word * 2;
-                        const value = f32x2.fmaKeepingSubnormals(
+                        const value = nvptx.math.fmaF32x2(
+                            .nearest_even,
+                            false,
                             weight,
-                            f32x2.widenBf16(words[word]),
+                            nvptx.Bf16x2.toF32(@fromBackingInt(words[word])),
                             .{ result[first], result[first + 1] },
                         );
                         result[first] = value[0];
@@ -489,10 +489,10 @@ pub fn FlashAttnBwdSm100Dq(comptime tiling: configurations.Sm100BwdTiling) type 
             const element = work.batch * args.dq_batch_stride +
                 @as(u64, work.sequence.offset_q + query) * args.dq_row_stride +
                 work.head * args.dq_head_stride + columnGroup() * half_columns + piece * 32;
-            const scale = f32x2.splat(params.softmax_scale);
+            const scale: f32x2.Pair = @splat(params.softmax_scale);
             var scaled: @Vector(32, f32) = undefined;
             inline for (0..16) |pair| {
-                const value = f32x2.mul(.{ values[2 * pair], values[2 * pair + 1] }, scale);
+                const value = nvptx.math.mulF32x2(.nearest_even, true, .{ values[2 * pair], values[2 * pair + 1] }, scale);
                 scaled[2 * pair] = value[0];
                 scaled[2 * pair + 1] = value[1];
             }
@@ -518,18 +518,21 @@ pub fn FlashAttnBwdSm100Dq(comptime tiling: configurations.Sm100BwdTiling) type 
             const valid = query < work.sequence.seqlen_q;
             if (count > 0) {
                 mbarrier.wait(.cta, &dq_full, 0);
-                tcgen05.fenceAfterSync();
+                nvptx.tcgen05.fence(.after_thread_sync);
             }
             inline for (0..dq_pieces) |piece_index| {
                 const piece: u32 = piece_index;
                 const values = if (count > 0) tcgen05.load(
+                    f32,
+                    .@"32x32b",
                     tcgen05.piece_columns,
+                    .none,
                     tcgen05.warpAddress(
                         tmem_base,
                         dq_column + columnGroup() * half_columns + piece * tcgen05.piece_columns,
                     ),
                 ) else @as(@Vector(tcgen05.piece_columns, f32), @splat(0));
-                if (count > 0) tcgen05.waitLoad();
+                if (count > 0) nvptx.tcgen05.waitSyncAligned(.ld);
                 if (valid) storeDq(params, args, work, query, values, piece, pivot);
             }
         }
@@ -550,7 +553,7 @@ pub fn FlashAttnBwdSm100Dq(comptime tiling: configurations.Sm100BwdTiling) type 
                 if (valid) work.block_info.colLimitLeft(@intCast(query)) else seqlen_k;
             const col_limit_right = work.block_info.colLimitRight(@intCast(query));
             const count = work.n_block_max - work.n_block_min;
-            var pivot_sum = f32x2.splat(0);
+            var pivot_sum: f32x2.Pair = @splat(0);
             var pivot_key: i32 = -1;
             const s_address = tcgen05.warpAddress(tmem_base, s_column + columnGroup() *
                 keys_per_compute_group);
@@ -565,10 +568,10 @@ pub fn FlashAttnBwdSm100Dq(comptime tiling: configurations.Sm100BwdTiling) type 
                 const interior =
                     nvptx.voteSync(.all, lower <= 0 and upper >= keys_per_compute_group, .all);
                 mbarrier.wait(.cta, &s_full, index);
-                tcgen05.fenceAfterSync();
+                nvptx.tcgen05.fence(.after_thread_sync);
                 const scores = tcgen05.loadColumns(keys_per_compute_group, s_address);
-                tcgen05.waitLoad();
-                tcgen05.fenceBeforeSync();
+                nvptx.tcgen05.waitSyncAligned(.ld);
+                nvptx.tcgen05.fence(.before_thread_sync);
                 mbarrier.arrive(.leader_cta, &s_empty);
                 var probabilities =
                     f32x2.exponentiate(scores, lse_negated, params.softmax_scale_log2);
@@ -579,13 +582,15 @@ pub fn FlashAttnBwdSm100Dq(comptime tiling: configurations.Sm100BwdTiling) type 
                     &pivot_key,
                 );
                 mbarrier.wait(.cta, &dp_full, index);
-                tcgen05.fenceAfterSync();
-                pivot_sum = f32x2.addKeepingSubnormals(
+                nvptx.tcgen05.fence(.after_thread_sync);
+                pivot_sum = nvptx.math.addF32x2(
+                    .nearest_even,
+                    false,
                     pivot_sum,
                     computeDs(probabilities, dp_address, dpsum_negated, interior, lower, upper),
                 );
-                tcgen05.waitStore();
-                tcgen05.fenceBeforeSync();
+                nvptx.tcgen05.waitSyncAligned(.st);
+                nvptx.tcgen05.fence(.before_thread_sync);
                 mbarrier.arrive(.leader_cta, &ds_ready);
             }
             const pivot = shareRowPivot(.{ .sum = pivot_sum[0] + pivot_sum[1], .key = pivot_key });
@@ -599,7 +604,7 @@ pub fn FlashAttnBwdSm100Dq(comptime tiling: configurations.Sm100BwdTiling) type 
         }
 
         pub fn runCompute(params: BackwardParams, args: Args) void {
-            tcgen05.fenceAfterSync();
+            nvptx.tcgen05.fence(.after_thread_sync);
             if (Work.decode(params)) |work| computeWorkTile(params, args, work);
         }
 

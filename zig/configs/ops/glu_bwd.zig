@@ -4,7 +4,7 @@ const ops = @import("root.zig");
 pub const Activation = @import("glu_quantize.zig").Activation;
 
 pub const threads = 128;
-pub const operands_threads = 512;
+pub const operands_threads = 256;
 
 /// `operands` writes the three MXFP8 backward GEMM operands, and `bf16` writes the BF16
 /// gradient with an optional BF16 `h` and rowwise FP8 quantization of the gradient.

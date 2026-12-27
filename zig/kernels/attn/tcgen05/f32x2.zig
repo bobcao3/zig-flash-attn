@@ -3,41 +3,15 @@ const nvptx = std.nvptx;
 const hw_base = @import("hw_base");
 const attn = @import("attn");
 
+const bf16 = hw_base.bf16;
 const fragments = hw_base.fragments;
+const pair = hw_base.pair;
 const thread = hw_base.thread;
 const maskR2p = attn.mask.maskR2p;
 const Chunk = fragments.Chunk;
 const pivot_probability = fragments.pivot_probability;
 
-pub const Pair = @Vector(2, f32);
-
-pub fn splat(value: f32) Pair {
-    return .{ value, value };
-}
-
-pub fn fma(a: Pair, b: Pair, c: Pair) Pair {
-    return nvptx.math.fmaF32x2(.nearest_even, true, a, b, c);
-}
-
-pub fn fmaKeepingSubnormals(a: Pair, b: Pair, c: Pair) Pair {
-    return nvptx.math.fmaF32x2(.nearest_even, false, a, b, c);
-}
-
-pub fn add(a: Pair, b: Pair) Pair {
-    return nvptx.math.addF32x2(.nearest_even, true, a, b);
-}
-
-pub fn addKeepingSubnormals(a: Pair, b: Pair) Pair {
-    return nvptx.math.addF32x2(.nearest_even, false, a, b);
-}
-
-pub fn mul(a: Pair, b: Pair) Pair {
-    return nvptx.math.mulF32x2(.nearest_even, true, a, b);
-}
-
-pub fn max3(a: f32, b: f32, c: f32) f32 {
-    return nvptx.math.max3F32(.{}, a, b, c);
-}
+pub const Pair = pair.Pair;
 
 pub fn exp2f(x: Pair) Pair {
     return .{ nvptx.math.ex2ApproxF32(true, x[0]), nvptx.math.ex2ApproxF32(true, x[1]) };
@@ -79,18 +53,20 @@ pub fn ex2Emulation(x: Pair) Pair {
 }
 
 pub fn exponentiate(scores: anytype, offsets: anytype, scale_log2: f32) @TypeOf(scores) {
+    @setEvalBranchQuota(20_000);
     const count = @typeInfo(@TypeOf(scores)).vector.len;
-    const scale = splat(scale_log2);
+    const scale: Pair = @splat(scale_log2);
     var probabilities: @TypeOf(scores) = undefined;
     inline for (0..count / 4) |quad| {
         const scalar = @TypeOf(offsets) == f32;
         const offset: @Vector(4, f32) = if (scalar) @splat(offsets) else @bitCast(offsets[quad]);
-        inline for (0..2) |pair| {
-            const column = quad * 4 + pair * 2;
-            const exponent = fma(
+        inline for (0..2) |p| {
+            const column = quad * 4 + p * 2;
+            const exponent = pair.fmaFtz(
+                .nearest_even,
                 .{ scores[column], scores[column + 1] },
                 scale,
-                .{ offset[pair * 2], offset[pair * 2 + 1] },
+                .{ offset[p * 2], offset[p * 2 + 1] },
             );
             const value = exp2f(exponent);
             inline for (0..2) |element| probabilities[column + element] = value[element];
@@ -108,18 +84,19 @@ pub fn dsPiece(
     lower: i32,
     upper: i32,
 ) @Vector(16, u32) {
+    @setEvalBranchQuota(20_000);
     var ds: @Vector(32, f32) = undefined;
     inline for (0..8) |quad| {
         const scalar = @TypeOf(dpsum_negated) == f32;
-        const sums: [2]Pair = if (scalar) @splat(splat(dpsum_negated)) else sums: {
+        const sums: [2]Pair = if (scalar) @splat(@as(Pair, @splat(dpsum_negated))) else sums: {
             const sum: @Vector(4, f32) = @bitCast(dpsum_negated[piece * 8 + quad]);
             break :sums .{ .{ sum[0], sum[1] }, .{ sum[2], sum[3] } };
         };
-        inline for (0..2) |pair| {
-            const column = quad * 4 + pair * 2;
-            const value = mul(
+        inline for (0..2) |p| {
+            const column = quad * 4 + p * 2;
+            const value = pair.mulFtz(
                 .{ probabilities[piece * 32 + column], probabilities[piece * 32 + column + 1] },
-                add(.{ dp[piece][column], dp[piece][column + 1] }, sums[pair]),
+                pair.addFtz(.{ dp[piece][column], dp[piece][column + 1] }, sums[p]),
             );
             inline for (0..2) |element| ds[column + element] = value[element];
         }
@@ -145,7 +122,7 @@ pub fn largest(values: anytype) f32 {
         inline for (0..next) |index| {
             const first = 3 * index;
             level[index] = if (first + 2 < remaining)
-                max3(level[first], level[first + 1], level[first + 2])
+                nvptx.math.max3F32(.{}, level[first], level[first + 1], level[first + 2])
             else if (first + 1 < remaining)
                 @max(level[first], level[first + 1])
             else
@@ -169,19 +146,15 @@ pub fn excludePivots(probabilities: anytype, keys: [*]addrspace(.global) i32, ke
     }
 }
 
-pub fn widenBf16(word: u32) Pair {
-    return nvptx.Bf16x2.toF32(@fromBackingInt(word));
-}
-
 pub fn sumBf16(words: anytype) Pair {
     const count = @typeInfo(@TypeOf(words)).vector.len;
     var level: [count]Pair = undefined;
-    inline for (0..count) |word| level[word] = widenBf16(words[word]);
+    inline for (0..count) |word| level[word] = bf16.unpack(words[word]);
     comptime var remaining = count;
     inline while (remaining > 1) {
         const next = (remaining + 1) / 2;
         inline for (0..remaining / 2) |index| {
-            level[index] = addKeepingSubnormals(level[2 * index], level[2 * index + 1]);
+            level[index] = pair.add(level[2 * index], level[2 * index + 1]);
         }
         if (remaining % 2 == 1) level[next - 1] = level[remaining - 1];
         remaining = next;
@@ -198,11 +171,11 @@ pub fn swizzledColumnSum(tile: anytype, chunk: u32) f32 {
     // Quarter warp q reads rows q and q + 4 of each group of 8 rows, so that the 16-byte loads of
     // its 8 lanes touch 8 different groups of 4 banks.
     const row = (slice % 2) * 4 + slice / 2;
-    var sums: [4]Pair = @splat(splat(0));
+    var sums: [4]Pair = @splat(@as(Pair, @splat(0)));
     inline for (0..rows / 8) |pass| {
         const words: Chunk = tile[(pass * 8 + row) * 8 + (chunk ^ row)];
         inline for (0..4) |word| {
-            sums[word] = addKeepingSubnormals(sums[word], widenBf16(words[word]));
+            sums[word] = pair.add(sums[word], bf16.unpack(words[word]));
         }
     }
     var level: [8]f32 = undefined;

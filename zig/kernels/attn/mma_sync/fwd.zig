@@ -334,7 +334,7 @@ pub fn SharedStorage(
                         }
                         mbarrier.pipelineInitFence();
                     }
-                    elect.reconverge();
+                    nvptx.barWarpSync(.all);
                     mbarrier.pipelineInitWait(.cta, threads, .other);
                     inline for (0..tiling.prefetch_stages) |prefetched| {
                         const index: u32 = prefetched;
@@ -475,7 +475,7 @@ pub fn SharedStorage(
                     }
                     mbarrier.pipelineInitFence();
                 }
-                if (!use_wait_group and stages > 1) elect.reconverge();
+                if (!use_wait_group and stages > 1) nvptx.barWarpSync(.all);
                 if (specialization.pack_gqa) {
                     const packing = .{
                         .pack_gqa = load.pack_gqa,

@@ -131,7 +131,7 @@ pub fn FlashAttnFwdSm90(
                 }
                 mbarrier.pipelineInitFence();
             }
-            elect.reconverge();
+            nvptx.barWarpSync(.all);
         }
 
         fn copyQuery(args: Args, work: Work, batch: u32, processed: u32) void {
@@ -197,11 +197,11 @@ pub fn FlashAttnFwdSm90(
                             batch,
                         );
                     }
-                    elect.reconverge();
+                    nvptx.barWarpSync(.all);
                     kv_index += 1;
                 }
                 if (count == 0 and elect.oneSync()) copyQuery(args, work, batch, processed);
-                elect.reconverge();
+                nvptx.barWarpSync(.all);
                 processed += 1;
             }
             persistent_scheduler.producerTail();
@@ -606,7 +606,7 @@ pub fn FlashAttnFwdSm90(
                 row_limit,
                 finalized.lse,
             );
-            elect.reconverge();
+            nvptx.barWarpSync(.all);
         }
 
         pub const Kernel = WarpSpecializedKernel(ForwardParams, @This());

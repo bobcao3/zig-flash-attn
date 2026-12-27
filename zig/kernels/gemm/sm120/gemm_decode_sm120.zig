@@ -74,8 +74,8 @@ pub fn Decode(comptime tokens: u32) type {
             p: Problem,
             r: UnitRange,
         ) void {
-            const weights = tma.createPolicy(.evict_first);
-            const activations = tma.createPolicy(.evict_last);
+            const weights = nvptx.cache.createpolicy(.evict_first, null, 1.0);
+            const activations = nvptx.cache.createpolicy(.evict_last, null, 1.0);
             var slot: Ring.Slot = .{};
             var unit = r.begin;
             while (unit < r.end) : (unit += 1) {
@@ -254,12 +254,12 @@ pub fn Decode(comptime tokens: u32) type {
                         const column = tile * weight_rows + warp * 16 + lane / 4 + h * 8;
                         const inside = column < p.n;
                         const weight_factor = if (recipe == .fp8_rowwise and inside)
-                            weight_scales[column]
+                            nvptx.cache.loadNonCoherent(.cache_all_levels, &weight_scales[column])
                         else
                             1;
                         const bias_term = if (p.bias != 0 and inside) blk: {
                             const bias: [*]addrspace(.global) const u16 = @ptrFromInt(p.bias);
-                            break :blk bf16.toF32(bias[column]);
+                            break :blk bf16.toF32(nvptx.cache.loadNonCoherent(.cache_all_levels, &bias[column]));
                         } else 0;
                         inline for (0..n_tiles) |j| {
                             inline for (0..2) |e| {
@@ -267,16 +267,16 @@ pub fn Decode(comptime tokens: u32) type {
                                 if (token < p.m and inside) {
                                     var x = sums[j][h * 2 + e];
                                     if (recipe == .fp8_rowwise) {
-                                        x = x * token_scales[token] * weight_factor;
+                                        x = x * nvptx.cache.loadNonCoherent(.cache_all_levels, &token_scales[token]) * weight_factor;
                                     }
                                     const token64: u64 = token;
                                     if (p.residual != 0) {
                                         const residual: [*]addrspace(.global) const u16 =
                                             @ptrFromInt(p.residual);
-                                        x += bf16.toF32(residual[token64 * p.n + column]);
+                                        x += bf16.toF32(nvptx.cache.load(.{ .l1_eviction_priority = .no_allocate }, &residual[token64 * p.n + column]));
                                     }
                                     if (p.bias != 0) x += bias_term;
-                                    out[token64 * p.n + column] = bf16.fromF32(x);
+                                    nvptx.cache.store(.{ .operator = .cache_streaming }, &out[token64 * p.n + column], nvptx.bf16FromF32(x));
                                 }
                             }
                         }
@@ -304,7 +304,7 @@ pub fn Decode(comptime tokens: u32) type {
                                         token,
                                         weight_rows,
                                     ) + row;
-                                    partials[index] = sums[j][h * 2 + e];
+                                    nvptx.cache.store(.{ .operator = .cache_streaming }, &partials[index], sums[j][h * 2 + e]);
                                 }
                             }
                         }
@@ -393,8 +393,8 @@ pub fn Decode(comptime tokens: u32) type {
                         configurations.swizzle_alignment,
                     );
                     if (thread == 0) {
-                        tma.prefetch(&map_w);
-                        tma.prefetch(&map_x);
+                        nvptx.cache.prefetchTensormap(&map_w);
+                        nvptx.cache.prefetchTensormap(&map_x);
                         ring.init(1, configurations.consumer_warps);
                     }
                     nvptx.barrierSyncAligned(.work_group, null);

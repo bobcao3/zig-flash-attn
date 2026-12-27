@@ -33,8 +33,8 @@ VOLUME_NAME = os.environ.get("ZIGFA_MODAL_VOLUME", "zigfa-bench-bundle")
 app = modal.App("zigfa-fleet-bench")
 vol = modal.Volume.from_name(VOLUME_NAME, create_if_missing=True)
 
-# Minimal image: only cuBLAS runtime for SoL GEMM microbenchmark; zero PyTorch.
-image = modal.Image.debian_slim(python_version="3.12").pip_install("nvidia-cublas")
+# Minimal image: cuBLAS for SoL GEMM microbench + CUPTI for hardware kernel timestamps; zero PyTorch.
+image = modal.Image.debian_slim(python_version="3.12").pip_install("nvidia-cublas", "nvidia-cuda-cupti")
 
 
 @dataclass(frozen=True)

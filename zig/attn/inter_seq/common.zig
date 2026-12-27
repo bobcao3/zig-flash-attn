@@ -11,6 +11,7 @@ const WorkTileInfo = @import("../scheduler/tile_scheduler.zig").WorkTileInfo;
 
 const fragments = hw_base.fragments;
 const thread = hw_base.thread;
+const warp = hw_base.warp;
 const Accumulator = fragments.Accumulator;
 const BlockTable = inter_sequence.BlockTable;
 const Zone = profile.Zone;
@@ -577,24 +578,63 @@ pub fn storeHalfRows(
 ) void {
     const finalized = softmax.finalize(params.softmax_scale_log2);
     const lane = thread.lane();
-    const o: [*]addrspace(.global) u32 = @ptrFromInt(params.o);
+    const quad = lane % 4;
+    const aligned16 = (params.o & 15) == 0 and (output.len % 4) == 0;
     inline for (.{ 0, 1 }) |row_half| {
         const row = first_row + lane / 4 + row_half * 8;
-        if (row < rows.count) {
-            const offset = rows.offset(row, params.o_row_stride, params.o_head_stride);
+        const in_range = row < rows.count;
+        const offset = if (in_range) rows.offset(row, params.o_row_stride, params.o_head_stride) else 0;
+        if (aligned16) {
+            const o_chunks: [*]addrspace(.global) @Vector(4, u32) = @ptrFromInt(params.o);
+            inline for (0..output.len / 4) |group| {
+                var p: [4]u32 = undefined;
+                inline for (0..4) |k| {
+                    const fragment = output[group * 4 + k];
+                    p[k] = @backingInt(nvptx.Bf16x2.fromF32(
+                        fragment[row_half * 2] * finalized.row_scale[row_half],
+                        fragment[row_half * 2 + 1] * finalized.row_scale[row_half],
+                    ));
+                }
+                const d0 = if ((quad & 1) == 0) p[1] else p[0];
+                const e0 = warp.shuffleXor(d0, 1);
+                const a0 = if ((quad & 1) == 0) p[0] else e0;
+                const a1 = if ((quad & 1) == 0) e0 else p[1];
+                const d2 = if ((quad & 1) == 0) p[3] else p[2];
+                const e2 = warp.shuffleXor(d2, 1);
+                const a2 = if ((quad & 1) == 0) p[2] else e2;
+                const a3 = if ((quad & 1) == 0) e2 else p[3];
+                const s0 = if ((quad & 2) == 0) a2 else a0;
+                const s1 = if ((quad & 2) == 0) a3 else a1;
+                const r0 = warp.shuffleXor(s0, 2);
+                const r1 = warp.shuffleXor(s1, 2);
+                const chunk: @Vector(4, u32) = if ((quad & 2) == 0)
+                    .{ a0, a1, r0, r1 }
+                else
+                    .{ r0, r1, a2, a3 };
+                if (in_range) {
+                    const column = hdim_half * (head_dim / 2) + group * 32 + quad * 8;
+                    nvptx.cache.store(.{ .operator = .cache_streaming }, &o_chunks[(offset + column) / 8], chunk);
+                }
+            }
+        } else if (in_range) {
+            const o: [*]addrspace(.global) u32 = @ptrFromInt(params.o);
             inline for (output, 0..) |fragment, n_tile| {
-                const column = hdim_half * (head_dim / 2) + n_tile * 8 + (lane % 4) * 2;
-                o[(offset + column) / 2] = @backingInt(nvptx.Bf16x2.fromF32(
-                    fragment[row_half * 2] * finalized.row_scale[row_half],
-                    fragment[row_half * 2 + 1] * finalized.row_scale[row_half],
-                ));
+                const column = hdim_half * (head_dim / 2) + n_tile * 8 + quad * 2;
+                nvptx.cache.store(
+                    .{ .operator = .cache_streaming },
+                    &o[(offset + column) / 2],
+                    @backingInt(nvptx.Bf16x2.fromF32(
+                        fragment[row_half * 2] * finalized.row_scale[row_half],
+                        fragment[row_half * 2 + 1] * finalized.row_scale[row_half],
+                    )),
+                );
             }
-            if (hdim_half == 0 and lane % 4 == 0) {
-                const lse: [*]addrspace(.global) f32 = @ptrFromInt(params.lse);
-                const index = rows.headOf(row) * params.lse_head_stride +
-                    rows.first_query + rows.token(row);
-                lse[index] = finalized.lse[row_half];
-            }
+        }
+        if (in_range and hdim_half == 0 and quad == 0) {
+            const lse: [*]addrspace(.global) f32 = @ptrFromInt(params.lse);
+            const index = rows.headOf(row) * params.lse_head_stride +
+                rows.first_query + rows.token(row);
+            lse[index] = finalized.lse[row_half];
         }
     }
 }

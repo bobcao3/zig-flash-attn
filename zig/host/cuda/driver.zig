@@ -29,7 +29,7 @@ pub const CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES: i32 = 8;
 
 // CUlaunchAttributeID constants (cuda.h)
 pub const CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION: i32 = 4;
-pub const CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION: i32 = 9;
+pub const CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION: i32 = 6;
 
 pub const CUlaunchAttribute = extern struct {
     id: i32,

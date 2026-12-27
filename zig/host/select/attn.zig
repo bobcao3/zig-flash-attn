@@ -146,23 +146,13 @@ pub fn dkStateChunks(rows_total: u64, head_dim: u32) u64 {
 }
 
 pub fn stdArch(dev: DeviceInfo) ?u32 {
-    return switch (dev.cc_major) {
-        8 => 80,
-        9 => 90,
-        10 => 100,
-        12 => 120,
-        else => null,
-    };
+    const res = dev.resources() orelse return null;
+    return res.attn_std_arch;
 }
 
 pub fn interSeqArch(dev: DeviceInfo) ?u32 {
-    return switch (dev.cc_major) {
-        8 => 80,
-        9 => 90,
-        10 => 100,
-        12 => 80,
-        else => null,
-    };
+    const res = dev.resources() orelse return null;
+    return res.attn_inter_seq_arch;
 }
 
 fn fwdSourceForArch(arch: u32) ?Source {
@@ -209,13 +199,13 @@ pub fn persistentSources(dev: DeviceInfo) PersistentSourceList {
     const std_a = stdArch(dev) orelse return list;
     const is_a = interSeqArch(dev) orelse return list;
 
-    if (std_a != 90 or (dev.cc_major == 9 and dev.cc_minor == 0)) {
+    if (std_a != 90 or dev.isSm90a()) {
         if (persistentSourceForArch(std_a)) |s| {
             list.items[list.len] = s;
             list.len += 1;
         }
     }
-    if (is_a != 90 or (dev.cc_major == 9 and dev.cc_minor == 0)) {
+    if (is_a != 90 or dev.isSm90a()) {
         if (persistentSourceForArch(is_a)) |s| {
             if (list.len == 0 or list.items[0] != s) {
                 list.items[list.len] = s;
@@ -364,13 +354,19 @@ pub fn twoCtaHeadSplits(dev: DeviceInfo, info: AttnLaunch, facts: ShapeFacts, wi
     const clusters = batch * facts.num_head_kv * ceilDiv(facts.row_axis_len_k, c_ctas * info.block_n);
     const slots = dev.sm_count / c_ctas;
     if (slots == 0) return 1;
-    var s: u32 = 1;
-    while (fillRatio(clusters * s, slots) < wave_split_target_efficiency and
-        facts.qhead_per_kvhead % (2 * s) == 0)
-    {
-        s *= 2;
+    var best_s: u32 = 1;
+    var best_eff: f64 = fillRatio(clusters, slots);
+    if (best_eff >= wave_split_target_efficiency) return 1;
+    var s: u32 = 2;
+    while (facts.qhead_per_kvhead % s == 0) : (s *= 2) {
+        const eff = fillRatio(clusters * s, slots);
+        if (eff >= wave_split_target_efficiency) return s;
+        if (eff > best_eff) {
+            best_eff = eff;
+            best_s = s;
+        }
     }
-    return s;
+    return best_s;
 }
 
 fn sm80HeadSplitMinSeq(head_dim: u32, causal: bool) ?u32 {
@@ -409,7 +405,6 @@ pub fn scheduleEfficiency(
     }
     const num_m_blocks = ceilDiv(seqlen_q, block_m);
     const num_n_blocks = ceilDiv(seqlen_k, block_n);
-    const step = @max(1, block_n / block_m);
     const slots: usize = @min(sm_count, 256);
 
     var finish: [256]u64 = @splat(0);
@@ -420,7 +415,7 @@ pub fn scheduleEfficiency(
     const per_b_items = @as(usize, batch_size) * num_head_kv;
     for (0..num_n_blocks) |b| {
         const b_u32: u32 = @intCast(b);
-        const sub = b_u32 * step;
+        const sub: u32 = @intCast((@as(u64, b_u32) * block_n) / block_m);
         if (sub >= num_m_blocks) break;
         const work: u64 = @as(u64, qhead_per_kvhead) * (num_m_blocks - sub);
         for (0..per_b_items) |_| {

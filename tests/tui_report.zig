@@ -121,6 +121,8 @@ pub const RunMeta = struct {
     git_rev: []const u8 = "",
     env: []const u8 = "local",
     timestamp_unix_s: i64 = 0,
+    timing_backend: []const u8 = "event",
+    l2_mode: []const u8 = "cold",
     cubin_hashes: []const CubinHash = &.{},
 };
 
@@ -148,6 +150,8 @@ pub const BenchCaseReport = struct {
     t_mem_us: f64 = 0.0,
     t_compute_us: f64 = 0.0,
     t_sol_us: f64 = 0.0,
+    kernel_sum_us: ?f64 = null,
+    kernel_count: u32 = 0,
     num_regs: i32 = 0,
     smem_bytes: i32 = 0,
     delta_pct: ?f64 = null,
@@ -1227,8 +1231,8 @@ pub fn renderBenchReport(
 
         const dev_line = try std.fmt.allocPrint(
             a,
-            "{s} · sm_{d} · {d} SMs · {d:.0} MiB L2 · CUDA {d}.{d}",
-            .{ dev_name, sol.sm_arch, sol.sm_count, l2_mb, drv_major, drv_minor },
+            "{s} · sm_{d} · {d} SMs · {d:.0} MiB L2 · CUDA {d}.{d} · timing {s} ({s} L2)",
+            .{ dev_name, sol.sm_arch, sol.sm_count, l2_mb, drv_major, drv_minor, opts.run_meta.timing_backend, opts.run_meta.l2_mode },
         );
         const has_split_fp8 = sol.spec_fp8_fast_accum_tflops > 0.0 and
             @abs(sol.spec_fp8_fast_accum_tflops - sol.spec_fp8_tflops) > 0.5;
@@ -1943,7 +1947,11 @@ pub fn writeBenchJsonlWithMeta(
     try writeJsonString(w, meta.git_rev);
     try w.writeAll(",\"env\":");
     try writeJsonString(w, meta.env);
-    try w.print(",\"timestamp_unix_s\":{d},\"cubin_hashes\":{{", .{meta.timestamp_unix_s});
+    try w.print(",\"timestamp_unix_s\":{d},\"timing_backend\":", .{meta.timestamp_unix_s});
+    try writeJsonString(w, meta.timing_backend);
+    try w.writeAll(",\"l2_mode\":");
+    try writeJsonString(w, meta.l2_mode);
+    try w.writeAll(",\"cubin_hashes\":{");
     for (meta.cubin_hashes, 0..) |ch, idx| {
         if (idx > 0) try w.writeByte(',');
         try writeJsonString(w, ch.name);
@@ -2010,11 +2018,19 @@ pub fn writeBenchJsonlWithMeta(
         );
         try writeJsonString(w, r.compute_unit);
         try w.print(
-            ",\"t_mem_us\":{d:.4},\"t_compute_us\":{d:.4},\"t_sol_us\":{d:.4},\"num_regs\":{d},\"smem_bytes\":{d}}}\n",
+            ",\"t_mem_us\":{d:.4},\"t_compute_us\":{d:.4},\"t_sol_us\":{d:.4}",
             .{
                 r.t_mem_us,
                 r.t_compute_us,
                 r.t_sol_us,
+            },
+        );
+        if (r.kernel_sum_us) |ks| {
+            try w.print(",\"kernel_sum_us\":{d:.4},\"kernel_count\":{d}", .{ ks, r.kernel_count });
+        }
+        try w.print(
+            ",\"num_regs\":{d},\"smem_bytes\":{d}}}\n",
+            .{
                 r.num_regs,
                 r.smem_bytes,
             },
@@ -2252,7 +2268,12 @@ test "JSONL round-trip, Chrome trace parsing, and RGB plot rasterization" {
 
     const jsonl_path = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/bench.jsonl", .{tmp.sub_path});
     defer gpa.free(jsonl_path);
-    try writeBenchJsonl(io, jsonl_path, sol, &rows);
+    try writeBenchJsonlWithMeta(io, jsonl_path, .{ .timing_backend = "cupti+graph", .l2_mode = "cold" }, sol, &rows);
+
+    const jsonl_bytes = try tmp.dir.readFileAlloc(io, "bench.jsonl", gpa, .unlimited);
+    defer gpa.free(jsonl_bytes);
+    try std.testing.expect(std.mem.indexOf(u8, jsonl_bytes, "\"timing_backend\":\"cupti+graph\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, jsonl_bytes, "\"l2_mode\":\"cold\"") != null);
 
     const loaded = try loadCompareJsonl(gpa, io, jsonl_path);
     defer freeBaselines(gpa, loaded);

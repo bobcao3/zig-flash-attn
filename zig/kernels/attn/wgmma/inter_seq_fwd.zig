@@ -115,7 +115,7 @@ pub fn Kernel(comptime head_dim: u32, comptime packs: bool) type {
                 mbarrier.pipelineInitFence();
                 tma.prefetchMaps(args);
             }
-            elect.reconverge();
+            nvptx.barWarpSync(.all);
             nvptx.griddepcontrol(.wait);
             if (thread.warp() == producer_warp) {
                 const scheduler: TileScheduler = .init(params, packs, block_m, false);

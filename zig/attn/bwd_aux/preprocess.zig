@@ -154,7 +154,10 @@ pub fn FlashAttnBwdPreprocess(comptime options: Options) type {
         ) callconv(.{ .nvptx_kernel = .{
             .required_work_group_size = .{ .x = auxiliary_threads },
         } }) void {
-            if (options.pdl) nvptx.griddepcontrol(.launch_dependents);
+            if (options.pdl) {
+                nvptx.griddepcontrol(.wait);
+                nvptx.griddepcontrol(.launch_dependents);
+            }
             clearGridChunks(dk_states, dk_state_chunks);
             const tile = rowTile(
                 preprocess_rows,

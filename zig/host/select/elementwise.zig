@@ -12,7 +12,7 @@ pub const RandnPlan = struct {
 };
 
 pub fn selectRandn(dev: types.DeviceInfo, dtype: RandnDtype, count: u64) !RandnPlan {
-    if (dev.sm_arch < 80) return error.UnsupportedArch;
+    const gen = dev.smGen() orelse return error.UnsupportedArch;
 
     const kernel_id = switch (dtype) {
         .f32 => types.opsKernelId("randn_f32"),
@@ -32,21 +32,22 @@ pub fn selectRandn(dev: types.DeviceInfo, dtype: RandnDtype, count: u64) !RandnP
                 .grid = .{ 0, 1, 1 },
                 .block = block,
                 .shared_bytes = 0,
+                .pdl = gen.resources().has_pdl,
             },
         };
     }
 
     const elems_per_thread: u64 = 4 * @as(u64, configs.ops.randn.quadsPerThread(dtype));
     const groups = types.ceilDiv(count, elems_per_thread);
-    const grid_x_u64 = types.ceilDiv(groups, @as(u64, threads));
-    if (grid_x_u64 > std.math.maxInt(u32)) return error.GridTooLarge;
+    const gx = try types.toGridDim(types.ceilDiv(groups, @as(u64, threads)));
 
     return .{
         .kernel_id = kernel_id,
         .launch = .{
-            .grid = .{ @intCast(grid_x_u64), 1, 1 },
+            .grid = .{ gx, 1, 1 },
             .block = block,
             .shared_bytes = 0,
+            .pdl = gen.resources().has_pdl,
         },
     };
 }
@@ -68,7 +69,8 @@ pub fn selectAxpby(
     out_aliases_x: bool,
     out_aliases_y: bool,
 ) !AxpbyPlan {
-    if (dev.sm_arch < 80) return error.UnsupportedArch;
+    const gen = dev.smGen() orelse return error.UnsupportedArch;
+    const res = gen.resources();
 
     const kernel_id = switch (elem) {
         .bf16 => types.opsKernelId("axpby_bf16"),
@@ -86,6 +88,7 @@ pub fn selectAxpby(
                 .grid = .{ 0, 1, 1 },
                 .block = block,
                 .shared_bytes = 0,
+                .pdl = res.has_pdl,
             },
         };
     }
@@ -100,30 +103,36 @@ pub fn selectAxpby(
     };
 
     const chunks = count / values_per_chunk;
-    const grid_x_u64 = @max(@as(u64, 1), types.ceilDiv(chunks, @as(u64, threads) * chunks_per_thread));
-    if (grid_x_u64 > std.math.maxInt(u32)) return error.GridTooLarge;
+    const gx = try types.toGridDim(@max(@as(u64, 1), types.ceilDiv(chunks, @as(u64, threads) * chunks_per_thread)));
 
     const read_x = alpha_nonzero;
     const read_y = beta_nonzero and (!same_xy or !read_x);
     const active_reads: u64 = @as(u64, @intFromBool(read_x)) + @as(u64, @intFromBool(read_y));
     const distinct_reads: u64 = @as(u64, @intFromBool(read_x and !out_aliases_x)) + @as(u64, @intFromBool(read_y and !out_aliases_y));
-    const active_tensors: u64 = 1 + distinct_reads;
-    const total_bytes: u64 = active_tensors *| count *| elem_bytes;
+    const total_bytes: u64 = (1 + distinct_reads) *| count *| elem_bytes;
 
-    var shared_bytes: u32 = 0;
-    if (active_reads > 0 and dev.max_shared_mem_per_sm > 0 and total_bytes >= dev.l2_cache_bytes / 2) {
-        const target_ctas: u32 = if (active_reads == 1) 4 else 1;
-        const raw_smem: u32 = dev.max_shared_mem_per_sm / (target_ctas + 1) + 1;
-        const aligned_smem: u32 = types.alignUp(raw_smem, @as(u32, 1024));
-        shared_bytes = @min(aligned_smem, dev.max_shared_mem_optin);
-    }
+    // SM-generation concurrency policy:
+    // - HBM / Hopper / Blackwell (sm80, sm90, sm100, sm120): never throttle via dummy SMEM.
+    //   HBM3/HBM3e need >= 12.7-27 KiB/SM in flight (Little's Law), whereas 1 CTA of 64 threads
+    //   holds only 8 KiB/SM (3.1% occupancy on SM90/SM100).
+    // - GDDR6 Ampere/Ada (sm86, sm89): low BW/SM (~6.8 GB/s/SM on Ada) saturates at ~3 KiB/SM;
+    //   capping streaming CTAs/SM once total I/O exceeds half of L2 avoids GDDR6/L2 contention
+    //   (measured +4.4% to +6.0% speedup on RTX 6000 Ada).
+    const shared_bytes: u32 = switch (gen) {
+        .sm80, .sm90, .sm100, .sm120 => 0,
+        .sm86, .sm89 => if (active_reads > 0 and dev.l2_cache_bytes > 0 and total_bytes >= dev.l2_cache_bytes / 2)
+            res.smemCapForCtas(if (active_reads == 1) 4 else 2)
+        else
+            0,
+    };
 
     return .{
         .kernel_id = kernel_id,
         .launch = .{
-            .grid = .{ @intCast(grid_x_u64), 1, 1 },
+            .grid = .{ gx, 1, 1 },
             .block = block,
             .shared_bytes = shared_bytes,
+            .pdl = res.has_pdl,
         },
     };
 }

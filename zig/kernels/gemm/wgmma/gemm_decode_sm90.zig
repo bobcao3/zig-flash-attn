@@ -16,7 +16,6 @@ const gemm_common = @import("gemm_common");
 const configurations = configs.ops.gemm_decode_sm90;
 const bf16 = hw_base.bf16;
 const bulk = hw_async.bulk;
-const cluster = hw_async.cluster;
 const decode_schedule = gemm_common.decode_schedule;
 const fp8 = hw_base.fp8;
 const mbarrier = hw_async.mbarrier;
@@ -91,10 +90,14 @@ pub fn Kernel(comptime variant: Variant) type {
             const base: u32 = @intCast(@intFromPtr(&shared_storage));
             const stages = std.mem.alignForward(u32, base, 1024);
             const tid = @workItemId(0);
-            if (tid == 0) ring.init(1, 8);
+            if (tid == 0) {
+                nvptx.cache.prefetchTensormap(&w_map);
+                nvptx.cache.prefetchTensormap(&a_map);
+                ring.init(1, 8);
+            }
             nvptx.barrierSyncAligned(.work_group, null);
-            cluster.griddepcontrol(.wait);
-            cluster.griddepcontrol(.launch_dependents);
+            nvptx.griddepcontrol(.wait);
+            nvptx.griddepcontrol(.launch_dependents);
             if (tid == 0) produce(stages, &w_map, &a_map, problem);
             if (tid >= 128) consume(stages, tid / 128 - 1, tid % 128, problem);
         }
@@ -105,8 +108,8 @@ pub fn Kernel(comptime variant: Variant) type {
             a_map: *const tma.TensorMap,
             problem: Problem,
         ) void {
-            const evict_first = tma.createPolicy(.evict_first);
-            const evict_last = tma.createPolicy(.evict_last);
+            const evict_first = nvptx.cache.createpolicy(.evict_first, null, 1.0);
+            const evict_last = nvptx.cache.createpolicy(.evict_last, null, 1.0);
             var slot: Ring.Slot = .{};
             var unit = problem.range.begin;
             while (unit < problem.range.end) : (unit += 1) {
@@ -223,9 +226,11 @@ pub fn Kernel(comptime variant: Variant) type {
                 const column = row + 8 * @as(u32, half);
                 if (column < problem.n) {
                     var weight: f32 = 1;
-                    if (!variant.blockScaled())
-                        weight = @as([*]addrspace(.global) const f32, @ptrFromInt(problem.s_w))[column];
-                    const term = if (variant.epilogue == .bias) bf16.toF32(problem.bias[column]) else 0;
+                    if (!variant.blockScaled()) {
+                        const s_w: [*]addrspace(.global) const f32 = @ptrFromInt(problem.s_w);
+                        weight = nvptx.cache.loadNonCoherent(.cache_all_levels, &s_w[column]);
+                    }
+                    const term = if (variant.epilogue == .bias) bf16.toF32(nvptx.cache.loadNonCoherent(.cache_all_levels, &problem.bias[column])) else 0;
                     inline for (0..steps) |step| {
                         inline for (0..2) |e| {
                             const t = token + 8 * @as(u32, step) + @as(u32, e);
@@ -233,10 +238,10 @@ pub fn Kernel(comptime variant: Variant) type {
                                 var x = sums[4 * step + 2 * half + e];
                                 if (!variant.blockScaled()) {
                                     const s_a: [*]addrspace(.global) const f32 = @ptrFromInt(problem.s_a);
-                                    x = x * s_a[t] * weight;
+                                    x = x * nvptx.cache.loadNonCoherent(.cache_all_levels, &s_a[t]) * weight;
                                 }
                                 if (variant.epilogue == .bias) x += term;
-                                problem.y[@as(u64, t) * problem.n + column] = bf16.fromF32(x);
+                                nvptx.cache.store(.{ .operator = .cache_streaming }, &problem.y[@as(u64, t) * problem.n + column], nvptx.bf16FromF32(x));
                             }
                         }
                     }
@@ -253,7 +258,7 @@ pub fn Kernel(comptime variant: Variant) type {
                         const t = token + 8 * @as(u32, step) + @as(u32, e);
                         if (t < problem.m) {
                             const row_offset = decode_schedule.partialRowOffset(index, tokens, t, weight_rows);
-                            problem.workspace[row_offset + local_row + 8 * half] = sums[4 * step + 2 * half + e];
+                            nvptx.cache.store(.{ .operator = .cache_streaming }, &problem.workspace[row_offset + local_row + 8 * half], sums[4 * step + 2 * half + e]);
                         }
                     }
                 }

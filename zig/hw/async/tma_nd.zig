@@ -12,16 +12,8 @@ pub const waitGroup = nvptx.cp_async_bulk.waitGroup;
 /// A kernel receives a tensor map by value.
 pub const TensorMap = @import("configs").ops.TensorMap;
 
-pub fn prefetch(map: *const TensorMap) void {
-    nvptx.cache.prefetchTensormap(map);
-}
-
 /// An opaque L2 eviction policy from `createpolicy` (PTX ISA 9.7.10.21).
 pub const CachePolicy = nvptx.cache.CachePolicy;
-
-pub inline fn createPolicy(comptime eviction: @TypeOf(.enum_literal)) CachePolicy {
-    return nvptx.cache.createpolicy(eviction, null, 1.0);
-}
 
 pub inline fn sharedAddress(address: anytype) u32 {
     if (@TypeOf(address) == u32) return address;

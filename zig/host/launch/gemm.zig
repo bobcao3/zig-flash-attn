@@ -367,7 +367,8 @@ pub const gemm_mxfp8 = struct {
     pub const Workspace = struct {
         pub fn exactBytes(dev: bind.DeviceInfo, w: anytype) !u64 {
             if (w.m == 0 or w.n == 0 or w.k == 0) return 0;
-            if (dev.sm_arch < 89) return error.UnsupportedOnArch;
+            const res = dev.resources() orelse return error.UnsupportedOnArch;
+            if (!res.has_fp8) return error.UnsupportedOnArch;
             return workspaceBytes(sel.selectGemmFp8(
                 dev,
                 .mxfp8,
@@ -494,7 +495,8 @@ pub const gemm_glu_quantize = struct {
     pub const Workspace = struct {
         pub fn exactBytes(dev: bind.DeviceInfo, w: anytype) !u64 {
             if (w.m == 0 or w.half == 0 or w.hidden == 0 or w.k == 0) return 0;
-            if (dev.sm_arch < 89) return error.UnsupportedOnArch;
+            const res = dev.resources() orelse return error.UnsupportedOnArch;
+            if (!res.has_fp8) return error.UnsupportedOnArch;
             return workspaceBytes(sel.selectGemmGluQuantize(
                 dev,
                 w.format,
@@ -622,7 +624,8 @@ pub const gemm_mxfp8_qk_rms_norm_rope = struct {
         pub fn exactBytes(dev: bind.DeviceInfo, w: anytype) !u64 {
             if (w.m == 0 or w.attn_dim == 0 or w.k == 0) return 0;
             if (w.head_dim <= 0 or w.head_dim > std.math.maxInt(u32)) return error.UnsupportedHeadDim;
-            if (dev.sm_arch < 89) return error.UnsupportedOnArch;
+            const res = dev.resources() orelse return error.UnsupportedOnArch;
+            if (!res.has_fp8) return error.UnsupportedOnArch;
             return workspaceBytes(sel.selectGemmMxfp8QkRmsNormRope(
                 dev,
                 try types.toU32(w.m),
@@ -1395,6 +1398,7 @@ fn launchProduct(dev: types.DeviceInfo, plan: sel.GemmFp8Plan, p: Product, ws: u
                     .grid = .{ plan.tail_bands * types.ceilDiv(n, 128), 1, 1 },
                     .block = .{ kl.threads, 1, 1 },
                     .shared_bytes = kl.shared_bytes,
+                    .pdl = plan.launch.pdl,
                 };
                 const tail_a = try fp8Map(a + @as(u64, split_row) * k, rows, k, 128);
                 const tail_b = try fp8Map(b, padded_n, k, 128);
@@ -1426,7 +1430,7 @@ fn launchProduct(dev: types.DeviceInfo, plan: sel.GemmFp8Plan, p: Product, ws: u
         try driver.launchArgs(abi.Reduce, reduce, .{
             .grid = .{ padded_n / 128, types.ceilDiv(rows, 4), 1 },
             .block = .{ 128, 1, 1 },
-            .pdl = true,
+            .pdl = plan.launch.pdl,
         }, stream, .{
             .partials = ws,
             .y = out + bytes,
@@ -1565,10 +1569,11 @@ pub fn launchGemmGluQuantize(p: GemmGluQuantizeParams, stream: bind.CUstream) !v
             .dp_tiles = sp.data_parallel_tiles,
         });
     } else {
+        const gen = dev.smGen() orelse return error.UnsupportedOnArch;
         const a_map = try fp8Map(a, m, k, 128);
-        const b_map = try fp8Map(b, 2 * half, k, if (dev.cc_major == 12) 32 else 128);
-        switch (dev.cc_major) {
-            9 => try driver.launchArgs(abi.Sm90Glu, func, plan.launch, stream, .{
+        const b_map = try fp8Map(b, 2 * half, k, gen.resources().glu_b_map_rows);
+        switch (gen) {
+            .sm90 => try driver.launchArgs(abi.Sm90Glu, func, plan.launch, stream, .{
                 .a_map = a_map,
                 .b_map = b_map,
                 .codes = codes,
@@ -1586,7 +1591,7 @@ pub fn launchGemmGluQuantize(p: GemmGluQuantizeParams, stream: bind.CUstream) !v
                 .panel = plan.panel,
                 .by_columns = plan.by_columns,
             }),
-            10 => {
+            .sm100 => {
                 const stride = @as(u64, half) * 2;
                 const z_map = if (z != 0)
                     try tma.encode3D(tma.DATA_TYPE_BFLOAT16, z, m, 2, half, 2 * stride, stride, 32, 1, 64, tma.SWIZZLE_128B)
@@ -1613,7 +1618,7 @@ pub fn launchGemmGluQuantize(p: GemmGluQuantizeParams, stream: bind.CUstream) !v
                     .by_columns = plan.by_columns,
                 });
             },
-            12 => try driver.launchArgs(abi.Sm120Glu, func, plan.launch, stream, .{
+            .sm120 => try driver.launchArgs(abi.Sm120Glu, func, plan.launch, stream, .{
                 .map_a = a_map,
                 .map_b = b_map,
                 .codes = codes,
@@ -1630,7 +1635,7 @@ pub fn launchGemmGluQuantize(p: GemmGluQuantizeParams, stream: bind.CUstream) !v
                 .panel = plan.panel,
                 .by_columns = plan.by_columns,
             }),
-            else => unreachable,
+            .sm80, .sm86, .sm89 => unreachable,
         }
     }
     if (plan.h_bytes != 0)
@@ -1700,9 +1705,10 @@ pub fn launchGemmMxfp8QkRmsNormRope(p: GemmMxfp8QkRmsNormRopeParams, stream: bin
             .dp_tiles = sp.data_parallel_tiles,
         });
     }
+    const gen = dev.smGen() orelse return error.UnsupportedOnArch;
     const a_map = try fp8Map(p.a.dl.addr(), m, k, 128);
-    const b_map = try fp8Map(p.b.dl.addr(), 3 * dim, k, if (dev.cc_major == 10) 128 else 256);
-    if (dev.cc_major == 10) {
+    const b_map = try fp8Map(p.b.dl.addr(), 3 * dim, k, gen.resources().qkv_b_map_rows);
+    if (gen == .sm100) {
         return driver.launchArgs(abi.Sm100Qkv, func, plan.launch, stream, .{
             .a_map = a_map,
             .b_map = b_map,

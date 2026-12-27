@@ -17,7 +17,6 @@ const mantissa_bits = 23;
 const mantissa_mask: u32 = (1 << mantissa_bits) - 1;
 const sign_mask: u32 = 1 << 31;
 const infinity_bits: u32 = 0x7f80_0000;
-const canonical_nan_bits: u32 = 0x7fff_ffff;
 const smallest_e8m0_bits: u32 = 1 << (mantissa_bits - 1);
 const e8m0_one = 127;
 const e8m0_max = 254;
@@ -94,12 +93,6 @@ pub inline fn e8m0OfBf16Amax(amax: f32) u8 {
     return @intCast(byte);
 }
 
-pub inline fn e8m0ToF32(byte: u8) f32 {
-    var bits: u32 = if (byte == 0) smallest_e8m0_bits else @as(u32, byte) << mantissa_bits;
-    bits = if (byte == e8m0_nan) canonical_nan_bits else bits;
-    return @bitCast(bits);
-}
-
 /// The same bit sets 2^-127 for zero and the quiet NaN bit for 255.
 /// Select in u32 so each decode in a tensor-core inner loop is branchless.
 inline fn e8m0Bits(byte: u8, comptime shift: u5) u32 {
@@ -116,27 +109,36 @@ pub inline fn e8m0ToBf16Fast(byte: u8) u16 {
     return @truncate(e8m0Bits(byte, 7));
 }
 
+/// The BF16 bits of `2^(127 - byte)`: the power-of-two factor that divides by E8M0 scale `byte`,
+/// matching `e8m0ToF32Fast(if (byte == e8m0_nan) e8m0_nan else e8m0_max - byte)`.
+pub inline fn e8m0Bf16Factor(byte: u8) u16 {
+    const exponent = @as(u32, e8m0_max) -% byte;
+    var bits: u32 = if (exponent == 0) 0x0040 else exponent << 7;
+    bits = if (byte == e8m0_nan) 0x7fff else bits;
+    return @truncate(bits);
+}
+
 /// The product `x * 2^(127 - byte)` rounds the exact quotient `x / 2^(byte - 127)`, and
 /// `cvt.rn.satfinite.e4m3x2.f32` clamps magnitudes above 448 to 448 (PTX ISA 9.7.10.24).
 pub inline fn quantize(comptime format: ScaleFormat, values: [8]f32, scale: Scale(format)) Codes {
-    var quotients: [8]f32 = undefined;
     switch (format) {
-        .f32 => inline for (&quotients, values) |*quotient, value| {
-            quotient.* = nvptx.math.divF32(.nearest_even, false, value, scale);
+        .f32 => {
+            var quotients: [8]f32 = undefined;
+            inline for (&quotients, values) |*quotient, value| {
+                quotient.* = nvptx.math.divF32(.nearest_even, false, value, scale);
+            }
+            var codes: Codes = undefined;
+            inline for (0..2) |word| {
+                const four = quotients[word * 4 ..][0..4];
+                codes[word] = @backingInt(nvptx.E4m3x4.fromF32(four[0], four[1], four[2], four[3]));
+            }
+            return codes;
         },
         .e8m0 => {
-            const factor = e8m0ToF32(if (scale == e8m0_nan) e8m0_nan else e8m0_max - scale);
-            inline for (&quotients, values) |*quotient, value| {
-                quotient.* = nvptx.math.mulF32(.nearest_even, .{}, value, factor);
-            }
+            const factor = e8m0ToF32Fast(if (scale == e8m0_nan) e8m0_nan else e8m0_max - scale);
+            return swizzled.scaledCodes8(values, factor);
         },
     }
-    var codes: Codes = undefined;
-    inline for (0..2) |word| {
-        const four = quotients[word * 4 ..][0..4];
-        codes[word] = @backingInt(nvptx.E4m3x4.fromF32(four[0], four[1], four[2], four[3]));
-    }
-    return codes;
 }
 
 /// Returns the largest magnitude of the BF16 values in the words of `words`, or NaN when one of
@@ -152,6 +154,18 @@ pub inline fn maxMagnitudesOverLanes(word: u32, comptime lanes: u32) u32 {
         result = maxMagnitudes(result, warp.shuffleXor(result, mask));
     }
     return result;
+}
+
+/// Reduces 4 rows per warp (lanes `c, c+8, c+16, c+24`) in registers across packed BF16 pairs.
+pub inline fn warpReduceCol4Bf16(chunk: bf16.Chunk) bf16.Chunk {
+    var out: bf16.Chunk = undefined;
+    inline for (0..4) |w| {
+        var v = chunk[w];
+        v = maxMagnitudes(v, warp.shuffleXor(v, 16));
+        v = maxMagnitudes(v, warp.shuffleXor(v, 8));
+        out[w] = v;
+    }
+    return out;
 }
 
 pub inline fn amaxOfBf16(words: anytype) f32 {
@@ -222,11 +236,11 @@ pub const Divisor = struct {
     /// Returns the quotients of the pairs of `x`, choosing the method once for all of them.
     pub inline fn divideAll(divisor: Divisor, comptime count: usize, x: [count]pair.Pair) [count]pair.Pair {
         var quotients: [count]pair.Pair = undefined;
-        const reciprocal = pair.splat(divisor.reciprocal);
+        const reciprocal: pair.Pair = @splat(divisor.reciprocal);
         if (!divisor.finite) {
             inline for (&quotients, x) |*quotient, values| quotient.* = pair.mul(values, reciprocal);
         } else if (divisor.prescale != 1) {
-            const prescale = pair.splat(divisor.prescale);
+            const prescale: pair.Pair = @splat(divisor.prescale);
             inline for (&quotients, x) |*quotient, values| {
                 quotient.* = divisor.correctedQuotient(pair.mul(values, prescale));
             }
@@ -242,8 +256,8 @@ pub const Divisor = struct {
     /// result of `div.rn.f32`.
     pub inline fn divideAllUnbounded(divisor: Divisor, comptime count: usize, x: [count]pair.Pair) [count]pair.Pair {
         if (!divisor.finite) return divisor.divideAll(count, x);
-        const prescale = pair.splat(divisor.prescale);
-        const reciprocal = pair.splat(divisor.reciprocal);
+        const prescale: pair.Pair = @splat(divisor.prescale);
+        const reciprocal: pair.Pair = @splat(divisor.reciprocal);
         var quotients: [count]pair.Pair = undefined;
         inline for (&quotients, x) |*quotient, values| {
             const lifted = pair.mul(values, prescale);
@@ -272,11 +286,11 @@ pub const Divisor = struct {
     }
 
     inline fn correctedQuotient(divisor: Divisor, x: pair.Pair) pair.Pair {
-        const reciprocal = pair.splat(divisor.reciprocal);
+        const reciprocal: pair.Pair = @splat(divisor.reciprocal);
         const quotient = pair.mul(x, reciprocal);
-        const negative_scale = pair.splat(divisor.negative_scale);
-        const remainder = pair.fmaRounded(.toward_negative_infinity, quotient, negative_scale, x);
-        return pair.fma(remainder, reciprocal, quotient);
+        const negative_scale: pair.Pair = @splat(divisor.negative_scale);
+        const remainder = pair.fma(.toward_negative_infinity, quotient, negative_scale, x);
+        return pair.fma(.nearest_even, remainder, reciprocal, quotient);
     }
 };
 
@@ -341,7 +355,7 @@ pub fn Quantizer(comptime format: ScaleFormat) type {
             return switch (format) {
                 .f32 => .{ .divisor = .init(scale), .factor = {} },
                 .e8m0 => .{ .divisor = {}, .factor = if (bf16.mixed_fma) bf16FactorOf(scale) else @bitCast(
-                    e8m0ToF32(if (scale == e8m0_nan) e8m0_nan else e8m0_max - scale),
+                    e8m0ToF32Fast(if (scale == e8m0_nan) e8m0_nan else e8m0_max - scale),
                 ) },
             };
         }
@@ -364,39 +378,25 @@ pub fn Quantizer(comptime format: ScaleFormat) type {
         }
 
         pub inline fn codes(quantizer: Self, words: bf16.Chunk) Codes {
-            if (format == .e8m0 and bf16.mixed_fma) return quantizer.powerOfTwoCodes(words);
+            if (format == .e8m0 and bf16.mixed_fma) {
+                return swizzled.quantizeBf16ChunkPerLane(words, @splat(quantizer.factor));
+            }
             var values: [4]pair.Pair = undefined;
             inline for (&values, 0..) |*value, word| value.* = bf16.unpack(words[word]);
             var quotients: [4]pair.Pair = undefined;
             switch (format) {
                 .f32 => quotients = quantizer.divisor.divideAll(4, values),
                 .e8m0 => inline for (&quotients, values) |*quotient, value| {
-                    quotient.* = pair.mul(value, pair.splat(@bitCast(quantizer.factor)));
+                    quotient.* = pair.mul(value, @splat(@bitCast(quantizer.factor)));
                 },
             }
             return packCodes(quotients);
         }
 
-        /// An E8M0 factor is a power of two, which BF16 represents exactly, so one mixed-precision
-        /// fma per value gives the exact product with the BF16 value. The addend -0 leaves every
-        /// product unchanged, a zero product included.
-        inline fn powerOfTwoCodes(quantizer: Self, words: bf16.Chunk) Codes {
-            const factor = quantizer.factor;
-            var quotients: [4]pair.Pair = undefined;
-            inline for (&quotients, 0..) |*quotient, word| quotient.* = .{
-                bf16.fmaHalves(0, words[word], factor, -0.0),
-                bf16.fmaHalves(1, words[word], factor, -0.0),
-            };
-            return packCodes(quotients);
-        }
-
         /// The BF16 bits of `2^(127 - byte)` in both halves of a word: the factor that divides by the
-        /// E8M0 scale `byte`, as `e8m0ToF32` gives it in FP32.
+        /// E8M0 scale `byte`, as `e8m0ToF32Fast` gives it in FP32.
         inline fn bf16FactorOf(byte: u8) u32 {
-            const exponent = @as(u32, e8m0_max) -% byte;
-            var bits: u32 = if (exponent == 0) 0x0040 else exponent << 7;
-            bits = if (byte == e8m0_nan) 0x7fff else bits;
-            return bits * 0x0001_0001;
+            return @as(u32, e8m0Bf16Factor(byte)) * 0x0001_0001;
         }
     };
 }
@@ -458,14 +458,23 @@ pub const swizzled = struct {
     ) void {
         if (block >= hidden_blocks) return;
         if (quad == 0) {
-            scales[atomIndex(row, block, atoms_per_row)] = if (row < m) scale else 0;
+            nvptx.cache.store(
+                .{ .operator = .cache_streaming },
+                &scales[atomIndex(row, block, atoms_per_row)],
+                if (row < m) scale else 0,
+            );
         } else if (block + 1 == hidden_blocks and block % atom_blocks + quad < atom_blocks) {
-            scales[atomIndex(row, block + quad, atoms_per_row)] = 0;
+            nvptx.cache.store(
+                .{ .operator = .cache_streaming },
+                &scales[atomIndex(row, block + quad, atoms_per_row)],
+                0,
+            );
         }
     }
 
-    /// A full scale atom is covered by 8 or 32 lanes. Gather its four E8M0
-    /// bytes before selecting the lane responsible for the aligned store.
+    /// A full scale atom is covered by `atom_blocks * lanes` lanes (8 for MXFP8, 32 for block128).
+    /// Gather its four scales across lanes into one aligned streaming store (`STG.E.EF.32` for
+    /// E8M0, `STG.E.EF.128` for FP32).
     pub inline fn storeScale(
         comptime format: ScaleFormat,
         comptime lanes: u32,
@@ -478,9 +487,14 @@ pub const swizzled = struct {
             const bytes = packE8m0Quad(scale, lanes);
             if (i % (atom_blocks * lanes) != 0) return;
             const words: [*]addrspace(.global) u32 = @ptrCast(@alignCast(scales));
-            words[index / 4] = bytes;
-        } else if (i % lanes == 0) {
-            scales[index] = scale;
+            nvptx.cache.store(.{ .operator = .cache_streaming }, &words[index / 4], bytes);
+        } else {
+            const s1 = warp.shuffleXor(scale, lanes);
+            const s2 = warp.shuffleXor(scale, 2 * lanes);
+            const s3 = warp.shuffleXor(s1, 2 * lanes);
+            if (i % (atom_blocks * lanes) != 0) return;
+            const quads: [*]addrspace(.global) @Vector(4, f32) = @ptrCast(@alignCast(scales));
+            nvptx.cache.store(.{ .operator = .cache_streaming }, &quads[index / 4], .{ scale, s1, s2, s3 });
         }
     }
 
@@ -492,8 +506,22 @@ pub const swizzled = struct {
         return s01 | (warp.shuffleXor(s01, 2 * lane_stride) << 16);
     }
 
+    /// Repacks two 8-byte code passes (32 lanes x 8 B each) into one coalesced 16-byte word per lane.
+    pub inline fn repack2x8To16(lane: u32, c0: Codes, c1: Codes) Words {
+        const src = (lane & 15) * 2;
+        const a0 = warp.shuffleIdx(c0[0], src);
+        const a1 = warp.shuffleIdx(c0[1], src);
+        const a2 = warp.shuffleIdx(c0[0], src + 1);
+        const a3 = warp.shuffleIdx(c0[1], src + 1);
+        const b0 = warp.shuffleIdx(c1[0], src);
+        const b1 = warp.shuffleIdx(c1[1], src);
+        const b2 = warp.shuffleIdx(c1[0], src + 1);
+        const b3 = warp.shuffleIdx(c1[1], src + 1);
+        return if (lane < 16) .{ a0, a1, a2, a3 } else .{ b0, b1, b2, b3 };
+    }
+
     /// `cvt.rn.satfinite.e4m3x2.f32` clamps magnitudes above 448 to 448 (PTX ISA 9.7.10.24).
-    pub inline fn codesOf(quotients: Values) Words {
+    inline fn codesOf(quotients: Values) Words {
         var codes: Words = undefined;
         inline for (0..4) |word| {
             const four = quotients[word * 4 ..][0..4];
@@ -503,7 +531,7 @@ pub const swizzled = struct {
     }
 
     pub inline fn scaledCodes(values: Values, factor: f32) Words {
-        const f = pair.splat(factor);
+        const f: pair.Pair = @splat(factor);
         var quotients: Values = undefined;
         inline for (0..chunk_values / 2) |i| {
             const q = pair.mul(.{ values[2 * i], values[2 * i + 1] }, f);
@@ -513,14 +541,62 @@ pub const swizzled = struct {
         return codesOf(quotients);
     }
 
+    /// Quantizes 4 FP32 values into 1 `u32` (4 E4M3 codes) using packed `pair.mul`.
+    pub inline fn scaledCodes4(values: [4]f32, factor: f32) u32 {
+        const f: pair.Pair = @splat(factor);
+        const q0 = pair.mul(.{ values[0], values[1] }, f);
+        const q1 = pair.mul(.{ values[2], values[3] }, f);
+        return @backingInt(nvptx.E4m3x4.fromF32(q0[0], q0[1], q1[0], q1[1]));
+    }
+
     /// Quantizes 8 FP32 values into 2 `u32` words (8 E4M3 codes) using packed `pair.mul`.
     pub inline fn scaledCodes8(values: [8]f32, factor: f32) Codes {
-        const f = pair.splat(factor);
+        const f: pair.Pair = @splat(factor);
         var quotients: [4]pair.Pair = undefined;
         inline for (&quotients, 0..) |*q, i| {
             q.* = pair.mul(.{ values[2 * i], values[2 * i + 1] }, f);
         }
         return packCodes(quotients);
+    }
+
+    /// Quantizes 8 FP32 values with per-lane factors using packed `pair.mul`.
+    pub inline fn scaledCodesPerLane8(
+        values: [8]f32,
+        f_lo: @Vector(4, f32),
+        f_hi: @Vector(4, f32),
+    ) Codes {
+        return packCodes(.{
+            pair.mul(.{ values[0], values[1] }, .{ f_lo[0], f_lo[1] }),
+            pair.mul(.{ values[2], values[3] }, .{ f_lo[2], f_lo[3] }),
+            pair.mul(.{ values[4], values[5] }, .{ f_hi[0], f_hi[1] }),
+            pair.mul(.{ values[6], values[7] }, .{ f_hi[2], f_hi[3] }),
+        });
+    }
+
+    /// Quantizes 8 packed BF16 values with 8 per-lane packed BF16 E8M0 factors using `fma.rn.f32.bf16`.
+    /// Requires `bf16.mixed_fma` (`sm_100+`).
+    pub inline fn quantizeBf16ChunkPerLane(chunk: bf16.Chunk, factors_bf16: bf16.Chunk) Codes {
+        var quotients: [4]pair.Pair = undefined;
+        inline for (&quotients, 0..) |*quotient, word| {
+            quotient.* = .{
+                bf16.fmaHalves(0, chunk[word], factors_bf16[word], -0.0),
+                bf16.fmaHalves(1, chunk[word], factors_bf16[word], -0.0),
+            };
+        }
+        return packCodes(quotients);
+    }
+
+    /// Quantizes 8 packed BF16 values with a `Scaling(format)`. Uses mixed-precision
+    /// `fma.rn.f32.bf16` on SM100+ for `.e8m0`, and packed `pair.mul` (`FMUL2` on SM100) otherwise.
+    pub inline fn quantizeBf16Chunk(
+        comptime format: ScaleFormat,
+        chunk: bf16.Chunk,
+        scaling: Scaling(format),
+    ) Codes {
+        if (format == .e8m0 and bf16.mixed_fma) {
+            return Quantizer(.e8m0).init(scaling.scale).codes(chunk);
+        }
+        return scaledCodes8(bf16.unpackChunk(chunk), scaling.factor);
     }
 
     /// Returns `e8m0_ceil(amax * fp32(1 / 448))`, or 127 for a zero `amax`.
@@ -540,7 +616,7 @@ pub const swizzled = struct {
                 switch (format) {
                     .e8m0 => {
                         const byte = swizzled.e8m0Of(amax);
-                        return .{ .scale = byte, .factor = e8m0ToF32(e8m0_max - byte) };
+                        return .{ .scale = byte, .factor = e8m0ToF32Fast(e8m0_max - byte) };
                     },
                     .f32 => {
                         const product = nvptx.math.mulF32(.nearest_even, .{}, amax, inv_448);

@@ -1367,3 +1367,370 @@ test "unaligned N%8!=0 falls back to tiled on SM89/SM90/SM120, SM120 split enabl
     try std.testing.expect(q90.launch.pdl);
     try std.testing.expect(q90.amax_launch.?.pdl);
 }
+
+test "SmGen resource table models SM80-SM121 generations distinctly and accurately" {
+    const types = host.select.types;
+    try std.testing.expectEqual(@as(?types.SmGen, null), types.SmGen.fromSmArch(75));
+    try std.testing.expectEqual(@as(?types.SmGen, .sm80), types.SmGen.fromSmArch(80));
+    try std.testing.expectEqual(@as(?types.SmGen, .sm86), types.SmGen.fromSmArch(86));
+    try std.testing.expectEqual(@as(?types.SmGen, .sm86), types.SmGen.fromSmArch(87));
+    try std.testing.expectEqual(@as(?types.SmGen, .sm89), types.SmGen.fromSmArch(89));
+    try std.testing.expectEqual(@as(?types.SmGen, .sm90), types.SmGen.fromSmArch(90));
+    try std.testing.expectEqual(@as(?types.SmGen, .sm100), types.SmGen.fromSmArch(100));
+    try std.testing.expectEqual(@as(?types.SmGen, .sm100), types.SmGen.fromSmArch(103));
+    try std.testing.expectEqual(@as(?types.SmGen, .sm120), types.SmGen.fromSmArch(120));
+    try std.testing.expectEqual(@as(?types.SmGen, .sm120), types.SmGen.fromSmArch(121));
+
+    for (std.enums.values(types.SmGen)) |gen| {
+        const res = gen.resources();
+        try std.testing.expect(res.smem_per_sm > res.smem_optin);
+        try std.testing.expectEqual(res.max_warps_per_sm * 32, res.max_threads_per_sm);
+    }
+
+    // Datacenter Blackwell (SM100/103) vs workstation Blackwell (SM120/121) must stay distinct.
+    const r100 = types.SmGen.sm100.resources();
+    const r120 = types.SmGen.sm120.resources();
+    try std.testing.expectEqual(@as(u32, 64), r100.max_warps_per_sm);
+    try std.testing.expectEqual(@as(u32, 48), r120.max_warps_per_sm);
+    try std.testing.expect(r100.has_tcgen05 and r100.has_f32x2);
+    try std.testing.expect(!r120.has_tcgen05 and !r120.has_f32x2);
+    try std.testing.expectEqual(types.MemClass.hbm, r100.mem_class);
+    try std.testing.expectEqual(types.MemClass.gddr, r120.mem_class);
+    try std.testing.expectEqual(@as(u32, 8), r100.maxCtasForThreads(256));
+    try std.testing.expectEqual(@as(u32, 6), r120.maxCtasForThreads(256));
+    try std.testing.expectEqual(@as(u32, 6), types.SmGen.sm89.resources().maxCtasForThreads(256));
+    try std.testing.expectEqual(@as(u32, 8), types.SmGen.sm90.resources().maxCtasForThreads(256));
+
+    // DeviceInfo.synthetic derives distinct smem_per_sm / optin / L2 / TMA from SmGen.
+    const d86 = DeviceInfo.synthetic(86, 82);
+    try std.testing.expectEqual(@as(u32, 6 * 1024 * 1024), d86.l2_cache_bytes);
+    try std.testing.expect(!d86.has_tma);
+    const d100 = DeviceInfo.synthetic(100, 148);
+    try std.testing.expectEqual(@as(u32, 126 * 1024 * 1024), d100.l2_cache_bytes);
+    try std.testing.expect(d100.max_shared_mem_per_sm > d100.max_shared_mem_optin);
+    try std.testing.expect(d100.has_tma);
+}
+
+test "SM-generation elementwise, norm, quantize, and activations selectors avoid occupancy footguns" {
+    const elem = host.select.elementwise;
+    const norm = host.select.norm;
+    const quant = host.select.quantize;
+    const act = host.select.activations;
+    const all_arches = [_]u32{ 80, 86, 89, 90, 100, 103, 120, 121 };
+
+    // 1. selectAxpby and selectRandn: HBM/Hopper/Blackwell (sm80/90/100/120) never throttle via dummy SMEM;
+    // GDDR6 (sm86/89) uses 1 KiB-aligned 2-CTA cap (34 KiB <= 48 KiB default) past L2/2; i32 grid validation.
+    for (all_arches) |arch| {
+        const dev = DeviceInfo.synthetic(arch, 132);
+        const gen = dev.smGen().?;
+        for ([_]u64{ 1 << 20, 1 << 24, 1 << 26 }) |count| {
+            const p = try elem.selectAxpby(dev, .bf16, count, true, true, false, false, false);
+            try std.testing.expect(p.launch.grid[0] > 0);
+            const total_bytes = 3 * count * 2;
+            switch (gen) {
+                .sm80, .sm90, .sm100, .sm120 => try std.testing.expectEqual(@as(u32, 0), p.launch.shared_bytes),
+                .sm86, .sm89 => {
+                    const expected: u32 = if (total_bytes >= dev.l2_cache_bytes / 2) gen.resources().smemCapForCtas(2) else 0;
+                    try std.testing.expectEqual(expected, p.launch.shared_bytes);
+                    try std.testing.expect(p.launch.shared_bytes <= 49152);
+                    try std.testing.expectEqual(@as(u32, 0), p.launch.shared_bytes % 1024);
+                },
+            }
+        }
+        const r = try elem.selectRandn(dev, .bf16, 4096 * 4096);
+        try std.testing.expectEqual(@as(u32, 0), r.launch.shared_bytes);
+        try std.testing.expectError(error.GridDimOverflow, elem.selectRandn(dev, .f32, @as(u64, std.math.maxInt(i32)) * 256 * 8 + 1));
+        try std.testing.expectError(error.GridDimOverflow, elem.selectAxpby(dev, .f32, @as(u64, std.math.maxInt(i32)) * 64 * 4 * 4 + 16, true, true, false, false, false));
+    }
+    try std.testing.expectError(error.UnsupportedArch, elem.selectRandn(DeviceInfo.synthetic(75, 68), .bf16, 1024));
+    try std.testing.expectError(error.UnsupportedArch, elem.selectAxpby(DeviceInfo.synthetic(75, 68), .bf16, 1024, true, true, false, false, false));
+
+    // 2. selectRmsNorm: explicit SM100 vs SM120 vs SM89 chunk dispatch and per-generation SMEM policy.
+    const opts_bf16: norm.Options = .{ .x = .bf16, .weight = .bf16, .residual = .none, .output = .bf16 };
+    const opts_bf16_res: norm.Options = .{ .x = .bf16, .weight = .bf16, .residual = .bf16, .output = .bf16 };
+    const opts_fp8_tw: norm.Options = .{ .x = .bf16, .weight = .bf16, .residual = .none, .output = .fp8_tensorwise };
+    const opts_fp8_b128: norm.Options = .{ .x = .bf16, .weight = .bf16, .residual = .none, .output = .fp8_blockwise_e8m0 };
+
+    // Non-FP8 width=128: SM100 picks c2; SM120 stays on default c1 (not conflated with SM100).
+    try std.testing.expectEqual(@as(u32, 2), (try norm.selectRmsNorm(DeviceInfo.synthetic(100, 148), opts_bf16, 1024, 128)).chunks_per_thread);
+    try std.testing.expectEqual(@as(u32, 1), (try norm.selectRmsNorm(DeviceInfo.synthetic(120, 170), opts_bf16, 1024, 128)).chunks_per_thread);
+
+    // FP8 width=4096: SM100 picks c8 (.maxnreg 96 + 64 warps/SM); SM89/SM90/SM120 pick c4 (avoiding 128-reg c8 on Ada and 48-warp pressure on SM120).
+    try std.testing.expectEqual(@as(u32, 8), (try norm.selectRmsNorm(DeviceInfo.synthetic(100, 148), opts_fp8_tw, 4096, 4096)).chunks_per_thread);
+    try std.testing.expectEqual(@as(u32, 4), (try norm.selectRmsNorm(DeviceInfo.synthetic(89, 142), opts_fp8_tw, 4096, 4096)).chunks_per_thread);
+    try std.testing.expectEqual(@as(u32, 4), (try norm.selectRmsNorm(DeviceInfo.synthetic(120, 170), opts_fp8_tw, 4096, 4096)).chunks_per_thread);
+    try std.testing.expectEqual(@as(u32, 8), (try norm.selectRmsNorm(DeviceInfo.synthetic(103, 148), opts_fp8_b128, 4096, 4096)).chunks_per_thread);
+    try std.testing.expectEqual(@as(u32, 4), (try norm.selectRmsNorm(DeviceInfo.synthetic(121, 170), opts_fp8_b128, 4096, 4096)).chunks_per_thread);
+    for (all_arches) |arch| {
+        const dev = DeviceInfo.synthetic(arch, 142);
+        const gen = dev.smGen().?;
+        const p = try norm.selectRmsNorm(dev, opts_bf16, 8392, 4096);
+        const p_res = try norm.selectRmsNorm(dev, opts_bf16_res, 8392, 4096);
+        switch (gen) {
+            .sm80, .sm90, .sm100, .sm120 => {
+                try std.testing.expectEqual(@as(u32, 0), p.launch.shared_bytes);
+                try std.testing.expectEqual(@as(u32, 0), p_res.launch.shared_bytes);
+            },
+            .sm86, .sm89 => {
+                try std.testing.expectEqual(gen.resources().smemCapForCtas(2), p.launch.shared_bytes);
+                try std.testing.expectEqual(gen.resources().smemCapForCtas(1), p_res.launch.shared_bytes);
+                try std.testing.expectEqual(@as(u32, 0), p.launch.shared_bytes % 1024);
+                try std.testing.expectEqual(@as(u32, 0), p_res.launch.shared_bytes % 1024);
+            },
+        }
+        if (arch < 89) {
+            try std.testing.expectError(error.UnsupportedArch, norm.selectRmsNorm(dev, opts_fp8_b128, 1024, 4096));
+            try std.testing.expectError(error.UnsupportedArch, norm.selectQkRmsNormRope(dev, 128, 1024, 4096));
+        } else {
+            _ = try norm.selectQkRmsNormRope(dev, 128, 1024, 4096);
+        }
+    }
+
+    // 3. selectQuantizeFp8: Amax wave cap matches SM-generation maxCtasForThreads(256) (6 on 48-warp SM89/120, 8 on 64-warp SM90/100).
+    const q89_tw = try quant.selectQuantizeFp8(DeviceInfo.synthetic(89, 142), .tensorwise, .linear, .bf16, false, true, 4096, 4096);
+    try std.testing.expectEqual(@as(u32, 6 * 142), q89_tw.amax_launch.?.grid[0]);
+    try std.testing.expect(!q89_tw.launch.pdl);
+    const q90_tw = try quant.selectQuantizeFp8(DeviceInfo.synthetic(90, 132), .tensorwise, .linear, .bf16, false, true, 4096, 4096);
+    try std.testing.expectEqual(@as(u32, 8 * 132), q90_tw.amax_launch.?.grid[0]);
+    try std.testing.expect(q90_tw.launch.pdl);
+    const q100_tw = try quant.selectQuantizeFp8(DeviceInfo.synthetic(100, 148), .tensorwise, .linear, .bf16, false, true, 4096, 4096);
+    try std.testing.expectEqual(@as(u32, 8 * 148), q100_tw.amax_launch.?.grid[0]);
+    try std.testing.expect(q100_tw.launch.pdl);
+    const q120_tw = try quant.selectQuantizeFp8(DeviceInfo.synthetic(120, 170), .tensorwise, .linear, .bf16, false, true, 4096, 4096);
+    try std.testing.expectEqual(@as(u32, 6 * 170), q120_tw.amax_launch.?.grid[0]);
+    try std.testing.expect(q120_tw.launch.pdl);
+    try std.testing.expectError(error.InvalidShapeAlignment, quant.selectQuantizeFp8(DeviceInfo.synthetic(89, 142), .tile128, .swizzled_128x4, .bf16, true, false, 130, 512));
+
+    // 4. selectGluQuantize & selectGluBwd reject SM80/SM86 and accept SM89-SM121.
+    for ([_]u32{ 80, 86 }) |arch| {
+        const dev = DeviceInfo.synthetic(arch, 108);
+        try std.testing.expectError(error.UnsupportedArch, act.selectGluQuantize(dev, .mxfp8, .swiglu, 128, 1024, 1024));
+        try std.testing.expectError(error.UnsupportedArch, act.selectGluBwd(dev, .mxfp8_operands, .swiglu, 128, 1024));
+    }
+    for ([_]u32{ 89, 90, 100, 103, 120, 121 }) |arch| {
+        const dev = DeviceInfo.synthetic(arch, 132);
+        const g1 = try act.selectGluQuantize(dev, .fp8_rowwise, .swiglu, 128, 2048, 2048);
+        try std.testing.expect(g1.second == null);
+        try std.testing.expectEqual(@as(u32, 128), g1.launch.block[0]);
+        const g_mid = try act.selectGluQuantize(dev, .fp8_rowwise, .geglu_tanh, 128, 4096, 4096);
+        try std.testing.expect(g_mid.second == null);
+        try std.testing.expectEqual(@as(u32, 256), g_mid.launch.block[0]);
+        const g_wide_swi = try act.selectGluQuantize(dev, .fp8_rowwise, .swiglu, 128, 8192, 8192);
+        try std.testing.expect(g_wide_swi.second == null);
+        const g_wide_ge = try act.selectGluQuantize(dev, .fp8_rowwise, .geglu_tanh, 128, 8192, 8192);
+        try std.testing.expect(g_wide_ge.second != null);
+        _ = try act.selectGluBwd(dev, .mxfp8_operands, .swiglu, 128, 2048);
+    }
+}
+
+test "Attention and QKV selector edge cases: SM120 QKV k-alignment, twoCtaHeadSplits, and scheduleEfficiency" {
+    const attn = host.select.attn;
+    const gemm = host.select.gemm;
+
+    // SM120 QKV fused kernel requires k % 128 == 0; misaligned k falls back cleanly to composed path.
+    const dev120 = DeviceInfo.synthetic(120, 170);
+    const qkv_aligned = try gemm.selectGemmMxfp8QkRmsNormRope(dev120, 1024, 2048, 4096, 128, false, false);
+    try std.testing.expect(qkv_aligned.fused);
+    const qkv_unaligned = try gemm.selectGemmMxfp8QkRmsNormRope(dev120, 1024, 2048, 192, 128, false, false);
+    try std.testing.expect(!qkv_unaligned.fused);
+
+    // scheduleEfficiency uses rational causal step (b * block_n) / block_m rather than clamping 128/256 to 1.
+    const eff_rect = attn.scheduleEfficiency(148, 2, 8, 1024, 1024, 256, 128, 1);
+    const eff_sq = attn.scheduleEfficiency(148, 2, 8, 1024, 1024, 128, 128, 1);
+    try std.testing.expect(eff_rect > 0.0 and eff_rect <= 1.0);
+    try std.testing.expect(eff_sq > 0.0 and eff_sq <= 1.0);
+    // With block_m=256, block_n=128, num_n_blocks=8 and num_m_blocks=4: b=4..7 still have non-zero work (4 - b/2 > 0),
+    // whereas clamping step=1 dropped b=4..7 entirely. Check total assigned blocks via small 1-SM sanity test:
+    const eff_1sm = attn.scheduleEfficiency(1, 1, 1, 512, 512, 256, 128, 1);
+    try std.testing.expectEqual(@as(f64, 1.0), eff_1sm);
+
+    // twoCtaHeadSplits tracks best_eff and does not blindly overshoot to max splits when efficiency worsens.
+    const dev100 = DeviceInfo.synthetic(100, 148); // slots = 74
+    const facts = attn.ShapeFacts.init(false, 1, 4096, 4096, 32, 4, 128, 4096, 4096);
+    const bwd_idx = try attn.selectAttnBwd(dev100, facts, attn.Window.unbounded);
+    const bwd_info = host.select.types.attn_modules[bwd_idx].launch;
+    const splits = attn.twoCtaHeadSplits(dev100, bwd_info, facts, attn.Window.unbounded);
+    try std.testing.expect(splits >= 1 and splits <= facts.qhead_per_kvhead);
+
+    // Direct selectAttnFwd / selectAttnBwd coverage across all SM generations including 103 and 121.
+    for ([_]u32{ 80, 86, 89, 90, 100, 103, 120, 121 }) |arch| {
+        const dev = DeviceInfo.synthetic(arch, 132);
+        const f = attn.ShapeFacts.init(false, 2, 1024, 1024, 16, 4, 128, 1024, 1024);
+        const fwd_i = try attn.selectAttnFwd(dev, f, .{ .left = -1, .right = 0 }, null);
+        const bwd_i = try attn.selectAttnBwd(dev, f, .{ .left = -1, .right = 0 });
+        try std.testing.expectEqual(dev.resources().?.attn_std_arch, host.select.types.attn_modules[fwd_i].launch.arch);
+        try std.testing.expectEqual(dev.resources().?.attn_std_arch, host.select.types.attn_modules[bwd_i].launch.arch);
+    }
+}
+
+test "pdl host parity across all op selectors" {
+    const elem = host.select.elementwise;
+    const norm = host.select.norm;
+    const quant = host.select.quantize;
+    const act = host.select.activations;
+    const gemm = host.select.gemm;
+
+    const opts_bf16: norm.Options = .{ .x = .bf16, .weight = .bf16, .residual = .none, .output = .bf16 };
+    const opts_fp8_b128: norm.Options = .{ .x = .bf16, .weight = .bf16, .residual = .none, .output = .fp8_blockwise_e8m0 };
+
+    const all_arches = [_]u32{ 80, 86, 89, 90, 100, 120 };
+    for (all_arches) |arch| {
+        const dev = DeviceInfo.synthetic(arch, 132);
+        const expect_pdl = arch >= 90;
+
+        // Elementwise: randn and axpby
+        const r = try elem.selectRandn(dev, .bf16, 4096 * 4096);
+        try std.testing.expectEqual(expect_pdl, r.launch.pdl);
+
+        const a = try elem.selectAxpby(dev, .bf16, 1 << 20, true, true, false, false, false);
+        try std.testing.expectEqual(expect_pdl, a.launch.pdl);
+
+        // RMSNorm BF16
+        const n_bf16 = try norm.selectRmsNorm(dev, opts_bf16, 1024, 4096);
+        try std.testing.expectEqual(expect_pdl, n_bf16.launch.pdl);
+
+        // BF16 GEMM (few-rows, tiled, and optional tail launch)
+        const g_few = gemm.selectGemmSm80(dev, .store_bf16, 16, 4096, 4096);
+        try std.testing.expectEqual(expect_pdl, g_few.launch.pdl);
+        if (g_few.tail_n != 0) try std.testing.expectEqual(expect_pdl, g_few.tail_launch.pdl);
+
+        const g_tiled = gemm.selectGemmSm80(dev, .store_bf16, 1024, 4096, 4096);
+        try std.testing.expectEqual(expect_pdl, g_tiled.launch.pdl);
+        if (g_tiled.tail_n != 0) try std.testing.expectEqual(expect_pdl, g_tiled.tail_launch.pdl);
+
+        if (arch < 89) continue;
+
+        // RMSNorm FP8 blockwise + QK RMSNorm RoPE
+        const n_fp8 = try norm.selectRmsNorm(dev, opts_fp8_b128, 1024, 4096);
+        try std.testing.expectEqual(expect_pdl, n_fp8.launch.pdl);
+
+        const qk = try norm.selectQkRmsNormRope(dev, 128, 1024, 4096);
+        try std.testing.expectEqual(expect_pdl, qk.launch.pdl);
+
+        // Quantize MXFP8 (row, col, dual)
+        for ([_]quant.Mxfp8Axis{ .row, .col, .dual }) |axis| {
+            const qm = try quant.selectQuantizeMxfp8(dev, axis, .bf16, 1, 1024, 4096);
+            try std.testing.expectEqual(expect_pdl, qm.launch.pdl);
+        }
+
+        // Quantize FP8 (rowwise, static/dynamic tensorwise + amax_launch, linear & swizzled block128 & tile128)
+        const q_row = try quant.selectQuantizeFp8(dev, .rowwise, .linear, .bf16, false, false, 1024, 4096);
+        try std.testing.expectEqual(expect_pdl, q_row.launch.pdl);
+
+        const q_tw_stat = try quant.selectQuantizeFp8(dev, .tensorwise, .linear, .bf16, false, false, 1024, 4096);
+        try std.testing.expectEqual(expect_pdl, q_tw_stat.launch.pdl);
+        try std.testing.expect(q_tw_stat.amax_launch == null);
+
+        const q_tw_dyn = try quant.selectQuantizeFp8(dev, .tensorwise, .linear, .bf16, false, true, 1024, 4096);
+        try std.testing.expectEqual(expect_pdl, q_tw_dyn.launch.pdl);
+        try std.testing.expectEqual(expect_pdl, q_tw_dyn.amax_launch.?.pdl);
+
+        for ([_]quant.ScaleLayout{ .linear, .swizzled_128x4 }) |layout| {
+            const qb = try quant.selectQuantizeFp8(dev, .block128, layout, .bf16, true, false, 1024, 4096);
+            try std.testing.expectEqual(expect_pdl, qb.launch.pdl);
+            const qt = try quant.selectQuantizeFp8(dev, .tile128, layout, .bf16, true, false, 1024, 4096);
+            try std.testing.expectEqual(expect_pdl, qt.launch.pdl);
+        }
+
+        // GLU quantize (mxfp8, block128, rowwise 1-pass and 2-pass)
+        const glu_mx = try act.selectGluQuantize(dev, .mxfp8, .swiglu, 128, 1024, 1024);
+        try std.testing.expectEqual(expect_pdl, glu_mx.launch.pdl);
+
+        const glu_b128 = try act.selectGluQuantize(dev, .fp8_block128_e8m0, .swiglu, 128, 1024, 1024);
+        try std.testing.expectEqual(expect_pdl, glu_b128.launch.pdl);
+
+        const glu_r1 = try act.selectGluQuantize(dev, .fp8_rowwise, .swiglu, 128, 2048, 2048);
+        try std.testing.expect(glu_r1.second == null);
+        try std.testing.expectEqual(expect_pdl, glu_r1.launch.pdl);
+
+        const glu_r2 = try act.selectGluQuantize(dev, .fp8_rowwise, .geglu_tanh, 128, 8192, 8192);
+        try std.testing.expectEqual(expect_pdl, glu_r2.launch.pdl);
+        try std.testing.expectEqual(expect_pdl, glu_r2.second.?.launch.pdl);
+
+        // GLU backward (mxfp8_operands and bf16)
+        const gb_mx = try act.selectGluBwd(dev, .mxfp8_operands, .swiglu, 128, 1024);
+        try std.testing.expectEqual(expect_pdl, gb_mx.launch.pdl);
+
+        const gb_bf16 = try act.selectGluBwd(dev, .bf16, .swiglu, 128, 1024);
+        try std.testing.expectEqual(expect_pdl, gb_bf16.launch.pdl);
+
+        // FP8 GEMM (tiled, decode, split, and SM89 direct/fallback)
+        const recipe: gemm.Recipe = if (arch == 90) .fp8_block128_e8m0 else .mxfp8;
+        const p_tiled = try gemm.selectGemmFp8(dev, recipe, 1024, 4096, 4096, 4096, false, false, false, false, false);
+        try std.testing.expectEqual(expect_pdl, p_tiled.launch.pdl);
+        if (p_tiled.sm89_plan) |sp| {
+            try std.testing.expectEqual(expect_pdl, sp.launch.pdl);
+            if (sp.tail_n != 0) try std.testing.expectEqual(expect_pdl, sp.tail_launch.pdl);
+        }
+
+        const p_decode = try gemm.selectGemmFp8(dev, recipe, 16, 4096, 4096, 4096, false, false, false, false, false);
+        try std.testing.expectEqual(expect_pdl, p_decode.launch.pdl);
+        if (p_decode.sm89_plan) |sp| {
+            try std.testing.expectEqual(expect_pdl, sp.launch.pdl);
+            if (sp.tail_n != 0) try std.testing.expectEqual(expect_pdl, sp.tail_launch.pdl);
+        }
+
+        const p_split = try gemm.selectGemmFp8(dev, recipe, 128 * 11, 4096, 4096, 4096, false, false, false, false, false);
+        try std.testing.expectEqual(expect_pdl, p_split.launch.pdl);
+        if (p_split.sm89_plan) |sp| {
+            try std.testing.expectEqual(expect_pdl, sp.launch.pdl);
+            if (sp.tail_n != 0) try std.testing.expectEqual(expect_pdl, sp.tail_launch.pdl);
+        }
+
+        // Direct SM89-family GEMM selector (compiled for SM89/SM90/SM100/SM120)
+        const s89 = try gemm.selectGemmFp8Sm89(dev, .block128, .store, false, true, 1024, 4096, 4096);
+        try std.testing.expectEqual(expect_pdl, s89.launch.pdl);
+        if (s89.tail_n != 0) try std.testing.expectEqual(expect_pdl, s89.tail_launch.pdl);
+
+        // Fused and composed GEMM + GLU quantize
+        const glu_fused = try gemm.selectGemmGluQuantize(dev, recipe, .swiglu, 1024, 4096, 4096, 4096, false, false);
+        try std.testing.expectEqual(expect_pdl, glu_fused.launch.pdl);
+        if (glu_fused.sm89_plan) |sp| {
+            try std.testing.expectEqual(expect_pdl, sp.launch.pdl);
+            if (sp.tail_n != 0) try std.testing.expectEqual(expect_pdl, sp.tail_launch.pdl);
+        }
+
+        const glu_comp = try gemm.selectGemmGluQuantize(dev, recipe, .swiglu, 1024, 512, 400, 1024, false, false);
+        try std.testing.expect(!glu_comp.fused);
+        try std.testing.expectEqual(expect_pdl, glu_comp.launch.pdl);
+        try std.testing.expectEqual(expect_pdl, glu_comp.mm_plan.?.launch.pdl);
+
+        // Fused and composed GEMM MXFP8 + QK RMSNorm RoPE
+        if (arch != 90) {
+            const qkv_fused = try gemm.selectGemmMxfp8QkRmsNormRope(dev, 1024, 2048, 4096, 128, false, false);
+            try std.testing.expect(qkv_fused.fused);
+            try std.testing.expectEqual(expect_pdl, qkv_fused.launch.pdl);
+            if (qkv_fused.sm89_plan) |sp| {
+                try std.testing.expectEqual(expect_pdl, sp.launch.pdl);
+                if (sp.tail_n != 0) try std.testing.expectEqual(expect_pdl, sp.tail_launch.pdl);
+            }
+            const qkv_comp = try gemm.selectGemmMxfp8QkRmsNormRope(dev, 1024, 384, 192, 128, false, false);
+            try std.testing.expect(!qkv_comp.fused);
+            try std.testing.expectEqual(expect_pdl, qkv_comp.launch.pdl);
+            try std.testing.expectEqual(expect_pdl, qkv_comp.mm_plan.?.launch.pdl);
+        }
+    }
+
+    // SM100 plain fp8_block128_f32 fallback uses the SM89 tiled kernel compiled for sm_100 with PDL.
+    const dev100 = DeviceInfo.synthetic(100, 148);
+    const sm100_b128_f32 = try gemm.selectGemmFp8(dev100, .fp8_block128_f32, 1024, 4096, 4096, 4096, false, false, false, false, false);
+    try std.testing.expectEqual(gemm.ArchPath.sm89_tiled, sm100_b128_f32.path);
+    try std.testing.expect(sm100_b128_f32.launch.pdl);
+    try std.testing.expect(sm100_b128_f32.sm89_plan.?.launch.pdl);
+    if (sm100_b128_f32.sm89_plan.?.tail_n != 0) {
+        try std.testing.expect(sm100_b128_f32.sm89_plan.?.tail_launch.pdl);
+    }
+
+    // CUDA Driver ABI constants (cuda.h CUlaunchAttributeID): prevent silent attribute mis-encoding.
+    try std.testing.expectEqual(@as(i32, 4), host.cuda.driver.CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION);
+    try std.testing.expectEqual(@as(i32, 6), host.cuda.driver.CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION);
+
+    // FlashAttention manifest PDL parity: dense & varlen SM90/SM100 fwd enabled; SM80 fwd/bwd & SM120 fwd disabled.
+    for (host.select.types.attn_modules) |m| {
+        switch (m.source) {
+            .flash_fwd_sm90, .flash_fwd_sm100, .flash_bwd_sm90 => try std.testing.expectEqual(@as(u32, 1), m.launch.pdl),
+            .flash_fwd_sm80, .flash_bwd_sm80, .flash_fwd_sm120 => try std.testing.expectEqual(@as(u32, 0), m.launch.pdl),
+            else => {},
+        }
+    }
+}

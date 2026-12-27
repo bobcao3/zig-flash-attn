@@ -10,7 +10,6 @@ const hw_base = @import("hw_base");
 const hw_async = @import("hw_async");
 const hw_tcgen05 = @import("hw_tcgen05");
 const bf16 = hw_base.bf16;
-const cache = hw_base.cache;
 const cluster = hw_async.cluster;
 const configurations = configs.ops.gemm_fp8_sm100;
 const fp32_pair = hw_base.pair;
@@ -22,6 +21,7 @@ const pipeline = hw_async.pipeline;
 const qk_rope = @import("norm").qk_rms_norm_rope;
 const tcgen05 = hw_tcgen05.fp8;
 const tma = hw_async.tma_nd;
+const vec256 = hw_base.vec256;
 
 const math = nvptx.math;
 const Mbarrier = nvptx.Mbarrier;
@@ -691,6 +691,10 @@ fn drain(
     terms: Terms,
     sizes: Sizes,
 ) void {
+    if (walk.first >= walk.count) {
+        nvptx.griddepcontrol(.launch_dependents);
+        return;
+    }
     var local: u32 = 0;
     var tile_index = walk.first;
     while (tile_index < walk.count) : ({
@@ -701,6 +705,9 @@ fn drain(
         const stage = local % 2;
         mbarrier.waitPhaseBounded(&Shared.accumulator_full[stage], (local / 2) % 2, null, wait_limit_ns);
         tcgen05.fence(.after_thread_sync);
+        if (walk.count - tile_index <= walk.step) {
+            nvptx.griddepcontrol(.launch_dependents);
+        }
         if (comptime isGlu(operation)) {
             drainGlu(operation, layout, tensor, rank, tile, stage, y_map, terms.glu, sizes);
         } else if (comptime operation == .gemm_qk_rms_norm_rope) {
@@ -775,7 +782,7 @@ fn drainTile(
             }
             if (column < sizes.width) {
                 if (recipe == .fp8_rowwise) {
-                    const row_pair = fp32_pair.splat(row_scale);
+                    const row_pair: fp32_pair.Pair = @splat(row_scale);
                     const low = terms.column_scales[column / 4];
                     const high = terms.column_scales[column / 4 + 1];
                     const col_pairs: [4]fp32_pair.Pair = .{
@@ -892,8 +899,14 @@ inline fn storeQkvHead(
     const row_chunks: u64 = @as(u64, row) * chunks_per_plane;
     if (@intFromPtr(qkv.z) != 0) {
         const z_base = 3 * row_chunks + column / 8;
-        inline for (0..16) |c| {
-            cache.storeWordsCs(qkv.z, z_base + c, words[c * 4 ..][0..4].*);
+        const z_aligned32 = (@intFromPtr(qkv.z) & 31) == 0;
+        inline for (0..8) |p| {
+            vec256.store(
+                .{ .operator = .cache_streaming },
+                qkv.z + z_base + p * 2,
+                .{ words[p * 8 ..][0..4].*, words[p * 8 + 4 ..][0..4].* },
+                z_aligned32,
+            );
         }
     }
     const plane = column / qkv.attn_dim;
@@ -901,8 +914,14 @@ inline fn storeQkvHead(
     const plane_chunk: u64 = plane_column / 8;
     if (plane == 2) {
         const v_base = 2 * row_chunks + chunks_per_plane + plane_chunk;
-        inline for (0..16) |c| {
-            cache.storeWordsCs(qkv.kv, v_base + c, words[c * 4 ..][0..4].*);
+        const kv_aligned32 = (@intFromPtr(qkv.kv) & 31) == 0;
+        inline for (0..8) |p| {
+            vec256.store(
+                .{ .operator = .cache_streaming },
+                qkv.kv + v_base + p * 2,
+                .{ words[p * 8 ..][0..4].*, words[p * 8 + 4 ..][0..4].* },
+                kv_aligned32,
+            );
         }
         return;
     }
@@ -928,23 +947,37 @@ inline fn storeQkvHead(
     const root = math.rsqrtApproxF32(true, math.addF32(.nearest_even, .{}, mean, qkv.eps));
     const head = plane_column / configurations.qkv_head_dim;
     const bf16_scales: [*]addrspace(.global) const u16 = @ptrCast(qkv.qk_scales);
-    const scale = if (qkv.scales_bf16) bf16.toF32(bf16_scales[head]) else qkv.qk_scales[head];
+    const scale = if (qkv.scales_bf16)
+        bf16.toF32(nvptx.cache.loadNonCoherent(.cache_all_levels, &bf16_scales[head]))
+    else
+        nvptx.cache.loadNonCoherent(.cache_all_levels, &qkv.qk_scales[head]);
     const coefficient = bf16.round(math.mulF32(.nearest_even, .{}, scale, root));
     const out_ptr = if (plane == 0) qkv.q else qkv.kv;
     const out_base = if (plane == 0)
         row_chunks + plane_chunk
     else
         2 * row_chunks + plane_chunk;
-    inline for (0..16) |c| {
-        const chunk = qk_rope.applyRopeChunk(
-            words[c * 4 ..][0..4].*,
+    const out_aligned32 = (@intFromPtr(out_ptr) & 31) == 0;
+    inline for (0..8) |p| {
+        const c0 = qk_rope.applyRopeChunk(
+            false,
+            words[p * 8 ..][0..4].*,
             coefficient,
             @intFromPtr(qkv.rope),
             row,
-            c * 8,
+            p * 16,
             qkv.rope_width,
         );
-        cache.storeWordsCs(out_ptr, out_base + c, chunk);
+        const c1 = qk_rope.applyRopeChunk(
+            false,
+            words[p * 8 + 4 ..][0..4].*,
+            coefficient,
+            @intFromPtr(qkv.rope),
+            row,
+            p * 16 + 8,
+            qkv.rope_width,
+        );
+        vec256.store(.{ .operator = .cache_streaming }, out_ptr + out_base + p * 2, .{ c0, c1 }, out_aligned32);
     }
 }
 
@@ -971,6 +1004,7 @@ inline fn drainGlu(
     const rotation: u32 = if (stage == 0) accumulator.first_chunk else 0;
     const kept_is_gate = (stage != 0) == glu.gate_first;
     var kept: [2][chunk_columns / 2]u32 = undefined;
+    var scales_lo: [2]u8 = undefined;
     inline for (0..chunks) |order| {
         const chunk = (@as(u32, order) + rotation) % chunks;
         const words = loadPackedHalf(operation, tensor, warp, lane, stage, chunk, order + 1 == accumulator.release_chunks);
@@ -983,7 +1017,16 @@ inline fn drainGlu(
             const column0 = tile.n * half + @as(u32, order - 2) * chunk_columns;
             const gate = if (kept_is_gate) kept[order - 2] else words;
             const up = if (kept_is_gate) words else kept[order - 2];
-            storeGlu(operation, glu, sizes, row, column0, gate, up);
+            const scales = storeGlu(operation, glu, sizes, row, column0, gate, up);
+            if (order == 2) {
+                scales_lo = scales;
+            } else if (row < std.mem.alignForward(u32, sizes.rows, half)) {
+                const byte = fp8_swizzled.atomIndex(row, (tile.n * half) / 32, sizes.b_blocks);
+                const scales_u32: [*]addrspace(.global) u32 = @ptrCast(@alignCast(glu.scales));
+                const word = @as(u32, scales_lo[0]) | (@as(u32, scales_lo[1]) << 8) |
+                    (@as(u32, scales[0]) << 16) | (@as(u32, scales[1]) << 24);
+                nvptx.cache.store(.{ .operator = .cache_streaming }, &scales_u32[byte / 4], word);
+            }
         }
     }
 }
@@ -1020,8 +1063,8 @@ fn storeZ(
     }
 }
 
-/// Writes `h` for the 64 columns from `column0` of one row: two blocks of 32 codes with one scale
-/// byte each.
+/// Writes `h` for the 64 columns from `column0` of one row via two 256-bit streaming stores
+/// (`STG.E.EF.256`, 100% L2 sector utilization) and returns the two E8M0 scale bytes.
 fn storeGlu(
     comptime operation: Operation,
     glu: Glu,
@@ -1030,10 +1073,11 @@ fn storeGlu(
     column0: u32,
     gates: [chunk_columns / 2]u32,
     ups: [chunk_columns / 2]u32,
-) void {
+) [2]u8 {
     @setEvalBranchQuota(20_000);
     const row_in_range = row < sizes.rows;
     const width = sizes.b_blocks * half;
+    const codes_aligned32 = (@intFromPtr(glu.codes) & 31) == 0;
     var scales: [2]u8 = undefined;
     inline for (0..2) |block| {
         // Keep the rounded products packed through the reduction. The host
@@ -1044,33 +1088,31 @@ fn storeGlu(
                 const index = block * 16 + i * 4 + w;
                 const gate = bf16.unpack(gates[index]);
                 const up = bf16.unpack(ups[index]);
-                var products: [2]f32 = undefined;
-                inline for (&products, 0..) |*product, e| {
-                    product.* = switch (operation) {
-                        .gemm_glu_quantize_swiglu => glu_math.swiglu(up[e], gate[e], glu.limit),
-                        .gemm_glu_quantize_geglu_tanh => glu_math.gegluTanh(up[e], gate[e]),
-                        else => comptime unreachable,
-                    };
-                }
-                chunk[w] = bf16.pack(products[0], products[1]);
+                chunk[w] = switch (operation) {
+                    .gemm_glu_quantize_swiglu => glu_math.swiglu2(up, gate, glu.limit),
+                    .gemm_glu_quantize_geglu_tanh => glu_math.gegluTanh2(up, gate),
+                    else => comptime unreachable,
+                };
             }
         }
         const amax = fp8.maxNan(fp8.amaxOfTwoBf16Chunks(h[0], h[1]), fp8.amaxOfTwoBf16Chunks(h[2], h[3]));
         scales[block] = fp8_swizzled.e8m0Of(if (row_in_range) amax else 0);
         if (row_in_range) {
             const quantizer = fp8.Quantizer(.e8m0).init(scales[block]);
-            inline for (0..2) |unit| {
-                const lo = quantizer.codes(h[unit * 2]);
-                const hi = quantizer.codes(h[unit * 2 + 1]);
-                const column = column0 + block * 32 + unit * 16;
-                cache.storeWordsCs(glu.codes, (@as(u64, row) * width + column) / 16, .{ lo[0], lo[1], hi[0], hi[1] });
-            }
+            const c0 = quantizer.codes(h[0]);
+            const c1 = quantizer.codes(h[1]);
+            const c2 = quantizer.codes(h[2]);
+            const c3 = quantizer.codes(h[3]);
+            const column = column0 + block * 32;
+            vec256.store(
+                .{ .operator = .cache_streaming },
+                glu.codes + (@as(u64, row) * width + column) / 16,
+                .{ .{ c0[0], c0[1], c1[0], c1[1] }, .{ c2[0], c2[1], c3[0], c3[1] } },
+                codes_aligned32,
+            );
         }
     }
-    if (row < std.mem.alignForward(u32, sizes.rows, half)) {
-        const byte = fp8_swizzled.atomIndex(row, column0 / 32, sizes.b_blocks);
-        glu.scales[byte / 2] = (@as(u16, scales[1]) << 8) | scales[0];
-    }
+    return scales;
 }
 
 inline fn multiply(
@@ -1101,6 +1143,23 @@ inline fn multiply(
     const layout: Layout = .{
         .base = std.mem.alignForward(u32, storage, configurations.tile_alignment),
     };
+    if (warp == producer_warp and nvptx.electSync(.all)) {
+        nvptx.cache.prefetchTensormap(maps.a);
+        nvptx.cache.prefetchTensormap(maps.b);
+        if (comptime operation != .gemm_qk_rms_norm_rope) {
+            nvptx.cache.prefetchTensormap(y_map);
+        }
+        if (comptime recipe != .fp8_rowwise) {
+            nvptx.cache.prefetchTensormap(maps.a_scales);
+        }
+        if (comptime recipe == .mxfp8) {
+            nvptx.cache.prefetchTensormap(maps.b_scales);
+        }
+        if (comptime operation == .gemm_low_rank) {
+            nvptx.cache.prefetchTensormap(maps.low);
+            nvptx.cache.prefetchTensormap(maps.up);
+        }
+    }
     if (thread == 0) {
         for (&Shared.full) |*barrier| barrier.init(1);
         for (&Shared.empty) |*barrier| barrier.init(1);
@@ -1109,6 +1168,8 @@ inline fn multiply(
         Shared.weight_scales_ready.init(2);
         nvptx.fenceMbarrierInit();
     }
+    cluster.sync();
+    nvptx.griddepcontrol(.wait);
     if (warp == 0) {
         tcgen05.allocate(.two, &Shared.tensor_base, columns);
         tcgen05.relinquishAllocPermit(.two);
@@ -1121,8 +1182,12 @@ inline fn multiply(
         drain(recipe, operation, layout, tensor, rank, walk, y_map, terms, sizes);
     } else if (warp == producer_warp) {
         produce(recipe, operation, layout, rank, walk, maps, weight_scales, sizes);
-    } else if (rank == 0) {
-        issue(recipe, operation, layout, tensor, walk, sizes);
+        nvptx.griddepcontrol(.launch_dependents);
+    } else {
+        if (rank == 0) {
+            issue(recipe, operation, layout, tensor, walk, sizes);
+        }
+        nvptx.griddepcontrol(.launch_dependents);
     }
     tcgen05.fence(.before_thread_sync);
     cluster.sync();

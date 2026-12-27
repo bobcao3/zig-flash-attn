@@ -12,6 +12,4 @@ pub fn ctaid() [3]u32 {
     return .{ @workGroupId(0), @workGroupId(1), @workGroupId(2) };
 }
 
-pub fn lane() u32 {
-    return nvptx.laneid();
-}
+pub const lane = nvptx.laneid;

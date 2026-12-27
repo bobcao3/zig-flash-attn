@@ -207,7 +207,7 @@ pub fn launch(comptime source: Source, comptime head_dim: u32, comptime index: u
             result.dq_accum_box_columns = if (tile.bulk_reduce) tile.dqAccumBoxColumns() else 0;
             result.pdl = @intFromBool(tile.pdl);
         },
-        .flash_fwd_sm90 => result.pdl = result.scheduler_metadata,
+        .flash_fwd_sm90 => result.pdl = 1,
         .flash_fwd_persistent_sm120, .flash_fwd_persistent_sm90 => {
             result.q_box_rows = inter_sequence.inter_sequence_sm120.slot_rows;
             result.pdl = 1;
@@ -230,7 +230,7 @@ pub fn launch(comptime source: Source, comptime head_dim: u32, comptime index: u
             result.grid_per_tile_when_windowed = 1;
             result.q_box_rows = tile.m_block_size;
             result.cluster_ctas = if (tile.use_2cta_instrs) tile.clusterCtas() else 0;
-            result.pdl = result.scheduler_metadata;
+            result.pdl = 1;
         },
         .flash_bwd_sm100 => {
             const separate_dq = tile.dq_block_m != 0;

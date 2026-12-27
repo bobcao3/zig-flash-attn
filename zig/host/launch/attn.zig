@@ -230,6 +230,7 @@ fn launchBwdPreprocess(
     varlen: bool,
     dk_states_ptr: u64,
     dk_state_chunks: u32,
+    pdl: bool,
     stream: bind.CUstream,
 ) !void {
     const func = try registry.getAttnFunction(dev_id, mod_idx, .bwd_preprocess);
@@ -272,7 +273,7 @@ fn launchBwdPreprocess(
     try driver.launch(func, .{
         .grid = .{ grid_x, num_head, grid_z },
         .block = .{ 256, 1, 1 },
-        .pdl = false,
+        .pdl = pdl,
     }, &args, stream);
 }
 
@@ -798,6 +799,7 @@ pub fn launchAttnBwd(p: AttnBwdParams, stream: bind.CUstream) !void {
             varlen,
             pre_dks,
             pre_dksc,
+            pdl,
             stream,
         );
     }
@@ -1521,6 +1523,7 @@ pub fn launchInterSeqAttnBwd(p: InterSeqAttnBwdParams, stream: bind.CUstream) !v
             true,
             if (fixes_dk) dk_states_ptr else 0,
             if (fixes_dk) @intCast(ws.dk_state_chunks) else 0,
+            pdl,
             stream,
         );
     }

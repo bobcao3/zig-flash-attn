@@ -5,6 +5,7 @@ const std = @import("std");
 const hw_base = @import("hw_base");
 const bf16 = hw_base.bf16;
 const cuda_math = hw_base.cuda_math;
+const pair = hw_base.pair;
 
 const Chunk = bf16.Chunk;
 
@@ -31,17 +32,22 @@ pub inline fn gate(comptime activation: Activation, g: f32, u: f32) f32 {
 }
 
 pub inline fn gateChunk(comptime activation: Activation, gates: Chunk, ups: Chunk) Chunk {
-    const g = bf16.unpackChunk(gates);
-    const u = bf16.unpackChunk(ups);
-    var values: [8]f32 = undefined;
-    inline for (&values, g, u) |*value, g_value, u_value| value.* = gate(activation, g_value, u_value);
-    return bf16.packChunk(values);
+    var result: Chunk = undefined;
+    inline for (0..4) |w| {
+        const g = bf16.unpack(gates[w]);
+        const u = bf16.unpack(ups[w]);
+        const activated = bf16.unpack(bf16.pack(activate(activation, g[0]), activate(activation, g[1])));
+        const prod = pair.mul(activated, u);
+        result[w] = bf16.pack(prod[0], prod[1]);
+    }
+    return result;
 }
 
 pub inline fn addChunk(chunk: Chunk, other: Chunk) Chunk {
-    const a = bf16.unpackChunk(chunk);
-    const b = bf16.unpackChunk(other);
-    var values: [8]f32 = undefined;
-    inline for (&values, a, b) |*value, a_value, b_value| value.* = a_value + b_value;
-    return bf16.packChunk(values);
+    var result: Chunk = undefined;
+    inline for (0..4) |w| {
+        const sum = pair.add(bf16.unpack(chunk[w]), bf16.unpack(other[w]));
+        result[w] = bf16.pack(sum[0], sum[1]);
+    }
+    return result;
 }

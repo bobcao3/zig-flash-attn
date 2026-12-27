@@ -22,7 +22,7 @@ const Accumulator = fragments.Accumulator;
 const RowPair = fragments.RowPair;
 const chunk_elements = configurations.Sm80FwdTiling.chunk_elements;
 
-const vector_reductions = nvptx.gpu.sm >= 90;
+const vector_reductions = hw_base.arch.sm >= 90;
 const pivot_probability = fragments.pivot_probability;
 /// Without vector reductions, the backward adds each query gradient value with its own reduction,
 /// and the fragment order of `dq_accum` lets each of those reductions cover 32 consecutive floats.

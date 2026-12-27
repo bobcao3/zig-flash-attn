@@ -51,21 +51,9 @@ pub fn leaderAddress(pointer: anytype) u32 {
     return map(pointer, rank() & ~@as(u32, 1));
 }
 
-pub fn arriveReleaseCluster(cluster_address: u32) void {
-    nvptx.mbarrier.arriveCluster(cluster_address, .{ .semantics = .release, .scope = .cluster });
-}
-
 pub fn completeTxReleaseCluster(cluster_address: u32, bytes: u32) void {
     nvptx.fence(.acq_rel, .cluster);
     nvptx.mbarrier.completeTxCluster(cluster_address, bytes, .cluster);
-}
-
-pub fn arrive(comptime semantics: ?ArriveSemantics, comptime aligned: bool) void {
-    nvptx.barrierClusterArrive(semantics, aligned);
-}
-
-pub fn waitAligned(comptime aligned: bool) void {
-    nvptx.barrierClusterWait(true, aligned);
 }
 
 pub fn wait() void {
@@ -128,20 +116,9 @@ pub fn firstCtaid(
         : .{ .memory = true });
 }
 
-pub fn canceledCtaid(
-    response: *addrspace(.shared) const CancelResponse,
-    comptime dimension: u2,
-) u32 {
-    return firstCtaid(response, dimension);
-}
-
 pub fn load(cluster_address: u32) @Vector(4, f32) {
     return asm volatile ("ld.shared::cluster.v4.f32 %[values], [%[address]];"
         : [values] "=f" (-> @Vector(4, f32)),
         : [address] "r" (cluster_address),
         : .{ .memory = true });
-}
-
-pub fn arriveExpectTx(cluster_address: u32, comptime bytes: u32) void {
-    nvptx.mbarrier.arriveExpectTxCluster(cluster_address, bytes, null);
 }

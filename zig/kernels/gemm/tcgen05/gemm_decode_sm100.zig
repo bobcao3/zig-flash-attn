@@ -36,7 +36,7 @@ const scale_columns = 4;
 const wait_limit_ns = 1_000_000_000;
 const producer_warp = configurations.epilogue_warps;
 const atom = configurations.scale_atom_bytes;
-const load_columns = 16;
+const load_columns = 8;
 
 const kernel: std.builtin.CallingConvention = .{
     .nvptx_kernel = .{ .max_work_group_size = .{ .x = configurations.threads } },
@@ -125,8 +125,8 @@ fn produce(
     sizes: Sizes,
 ) void {
     const stages = Layout(recipe, tokens).stages;
-    const weight_policy = tma.createPolicy(.evict_first);
-    const activation_policy = tma.createPolicy(.evict_last);
+    const weight_policy = nvptx.cache.createpolicy(.evict_first, null, 1.0);
+    const activation_policy = nvptx.cache.createpolicy(.evict_last, null, 1.0);
     var position: pipeline.Position(stages) = .{};
     var tile = range.firstTile();
     while (tile < range.endTile()) : (tile += 1) {
@@ -238,6 +238,7 @@ fn drain(
     terms: Terms,
     sizes: Sizes,
 ) void {
+    @setEvalBranchQuota(20_000);
     const thread = @workItemId(0);
     const warp = thread / 32;
     const lane = thread % 32;
@@ -256,9 +257,9 @@ fn drain(
         const column = tile * tile_rows + lane_row;
         const column_in_range = column < sizes.n;
         const rowwise = recipe == .fp8_rowwise and column_in_range;
-        const column_scale: f32 = if (rowwise) terms.column_scales[column] else 1;
+        const column_scale: f32 = if (rowwise) nvptx.cache.loadNonCoherent(.cache_all_levels, &terms.column_scales[column]) else 1;
         const has_bias = @intFromPtr(terms.bias) != 0;
-        const bias: f32 = if (has_bias and column_in_range) bf16.toF32(terms.bias[column]) else 0;
+        const bias: f32 = if (has_bias and column_in_range) bf16.toF32(nvptx.cache.loadNonCoherent(.cache_all_levels, &terms.bias[column])) else 0;
         const partial_slot: u64 = 2 * @as(u64, @workGroupId(0)) + segment.slot;
         inline for (0..tokens / load_columns) |chunk_index| {
             const chunk: u32 = chunk_index;
@@ -277,15 +278,15 @@ fn drain(
                 const stored = token < sizes.m;
                 if (stored and !whole) {
                     const offset = decode_schedule.partialRowOffset(partial_slot, tokens, token, tile_rows) + lane_row;
-                    terms.workspace[offset] = value;
+                    nvptx.cache.store(.{ .operator = .cache_streaming }, &terms.workspace[offset], value);
                 } else if (stored and column_in_range) {
                     var sum = value;
-                    if (recipe == .fp8_rowwise) sum = sum * terms.row_scales[token] * column_scale;
+                    if (recipe == .fp8_rowwise) sum = sum * nvptx.cache.loadNonCoherent(.cache_all_levels, &terms.row_scales[token]) * column_scale;
                     if (@intFromPtr(terms.residual) != 0) {
-                        sum += bf16.toF32(terms.residual[token * sizes.residual_stride + column]);
+                        sum += bf16.toF32(nvptx.cache.load(.{ .l1_eviction_priority = .no_allocate }, &terms.residual[token * sizes.residual_stride + column]));
                     }
                     if (has_bias) sum += bias;
-                    terms.y[token * sizes.y_stride + column] = bf16.fromF32(sum);
+                    nvptx.cache.store(.{ .operator = .cache_streaming }, &terms.y[token * sizes.y_stride + column], nvptx.bf16FromF32(sum));
                 }
             }
         }
@@ -315,9 +316,10 @@ inline fn mmAbt(
         nvptx.fenceMbarrierInit();
     }
     if (warp == producer_warp and nvptx.electSync(.all)) {
-        tma.prefetch(maps.weight);
-        tma.prefetch(maps.activation);
+        nvptx.cache.prefetchTensormap(maps.weight);
+        nvptx.cache.prefetchTensormap(maps.activation);
     }
+    nvptx.griddepcontrol(.wait);
     if (warp == 0) {
         tcgen05.allocate(.one, &Shared.tensor_base, columns);
         tcgen05.relinquishAllocPermit(.one);
@@ -325,7 +327,6 @@ inline fn mmAbt(
     tcgen05.fence(.before_thread_sync);
     nvptx.barrierSyncAligned(.work_group, null);
     tcgen05.fence(.after_thread_sync);
-    nvptx.griddepcontrol(.wait);
     nvptx.griddepcontrol(.launch_dependents);
     const tensor = Shared.tensor_base;
     if (warp < producer_warp) {

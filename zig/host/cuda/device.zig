@@ -47,6 +47,7 @@ pub fn getInfo(device_id: i32) !types.DeviceInfo {
     }
 
     const sm_arch: u32 = @intCast(major * 10 + minor);
+    const has_tma = if (types.SmGen.fromSmArch(sm_arch)) |gen| gen.resources().has_tma else false;
     slot.info = .{
         .device_id = device_id,
         .cc_major = @intCast(major),
@@ -56,7 +57,7 @@ pub fn getInfo(device_id: i32) !types.DeviceInfo {
         .max_shared_mem_optin = @intCast(max_smem_optin),
         .max_shared_mem_per_sm = @intCast(max_smem_sm),
         .l2_cache_bytes = @intCast(l2_bytes),
-        .has_tma = sm_arch >= 90,
+        .has_tma = has_tma,
     };
     slot.state.store(2, .release);
     return slot.info;

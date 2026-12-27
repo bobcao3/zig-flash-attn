@@ -219,11 +219,20 @@ pub fn Kernel(comptime variant: Variant) type {
                 .panel = @max(@as(u32, 1), panel),
                 .by_columns = by_columns != 0,
             };
-            if (tid == 0) ring.init(1, 4 * variant.consumers * ctas);
+            if (tid == 0) {
+                nvptx.cache.prefetchTensormap(a_map);
+                nvptx.cache.prefetchTensormap(b_map);
+                ring.init(1, 4 * variant.consumers * ctas);
+            }
             cluster.sync();
             if (tid < 128) {
                 cluster.setMaxRegisters(.dec, registers.producer);
-                if (tid == 0) produce(tiles, a_map, b_map, walk, rank, problem);
+                if (tid < 32) {
+                    nvptx.griddepcontrol(.wait);
+                    if (tid == 0) produce(tiles, a_map, b_map, walk, rank, problem);
+                    nvptx.barWarpSync(.all);
+                }
+                nvptx.griddepcontrol(.launch_dependents);
             } else {
                 cluster.setMaxRegisters(.inc, registers.consumer);
                 consume(tiles, tid / 128 - 1, tid % 128, walk, rank, problem);
@@ -365,15 +374,23 @@ pub fn Kernel(comptime variant: Variant) type {
         }
 
         fn consume(tiles: u32, consumer: u32, thread: u32, walk: Walk, rank: u32, problem: Problem) void {
+            nvptx.griddepcontrol(.wait);
+            const total_items = items(walk, problem);
+            if (walk.first >= total_items) {
+                nvptx.griddepcontrol(.launch_dependents);
+                return;
+            }
             var slot: Ring.Slot = .{};
             var cluster_index = walk.first;
-            while (cluster_index < items(walk, problem)) : (cluster_index += walk.stride) {
+            while (cluster_index < total_items) : (cluster_index += walk.stride) {
+                const is_last = total_items - cluster_index <= walk.stride;
                 const job = work(walk, cluster_index, problem);
                 const tile = walk.tile(job.cluster_index, rank);
                 const row = tile.m * tile_m + consumer * 64 + thread / 32 * 16 + (thread % 32) / 4;
                 var accumulator: wgmma.Accumulator(n) = @splat(0);
                 if (comptime variant.glu()) {
                     promoteGlu(tiles, consumer, thread, tile, problem, row, &slot, &accumulator);
+                    if (is_last) nvptx.griddepcontrol(.launch_dependents);
                     const column = tile.n * b_rows_per_cta + 2 * (thread % 4);
                     if (comptime variant.blockScaled())
                         storeGlu(problem, row, column, accumulator)
@@ -385,6 +402,7 @@ pub fn Kernel(comptime variant: Variant) type {
                     promote(tiles, consumer, thread, tile, row, job.begin, job.end, &slot, &accumulator)
                 else
                     accumulate(tiles, consumer, thread, problem, &slot, &accumulator);
+                if (is_last) nvptx.griddepcontrol(.launch_dependents);
                 if (variant.split_tail and cluster_index >= problem.whole) {
                     const group = ((job.cluster_index - problem.whole) * ctas + rank) * variant.consumers + consumer;
                     if (!addRanges(problem, job.part, group, consumer, thread, &accumulator)) continue;
@@ -571,23 +589,20 @@ pub fn Kernel(comptime variant: Variant) type {
 
         inline fn gluRow(
             problem: Problem,
-            lo: [2]f32,
-            hi: [2]f32,
+            lo: hw_base.pair.Pair,
+            hi: hw_base.pair.Pair,
             fragment_row: u32,
             lo_column: u32,
-        ) [2]f32 {
-            var values: [2]f32 = undefined;
-            inline for (0..2) |e| {
-                const up = if (problem.gate_first) hi[e] else lo[e];
-                const gate = if (problem.gate_first) lo[e] else hi[e];
-                const product = if (variant.epilogue == .swiglu)
-                    glu_math.swiglu(up, gate, problem.limit)
-                else
-                    glu_math.gegluTanh(up, gate);
-                const inside = fragment_row < problem.m and lo_column + e < problem.hidden;
-                values[e] = if (inside) product else 0;
-            }
-            return values;
+        ) u32 {
+            const up = if (problem.gate_first) hi else lo;
+            const gate = if (problem.gate_first) lo else hi;
+            var word = if (variant.epilogue == .swiglu)
+                glu_math.swiglu2(up, gate, problem.limit)
+            else
+                glu_math.gegluTanh2(up, gate);
+            if (fragment_row >= problem.m or lo_column >= problem.hidden) return 0;
+            if (lo_column + 1 >= problem.hidden) word &= 0x0000_ffff;
+            return word;
         }
 
         inline fn storeZ(
@@ -604,8 +619,8 @@ pub fn Kernel(comptime variant: Variant) type {
             if (fragment_row >= problem.m) return;
             const z: [*]addrspace(.global) u32 = @ptrFromInt(problem.z);
             const word = (@as(u64, fragment_row) * 2 * problem.hidden + group_column + 8 * quad) / 2;
-            quad_store.storeChunkCsAddr(@intFromPtr(z + word), lo_chunk);
-            quad_store.storeChunkCsAddr(@intFromPtr(z + word + problem.hidden / 2), hi_chunk);
+            nvptx.cache.store(.{ .operator = .cache_streaming }, @as(*addrspace(.global) bf16.Chunk, @ptrCast(@alignCast(z + word))), lo_chunk);
+            nvptx.cache.store(.{ .operator = .cache_streaming }, @as(*addrspace(.global) bf16.Chunk, @ptrCast(@alignCast(z + word + problem.hidden / 2))), hi_chunk);
         }
 
         /// Each word of `words` holds the codes of two steps. Work item `q` of a quad stores the
@@ -628,7 +643,7 @@ pub fn Kernel(comptime variant: Variant) type {
                 };
                 if (fragment_row < problem.m) {
                     const byte = @as(u64, fragment_row) * problem.half + tile_column + 64 * group + 16 * quad;
-                    quad_store.storeChunkCsAddr(@intFromPtr(codes + byte / 4), chunk);
+                    nvptx.cache.store(.{ .operator = .cache_streaming }, @as(*addrspace(.global) bf16.Chunk, @ptrCast(@alignCast(codes + byte / 4))), chunk);
                 }
             }
         }
@@ -653,33 +668,41 @@ pub fn Kernel(comptime variant: Variant) type {
             const atoms_per_row = (problem.half + 511) / 512;
             inline for (0..2) |half| {
                 const fragment_row = row + 8 * @as(u32, half);
-                var values: [2 * steps]f32 = undefined;
+                var h_chunks: [steps / 4]bf16.Chunk = undefined;
                 inline for (0..steps / 4) |group| {
                     var lo_words: [4]u32 = undefined;
                     var hi_words: [4]u32 = undefined;
                     inline for (0..4) |within| {
                         const step = 4 * group + within;
-                        var lo: [2]f32 = undefined;
-                        var hi: [2]f32 = undefined;
-                        inline for (0..2) |e| {
-                            lo[e] = bf16.round(accumulator[4 * step + 2 * half + e]);
-                            hi[e] = bf16.round(accumulator[4 * (step + steps) + 2 * half + e]);
-                        }
-                        lo_words[within] = bf16.pack(lo[0], lo[1]);
-                        hi_words[within] = bf16.pack(hi[0], hi[1]);
-                        const pair = gluRow(problem, lo, hi, fragment_row, column + 8 * @as(u32, step));
-                        values[2 * step ..][0..2].* = pair;
+                        lo_words[within] = bf16.pack(
+                            accumulator[4 * step + 2 * half],
+                            accumulator[4 * step + 2 * half + 1],
+                        );
+                        hi_words[within] = bf16.pack(
+                            accumulator[4 * (step + steps) + 2 * half],
+                            accumulator[4 * (step + steps) + 2 * half + 1],
+                        );
+                        h_chunks[group][within] = gluRow(
+                            problem,
+                            bf16.unpack(lo_words[within]),
+                            bf16.unpack(hi_words[within]),
+                            fragment_row,
+                            column + 8 * @as(u32, step),
+                        );
                     }
                     storeZ(problem, fragment_row, tile_column + 32 * @as(u32, group), quad, lo_words, hi_words);
                 }
-                const amax = fp8.maxNanOverLanes(fp8.amaxOf(values), 4);
+                var max_chunk = h_chunks[0];
+                inline for (1..steps / 4) |group| {
+                    inline for (0..4) |w| max_chunk[w] = fp8.maxMagnitudes(max_chunk[w], h_chunks[group][w]);
+                }
+                const amax = fp8.maxNanOverLanes(fp8.amaxOfBf16(max_chunk), 4);
                 const scaling: fp8_swizzled.Scaling(format) = .init(amax);
                 var words: [steps / 2]u32 = undefined;
-                inline for (&words, 0..) |*word, index| {
-                    var scaled: [4]f32 = undefined;
-                    inline for (&scaled, values[4 * index ..][0..4]) |*target, value|
-                        target.* = math.mulF32(.nearest_even, .{}, value, scaling.factor);
-                    word.* = @backingInt(nvptx.E4m3x4.fromF32(scaled[0], scaled[1], scaled[2], scaled[3]));
+                inline for (h_chunks, 0..) |chunk, group| {
+                    const codes = fp8_swizzled.quantizeBf16Chunk(format, chunk, scaling);
+                    words[2 * group] = codes[0];
+                    words[2 * group + 1] = codes[1];
                 }
                 storeCodes(problem, fragment_row, tile_column, quad, words);
                 if (fragment_row < (problem.m + 127) / 128 * 128) {
@@ -742,24 +765,25 @@ pub fn Kernel(comptime variant: Variant) type {
                     var h_words: [4]u32 = undefined;
                     inline for (0..4) |within| {
                         const step = chunk * 4 + within;
-                        var lo: [2]f32 = undefined;
-                        var hi: [2]f32 = undefined;
-                        inline for (0..2) |e| {
-                            const x = accumulator[4 * step + 2 * half + e];
-                            const y = accumulator[4 * (step + steps) + 2 * half + e];
-                            lo[e] = bf16.round(x * row_scales[half] * current[within][0][e]);
-                            hi[e] = bf16.round(y * row_scales[half] * current[within][1][e]);
-                        }
-                        lo_words[within] = bf16.pack(lo[0], lo[1]);
-                        hi_words[within] = bf16.pack(hi[0], hi[1]);
-                        const values = gluRow(problem, lo, hi, fragment_row, column + 8 * @as(u32, step));
-                        h_words[within] = bf16.pack(values[0], values[1]);
+                        const lo0 = accumulator[4 * step + 2 * half] * row_scales[half] * current[within][0][0];
+                        const lo1 = accumulator[4 * step + 2 * half + 1] * row_scales[half] * current[within][0][1];
+                        const hi0 = accumulator[4 * (step + steps) + 2 * half] * row_scales[half] * current[within][1][0];
+                        const hi1 = accumulator[4 * (step + steps) + 2 * half + 1] * row_scales[half] * current[within][1][1];
+                        lo_words[within] = bf16.pack(lo0, lo1);
+                        hi_words[within] = bf16.pack(hi0, hi1);
+                        h_words[within] = gluRow(
+                            problem,
+                            bf16.unpack(lo_words[within]),
+                            bf16.unpack(hi_words[within]),
+                            fragment_row,
+                            column + 8 * @as(u32, step),
+                        );
                     }
                     storeZ(problem, fragment_row, group_column, quad, lo_words, hi_words);
                     const h = quad_store.transposeQuad(h_words, quad);
                     if (fragment_row < problem.m) {
                         const word = (@as(u64, fragment_row) * problem.hidden + group_column + 8 * quad) / 2;
-                        quad_store.storeChunkCsAddr(@intFromPtr(problem.y + word), h);
+                        nvptx.cache.store(.{ .operator = .cache_streaming }, @as(*addrspace(.global) bf16.Chunk, @ptrCast(@alignCast(problem.y + word))), h);
                     }
                 }
             }
@@ -852,11 +876,18 @@ pub fn Kernel(comptime variant: Variant) type {
                         if (aligned and tile_column + 8 * (step + 4) <= problem.n) {
                             const chunk = quad_store.transposeQuad(words[4 * group ..][0..4].*, quad);
                             const word = (row_start + 8 * (step + quad)) / 2;
-                            if (fragment_row < problem.m) quad_store.storeChunkCsAddr(@intFromPtr(problem.y + word), chunk);
+                            if (fragment_row < problem.m) {
+                                nvptx.cache.store(.{ .operator = .cache_streaming }, @as(*addrspace(.global) bf16.Chunk, @ptrCast(@alignCast(problem.y + word))), chunk);
+                            }
                         } else if (fragment_row < problem.m) {
                             inline for (0..4) |within| {
-                                if (column + 8 * (step + within) < problem.n)
-                                    problem.y[(row_start + 2 * quad) / 2 + 4 * (step + within)] = words[4 * group + within];
+                                if (column + 8 * (step + within) < problem.n) {
+                                    nvptx.cache.store(
+                                        .{ .operator = .cache_streaming },
+                                        &problem.y[(row_start + 2 * quad) / 2 + 4 * (step + within)],
+                                        words[4 * group + within],
+                                    );
+                                }
                             }
                         }
                     }

@@ -4,7 +4,6 @@
 const std = @import("std");
 const configs = @import("configs");
 const types = @import("types.zig");
-const chunkGrid = @import("quantize.zig").chunkGrid;
 
 const rms_norm = configs.ops.rms_norm;
 
@@ -101,21 +100,27 @@ pub fn rowLayout(width: u32, chunks_per_thread: u32) RowLayout {
     };
 }
 
-/// Batch-invariant preferred `chunks_per_thread` heuristic. Never depends on `rows`.
-pub fn preferredChunks(sm_arch: u32, opts: Options, width: u32) ?u32 {
+/// Explicit SM-generation preferred `chunks_per_thread` table. Never depends on `rows`.
+/// Separates datacenter Blackwell (`sm100`: 64 warps/SM, HBM3e, hardware `f32x2`, `.maxnreg 96`)
+/// from workstation/consumer Blackwell (`sm120`: 48 warps/SM, GDDR7, scalarized `f32x2`)
+/// and prevents Ada (`sm89`) `fp8_tensorwise` from landing on 128-reg `c8` (33% occupancy).
+pub fn preferredChunks(gen: types.SmGen, opts: Options, width: u32) ?u32 {
     if (!rms_norm.isFp8(opts.output)) {
-        if (sm_arch >= 100 and width >= 128 and width < 256) return 2;
-        return null;
+        return switch (gen) {
+            .sm100 => if (width >= 128 and width < 256) 2 else null,
+            .sm80, .sm86, .sm89, .sm90, .sm120 => null,
+        };
     }
-    if (sm_arch < 89) return null;
+    if (!gen.resources().has_fp8) return null;
     if (opts.residual != .none) return 4;
 
     const chunks = width / rms_norm.values_per_chunk;
     const is_blockwise = opts.output == .fp8_blockwise or opts.output == .fp8_blockwise_e8m0;
-    const candidates: []const u32 = if (sm_arch >= 100 or opts.output == .fp8_tensorwise)
-        &.{ 8, 4, 6, 2 }
-    else
-        &.{ 4, 6, 2 };
+    const candidates: []const u32 = switch (gen) {
+        .sm100 => &.{ 8, 4, 6, 2 },
+        .sm89, .sm90, .sm120 => &.{ 4, 6, 2 },
+        .sm80, .sm86 => return null,
+    };
 
     for (candidates) |c| {
         if (chunks % c != 0) continue;
@@ -127,25 +132,10 @@ pub fn preferredChunks(sm_arch: u32, opts: Options, width: u32) ?u32 {
     return 4;
 }
 
-fn elementBytes(elem: Element) u32 {
-    return switch (elem) {
-        .bf16 => 2,
-        .f32 => 4,
-    };
-}
-
-fn outputBytes(output: Output) u32 {
-    return switch (output) {
-        .bf16 => 2,
-        .f32 => 4,
-        .fp8_tensorwise, .fp8_rowwise, .fp8_blockwise, .fp8_blockwise_e8m0 => 1,
-    };
-}
-
-fn pickSize(sizes: []const Size, sm_arch: u32, opts: Options, width: u32) !usize {
+fn pickSize(sizes: []const Size, gen: types.SmGen, opts: Options, width: u32) !usize {
     const is_blockwise = opts.output == .fp8_blockwise or opts.output == .fp8_blockwise_e8m0;
     const min_chunks: u32 = if (width >= 256) 2 else 1;
-    const pref = preferredChunks(sm_arch, opts, width);
+    const pref = preferredChunks(gen, opts, width);
 
     if (pref) |target_c| {
         for (sizes, 0..) |sz, idx| {
@@ -173,43 +163,15 @@ fn pickSize(sizes: []const Size, sm_arch: u32, opts: Options, width: u32) !usize
     return error.WidthExceedsKernelLimit;
 }
 
-fn pickSizeForInstance(instance_idx: u16, sm_arch: u32, opts: Options, width: u32) !struct { size_idx: usize, size: Size } {
+fn pickSizeForInstance(instance_idx: u16, gen: types.SmGen, opts: Options, width: u32) !struct { size_idx: usize, size: Size } {
     inline for (instances, 0..) |inst_opts, i| {
         if (i == instance_idx) {
             const opts_sizes = sizesOf(inst_opts);
-            const idx = try pickSize(opts_sizes, sm_arch, opts, width);
+            const idx = try pickSize(opts_sizes, gen, opts, width);
             return .{ .size_idx = idx, .size = opts_sizes[idx] };
         }
     }
     return error.UnsupportedOptions;
-}
-
-fn registersDynamicSmem(
-    dev: types.DeviceInfo,
-    opts: Options,
-    rows: u32,
-    row_input_bytes: u64,
-    row_output_bytes: u64,
-    rows_per_wg: u32,
-) u32 {
-    if (dev.sm_arch >= 90 or dev.max_shared_mem_per_sm == 0) return 0;
-    const total_io: u64 = @as(u64, rows) * (row_input_bytes + row_output_bytes);
-    if (total_io <= dev.l2_cache_bytes) return 0;
-
-    const wg_input_bytes: u64 = @as(u64, rows_per_wg) * row_input_bytes;
-    const is_fp8 = rms_norm.isFp8(opts.output);
-    const is_blockwise = opts.output == .fp8_blockwise or opts.output == .fp8_blockwise_e8m0;
-    const in_flight_bytes: u64 = if (is_blockwise or (opts.residual != .none and !is_fp8) or wg_input_bytes > 4096)
-        16384
-    else if (is_fp8)
-        8192
-    else
-        4096;
-
-    const target_ctas: u32 = @intCast(@max(1, types.ceilDiv(in_flight_bytes, @max(1, wg_input_bytes))));
-    const smem_cap: u32 = types.alignUp(dev.max_shared_mem_per_sm / (target_ctas + 1) + 1, 16);
-    if (smem_cap > dev.max_shared_mem_optin) return dev.max_shared_mem_optin;
-    return smem_cap;
 }
 
 pub fn selectRmsNorm(
@@ -219,36 +181,44 @@ pub fn selectRmsNorm(
     width: u32,
 ) !RmsNormPlan {
     const instance_idx = findInstance(opts) orelse return error.UnsupportedOptions;
-    const min_arch: u32 = if (rms_norm.isFp8(opts.output)) 89 else 80;
-    if (dev.sm_arch < min_arch) return error.UnsupportedArch;
+    const gen = dev.smGen() orelse return error.UnsupportedArch;
+    if (rms_norm.isFp8(opts.output) and !gen.resources().has_fp8) return error.UnsupportedArch;
 
     const is_blockwise = opts.output == .fp8_blockwise or opts.output == .fp8_blockwise_e8m0;
     if (width == 0 or width % rms_norm.values_per_chunk != 0) return error.InvalidWidth;
     if (is_blockwise and width % rms_norm.scale_group != 0) return error.InvalidWidth;
 
-    const chosen = try pickSizeForInstance(instance_idx, dev.sm_arch, opts, width);
+    const chosen = try pickSizeForInstance(instance_idx, gen, opts, width);
     const layout = rowLayout(width, chosen.size.chunks_per_thread);
 
     const gx = try types.toGridDim(types.ceilDiv(@as(u64, rows), layout.rows_per_wg));
     if (@as(u64, gx) * layout.rows_per_wg > std.math.maxInt(u32)) return error.GridDimOverflow;
-    const x_bytes: u64 = elementBytes(opts.x);
+
+    const x_bytes: u64 = if (opts.x == .f32) 4 else 2;
     const r_bytes: u64 = switch (opts.residual) {
         .none => 0,
         .bf16 => 2,
         .f32 => 4,
     };
-    const y_bytes: u64 = outputBytes(opts.output);
-    const row_input_bytes: u64 = @as(u64, width) * (x_bytes + r_bytes);
-    const row_output_bytes: u64 = @as(u64, width) * y_bytes;
+    const y_bytes: u64 = switch (opts.output) {
+        .bf16 => 2,
+        .f32 => 4,
+        .fp8_tensorwise, .fp8_rowwise, .fp8_blockwise, .fp8_blockwise_e8m0 => 1,
+    };
+    const total_io: u64 = @as(u64, rows) * @as(u64, width) * (x_bytes + r_bytes + y_bytes);
 
-    const dyn_smem = registersDynamicSmem(
-        dev,
-        opts,
-        rows,
-        row_input_bytes,
-        row_output_bytes,
-        layout.rows_per_wg,
-    );
+    // SM-generation concurrency policy:
+    // - sm80, sm90, sm100, sm120: unthrottled (0 dynamic SMEM).
+    // - sm86, sm89 (GDDR6): once total I/O exceeds L2, cap streaming CTAs/SM to 1 for
+    //   residual norms (2 rows/CTA) and 2 for non-residual norms (measured +2.5% to +5.0%
+    //   on RTX 6000 Ada vs unthrottled).
+    const dyn_smem: u32 = switch (gen) {
+        .sm80, .sm90, .sm100, .sm120 => 0,
+        .sm86, .sm89 => if (dev.l2_cache_bytes > 0 and total_io > dev.l2_cache_bytes)
+            gen.resources().smemCapForCtas(if (opts.residual != .none) 1 else 2)
+        else
+            0,
+    };
     return .{
         .kernel_id = lookupKernelId(instance_idx, chosen.size_idx),
         .instance_idx = instance_idx,
@@ -258,7 +228,7 @@ pub fn selectRmsNorm(
             .block = .{ layout.threads_per_row, layout.rows_per_wg, 1 },
             .cluster = .{ 1, 1, 1 },
             .shared_bytes = dyn_smem,
-            .pdl = false,
+            .pdl = gen.resources().has_pdl,
         },
     };
 }
@@ -292,17 +262,19 @@ pub fn selectQkRmsNormRope(
     rows: u64,
     attn_dim: u64,
 ) !QkRmsNormRopePlan {
-    if (dev.sm_arch < 89) return error.UnsupportedArch;
+    const gen = dev.smGen() orelse return error.UnsupportedArch;
+    if (!gen.resources().has_fp8) return error.UnsupportedArch;
     const kernel_id = try qkRmsNormRopeKernelId(head_dim);
     _ = try types.toU32(rows);
     _ = try types.toU32(attn_dim);
     if (attn_dim % @as(u64, @intCast(head_dim)) != 0) return error.InvalidAttnDimAlignment;
-    const gx = try chunkGrid(rows * 3 * (attn_dim / 8), qk_rope_threads);
+    const gx = try types.chunkGrid(rows * 3 * (attn_dim / 8), qk_rope_threads);
     return .{
         .kernel_id = kernel_id,
         .launch = .{
             .grid = .{ gx, 1, 1 },
             .block = .{ qk_rope_threads, 1, 1 },
+            .pdl = gen.resources().has_pdl,
         },
     };
 }

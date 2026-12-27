@@ -23,8 +23,11 @@ pub const GluBwdMode = enum {
 };
 
 pub const glu_threads: u32 = ops.glu_quantize.threads;
+pub const glu_narrow_row_threads: u32 = ops.glu_quantize.narrow_row_threads;
 pub const glu_chunk_values: u64 = ops.glu_quantize.chunk_values;
 pub const glu_row_chunks: u64 = ops.glu_quantize.row_chunks;
+pub const glu_one_pass_narrow_max_hidden: u64 = glu_narrow_row_threads * glu_chunk_values; // 2048
+pub const glu_one_pass_mid_max_hidden: u64 = glu_threads * glu_chunk_values; // 4096
 pub const glu_one_pass_max_hidden: u64 = glu_threads * glu_row_chunks * glu_chunk_values; // 24576
 
 pub const glu_bwd_threads: u32 = ops.glu_bwd.threads;
@@ -53,8 +56,15 @@ fn gluId(comptime format: ops.glu_quantize.Format, act: GluAct) u16 {
     };
 }
 
+fn rowwiseOnePassKind(act: GluAct, hidden: u64) ?ops.glu_quantize.Format {
+    if (hidden <= glu_one_pass_narrow_max_hidden) return .rowwise_one_pass_narrow;
+    if (hidden <= glu_one_pass_mid_max_hidden) return .rowwise_one_pass_mid;
+    if (act == .swiglu and hidden <= glu_one_pass_max_hidden) return .rowwise_one_pass;
+    return null;
+}
+
 pub fn gluQuantizeWorkspaceBytes(format: GluFormat, act: GluAct, rows: u64, hidden: u64) u64 {
-    if (format == .fp8_rowwise and !(act == .swiglu and hidden <= glu_one_pass_max_hidden)) {
+    if (format == .fp8_rowwise and rowwiseOnePassKind(act, hidden) == null) {
         return rows * hidden * @sizeOf(u16);
     }
     return 0;
@@ -68,7 +78,8 @@ pub fn selectGluQuantize(
     padded: u64,
     hidden: u64,
 ) !GluQuantizePlan {
-    if (dev.sm_arch < 89) return error.UnsupportedArch;
+    const gen = dev.smGen() orelse return error.UnsupportedArch;
+    if (!gen.resources().has_fp8) return error.UnsupportedArch;
     _ = try types.toU32(rows);
     _ = try types.toU32(padded);
     if (hidden == 0) return error.InvalidHidden;
@@ -77,23 +88,31 @@ pub fn selectGluQuantize(
     if (hidden % glu_chunk_values != 0) return error.InvalidHiddenAlignment;
 
     var second: ?quantize.QuantizeFp8Plan = null;
+    const one_pass = if (format == .fp8_rowwise) rowwiseOnePassKind(act, hidden) else null;
     const gx = switch (format) {
         .mxfp8 => try quantize.swizzledGrid(rows, hidden, mxfp8_block),
         .fp8_block128_e8m0, .fp8_block128_f32 => try quantize.swizzledGrid(rows, hidden, block128_tile),
         .fp8_rowwise => blk: {
-            if (act == .swiglu and hidden <= glu_one_pass_max_hidden) break :blk try types.toGridDim(rows);
+            if (one_pass != null) break :blk try types.toGridDim(rows);
             second = try quantize.selectQuantizeFp8(dev, .rowwise, .linear, .bf16, false, false, rows, hidden);
             break :blk try quantize.chunkGrid(rows * (hidden / glu_chunk_values), glu_threads);
         },
     };
+    const kernel_id = switch (format) {
+        .mxfp8 => gluId(.mxfp8, act),
+        .fp8_block128_e8m0 => gluId(.block128_e8m0, act),
+        .fp8_block128_f32 => gluId(.block128_f32, act),
+        .fp8_rowwise => if (one_pass) |kind| switch (kind) {
+            .rowwise_one_pass_narrow => gluId(.rowwise_one_pass_narrow, act),
+            .rowwise_one_pass_mid => gluId(.rowwise_one_pass_mid, act),
+            .rowwise_one_pass => types.opsKernelId(ops.glu_quantize.kernelName(.rowwise_one_pass, .swiglu)),
+            else => unreachable,
+        } else gluId(.rowwise, act),
+    };
+    const block_threads = types.ops_kernels[kernel_id].launch.threads;
     return .{
-        .kernel_id = switch (format) {
-            .mxfp8 => gluId(.mxfp8, act),
-            .fp8_block128_e8m0 => gluId(.block128_e8m0, act),
-            .fp8_block128_f32 => gluId(.block128_f32, act),
-            .fp8_rowwise => if (second != null) gluId(.rowwise, act) else types.opsKernelId(ops.glu_quantize.kernelName(.rowwise_one_pass, .swiglu)),
-        },
-        .launch = .{ .grid = .{ gx, 1, 1 }, .block = .{ glu_threads, 1, 1 } },
+        .kernel_id = kernel_id,
+        .launch = .{ .grid = .{ gx, 1, 1 }, .block = .{ block_threads, 1, 1 }, .pdl = gen.resources().has_pdl },
         .second = second,
         .workspace_bytes = gluQuantizeWorkspaceBytes(format, act, rows, hidden),
     };
@@ -106,7 +125,8 @@ pub fn selectGluBwd(
     rows: u64,
     hidden: u64,
 ) !Plan {
-    if (dev.sm_arch < 89) return error.UnsupportedArch;
+    const gen = dev.smGen() orelse return error.UnsupportedArch;
+    if (!gen.resources().has_fp8) return error.UnsupportedArch;
     _ = try types.toU32(rows);
     _ = try types.toU32(hidden);
     _ = try types.toU32(2 * hidden);
@@ -125,10 +145,11 @@ pub fn selectGluBwd(
         },
         .launch = .{
             .grid = if (operands)
-                .{ try types.toGridDim(types.ceilDiv(hidden, 2 * atom_rows)), try quantize.gridY(scale_rows / mxfp8_block), 1 }
+                .{ try types.toGridDim(types.ceilDiv(hidden, atom_rows)), try quantize.gridY(scale_rows / mxfp8_block), 1 }
             else
-                .{ try quantize.chunkGrid((scale_rows / mxfp8_block) * (hidden / 2), glu_bwd_threads), 1, 1 },
+                .{ try quantize.chunkGrid(scale_rows * (hidden / 8), glu_bwd_threads), 1, 1 },
             .block = .{ if (operands) glu_bwd_operands_threads else glu_bwd_threads, 1, 1 },
+            .pdl = gen.resources().has_pdl,
         },
     };
 }

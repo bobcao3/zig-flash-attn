@@ -102,6 +102,7 @@ pub fn ptxCpu(comptime module: Module, target: []const u8) []const u8 {
     if (module.targets != null) return target;
     if (isPtxTarget(target)) return comptime ptxTarget(module.arch);
     inline for (.{
+        .{ 89, "sm_89" },
         .{ 90, "sm_90" },
         .{ 90, "sm_90a" },
         .{ 100, "sm_100" },

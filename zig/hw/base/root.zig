@@ -1,3 +1,4 @@
+pub const arch = @import("arch.zig");
 pub const thread = @import("thread.zig");
 pub const elect = @import("elect.zig");
 pub const fragments = @import("fragments.zig");
@@ -7,4 +8,4 @@ pub const pair = @import("pair.zig");
 pub const warp = @import("warp.zig");
 pub const cuda_math = @import("cuda_math.zig");
 pub const fp8 = @import("fp8.zig");
-pub const cache = @import("cache.zig");
+pub const vec256 = @import("vec256.zig");

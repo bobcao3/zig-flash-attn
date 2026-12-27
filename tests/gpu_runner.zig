@@ -14,6 +14,7 @@ const kc = @import("kernel_case.zig");
 const hash_keys = @import("hash_keys.zig");
 const ref_compare = @import("ref_compare.zig");
 const sol_bench = @import("sol_bench.zig");
+const cupti_timer = @import("cupti_timer.zig");
 const tui_report = @import("tui_report.zig");
 const cases = @import("cases/root.zig");
 const dump_json = @import("dump_json.zig");
@@ -92,10 +93,15 @@ const CUmodule = ?*anyopaque;
 const CUfunction = ?*anyopaque;
 const CUstream = ?*anyopaque;
 const CUevent = ?*anyopaque;
+const CUgraph = ?*anyopaque;
+const CUgraphExec = ?*anyopaque;
 const CUdeviceptr = u64;
 
 const CUDA_SUCCESS: CUresult = 0;
 const CU_EVENT_DEFAULT: u32 = 0;
+const CU_EVENT_RECORD_EXTERNAL: u32 = 1;
+const CU_STREAM_NON_BLOCKING: u32 = 1;
+const CU_STREAM_CAPTURE_MODE_GLOBAL: i32 = 0;
 
 const FnCuInit = *const fn (u32) callconv(.c) CUresult;
 const FnCuDeviceGet = *const fn (*CUdevice, i32) callconv(.c) CUresult;
@@ -108,8 +114,18 @@ const FnCuMemFree = *const fn (CUdeviceptr) callconv(.c) CUresult;
 const FnCuMemcpyHtoD = *const fn (CUdeviceptr, *const anyopaque, usize) callconv(.c) CUresult;
 const FnCuMemcpyDtoH = *const fn (*anyopaque, CUdeviceptr, usize) callconv(.c) CUresult;
 const FnCuMemsetD8 = *const fn (CUdeviceptr, u8, usize) callconv(.c) CUresult;
+const FnCuStreamCreate = *const fn (*CUstream, u32) callconv(.c) CUresult;
+const FnCuStreamDestroy = *const fn (CUstream) callconv(.c) CUresult;
+const FnCuStreamSynchronize = *const fn (CUstream) callconv(.c) CUresult;
+const FnCuStreamBeginCapture = *const fn (CUstream, i32) callconv(.c) CUresult;
+const FnCuStreamEndCapture = *const fn (CUstream, *CUgraph) callconv(.c) CUresult;
+const FnCuGraphInstantiateWithFlags = *const fn (*CUgraphExec, CUgraph, u64) callconv(.c) CUresult;
+const FnCuGraphLaunch = *const fn (CUgraphExec, CUstream) callconv(.c) CUresult;
+const FnCuGraphExecDestroy = *const fn (CUgraphExec) callconv(.c) CUresult;
+const FnCuGraphDestroy = *const fn (CUgraph) callconv(.c) CUresult;
 const FnCuEventCreate = *const fn (*CUevent, u32) callconv(.c) CUresult;
 const FnCuEventRecord = *const fn (CUevent, CUstream) callconv(.c) CUresult;
+const FnCuEventRecordWithFlags = *const fn (CUevent, CUstream, u32) callconv(.c) CUresult;
 const FnCuEventSynchronize = *const fn (CUevent) callconv(.c) CUresult;
 const FnCuEventElapsedTime = *const fn (*f32, CUevent, CUevent) callconv(.c) CUresult;
 const FnCuEventDestroy = *const fn (CUevent) callconv(.c) CUresult;
@@ -149,8 +165,18 @@ const CudaRuntime = struct {
     cuMemcpyHtoD: FnCuMemcpyHtoD,
     cuMemcpyDtoH: FnCuMemcpyDtoH,
     cuMemsetD8: FnCuMemsetD8,
+    cuStreamCreate: ?FnCuStreamCreate,
+    cuStreamDestroy: ?FnCuStreamDestroy,
+    cuStreamSynchronize: ?FnCuStreamSynchronize,
+    cuStreamBeginCapture: ?FnCuStreamBeginCapture,
+    cuStreamEndCapture: ?FnCuStreamEndCapture,
+    cuGraphInstantiateWithFlags: ?FnCuGraphInstantiateWithFlags,
+    cuGraphLaunch: ?FnCuGraphLaunch,
+    cuGraphExecDestroy: ?FnCuGraphExecDestroy,
+    cuGraphDestroy: ?FnCuGraphDestroy,
     cuEventCreate: FnCuEventCreate,
     cuEventRecord: FnCuEventRecord,
+    cuEventRecordWithFlags: ?FnCuEventRecordWithFlags,
     cuEventSynchronize: FnCuEventSynchronize,
     cuEventElapsedTime: FnCuEventElapsedTime,
     cuEventDestroy: FnCuEventDestroy,
@@ -186,8 +212,20 @@ const CudaRuntime = struct {
                 loadSym(FnCuMemcpyDtoH, lib, "cuMemcpyDtoH") orelse return error.CudaDriverSymbolMissing,
             .cuMemsetD8 = loadSym(FnCuMemsetD8, lib, "cuMemsetD8_v2") orelse
                 loadSym(FnCuMemsetD8, lib, "cuMemsetD8") orelse return error.CudaDriverSymbolMissing,
+            .cuStreamCreate = loadSym(FnCuStreamCreate, lib, "cuStreamCreate"),
+            .cuStreamDestroy = loadSym(FnCuStreamDestroy, lib, "cuStreamDestroy_v2") orelse
+                loadSym(FnCuStreamDestroy, lib, "cuStreamDestroy"),
+            .cuStreamSynchronize = loadSym(FnCuStreamSynchronize, lib, "cuStreamSynchronize"),
+            .cuStreamBeginCapture = loadSym(FnCuStreamBeginCapture, lib, "cuStreamBeginCapture_v2") orelse
+                loadSym(FnCuStreamBeginCapture, lib, "cuStreamBeginCapture"),
+            .cuStreamEndCapture = loadSym(FnCuStreamEndCapture, lib, "cuStreamEndCapture"),
+            .cuGraphInstantiateWithFlags = loadSym(FnCuGraphInstantiateWithFlags, lib, "cuGraphInstantiateWithFlags"),
+            .cuGraphLaunch = loadSym(FnCuGraphLaunch, lib, "cuGraphLaunch"),
+            .cuGraphExecDestroy = loadSym(FnCuGraphExecDestroy, lib, "cuGraphExecDestroy"),
+            .cuGraphDestroy = loadSym(FnCuGraphDestroy, lib, "cuGraphDestroy"),
             .cuEventCreate = loadSym(FnCuEventCreate, lib, "cuEventCreate") orelse return error.CudaDriverSymbolMissing,
             .cuEventRecord = loadSym(FnCuEventRecord, lib, "cuEventRecord") orelse return error.CudaDriverSymbolMissing,
+            .cuEventRecordWithFlags = loadSym(FnCuEventRecordWithFlags, lib, "cuEventRecordWithFlags"),
             .cuEventSynchronize = loadSym(FnCuEventSynchronize, lib, "cuEventSynchronize") orelse return error.CudaDriverSymbolMissing,
             .cuEventElapsedTime = loadSym(FnCuEventElapsedTime, lib, "cuEventElapsedTime_v2") orelse
                 loadSym(FnCuEventElapsedTime, lib, "cuEventElapsedTime") orelse return error.CudaDriverSymbolMissing,
@@ -225,6 +263,32 @@ const CudaRuntime = struct {
 
     fn sync(self: *const CudaRuntime) !void {
         if (self.cuCtxSynchronize() != CUDA_SUCCESS) return error.CudaSyncFailed;
+    }
+
+    fn syncStream(self: *const CudaRuntime, stream: CUstream) !void {
+        if (stream != null) {
+            if (self.cuStreamSynchronize) |fn_sync| {
+                if (fn_sync(stream) != CUDA_SUCCESS) return error.CudaSyncFailed;
+                return;
+            }
+        }
+        try self.sync();
+    }
+
+    fn supportsGraph(self: *const CudaRuntime) bool {
+        return self.cuStreamCreate != null and
+            self.cuStreamDestroy != null and
+            self.cuStreamSynchronize != null and
+            self.cuStreamBeginCapture != null and
+            self.cuStreamEndCapture != null and
+            self.cuGraphInstantiateWithFlags != null and
+            self.cuGraphLaunch != null and
+            self.cuGraphExecDestroy != null and
+            self.cuGraphDestroy != null;
+    }
+
+    fn supportsExternalGraphEvents(self: *const CudaRuntime) bool {
+        return self.supportsGraph() and self.cuEventRecordWithFlags != null;
     }
 };
 
@@ -1874,6 +1938,7 @@ const L2Flusher = struct {
     mod: CUmodule = null,
     func: CUfunction = null,
     buf: CUdeviceptr = 0,
+    sink: CUdeviceptr = 0,
     num_vec4: u64 = 0,
     grid_x: u32 = 256,
 
@@ -1895,33 +1960,50 @@ const L2Flusher = struct {
         const l2_bytes: u64 = 2 * @as(u64, sol.l2_cache_bytes);
         const total_bytes: u64 = @max(min_bytes, l2_bytes);
         const num_vec4: u64 = total_bytes / 16;
-        const buf = try cuda.allocDevice(@intCast(num_vec4 * 16));
+        const actual_bytes: usize = @intCast(num_vec4 * 16);
+        const grid_x: u32 = @max(sol.sm_count * 8, 256);
 
-        return .{
+        const buf = try cuda.allocDevice(actual_bytes);
+        errdefer cuda.freeDevice(buf);
+        const sink = try cuda.allocDevice(@as(usize, grid_x) * @sizeOf(u32));
+        errdefer cuda.freeDevice(sink);
+
+        // Prime physical DRAM pages with non-zero bytes, then run one clean read
+        // pass so subsequent flushes leave only clean lines in L2.
+        if (cuda.cuMemsetD8(buf, 0x5A, actual_bytes) != CUDA_SUCCESS) return error.CudaMemsetFailed;
+        try cuda.sync();
+
+        var fl: L2Flusher = .{
             .mod = mod,
             .func = func,
             .buf = buf,
+            .sink = sink,
             .num_vec4 = num_vec4,
-            .grid_x = @max(sol.sm_count * 8, 256),
+            .grid_x = grid_x,
         };
+        try fl.flush(cuda, null);
+        try cuda.sync();
+        return fl;
     }
 
-    fn flush(self: *const L2Flusher, cuda: *const CudaRuntime, iter: u32) !void {
+    fn flush(self: *const L2Flusher, cuda: *const CudaRuntime, stream: CUstream) !void {
         const func = self.func orelse return;
         var buf_arg: u64 = self.buf;
+        var sink_arg: u64 = self.sink;
         var n_arg: u64 = self.num_vec4;
-        var val_arg: u32 = 0xA5A5_5A5A ^ iter;
         var params = [_]?*anyopaque{
             @ptrCast(&buf_arg),
+            @ptrCast(&sink_arg),
             @ptrCast(&n_arg),
-            @ptrCast(&val_arg),
         };
-        if (cuda.cuLaunchKernel(func, self.grid_x, 1, 1, 256, 1, 1, 0, null, &params, null) != CUDA_SUCCESS) {
+        if (cuda.cuLaunchKernel(func, self.grid_x, 1, 1, 256, 1, 1, 0, stream, &params, null) != CUDA_SUCCESS) {
             return error.CudaLaunchFailed;
         }
     }
 
     fn deinit(self: *L2Flusher, cuda: *const CudaRuntime) void {
+        cuda.freeDevice(self.sink);
+        self.sink = 0;
         cuda.freeDevice(self.buf);
         self.buf = 0;
         if (self.mod != null) {
@@ -1931,6 +2013,117 @@ const L2Flusher = struct {
         self.func = null;
     }
 };
+
+const ResolvedTimingBackend = enum {
+    cupti_graph,
+    cupti_stream,
+    graph,
+    event,
+
+    fn label(self: ResolvedTimingBackend) []const u8 {
+        return switch (self) {
+            .cupti_graph => "cupti+graph",
+            .cupti_stream => "cupti+stream",
+            .graph => "graph",
+            .event => "event",
+        };
+    }
+
+    fn usesCupti(self: ResolvedTimingBackend) bool {
+        return self == .cupti_graph or self == .cupti_stream;
+    }
+
+    fn usesGraph(self: ResolvedTimingBackend) bool {
+        return self == .cupti_graph or self == .graph;
+    }
+};
+
+const CapturedGraph = struct {
+    graph: CUgraph = null,
+    exec: CUgraphExec = null,
+
+    fn destroy(self: *CapturedGraph, cuda: *const CudaRuntime) void {
+        if (self.exec != null) {
+            if (cuda.cuGraphExecDestroy) |fn_d| _ = fn_d(self.exec);
+            self.exec = null;
+        }
+        if (self.graph != null) {
+            if (cuda.cuGraphDestroy) |fn_d| _ = fn_d(self.graph);
+            self.graph = null;
+        }
+    }
+};
+
+fn tryInstantiateCapturedGraph(
+    cuda: *const CudaRuntime,
+    stream: CUstream,
+    capture_err: ?anyerror,
+) ?CapturedGraph {
+    const fn_end = cuda.cuStreamEndCapture orelse return null;
+    const fn_inst = cuda.cuGraphInstantiateWithFlags orelse return null;
+
+    var graph: CUgraph = null;
+    const end_rc = fn_end(stream, &graph);
+    if (capture_err != null or end_rc != CUDA_SUCCESS or graph == null) {
+        if (graph != null) {
+            if (cuda.cuGraphDestroy) |fn_d| _ = fn_d(graph);
+        }
+        return null;
+    }
+
+    var exec: CUgraphExec = null;
+    if (fn_inst(&exec, graph, 0) != CUDA_SUCCESS or exec == null) {
+        if (cuda.cuGraphDestroy) |fn_d| _ = fn_d(graph);
+        return null;
+    }
+    return .{ .graph = graph, .exec = exec };
+}
+
+fn captureTrialGraph(
+    cuda: *const CudaRuntime,
+    stream: CUstream,
+    flusher: ?*const L2Flusher,
+    fn_op: FnTvmFfi,
+    ffi_args: [*]const bind.TVMFFIAny,
+    nargs: i32,
+    ev_start: ?CUevent,
+    ev_stop: ?CUevent,
+    repeat_count: u32,
+) ?CapturedGraph {
+    const fn_begin = cuda.cuStreamBeginCapture orelse return null;
+    if (fn_begin(stream, CU_STREAM_CAPTURE_MODE_GLOBAL) != CUDA_SUCCESS) return null;
+
+    var cap_err: ?anyerror = null;
+    if (flusher) |fl| {
+        fl.flush(cuda, stream) catch |e| {
+            cap_err = e;
+        };
+    }
+    if (cap_err == null and ev_start != null) {
+        const fn_rec = cuda.cuEventRecordWithFlags orelse {
+            cap_err = error.MissingEventRecordWithFlags;
+            return tryInstantiateCapturedGraph(cuda, stream, cap_err);
+        };
+        if (fn_rec(ev_start.?, stream, CU_EVENT_RECORD_EXTERNAL) != CUDA_SUCCESS) {
+            cap_err = error.CudaEventFailed;
+        }
+    }
+    if (cap_err == null) {
+        var res = bind.TVMFFIAny{ .type_index = bind.kTVMFFINone, .zero_padding = 0, .payload = .{ .v_uint64 = 0 } };
+        for (0..repeat_count) |_| {
+            if (fn_op(null, ffi_args, nargs, &res) != 0) {
+                cap_err = error.BenchLaunchFailed;
+                break;
+            }
+        }
+    }
+    if (cap_err == null and ev_stop != null) {
+        if (cuda.cuEventRecordWithFlags.?(ev_stop.?, stream, CU_EVENT_RECORD_EXTERNAL) != CUDA_SUCCESS) {
+            cap_err = error.CudaEventFailed;
+        }
+    }
+    return tryInstantiateCapturedGraph(cuda, stream, cap_err);
+}
 
 fn quantileSorted(sorted: []const f64, q: f64) f64 {
     if (sorted.len == 0) return 0.0;
@@ -1997,8 +2190,12 @@ fn benchOneCase(
     dev: tl.DeviceInfo,
     sol: sol_bench.SolCalibration,
     flusher: ?*const L2Flusher,
+    timing: ResolvedTimingBackend,
+    cupti: ?*const cupti_timer.CuptiTimer,
+    bench_stream: CUstream,
     start_ev: CUevent,
     stop_ev: CUevent,
+    graph_fallbacks: *u64,
     skip_unsupported: bool,
     gpa: std.mem.Allocator,
     report_arena: std.mem.Allocator,
@@ -2012,6 +2209,8 @@ fn benchOneCase(
     };
     const fn_op = try resolveTvmOp(op_name);
     var res = bind.TVMFFIAny{ .type_index = bind.kTVMFFINone, .zero_padding = 0, .payload = .{ .v_uint64 = 0 } };
+    const stream: CUstream = if (timing == .event) null else bench_stream;
+    prepared.ffi_args[prepared.ffi_args.len - 1].payload = .{ .v_ptr = stream };
 
     for (0..bench_warmup_iters) |_| {
         if (fn_op(null, &prepared.ffi_args, @intCast(prepared.ffi_args.len), &res) != 0) {
@@ -2020,21 +2219,116 @@ fn benchOneCase(
             return error.BenchLaunchFailed;
         }
     }
-    try cuda.sync();
+    try cuda.syncStream(stream);
 
     const trials_us = try report_arena.alloc(f64, bench_timed_trials);
-    for (trials_us, 0..) |*slot, ti| {
-        if (flusher) |fl| try fl.flush(cuda, @intCast(ti));
-        if (cuda.cuEventRecord(start_ev, null) != CUDA_SUCCESS) return error.CudaEventFailed;
-        if (fn_op(null, &prepared.ffi_args, @intCast(prepared.ffi_args.len), &res) != 0) {
-            std.debug.print("bench trial failed for {s}/{s}: {s}\n", .{ op_name, case.id, std.mem.span(zig_last_error()) });
-            return error.BenchLaunchFailed;
+    var kernel_sum_samples: [bench_timed_trials]f64 = @splat(0.0);
+    var kernel_sum_opt: ?f64 = null;
+    var kernel_count: u32 = 0;
+
+    if (timing.usesCupti()) {
+        const timer = cupti.?;
+        var graph: CapturedGraph = .{};
+        defer graph.destroy(cuda);
+
+        var using_graph = false;
+        if (timing == .cupti_graph) {
+            if (captureTrialGraph(cuda, stream, flusher, fn_op, &prepared.ffi_args, @intCast(prepared.ffi_args.len), null, null, 1)) |g| {
+                graph = g;
+                using_graph = true;
+                if (cuda.cuGraphLaunch.?(graph.exec, stream) != CUDA_SUCCESS) return error.CudaGraphLaunchFailed;
+                try cuda.syncStream(stream);
+            } else {
+                graph_fallbacks.* += 1;
+            }
         }
-        if (cuda.cuEventRecord(stop_ev, null) != CUDA_SUCCESS) return error.CudaEventFailed;
-        if (cuda.cuEventSynchronize(stop_ev) != CUDA_SUCCESS) return error.CudaEventFailed;
-        var elapsed_ms: f32 = 0.0;
-        if (cuda.cuEventElapsedTime(&elapsed_ms, start_ev, stop_ev) != CUDA_SUCCESS) return error.CudaEventFailed;
-        slot.* = @as(f64, @floatCast(elapsed_ms)) * 1000.0;
+        timer.drain();
+
+        for (trials_us, 0..) |*slot, ti| {
+            if (using_graph) {
+                if (cuda.cuGraphLaunch.?(graph.exec, stream) != CUDA_SUCCESS) return error.CudaGraphLaunchFailed;
+            } else {
+                if (flusher) |fl| try fl.flush(cuda, stream);
+                if (fn_op(null, &prepared.ffi_args, @intCast(prepared.ffi_args.len), &res) != 0) {
+                    std.debug.print("bench trial failed for {s}/{s}: {s}\n", .{ op_name, case.id, std.mem.span(zig_last_error()) });
+                    return error.BenchLaunchFailed;
+                }
+            }
+            try cuda.syncStream(stream);
+            const summary = try timer.flushTrial();
+            if (summary.dropped != 0) {
+                std.debug.print("CUPTI dropped {d} record(s) for {s}/{s}\n", .{ summary.dropped, op_name, case.id });
+                return error.CuptiDroppedRecords;
+            }
+            if (summary.record_count == 0 or summary.span_ns == 0) {
+                std.debug.print("CUPTI captured 0 timed record(s) for {s}/{s}\n", .{ op_name, case.id });
+                return error.CuptiNoRecords;
+            }
+            slot.* = @as(f64, @floatFromInt(summary.span_ns)) / 1000.0;
+            kernel_sum_samples[ti] = @as(f64, @floatFromInt(summary.kernel_sum_ns)) / 1000.0;
+            if (summary.kernel_count > 0) kernel_count = summary.kernel_count;
+        }
+        std.mem.sort(f64, &kernel_sum_samples, {}, std.sort.asc(f64));
+        kernel_sum_opt = quantileSorted(&kernel_sum_samples, 0.50);
+    } else if (timing == .graph and cuda.supportsExternalGraphEvents()) {
+        var repeat_count: u32 = 1;
+        if (flusher == null) {
+            // Probe one warm execution to pick replay count K amortizing event-node overhead.
+            if (cuda.cuEventRecord(start_ev, stream) != CUDA_SUCCESS) return error.CudaEventFailed;
+            if (fn_op(null, &prepared.ffi_args, @intCast(prepared.ffi_args.len), &res) != 0) return error.BenchLaunchFailed;
+            if (cuda.cuEventRecord(stop_ev, stream) != CUDA_SUCCESS) return error.CudaEventFailed;
+            try cuda.syncStream(stream);
+            var probe_ms: f32 = 0.0;
+            if (cuda.cuEventElapsedTime(&probe_ms, start_ev, stop_ev) != CUDA_SUCCESS) return error.CudaEventFailed;
+            repeat_count = cupti_timer.chooseWarmReplayCount(@as(f64, @floatCast(probe_ms)) * 1000.0);
+        }
+
+        if (captureTrialGraph(cuda, stream, flusher, fn_op, &prepared.ffi_args, @intCast(prepared.ffi_args.len), start_ev, stop_ev, repeat_count)) |captured| {
+            var graph = captured;
+            defer graph.destroy(cuda);
+
+            // Warmup one instantiated graph execution before collecting samples.
+            if (cuda.cuGraphLaunch.?(graph.exec, stream) != CUDA_SUCCESS) return error.CudaGraphLaunchFailed;
+            try cuda.syncStream(stream);
+
+            const denom: f64 = @floatFromInt(repeat_count);
+            for (trials_us) |*slot| {
+                if (cuda.cuGraphLaunch.?(graph.exec, stream) != CUDA_SUCCESS) return error.CudaGraphLaunchFailed;
+                try cuda.syncStream(stream);
+                var elapsed_ms: f32 = 0.0;
+                if (cuda.cuEventElapsedTime(&elapsed_ms, start_ev, stop_ev) != CUDA_SUCCESS) return error.CudaEventFailed;
+                slot.* = (@as(f64, @floatCast(elapsed_ms)) * 1000.0) / denom;
+            }
+        } else {
+            graph_fallbacks.* += 1;
+            for (trials_us) |*slot| {
+                if (flusher) |fl| try fl.flush(cuda, stream);
+                if (cuda.cuEventRecord(start_ev, stream) != CUDA_SUCCESS) return error.CudaEventFailed;
+                if (fn_op(null, &prepared.ffi_args, @intCast(prepared.ffi_args.len), &res) != 0) {
+                    std.debug.print("bench trial failed for {s}/{s}: {s}\n", .{ op_name, case.id, std.mem.span(zig_last_error()) });
+                    return error.BenchLaunchFailed;
+                }
+                if (cuda.cuEventRecord(stop_ev, stream) != CUDA_SUCCESS) return error.CudaEventFailed;
+                if (cuda.cuEventSynchronize(stop_ev) != CUDA_SUCCESS) return error.CudaEventFailed;
+                var elapsed_ms: f32 = 0.0;
+                if (cuda.cuEventElapsedTime(&elapsed_ms, start_ev, stop_ev) != CUDA_SUCCESS) return error.CudaEventFailed;
+                slot.* = @as(f64, @floatCast(elapsed_ms)) * 1000.0;
+            }
+        }
+    } else {
+        for (trials_us) |*slot| {
+            if (flusher) |fl| try fl.flush(cuda, stream);
+            if (cuda.cuEventRecord(start_ev, stream) != CUDA_SUCCESS) return error.CudaEventFailed;
+            if (fn_op(null, &prepared.ffi_args, @intCast(prepared.ffi_args.len), &res) != 0) {
+                std.debug.print("bench trial failed for {s}/{s}: {s}\n", .{ op_name, case.id, std.mem.span(zig_last_error()) });
+                return error.BenchLaunchFailed;
+            }
+            if (cuda.cuEventRecord(stop_ev, stream) != CUDA_SUCCESS) return error.CudaEventFailed;
+            if (cuda.cuEventSynchronize(stop_ev) != CUDA_SUCCESS) return error.CudaEventFailed;
+            var elapsed_ms: f32 = 0.0;
+            if (cuda.cuEventElapsedTime(&elapsed_ms, start_ev, stop_ev) != CUDA_SUCCESS) return error.CudaEventFailed;
+            slot.* = @as(f64, @floatCast(elapsed_ms)) * 1000.0;
+        }
     }
 
     var sorted: [bench_timed_trials]f64 = undefined;
@@ -2077,6 +2371,8 @@ fn benchOneCase(
         .t_mem_us = roof.t_mem_us,
         .t_compute_us = roof.t_compute_us,
         .t_sol_us = roof.t_sol_us,
+        .kernel_sum_us = kernel_sum_opt,
+        .kernel_count = kernel_count,
         .num_regs = 0,
         .smem_bytes = 0,
         .delta_pct = null,
@@ -2094,6 +2390,7 @@ fn runBench(init: std.process.Init, args: []const []const u8) !u8 {
     var lock_file: ?[]const u8 = null;
     var git_rev_opt: ?[]const u8 = null;
     var env_label: []const u8 = "local";
+    var timing_mode: cupti_timer.TimingMode = .auto;
     var opts: tui_report.ReportOptions = .{};
     var warm_l2 = false;
     var skip_unsupported = false;
@@ -2129,6 +2426,8 @@ fn runBench(init: std.process.Init, args: []const []const u8) !u8 {
             git_rev_opt = v;
         } else if (parseOptValue(args, &i, "--env")) |v| {
             env_label = v;
+        } else if (parseOptValue(args, &i, "--timing")) |v| {
+            timing_mode = try cupti_timer.TimingMode.parse(v);
         } else {
             return error.InvalidArguments;
         }
@@ -2152,6 +2451,44 @@ fn runBench(init: std.process.Init, args: []const []const u8) !u8 {
 
     var flusher: L2Flusher = if (warm_l2) .{} else try L2Flusher.init(gpa, &cuda, cubins, sol);
     defer flusher.deinit(&cuda);
+
+    var cupti_opt: ?cupti_timer.CuptiTimer = null;
+    defer if (cupti_opt) |*ct| ct.deinit();
+
+    const has_graph = cuda.supportsGraph();
+    const has_ext_graph = cuda.supportsExternalGraphEvents();
+    const resolved_timing: ResolvedTimingBackend = switch (timing_mode) {
+        .auto => blk: {
+            cupti_opt = try cupti_timer.CuptiTimer.tryInit();
+            if (cupti_opt != null) break :blk if (has_graph) .cupti_graph else .cupti_stream;
+            if (has_ext_graph) break :blk .graph;
+            break :blk .event;
+        },
+        .cupti => blk: {
+            cupti_opt = (try cupti_timer.CuptiTimer.tryInit()) orelse {
+                std.debug.print("error: --timing=cupti requested but libcupti.so could not be initialized\n", .{});
+                return error.CuptiUnavailable;
+            };
+            break :blk if (has_graph) .cupti_graph else .cupti_stream;
+        },
+        .graph => blk: {
+            if (!has_ext_graph) {
+                std.debug.print("error: --timing=graph requested but CUDA Graph external event APIs are unavailable\n", .{});
+                return error.CudaGraphUnavailable;
+            }
+            break :blk .graph;
+        },
+        .event => .event,
+    };
+
+    var bench_stream: CUstream = null;
+    if (resolved_timing != .event) {
+        const fn_create = cuda.cuStreamCreate orelse return error.CudaDriverSymbolMissing;
+        if (fn_create(&bench_stream, CU_STREAM_NON_BLOCKING) != CUDA_SUCCESS) return error.CudaStreamCreateFailed;
+    }
+    defer if (bench_stream != null) {
+        if (cuda.cuStreamDestroy) |fn_d| _ = fn_d(bench_stream);
+    };
 
     var start_ev: CUevent = null;
     var stop_ev: CUevent = null;
@@ -2186,6 +2523,8 @@ fn runBench(init: std.process.Init, args: []const []const u8) !u8 {
         .git_rev = git_rev_opt orelse detectGitRev(report_arena.allocator(), io),
         .env = env_label,
         .timestamp_unix_s = now_s,
+        .timing_backend = resolved_timing.label(),
+        .l2_mode = if (warm_l2) "warm" else "cold",
         .cubin_hashes = cubin_hashes,
     };
 
@@ -2198,6 +2537,7 @@ fn runBench(init: std.process.Init, args: []const []const u8) !u8 {
 
         var done: u64 = 0;
         var skipped_unsupported: u64 = 0;
+        var graph_fallbacks: u64 = 0;
         inline for (ops_table.all_ops) |entry| {
             const fam = comptime cases.familyForOp(entry.name);
             if (op_filter == null or std.mem.eql(u8, entry.name, op_filter.?)) {
@@ -2216,8 +2556,12 @@ fn runBench(init: std.process.Init, args: []const []const u8) !u8 {
                         dev,
                         sol,
                         if (warm_l2) null else &flusher,
+                        resolved_timing,
+                        if (cupti_opt) |*ct| ct else null,
+                        bench_stream,
                         start_ev,
                         stop_ev,
+                        &graph_fallbacks,
                         skip_unsupported,
                         gpa,
                         report_arena.allocator(),
@@ -2233,6 +2577,9 @@ fn runBench(init: std.process.Init, args: []const []const u8) !u8 {
         }
 
         try progress.finish();
+        if (graph_fallbacks > 0) {
+            std.debug.print("note: fell back from CUDA Graph capture on {d} case(s)\n", .{graph_fallbacks});
+        }
         if (skipped_unsupported > 0) {
             std.debug.print("note: skipped {d} unsupported benchmark case(s) on sm_{d}\n", .{ skipped_unsupported, dev.sm_arch });
         }

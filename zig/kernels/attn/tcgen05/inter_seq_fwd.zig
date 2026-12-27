@@ -99,8 +99,6 @@ pub fn InterSequenceFwdSm100(comptime tiling: configurations.Sm100FwdTiling, com
         pub const tmem_warps: u32 = (2 << other_warp) - 1;
         pub const tmem_allocator_warp: u32 = other_warp;
         pub const tmem_barrier: nvptx.NamedBarrier = @fromBackingInt(2);
-        pub const fenceTmemBeforeSync = tcgen05.fenceBeforeSync;
-        pub const fenceTmemAfterSync = tcgen05.fenceAfterSync;
         pub const roles = .{
             .{ runSoftmax, softmax_warps, num_regs.softmax },
             .{ runCorrection, correction_warps, num_regs.correction },
@@ -239,7 +237,7 @@ pub fn InterSequenceFwdSm100(comptime tiling: configurations.Sm100FwdTiling, com
                 }
                 mbarrier.pipelineInitFence();
             }
-            elect.reconverge();
+            nvptx.barWarpSync(.all);
         }
 
         fn rowOffset() u32 {
@@ -372,7 +370,7 @@ pub fn InterSequenceFwdSm100(comptime tiling: configurations.Sm100FwdTiling, com
                 if (count == 0) continue;
                 trace.begin(.tile);
                 if (elect.oneSync()) copyKvTile(params, args, work, kv_index, loaded);
-                elect.reconverge();
+                nvptx.barWarpSync(.all);
                 trace.end(.tile);
                 kv_index += 2 * count;
                 loaded += 1;
@@ -442,7 +440,7 @@ pub fn InterSequenceFwdSm100(comptime tiling: configurations.Sm100FwdTiling, com
                 accumulate,
             );
             mbarrier.wait(.cta, &p_full_2[buffer], round);
-            tcgen05.fenceAfterSync();
+            nvptx.tcgen05.fence(.after_thread_sync);
             mma(
                 a_offsets[split_steps..],
                 b_offsets[split_steps..],
@@ -540,7 +538,7 @@ pub fn InterSequenceFwdSm100(comptime tiling: configurations.Sm100FwdTiling, com
                 trace.begin(.load_q);
                 mbarrier.wait(.cta, &q_full[stage], finished);
                 trace.end(.load_q);
-                tcgen05.fenceAfterSync();
+                nvptx.tcgen05.fence(.after_thread_sync);
                 mmaScores(tmem, stage, stage, key_slot);
                 tcgen05.commit(commit_group, &s_full[stage]);
             }
@@ -559,19 +557,19 @@ pub fn InterSequenceFwdSm100(comptime tiling: configurations.Sm100FwdTiling, com
                     trace.begin(.wait_probabilities);
                     mbarrier.wait(.cta, &p_full_o_rescaled[stage], blocks.*);
                     trace.end(.wait_probabilities);
-                    tcgen05.fenceAfterSync();
+                    nvptx.tcgen05.fence(.after_thread_sync);
                     mmaValuesHead(tmem, stage, value_slot, index > 1);
                     trace.begin(.wait_probabilities);
                     mbarrier.wait(.cta, &p_full_2[stage], blocks.*);
                     trace.end(.wait_probabilities);
-                    tcgen05.fenceAfterSync();
+                    nvptx.tcgen05.fence(.after_thread_sync);
                     if (elect.oneSync()) {
                         const output = tmem + output_column + stage * mma_head_dim;
                         inline for (operands.p, operands.v) |p, v| {
                             tcgen05.mmaTs(output, p, v, value_instruction, true);
                         }
                     }
-                    elect.reconverge();
+                    nvptx.barWarpSync(.all);
                     if (stage == 0) {
                         trace.begin(.wait_k);
                         mbarrier.wait(.cta, &kv_full[key_slot], (kv_index.* + 1) / kv_stage);
@@ -584,7 +582,7 @@ pub fn InterSequenceFwdSm100(comptime tiling: configurations.Sm100FwdTiling, com
                             tcgen05.mmaSs(score_column, q, k, score_instruction, step != 0);
                         }
                     }
-                    elect.reconverge();
+                    nvptx.barWarpSync(.all);
                     tcgen05.commit(commit_group, &s_full[stage]);
                 }
                 tcgen05.commit(commit_group, &kv_empty[key_slot]);
@@ -607,7 +605,7 @@ pub fn InterSequenceFwdSm100(comptime tiling: configurations.Sm100FwdTiling, com
         fn mmaTileQStage1(tmem: u32, count: u32, finished: u32, kv_index: *u32, blocks: *u32) void {
             const first = blocks.*;
             mbarrier.wait(.cta, &q_full[0], finished);
-            tcgen05.fenceAfterSync();
+            nvptx.tcgen05.fence(.after_thread_sync);
             issueScores(tmem, first % score_buffers, kv_index, count == 1);
             if (count > 1) issueScores(tmem, (first + 1) % score_buffers, kv_index, count == 2);
             var index: u32 = 0;
@@ -616,7 +614,7 @@ pub fn InterSequenceFwdSm100(comptime tiling: configurations.Sm100FwdTiling, com
                 const value_slot = kv_index.* % kv_stage;
                 mbarrier.wait(.cta, &kv_full[value_slot], kv_index.* / kv_stage);
                 mbarrier.wait(.cta, &p_full_o_rescaled[buffer], (first + index) / score_buffers);
-                tcgen05.fenceAfterSync();
+                nvptx.tcgen05.fence(.after_thread_sync);
                 mmaValues(tmem, 0, buffer, value_slot, index > 0, 0);
                 tcgen05.commit(commit_group, &o_full[0]);
                 tcgen05.commit(commit_group, &kv_empty[value_slot]);
@@ -668,7 +666,7 @@ pub fn InterSequenceFwdSm100(comptime tiling: configurations.Sm100FwdTiling, com
             if (two_cta and cluster.rankIn2Cta() != 0) return idleUntilLastTile(params);
             var trace: Trace = .init(params.profile);
             defer trace.finish();
-            tcgen05.fenceAfterSync();
+            nvptx.tcgen05.fence(.after_thread_sync);
             const tmem = tmem_base;
             var persistent_scheduler: PersistentScheduler = .create();
             var tile_id = persistent_scheduler.initialWorkTileInfo();
@@ -700,7 +698,7 @@ pub fn InterSequenceFwdSm100(comptime tiling: configurations.Sm100FwdTiling, com
                         trace.begin(.wait_probabilities);
                         mbarrier.wait(.cta, &p_full_o_rescaled[stage], blocks);
                         trace.end(.wait_probabilities);
-                        tcgen05.fenceAfterSync();
+                        nvptx.tcgen05.fence(.after_thread_sync);
                         mmaValues(tmem, stage, stage, value_slot, count > 1, blocks);
                         tcgen05.commit(commit_group, &o_full[stage]);
                     }
@@ -717,7 +715,7 @@ pub fn InterSequenceFwdSm100(comptime tiling: configurations.Sm100FwdTiling, com
             }
             if (two_cta) return;
             mbarrier.wait(.cta, &tmem_dealloc, 0);
-            tcgen05.deallocate(tmem, tcgen05.capacity);
+            tcgen05.deallocate(.one, tmem, tcgen05.capacity);
         }
 
         const fragment_pairs = 16;
@@ -734,15 +732,16 @@ pub fn InterSequenceFwdSm100(comptime tiling: configurations.Sm100FwdTiling, com
             ones: *f32,
             buffer: u32,
         ) Scores {
-            const scale = f32x2.splat(softmax_scale_log2);
-            const shift = f32x2.splat(-offset);
-            var sums: [4]f32x2.Pair = @splat(f32x2.splat(0));
-            var kept = f32x2.splat(0);
+            @setEvalBranchQuota(20_000);
+            const scale: f32x2.Pair = @splat(softmax_scale_log2);
+            const shift: f32x2.Pair = @splat(-offset);
+            var sums: [4]f32x2.Pair = @splat(@as(f32x2.Pair, @splat(0)));
+            var kept: f32x2.Pair = @splat(0);
             var values: Scores = undefined;
             var probabilities: @Vector(block_n / 2, u32) = undefined;
             inline for (0..block_n / 2) |pair| {
                 const pair_scores: f32x2.Pair = .{ scores[2 * pair], scores[2 * pair + 1] };
-                const exponent = f32x2.fma(pair_scores, scale, shift);
+                const exponent = nvptx.math.fmaF32x2(.nearest_even, true, pair_scores, scale, shift);
                 const value = if (comptime ex2Emulated(pair))
                     f32x2.ex2Emulation(exponent)
                 else
@@ -750,11 +749,11 @@ pub fn InterSequenceFwdSm100(comptime tiling: configurations.Sm100FwdTiling, com
                 values[2 * pair] = value[0];
                 values[2 * pair + 1] = value[1];
                 if (!tiling.late_row_sum and counts_ones) {
-                    const keep = differs(pair_scores, f32x2.splat(max));
-                    kept = f32x2.add(kept, keep);
-                    sums[pair % 4] = f32x2.fma(value, keep, sums[pair % 4]);
+                    const keep = differs(pair_scores, @splat(max));
+                    kept = nvptx.math.addF32x2(.nearest_even, true, kept, keep);
+                    sums[pair % 4] = nvptx.math.fmaF32x2(.nearest_even, true, value, keep, sums[pair % 4]);
                 } else if (!tiling.late_row_sum) {
-                    sums[pair % 4] = f32x2.add(sums[pair % 4], value);
+                    sums[pair % 4] = nvptx.math.addF32x2(.nearest_even, true, sums[pair % 4], value);
                 }
                 probabilities[pair] = @backingInt(nvptx.Bf16x2.fromF32(value[0], value[1]));
                 if (tiling.fragment_stores and (pair + 1) % fragment_pairs == 0) {
@@ -764,8 +763,8 @@ pub fn InterSequenceFwdSm100(comptime tiling: configurations.Sm100FwdTiling, com
                         probabilities[first + column];
                     tcgen05.storeColumns(address + probability_offset + first, fragment);
                     if (first < p_split_pairs and p_split_pairs <= pair + 1) {
-                        tcgen05.waitStore();
-                        tcgen05.fenceBeforeSync();
+                        nvptx.tcgen05.waitSyncAligned(.st);
+                        nvptx.tcgen05.fence(.before_thread_sync);
                         mbarrier.arrive(release_arrival, &p_full_o_rescaled[buffer]);
                     }
                 }
@@ -773,27 +772,27 @@ pub fn InterSequenceFwdSm100(comptime tiling: configurations.Sm100FwdTiling, com
                     var head: @Vector(p_split_pairs, u32) = undefined;
                     inline for (0..p_split_pairs) |column| head[column] = probabilities[column];
                     tcgen05.storeColumns(address + probability_offset, head);
-                    tcgen05.waitStore();
-                    tcgen05.fenceBeforeSync();
+                    nvptx.tcgen05.waitSyncAligned(.st);
+                    nvptx.tcgen05.fence(.before_thread_sync);
                     mbarrier.arrive(release_arrival, &p_full_o_rescaled[buffer]);
                 }
             }
             if (tiling.fragment_stores) {
-                tcgen05.waitStore();
-                tcgen05.fenceBeforeSync();
+                nvptx.tcgen05.waitSyncAligned(.st);
+                nvptx.tcgen05.fence(.before_thread_sync);
                 mbarrier.arrive(.thread, &p_full_2[buffer]);
             } else if (p_split_pairs > 0) {
                 var tail: @Vector(block_n / 2 - p_split_pairs, u32) = undefined;
                 inline for (p_split_pairs..block_n / 2) |column| tail[column - p_split_pairs] =
                     probabilities[column];
                 tcgen05.storeColumns(address + probability_offset + p_split_pairs, tail);
-                tcgen05.waitStore();
-                tcgen05.fenceBeforeSync();
+                nvptx.tcgen05.waitSyncAligned(.st);
+                nvptx.tcgen05.fence(.before_thread_sync);
                 mbarrier.arrive(.thread, &p_full_2[buffer]);
             } else {
                 tcgen05.storeColumns(address + probability_offset, probabilities);
-                tcgen05.waitStore();
-                tcgen05.fenceBeforeSync();
+                nvptx.tcgen05.waitSyncAligned(.st);
+                nvptx.tcgen05.fence(.before_thread_sync);
             }
             if (!tiling.late_row_sum) {
                 sum.* = softmaxTotal(sums);
@@ -816,7 +815,12 @@ pub fn InterSequenceFwdSm100(comptime tiling: configurations.Sm100FwdTiling, com
         }
 
         fn softmaxTotal(sums: [4]f32x2.Pair) f32 {
-            const pair = f32x2.add(f32x2.add(sums[0], sums[1]), f32x2.add(sums[2], sums[3]));
+            const pair = nvptx.math.addF32x2(
+                .nearest_even,
+                true,
+                nvptx.math.addF32x2(.nearest_even, true, sums[0], sums[1]),
+                nvptx.math.addF32x2(.nearest_even, true, sums[2], sums[3]),
+            );
             return pair[0] + pair[1];
         }
 
@@ -842,7 +846,7 @@ pub fn InterSequenceFwdSm100(comptime tiling: configurations.Sm100FwdTiling, com
             var trace: Trace = .init(params.profile);
             defer trace.finish();
             const stage = thread.id() / m_block_size;
-            tcgen05.fenceAfterSync();
+            nvptx.tcgen05.fence(.after_thread_sync);
             const tmem = tmem_base;
             const softmax_scale_log2 = params.softmax_scale_log2;
             var persistent_scheduler: PersistentScheduler = .create();
@@ -885,9 +889,9 @@ pub fn InterSequenceFwdSm100(comptime tiling: configurations.Sm100FwdTiling, com
                     mbarrier.wait(.cta, &s_full[buffer], scoreRound(blocks));
                     trace.end(.wait_scores);
                     trace.begin(.softmax);
-                    tcgen05.fenceAfterSync();
+                    nvptx.tcgen05.fence(.after_thread_sync);
                     var scores = tcgen05.loadColumns(block_n, scores_address);
-                    tcgen05.waitLoad();
+                    nvptx.tcgen05.waitSyncAligned(.ld);
                     if (cursor.needsMask()) {
                         const first_column: i32 = @intCast(cursor.n_block * block_n);
                         maskR2p(
@@ -897,15 +901,18 @@ pub fn InterSequenceFwdSm100(comptime tiling: configurations.Sm100FwdTiling, com
                             minus_infinity,
                         );
                     }
+                    @setEvalBranchQuota(20_000);
                     var partial_max = [_]f32{ max, minus_infinity, minus_infinity, minus_infinity };
                     inline for (0..block_n / 2) |pair| {
-                        partial_max[pair % 4] = f32x2.max3(
+                        partial_max[pair % 4] = nvptx.math.max3F32(
+                            .{},
                             partial_max[pair % 4],
                             scores[2 * pair],
                             scores[2 * pair + 1],
                         );
                     }
-                    const tile_max = f32x2.max3(
+                    const tile_max = nvptx.math.max3F32(
+                        .{},
                         partial_max[0],
                         partial_max[1],
                         @max(partial_max[2], partial_max[3]),
@@ -975,9 +982,11 @@ pub fn InterSequenceFwdSm100(comptime tiling: configurations.Sm100FwdTiling, com
                     );
                     trace.end(.wait_correction);
                     if (tiling.late_row_sum and !counts_ones) {
-                        var sums: [4]f32x2.Pair = @splat(f32x2.splat(0));
+                        var sums: [4]f32x2.Pair = @splat(@as(f32x2.Pair, @splat(0)));
                         inline for (0..block_n / 2) |pair| {
-                            sums[pair % 4] = f32x2.add(
+                            sums[pair % 4] = nvptx.math.addF32x2(
+                                .nearest_even,
+                                true,
                                 sums[pair % 4],
                                 .{ values[2 * pair], values[2 * pair + 1] },
                             );
@@ -987,23 +996,25 @@ pub fn InterSequenceFwdSm100(comptime tiling: configurations.Sm100FwdTiling, com
                     } else if (tiling.late_row_sum) {
                         // A key that scores `max` has the exponential `top_exact` or
                         // `top_emulated`, depending on its column.
-                        const top_exponent = f32x2.fma(
-                            f32x2.splat(max),
-                            f32x2.splat(softmax_scale_log2),
-                            f32x2.splat(-offset),
+                        const top_exponent = nvptx.math.fmaF32x2(
+                            .nearest_even,
+                            true,
+                            @splat(max),
+                            @splat(softmax_scale_log2),
+                            @splat(-offset),
                         );
                         const top_exact = f32x2.exp2f(top_exponent);
                         const top_emulated = f32x2.ex2Emulation(top_exponent);
-                        var sums: [4]f32x2.Pair = @splat(f32x2.splat(0));
-                        var kept = f32x2.splat(0);
+                        var sums: [4]f32x2.Pair = @splat(@as(f32x2.Pair, @splat(0)));
+                        var kept: f32x2.Pair = @splat(0);
                         inline for (0..block_n / 2) |pair| {
                             const value: f32x2.Pair = .{ values[2 * pair], values[2 * pair + 1] };
                             const keep = differs(
                                 value,
                                 if (comptime ex2Emulated(pair)) top_emulated else top_exact,
                             );
-                            kept = f32x2.add(kept, keep);
-                            sums[pair % 4] = f32x2.fma(value, keep, sums[pair % 4]);
+                            kept = nvptx.math.addF32x2(.nearest_even, true, kept, keep);
+                            sums[pair % 4] = nvptx.math.fmaF32x2(.nearest_even, true, value, keep, sums[pair % 4]);
                         }
                         tile_sum = softmaxTotal(sums);
                         tile_ones = tileOnes(max, kept);
@@ -1019,30 +1030,30 @@ pub fn InterSequenceFwdSm100(comptime tiling: configurations.Sm100FwdTiling, com
                 mbarrier.arrive(.thread, &softmax_corr_full[softmax_corr_buffer]);
                 softmax_corr_index += 1;
             }
-            tcgen05.fenceBeforeSync();
+            nvptx.tcgen05.fence(.before_thread_sync);
             mbarrier.arrive(.thread, &tmem_dealloc);
         }
 
         fn rescale(output: u32, scale: f32) void {
             const width = 16;
             const chunks = mma_head_dim / width;
-            const factor = f32x2.splat(scale);
-            var values = tcgen05.load(width, output);
+            const factor: f32x2.Pair = @splat(scale);
+            var values = tcgen05.load(f32, .@"32x32b", width, .none, output);
             inline for (0..chunks) |chunk_index| {
                 const chunk: u32 = chunk_index;
-                tcgen05.waitLoad();
+                nvptx.tcgen05.waitSyncAligned(.ld);
                 const current = values;
-                if (chunk + 1 < chunks) values = tcgen05.load(width, output + (chunk + 1) * width);
+                if (chunk + 1 < chunks) values = tcgen05.load(f32, .@"32x32b", width, .none, output + (chunk + 1) * width);
                 var scaled: @Vector(width, f32) = undefined;
                 inline for (0..width / 2) |pair| {
                     const product =
-                        f32x2.mul(.{ current[2 * pair], current[2 * pair + 1] }, factor);
+                        nvptx.math.mulF32x2(.nearest_even, true, .{ current[2 * pair], current[2 * pair + 1] }, factor);
                     scaled[2 * pair] = product[0];
                     scaled[2 * pair + 1] = product[1];
                 }
                 tcgen05.store(output + chunk * width, scaled);
             }
-            tcgen05.waitStore();
+            nvptx.tcgen05.waitSyncAligned(.st);
         }
 
         fn outputElement(params: Params, work: Work, row: u32) u64 {
@@ -1099,16 +1110,16 @@ pub fn InterSequenceFwdSm100(comptime tiling: configurations.Sm100FwdTiling, com
                 if (thread.warp() == correction_warp and
                     stores.* >= staging_buffers and elect.oneSync())
                 {
-                    tma.waitBulkReadsPending(staging_buffers - 1);
+                    nvptx.cp_async_bulk.waitGroup(staging_buffers - 1, true);
                 }
-                elect.reconverge();
+                nvptx.barWarpSync(.all);
                 nvptx.barrierSyncAligned(NamedBarrier.correction, m_block_size);
                 const box_end = comptime @min(box_columns, mma_head_dim - box_index * box_columns);
                 comptime var loaded: u32 = 0;
                 inline while (loaded < box_end) {
                     const width = comptime @min(tcgen05.piece_columns, box_end - loaded);
-                    const values = tcgen05.load(width, output + box * box_columns + loaded);
-                    tcgen05.waitLoad();
+                    const values = tcgen05.load(f32, .@"32x32b", width, .none, output + box * box_columns + loaded);
+                    nvptx.tcgen05.waitSyncAligned(.ld);
                     inline for (0..width / 8) |chunk| {
                         Staging.chunk(staging, row, loaded / 8 + chunk, 0).* =
                             fragments.scaledChunk(values, chunk, inverse);
@@ -1134,7 +1145,7 @@ pub fn InterSequenceFwdSm100(comptime tiling: configurations.Sm100FwdTiling, com
                 if (thread.warp() == correction_warp and elect.oneSync()) {
                     tma.commitBulkGroup();
                 }
-                elect.reconverge();
+                nvptx.barWarpSync(.all);
                 stores.* += 1;
             }
             if (row < valid_rows) storeLse(params, work, first + row, lse);
@@ -1149,10 +1160,10 @@ pub fn InterSequenceFwdSm100(comptime tiling: configurations.Sm100FwdTiling, com
 
         fn rescaleOutputIfNeeded(output: u32, scale: f32) void {
             if (nvptx.voteSync(.any, scale != 1, .all)) {
-                tcgen05.fenceAfterSync();
+                nvptx.tcgen05.fence(.after_thread_sync);
                 rescale(output, scale);
             }
-            tcgen05.fenceBeforeSync();
+            nvptx.tcgen05.fence(.before_thread_sync);
         }
 
         fn correctionEpilogue(
@@ -1169,15 +1180,15 @@ pub fn InterSequenceFwdSm100(comptime tiling: configurations.Sm100FwdTiling, com
             const lse_log2 = row_scale[buffer][tensorRow()];
             const sum = row_sum[buffer][tensorRow()];
             mbarrier.arrive(.thread, &softmax_corr_empty[buffer]);
-            tcgen05.fenceAfterSync();
+            nvptx.tcgen05.fence(.after_thread_sync);
             storeOutput(params, args, work, stage, output, lse_log2, sum, stores);
-            tcgen05.fenceBeforeSync();
+            nvptx.tcgen05.fence(.before_thread_sync);
         }
 
         pub fn runCorrection(params: Params, args: Args) void {
             var trace: Trace = .init(params.profile);
             defer trace.finish();
-            tcgen05.fenceAfterSync();
+            nvptx.tcgen05.fence(.after_thread_sync);
             const output_address = tcgen05.warpAddress(tmem_base, output_column);
             inline for (
                 0..q_stage,
@@ -1270,9 +1281,9 @@ pub fn InterSequenceFwdSm100(comptime tiling: configurations.Sm100FwdTiling, com
                 }
                 finished += 1;
             }
-            if (thread.warp() == correction_warp and elect.oneSync()) tma.waitBulkReads();
-            elect.reconverge();
-            tcgen05.fenceBeforeSync();
+            if (thread.warp() == correction_warp and elect.oneSync()) nvptx.cp_async_bulk.waitGroup(0, true);
+            nvptx.barWarpSync(.all);
+            nvptx.tcgen05.fence(.before_thread_sync);
             mbarrier.arrive(.thread, &tmem_dealloc);
         }
 

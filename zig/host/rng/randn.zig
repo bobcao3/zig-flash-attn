@@ -8,29 +8,6 @@ const randn = configs.ops.randn;
 
 pub const Dtype = randn.Dtype;
 
-const CpuMath = struct {
-    pub inline fn add(a: f32, b: f32) f32 {
-        return a + b;
-    }
-    pub inline fn sub(a: f32, b: f32) f32 {
-        return a - b;
-    }
-    pub inline fn mul(a: f32, b: f32) f32 {
-        return a * b;
-    }
-    pub inline fn fma(a: f32, b: f32, c: f32) f32 {
-        return @mulAdd(f32, a, b, c);
-    }
-    pub inline fn div(a: f32, b: f32) f32 {
-        return a / b;
-    }
-    pub inline fn sqrt(a: f32) f32 {
-        return @sqrt(a);
-    }
-};
-
-const Gen = randn.Gaussian(CpuMath);
-
 inline fn storeElem(comptime dtype: Dtype, ptr: [*]u8, idx: usize, v: f32) void {
     switch (dtype) {
         .f32 => std.mem.writeInt(u32, ptr[idx * 4 ..][0..4], @bitCast(v), .little),
@@ -56,7 +33,7 @@ fn fillTyped(
     var q: u64 = 0;
     while (q < full_quads) : (q += 1) {
         const r = randn.philox4x32(.{ @truncate(q), @truncate(q >> 32), seed.n0, seed.n1 }, philox_key);
-        const z = Gen.quad(r, mean, std_dev);
+        const z = randn.gaussianQuad(false, r, mean, std_dev);
         const base: usize = @intCast(q * 4);
         inline for (0..4) |i| {
             storeElem(dtype, ptr, base + i, z[i]);
@@ -64,7 +41,7 @@ fn fillTyped(
     }
     if (tail > 0) {
         const r = randn.philox4x32(.{ @truncate(q), @truncate(q >> 32), seed.n0, seed.n1 }, philox_key);
-        const z = Gen.quad(r, mean, std_dev);
+        const z = randn.gaussianQuad(false, r, mean, std_dev);
         const base: usize = @intCast(q * 4);
         for (0..@intCast(tail)) |i| {
             storeElem(dtype, ptr, base + i, z[i]);

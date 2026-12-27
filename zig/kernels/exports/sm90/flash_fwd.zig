@@ -13,7 +13,7 @@ const forward_tiling = variant.tiling;
 const Forward = wgmma.fwd.FlashAttnFwdSm90(forward_tiling, variant.specialization);
 
 fn launch(params: ForwardParams, args: Forward.Args) void {
-    if (variant.specialization.scheduler_metadata) nvptx.griddepcontrol(.wait);
+    nvptx.griddepcontrol(.wait);
     var divmod_params = params;
     if (variant.specialization.pack_gqa) {
         divmod_params.qhead_per_kvhead_divmod = .init(params.qhead_per_kvhead);

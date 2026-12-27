@@ -108,8 +108,6 @@ pub fn FlashAttnBwdSm100(
         pub const tmem_warps: u32 = (2 << other_warp) - 1;
         pub const tmem_allocator_warp: u32 = other_warp;
         pub const tmem_barrier: nvptx.NamedBarrier = @fromBackingInt(2);
-        pub const fenceTmemBeforeSync = tcgen05.fenceBeforeSync;
-        pub const fenceTmemAfterSync = tcgen05.fenceAfterSync;
         pub const roles = .{
             .{ runReduce, reduce_warps, Sm100BwdTiling.num_regs.reduce },
             .{ runCompute, compute_warps, Sm100BwdTiling.num_regs.compute },
@@ -229,7 +227,7 @@ pub fn FlashAttnBwdSm100(
                 }
                 mbarrier.pipelineInitFence();
             }
-            elect.reconverge();
+            nvptx.barWarpSync(.all);
         }
 
         pub fn prepare(params: BackwardParams, args: Args) void {
@@ -249,7 +247,7 @@ pub fn FlashAttnBwdSm100(
                     }
                 }
             }
-            elect.reconverge();
+            nvptx.barWarpSync(.all);
         }
 
         fn currentWork(params: BackwardParams, splits: u32, ctaid: [3]u32) ?Work {
@@ -348,7 +346,7 @@ pub fn FlashAttnBwdSm100(
                     }
                 }
                 if (persistent) {
-                    elect.reconverge();
+                    nvptx.barWarpSync(.all);
                     blocks += steps * head_dim_parts;
                     loaded += 1;
                 }
@@ -456,7 +454,7 @@ pub fn FlashAttnBwdSm100(
             const local = blockStep(index, steps);
             mbarrier.wait(.cta, &ds_ready, block_index);
             if (!dq_shares_dp and block_index > 0) mbarrier.wait(.cta, &dq_empty, block_index - 1);
-            tcgen05.fenceAfterSync();
+            nvptx.tcgen05.fence(.after_thread_sync);
             mmaDkv(
                 tmem,
                 dk_column,
@@ -540,7 +538,7 @@ pub fn FlashAttnBwdSm100(
                 if (q_stage == 1 and index > 0) mmaDkDq(tmem, blocks, index - 1, steps);
                 mbarrier.wait(.cta, &q_full[q_slot], block_index / q_stage);
                 clearRows(&tiles.q[q_slot], block_m, valid_rows);
-                tcgen05.fenceAfterSync();
+                nvptx.tcgen05.fence(.after_thread_sync);
                 mmaTransposedScores(tmem, s_column, &tiles.k, &tiles.q[q_slot]);
                 tcgen05.commit(.cta_group_1, &s_full);
                 if (q_stage > 1 and index > 0) mmaDkDq(tmem, blocks, index - 1, steps);
@@ -551,13 +549,13 @@ pub fn FlashAttnBwdSm100(
                     &dq_empty,
                     block_index - 1,
                 );
-                tcgen05.fenceAfterSync();
+                nvptx.tcgen05.fence(.after_thread_sync);
                 mmaTransposedScores(tmem, dp_column, &tiles.v, &tiles.do[do_slot]);
                 tcgen05.commit(.cta_group_1, &dp_full);
                 mbarrier.wait(.cta, &p_ready, block_index);
                 if (blockStep(index, steps) == 0 and
                     accumulation > 0) mbarrier.wait(.cta, &dkv_empty, accumulation - 1);
-                tcgen05.fenceAfterSync();
+                nvptx.tcgen05.fence(.after_thread_sync);
                 mmaDkv(
                     tmem,
                     dv_column,
@@ -573,7 +571,7 @@ pub fn FlashAttnBwdSm100(
         }
 
         fn runMma(params: BackwardParams, _: Args) void {
-            tcgen05.fenceAfterSync();
+            nvptx.tcgen05.fence(.after_thread_sync);
             const tmem = tmem_base;
             if (mma_row_sums) {
                 ones[thread.lane()] = @splat(0x3f803f80);
@@ -596,7 +594,7 @@ pub fn FlashAttnBwdSm100(
                 }
             }
             mbarrier.wait(.cta, &tmem_dealloc, 0);
-            tcgen05.deallocate(tmem, tcgen05.capacity);
+            tcgen05.deallocate(.one, tmem, tcgen05.capacity);
         }
 
         fn columnGroup() u32 {
@@ -614,7 +612,7 @@ pub fn FlashAttnBwdSm100(
             upper: i32,
         ) void {
             const dp = tcgen05.loadPieces(pieces, dp_address);
-            tcgen05.waitLoad();
+            nvptx.tcgen05.waitSyncAligned(.ld);
             const row = keyRow();
             const row_swizzle = switch (ds_row_bytes) {
                 128 => row % 8,
@@ -690,7 +688,9 @@ pub fn FlashAttnBwdSm100(
                 const slot = (chunk * 8 + quad) * block_n;
                 const partial = cluster.load(remote + (slot + keyRow()) * @sizeOf(Chunk));
                 inline for (0..2) |pair| {
-                    const value = f32x2.add(
+                    const value = nvptx.math.addF32x2(
+                        .nearest_even,
+                        true,
                         .{ sum[quad * 4 + pair * 2], sum[quad * 4 + pair * 2 + 1] },
                         .{ partial[pair * 2], partial[pair * 2 + 1] },
                     );
@@ -708,8 +708,8 @@ pub fn FlashAttnBwdSm100(
         }
 
         fn waitStoreReads(comptime pending: u32) void {
-            if (elect.oneSync()) tma.waitBulkReadsPending(pending);
-            elect.reconverge();
+            if (elect.oneSync()) nvptx.cp_async_bulk.waitGroup(pending, true);
+            nvptx.barWarpSync(.all);
         }
 
         fn storeBox(
@@ -735,7 +735,7 @@ pub fn FlashAttnBwdSm100(
                 );
                 tma.commitBulkGroup();
             }
-            elect.reconverge();
+            nvptx.barWarpSync(.all);
         }
 
         fn epilogueDkv(
@@ -758,7 +758,7 @@ pub fn FlashAttnBwdSm100(
                 &partial_full,
                 if (persistent) accumulation else 0,
             );
-            tcgen05.fenceAfterSync();
+            nvptx.tcgen05.fence(.after_thread_sync);
             const values_column: u32 = if (columnGroup() == 0) dv_column else dk_column;
             const pointer = if (columnGroup() == 0) params.dv else params.dk;
             const scale: f32 = if (columnGroup() == 0) 1 else params.softmax_scale;
@@ -769,11 +769,11 @@ pub fn FlashAttnBwdSm100(
                 (thread.warp() % group_warps) * box_rows + box_rows <= work.key_count;
             inline for (0..part_columns / tcgen05.piece_columns) |chunk_index| {
                 const chunk: u32 = chunk_index;
-                var piece = tcgen05.load(tcgen05.piece_columns, tcgen05.warpAddress(
+                var piece = tcgen05.load(f32, .@"32x32b", tcgen05.piece_columns, .none, tcgen05.warpAddress(
                     tmem_base,
                     values_column + chunk * tcgen05.piece_columns,
                 ));
-                tcgen05.waitLoad();
+                nvptx.tcgen05.waitSyncAligned(.ld);
                 if (sending) {
                     inline for (0..8) |quad| {
                         dkvPartialBuffer()[chunk * 8 + quad][keyRow()] =
@@ -843,7 +843,7 @@ pub fn FlashAttnBwdSm100(
                 }
             }
             if (persistent or part + 1 < head_dim_parts) {
-                tcgen05.fenceBeforeSync();
+                nvptx.tcgen05.fence(.before_thread_sync);
                 mbarrier.arrive(.warp_synced, &dkv_empty);
             }
         }
@@ -905,9 +905,9 @@ pub fn FlashAttnBwdSm100(
                     mbarrier.wait(.cta, &vectors_full[q_slot], vectors_phase);
                 }
                 mbarrier.wait(.cta, &s_full, block_index);
-                tcgen05.fenceAfterSync();
+                nvptx.tcgen05.fence(.after_thread_sync);
                 const scores = tcgen05.loadColumns(queries_per_compute_group, s_address);
-                tcgen05.waitLoad();
+                nvptx.tcgen05.waitSyncAligned(.ld);
                 const lse_negated =
                     tiles.lse_negated[q_slot][vectors..][0 .. queries_per_compute_group / 4];
                 var probabilities =
@@ -917,8 +917,8 @@ pub fn FlashAttnBwdSm100(
                     queries_per_compute_group,
                     probabilities,
                 ));
-                tcgen05.waitStore();
-                tcgen05.fenceBeforeSync();
+                nvptx.tcgen05.waitSyncAligned(.st);
+                nvptx.tcgen05.fence(.before_thread_sync);
                 mbarrier.arrive(.warp_synced, &p_ready);
                 if (f32x2.warpHasPivot(probabilities)) excludePivots(
                     params,
@@ -928,13 +928,13 @@ pub fn FlashAttnBwdSm100(
                 );
                 mbarrier.wait(.cta, &dp_full, block_index);
                 if (block_index > 0) mbarrier.wait(.cta, &ds_empty, block_index - 1);
-                tcgen05.fenceAfterSync();
+                nvptx.tcgen05.fence(.after_thread_sync);
                 const dpsum_negated =
                     tiles.dpsum_negated[q_slot][vectors..][0 .. queries_per_compute_group / 4];
                 computeDs(probabilities, dp_address, dpsum_negated, interior, lower, upper);
-                tcgen05.waitStore();
+                nvptx.tcgen05.waitSyncAligned(.st);
                 nvptx.fenceProxyAsync(.shared);
-                tcgen05.fenceBeforeSync();
+                nvptx.tcgen05.fence(.before_thread_sync);
                 mbarrier.arrive(.warp_synced, &ds_ready);
                 if (blockStep(index, steps) == steps - 1) {
                     const part = blockPart(index, steps);
@@ -947,7 +947,7 @@ pub fn FlashAttnBwdSm100(
         }
 
         pub fn runCompute(params: BackwardParams, args: Args) void {
-            tcgen05.fenceAfterSync();
+            nvptx.tcgen05.fence(.after_thread_sync);
             if (tiling.pdl) nvptx.griddepcontrol(.wait);
             var persistent_scheduler: PersistentScheduler = .create();
             const splits = cluster.count();
@@ -967,7 +967,7 @@ pub fn FlashAttnBwdSm100(
                     finished += 1;
                 }
             }
-            tcgen05.fenceBeforeSync();
+            nvptx.tcgen05.fence(.before_thread_sync);
             mbarrier.arrive(.warp_synced, &tmem_dealloc);
         }
 
@@ -1000,8 +1000,8 @@ pub fn FlashAttnBwdSm100(
         }
 
         fn waitDqReduceReads() void {
-            if (thread.warp() == 0 and elect.oneSync()) tma.waitBulkReads();
-            elect.reconverge();
+            if (thread.warp() == 0 and elect.oneSync()) nvptx.cp_async_bulk.waitGroup(0, true);
+            nvptx.barWarpSync(.all);
         }
 
         fn reduceWorkTile(
@@ -1032,12 +1032,12 @@ pub fn FlashAttnBwdSm100(
                     if (part == 0) addPivotSum(params, walk.segment, step, sumQuery(), pivot_sum);
                 }
                 mbarrier.wait(.cta, &dq_full, blocks + index);
-                tcgen05.fenceAfterSync();
+                nvptx.tcgen05.fence(.after_thread_sync);
                 const values = tcgen05.loadColumns(part_columns, dq_address);
                 const row_sums: @Vector(2, f32) =
-                    if (mma_row_sums) tcgen05.load(2, row_sum_address) else @splat(0);
-                tcgen05.waitLoad();
-                tcgen05.fenceBeforeSync();
+                    if (mma_row_sums) tcgen05.load(f32, .@"32x32b", 2, .none, row_sum_address) else @splat(0);
+                nvptx.tcgen05.waitSyncAligned(.ld);
+                nvptx.tcgen05.fence(.before_thread_sync);
                 mbarrier.arrive(.warp_synced, &dq_empty);
                 if (mma_row_sums and part == 0) {
                     addPivotSum(params, walk.segment, step, dqStagingRow(), row_sums[0]);
@@ -1046,9 +1046,9 @@ pub fn FlashAttnBwdSm100(
                     const chunk: u32 = chunk_index;
                     const buffer = stores % staging_buffers;
                     if (stores >= staging_buffers and thread.warp() == 0 and elect.oneSync()) {
-                        tma.waitBulkReadsPending(staging_buffers - 1);
+                        nvptx.cp_async_bulk.waitGroup(staging_buffers - 1, true);
                     }
-                    elect.reconverge();
+                    nvptx.barWarpSync(.all);
                     nvptx.barrierSyncAligned(NamedBarrier.staging, reduce_warps * 32);
                     if (thread.lane() < rows_per_quarter) tma.stageReduceRow(
                         reduce_chunks,
@@ -1070,7 +1070,7 @@ pub fn FlashAttnBwdSm100(
                         );
                         tma.commitBulkGroup();
                     }
-                    elect.reconverge();
+                    nvptx.barWarpSync(.all);
                     stores += 1;
                 }
             }
@@ -1078,7 +1078,7 @@ pub fn FlashAttnBwdSm100(
         }
 
         pub fn runReduce(params: BackwardParams, args: Args) void {
-            tcgen05.fenceAfterSync();
+            nvptx.tcgen05.fence(.after_thread_sync);
             if (persistent and tiling.pdl) nvptx.griddepcontrol(.wait);
             var persistent_scheduler: PersistentScheduler = .create();
             const splits = cluster.count();
@@ -1091,7 +1091,7 @@ pub fn FlashAttnBwdSm100(
                 if (persistent) blocks += work.remainingIterations(params) * head_dim_parts;
             }
             if (persistent) waitDqReduceReads();
-            tcgen05.fenceBeforeSync();
+            nvptx.tcgen05.fence(.before_thread_sync);
             mbarrier.arrive(.warp_synced, &tmem_dealloc);
         }
 

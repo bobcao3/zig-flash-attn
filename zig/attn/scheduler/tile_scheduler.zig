@@ -300,7 +300,7 @@ pub fn ClcTileFetch(comptime options: ClcOptions) type {
                     }
                 }
             }
-            elect.reconverge();
+            nvptx.barWarpSync(.all);
         }
 
         pub fn consumerWait(fetch: Fetch) void {
@@ -382,7 +382,7 @@ pub fn DynamicPersistentTileFetch(comptime stages: u32) type {
                 work_info[slot] = tile_idx;
                 mbarrier.arrive(.thread, &full[slot]);
             }
-            elect.reconverge();
+            nvptx.barWarpSync(.all);
             fetch.count += 1;
         }
 

@@ -499,7 +499,6 @@ pub fn Gemm(comptime tile: Tile, comptime epilogue: Epilogue) type {
                         quad_store.storeQkv(.pipeline, m_tiles, p, @ptrFromInt(base), row0, column0, warp, lane, &sums);
                     } else if (split_k and p.partials != 0) {
                         storePartial(p, row0, column0, lane, &sums);
-                        nvptx.griddepcontrol(.launch_dependents);
                     } else {
                         store(p, row0, column0, lane, &sums);
                     }
@@ -577,8 +576,8 @@ pub fn Gemm(comptime tile: Tile, comptime epilogue: Epilogue) type {
                                 const z_chunks: [*]addrspace(.global) Chunk = @ptrFromInt(p.z);
                                 const hidden_chunks: u64 = p.hidden / 8;
                                 const base_idx = @as(u64, row) * 2 * hidden_chunks + column / 8;
-                                quad_store.storeChunkCs(z_chunks, base_idx, lo_chunk);
-                                quad_store.storeChunkCs(z_chunks, base_idx + hidden_chunks, hi_chunk);
+                                nvptx.cache.store(.{ .operator = .cache_streaming }, &z_chunks[base_idx], lo_chunk);
+                                nvptx.cache.store(.{ .operator = .cache_streaming }, &z_chunks[base_idx + hidden_chunks], hi_chunk);
                             }
                         } else {
                             const z: [*]addrspace(.global) u32 = @ptrFromInt(p.z);
@@ -586,41 +585,49 @@ pub fn Gemm(comptime tile: Tile, comptime epilogue: Epilogue) type {
                                 const col = column + @as(u32, w) * 2;
                                 if (col < p.hidden) {
                                     const index = (@as(u64, row) * 2 * p.hidden + col) / 2;
-                                    z[index] = lo_chunk[w];
-                                    z[index + p.hidden / 2] = hi_chunk[w];
+                                    nvptx.cache.store(.{ .operator = .cache_streaming }, &z[index], lo_chunk[w]);
+                                    nvptx.cache.store(.{ .operator = .cache_streaming }, &z[index + p.hidden / 2], hi_chunk[w]);
                                 }
                             }
                         }
                     }
-                    const lo_vals = bf16.unpackChunk(lo_chunk);
-                    const hi_vals = bf16.unpackChunk(hi_chunk);
-                    var values: [8]f32 = undefined;
-                    inline for (&values, lo_vals, hi_vals, 0..) |*dst, lo_v, hi_v, e| {
-                        const up = if (p.gate_first) hi_v else lo_v;
-                        const gate = if (p.gate_first) lo_v else hi_v;
-                        const product = switch (epilogue) {
-                            .swiglu => glu_math.swiglu(up, gate, p.limit),
-                            .geglu_tanh => glu_math.gegluTanh(up, gate),
+                    var result: Chunk = undefined;
+                    inline for (0..4) |w| {
+                        const lo_pair = bf16.unpack(lo_chunk[w]);
+                        const hi_pair = bf16.unpack(hi_chunk[w]);
+                        const up = if (p.gate_first) hi_pair else lo_pair;
+                        const gate = if (p.gate_first) lo_pair else hi_pair;
+                        var word = switch (epilogue) {
+                            .swiglu => glu_math.swiglu2(up, gate, p.limit),
+                            .geglu_tanh => glu_math.gegluTanh2(up, gate),
                             else => comptime unreachable,
                         };
-                        const inside = row < p.m and column + @as(u32, e) < p.hidden;
-                        dst.* = if (inside) product else 0;
+                        const col = column + @as(u32, w) * 2;
+                        if (row >= p.m or col >= p.hidden) {
+                            word = 0;
+                        } else if (col + 1 >= p.hidden) {
+                            word &= 0x0000_ffff;
+                        }
+                        result[w] = word;
                     }
-                    return bf16.packChunk(values);
+                    return result;
                 }
 
                 inline fn storeCodes(
+                    comptime format: fp8.ScaleFormat,
                     p: Problem,
                     row: u32,
                     column0: u32,
                     quad: u32,
                     chunk: Chunk,
-                    factor: f32,
+                    scaling: fp8_swizzled.Scaling(format),
                 ) void {
                     if (row < p.m) {
                         const column = column0 + quad * 8;
-                        const codes = fp8_swizzled.scaledCodes8(bf16.unpackChunk(chunk), factor);
-                        quad_store.storeCodesCsAddr(p.out + @as(u64, row) * p.half + column, codes);
+                        const codes = fp8_swizzled.quantizeBf16Chunk(format, chunk, scaling);
+                        const codes_ptr: *addrspace(.global) fp8.Codes =
+                            @ptrFromInt(p.out + @as(u64, row) * p.half + column);
+                        nvptx.cache.store(.{ .operator = .cache_streaming }, codes_ptr, codes);
                     }
                 }
 
@@ -651,10 +658,13 @@ pub fn Gemm(comptime tile: Tile, comptime epilogue: Epilogue) type {
                             const chunk = gluRow(p, r, row0, column0, lane, sums, factors);
                             const amax = fp8.maxNanOverLanes(fp8.amaxOfBf16(chunk), 4);
                             const scaling: fp8_swizzled.Scaling(.e8m0) = .init(amax);
-                            storeCodes(p, row, column0, quad, chunk, scaling.factor);
+                            storeCodes(.e8m0, p, row, column0, quad, chunk, scaling);
                             if (quad == 0) {
-                                scales[fp8_swizzled.atomIndex(row, column0 / 32, p.half / 128)] =
-                                    scaling.scale;
+                                nvptx.cache.store(
+                                    .{ .operator = .cache_streaming },
+                                    &scales[fp8_swizzled.atomIndex(row, column0 / 32, p.half / 128)],
+                                    scaling.scale,
+                                );
                             }
                         },
                         .fp8_rowwise => {
@@ -668,9 +678,9 @@ pub fn Gemm(comptime tile: Tile, comptime epilogue: Epilogue) type {
                                         if (column < p.hidden) {
                                             const h_chunks: [*]addrspace(.global) Chunk =
                                                 @ptrFromInt(p.out);
-                                            quad_store.storeChunkCs(
-                                                h_chunks,
-                                                (@as(u64, row) * p.hidden + column) / 8,
+                                            nvptx.cache.store(
+                                                .{ .operator = .cache_streaming },
+                                                &h_chunks[(@as(u64, row) * p.hidden + column) / 8],
                                                 chunk,
                                             );
                                         }
@@ -679,7 +689,11 @@ pub fn Gemm(comptime tile: Tile, comptime epilogue: Epilogue) type {
                                         inline for (0..4) |w| {
                                             const col = column + @as(u32, w) * 2;
                                             if (col < p.hidden) {
-                                                h[(@as(u64, row) * p.hidden + col) / 2] = chunk[w];
+                                                nvptx.cache.store(
+                                                    .{ .operator = .cache_streaming },
+                                                    &h[(@as(u64, row) * p.hidden + col) / 2],
+                                                    chunk[w],
+                                                );
                                             }
                                         }
                                     }
@@ -691,18 +705,17 @@ pub fn Gemm(comptime tile: Tile, comptime epilogue: Epilogue) type {
                                 if (recipe == .fp8_block128_e8m0) .e8m0 else .f32;
                             const Scale = fp8.Scale(format);
                             const scales: [*]addrspace(.global) Scale = @ptrFromInt(p.h_scales);
-                            const partials: [*]addrspace(.shared) u16 = @ptrFromInt(base);
+                            const partials: [*]addrspace(.shared) f32 = @ptrFromInt(base);
                             var rows: [m_tiles * 2]Chunk = undefined;
-                            var amaxes: [m_tiles * 2]u16 = undefined;
-                            inline for (&rows, &amaxes, 0..) |*chunk, *amax_bits, r| {
+                            var amaxes: [m_tiles * 2]f32 = undefined;
+                            inline for (&rows, &amaxes, 0..) |*chunk, *amax_val, r| {
                                 chunk.* = gluRow(p, r, row0, column0, lane, sums, factors);
-                                const amax = fp8.maxNanOverLanes(fp8.amaxOfBf16(chunk.*), 4);
-                                amax_bits.* = @truncate(@as(u32, @bitCast(amax)) >> 16);
+                                amax_val.* = fp8.maxNanOverLanes(fp8.amaxOfBf16(chunk.*), 4);
                             }
                             nvptx.barrierSyncAligned(.work_group, null);
                             if (quad == 0) {
-                                inline for (amaxes, 0..) |amax_bits, r| {
-                                    partials[warp * warp_m + r * 8 + lane / 4] = amax_bits;
+                                inline for (amaxes, 0..) |amax_val, r| {
+                                    partials[warp * warp_m + r * 8 + lane / 4] = amax_val;
                                 }
                             }
                             nvptx.barrierSyncAligned(.work_group, null);
@@ -712,15 +725,12 @@ pub fn Gemm(comptime tile: Tile, comptime epilogue: Epilogue) type {
                             inline for (rows, 0..) |chunk, r| {
                                 const row = fragmentRow(row0, r / 2, r % 2, lane);
                                 const slot = r * 8 + lane / 4;
-                                var amax = bf16.toF32(partials[first_warp * warp_m + slot]);
+                                var amax = partials[first_warp * warp_m + slot];
                                 inline for (1..tile.warps_n) |w| {
-                                    const partial = bf16.toF32(
-                                        partials[(first_warp + w) * warp_m + slot],
-                                    );
-                                    amax = fp8.maxNan(amax, partial);
+                                    amax = fp8.maxNan(amax, partials[(first_warp + w) * warp_m + slot]);
                                 }
                                 const scaling: fp8_swizzled.Scaling(format) = .init(amax);
-                                storeCodes(p, row, column0, quad, chunk, scaling.factor);
+                                storeCodes(format, p, row, column0, quad, chunk, scaling);
                                 if (quad == 0) fp8_swizzled.writeBlock128ScaleAndPad(
                                     format,
                                     scales,
@@ -759,8 +769,11 @@ pub fn Gemm(comptime tile: Tile, comptime epilogue: Epilogue) type {
                                         const sum = sums[i][j];
                                         const c: u64 = column / 128 * p.splits + p.split;
                                         const offset = (2 * c * 128 + row - band_row0) * 128;
-                                        partials[(offset + column % 128) / 2] =
-                                            .{ sum[h * 2], sum[h * 2 + 1] };
+                                        nvptx.cache.store(
+                                            .{ .operator = .cache_streaming },
+                                            &partials[(offset + column % 128) / 2],
+                                            .{ sum[h * 2], sum[h * 2 + 1] },
+                                        );
                                     }
                                 }
                             }
@@ -798,7 +811,7 @@ pub fn Gemm(comptime tile: Tile, comptime epilogue: Epilogue) type {
                             }
                             if (p.bias != 0) {
                                 const bias: [*]addrspace(.global) const u32 = @ptrFromInt(p.bias);
-                                bias_terms[j] = quad_store.biasPair(bias, column);
+                                bias_terms[j] = bf16.unpack(bias[column / 2]);
                             }
                         }
                     }
@@ -844,9 +857,9 @@ pub fn Gemm(comptime tile: Tile, comptime epilogue: Epilogue) type {
                                         if (out_column < p.n) {
                                             const out_chunks: [*]addrspace(.global) Chunk =
                                                 @ptrFromInt(p.out);
-                                            quad_store.storeChunkCs(
-                                                out_chunks,
-                                                (row64 * p.n + out_column) / 8,
+                                            nvptx.cache.store(
+                                                .{ .operator = .cache_streaming },
+                                                &out_chunks[(row64 * p.n + out_column) / 8],
                                                 chunk,
                                             );
                                         }
@@ -855,9 +868,9 @@ pub fn Gemm(comptime tile: Tile, comptime epilogue: Epilogue) type {
                                     {
                                         const out_chunks: [*]addrspace(.global) Chunk =
                                             @ptrFromInt(p.out);
-                                        quad_store.storeChunkCs(
-                                            out_chunks,
-                                            (row64 * p.n + out_column) / 8,
+                                        nvptx.cache.store(
+                                            .{ .operator = .cache_streaming },
+                                            &out_chunks[(row64 * p.n + out_column) / 8],
                                             chunk,
                                         );
                                     } else {
@@ -865,7 +878,11 @@ pub fn Gemm(comptime tile: Tile, comptime epilogue: Epilogue) type {
                                         inline for (0..4) |w| {
                                             const col = out_column + @as(u32, w) * 2;
                                             if (col < p.n) {
-                                                out[(row64 * p.n + col) / 2] = chunk[w];
+                                                nvptx.cache.store(
+                                                    .{ .operator = .cache_streaming },
+                                                    &out[(row64 * p.n + col) / 2],
+                                                    chunk[w],
+                                                );
                                             }
                                         }
                                     }
@@ -1098,11 +1115,13 @@ pub fn Gemm(comptime tile: Tile, comptime epilogue: Epilogue) type {
                         configurations.swizzle_alignment,
                     );
                     if (thread == 0) {
-                        tma.prefetch(map_a);
-                        tma.prefetch(map_b);
+                        nvptx.cache.prefetchTensormap(map_a);
+                        nvptx.cache.prefetchTensormap(map_b);
                         ring.init(1, configurations.consumer_warps);
                     }
                     nvptx.barrierSyncAligned(.work_group, null);
+                    nvptx.griddepcontrol(.wait);
+                    nvptx.griddepcontrol(.launch_dependents);
                     const tile_row = pos.row_tile * tile_m;
                     const tile_column = pos.column_tile * if (glu) glu_columns else tile_n;
                     const loader: Loader = .{

@@ -80,7 +80,7 @@ pub fn PrepareScheduler(
                     nvptx.shflSync(.idx, u32, warp_inclusive, nvptx.warp_size - 1, idx, .all);
                 if (elect.oneSync()) class_counts[thread.warp() * classes_per_lane + offset] =
                     total;
-                elect.reconverge();
+                nvptx.barWarpSync(.all);
             }
             nvptx.barrierSyncAligned(.work_group, null);
             var lane_count: u32 = 0;
@@ -107,7 +107,7 @@ pub fn PrepareScheduler(
             num_batch: u32,
             num_block: u32,
         ) callconv(.{ .nvptx_kernel = .{ .required_work_group_size = .{ .x = threads } } }) void {
-            if (nvptx.gpu.sm >= 90) nvptx.griddepcontrol(.launch_dependents);
+            if (comptime hw_base.arch.has_pdl) nvptx.griddepcontrol(.launch_dependents);
             const m_cu_seqlens: [*]addrspace(.global) const i32 = @ptrFromInt(cu_seqlens);
             const table: [*]addrspace(.global) Entry = @ptrFromInt(scheduler_metadata);
             const end_block = (@workGroupId(0) + 1) * threads;
@@ -130,7 +130,7 @@ pub fn PrepareScheduler(
                 const sum = warpInclusiveSum(ordered_blocks);
                 const warp_sum = nvptx.shflSync(.idx, u32, sum, nvptx.warp_size - 1, idx, .all);
                 if (elect.oneSync()) warp_blocks[thread.warp()] = warp_sum;
-                elect.reconverge();
+                nvptx.barWarpSync(.all);
                 nvptx.barrierSyncAligned(.work_group, null);
                 const warp_count = warp_blocks[thread.lane()];
                 const warp_inclusive = warpInclusiveSum(warp_count);

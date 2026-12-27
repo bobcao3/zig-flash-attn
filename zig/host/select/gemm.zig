@@ -269,6 +269,7 @@ fn selectGemmSm80Core(
     k: u32,
     allow_n_tail: bool,
 ) GemmSm80Plan {
+    const has_pdl = if (dev.smGen()) |g| g.resources().has_pdl else false;
     if (m <= 32) {
         const kid = sm80FewRowsId(kind, m);
         const kl = types.ops_kernels[kid].launch;
@@ -292,6 +293,7 @@ fn selectGemmSm80Core(
                 .grid = .{ @max(1, tiles_n), 1, 1 },
                 .block = .{ kl.threads, 1, 1 },
                 .shared_bytes = kl.shared_bytes,
+                .pdl = has_pdl,
             },
             .partials_bytes = 0,
             .counters_offset = 0,
@@ -477,6 +479,7 @@ fn selectGemmSm80Core(
             .grid = .{ grid_x, 1, 1 },
             .block = .{ best_tile.threads, 1, 1 },
             .shared_bytes = best_tile.shared_bytes,
+            .pdl = has_pdl,
         },
         .tail_n = tail_n,
         .tail_kernel_id = tail_plan.kernel_id,
@@ -612,6 +615,7 @@ fn sm89GluKernelId(scaling: GemmFp8Scaling, fast_accum: bool) u16 {
 
 fn sm89Projection(dev: types.DeviceInfo, kid: u16, scaling: GemmFp8Scaling, kind: GemmFp8Kind, fast_accum: bool, allow_stream_k: bool, m: u32, cols: u32, k: u32) !GemmFp8Sm89Plan {
     const sms = @max(@as(u32, 1), dev.sm_count);
+    const has_pdl = if (dev.smGen()) |g| g.resources().has_pdl else false;
     const kl = types.ops_kernels[kid].launch;
     const tm = types.ceilDiv(m, kl.tile_m);
     const tn = types.ceilDiv(cols, kl.tile_n);
@@ -653,6 +657,7 @@ fn sm89Projection(dev: types.DeviceInfo, kid: u16, scaling: GemmFp8Scaling, kind
             .grid = .{ wg, 1, 1 },
             .block = .{ kl.threads, 1, 1 },
             .shared_bytes = kl.shared_bytes,
+            .pdl = has_pdl,
         },
         .partials_bytes = partials_bytes,
         .counters_offset = counters_offset,
@@ -670,7 +675,9 @@ pub fn selectGemmFp8Sm89(
     n: u32,
     k: u32,
 ) error{ UnsupportedOnArch, UnsupportedScaling, GridDimOverflow }!GemmFp8Sm89Plan {
-    if (dev.sm_arch < 89) return error.UnsupportedOnArch;
+    const gen = dev.smGen() orelse return error.UnsupportedOnArch;
+    const has_pdl = gen.resources().has_pdl;
+    if (!gen.resources().has_fp8) return error.UnsupportedOnArch;
     if (kind == .gated and scaling == .mxfp8) return error.UnsupportedScaling;
     const sms = @max(@as(u32, 1), dev.sm_count);
     const effective_scaling: GemmFp8Scaling = if (scaling == .tensorwise) .rowwise else scaling;
@@ -718,6 +725,7 @@ pub fn selectGemmFp8Sm89(
                 .grid = .{ wg, 1, 1 },
                 .block = .{ kl.threads, 1, 1 },
                 .shared_bytes = kl.shared_bytes,
+                .pdl = has_pdl,
             },
             .partials_bytes = 0,
             .counters_offset = 0,
@@ -879,6 +887,7 @@ pub fn selectGemmFp8Sm89(
             .grid = .{ @max(1, best_wg), 1, 1 },
             .block = .{ best_tile.threads, 1, 1 },
             .shared_bytes = best_tile.shared_bytes,
+            .pdl = has_pdl,
         },
         .tail_n = tail_n,
         .tail_kernel_id = tail_kernel_id,
@@ -1120,285 +1129,286 @@ pub fn selectGemmFp8(
     fast_accum: bool,
 ) !GemmFp8Plan {
     const sms = @max(@as(u32, 1), dev.sm_count);
-    if (dev.sm_arch < 89) return error.UnsupportedOnArch;
+    const gen = dev.smGen() orelse return error.UnsupportedOnArch;
+    const has_pdl = gen.resources().has_pdl;
+    if (!gen.resources().has_fp8) return error.UnsupportedOnArch;
     if (has_low_rank and recipe != .mxfp8) return error.UnsupportedOnArch;
     if (n > padded_n) return error.UnsupportedShape;
     if (@as(u64, padded_n / 128) * (k / 128) > std.math.maxInt(u32)) return error.UnsupportedShape;
     const epilogue: ReduceEpilogue = if (has_residual) .residual else if (has_bias) .bias else .store;
 
-    // SM89 (Ada) fallback / native path
-    if (dev.cc_major == 8) {
-        if (transpose_a) return error.UnsupportedOnArch;
-        const s89 = if (recipe == .mxfp8 and !has_low_rank and m > 0 and m <= 16 and n % 8 == 0)
-            selectMxfp8FewRowsSm89(m, n)
-        else blk: {
-            const allow_sk = (recipe == .mxfp8) or (m >= 65 and m <= 256);
-            break :blk try selectGemmFp8Sm89(dev, recipeToSm89Scaling(recipe), .store, fast_accum, allow_sk, m, n, k);
-        };
-        return fromSm89(s89, recipe, has_low_rank);
-    }
+    switch (gen) {
+        .sm80, .sm86 => return error.UnsupportedOnArch,
+        .sm89 => {
+            if (transpose_a) return error.UnsupportedOnArch;
+            const s89 = if (recipe == .mxfp8 and !has_low_rank and m > 0 and m <= 16 and n % 8 == 0)
+                selectMxfp8FewRowsSm89(m, n)
+            else blk: {
+                const allow_sk = (recipe == .mxfp8) or (m >= 65 and m <= 256);
+                break :blk try selectGemmFp8Sm89(dev, recipeToSm89Scaling(recipe), .store, fast_accum, allow_sk, m, n, k);
+            };
+            return fromSm89(s89, recipe, has_low_rank);
+        },
+        .sm90 => {
+            if (!dev.isSm90a()) return error.UnsupportedOnArch;
+            if (recipe == .mxfp8 or has_residual or has_low_rank or transpose_a) return error.UnsupportedOnArch;
+            const k_blocks = types.ceilDiv(k, 128);
+            const decode_ok = m > 0 and m <= 128 and k % 128 == 0 and padded_n % 128 == 0 and n % 8 == 0 and (recipe == .fp8_rowwise or !has_bias);
+            if (decode_ok) {
+                const tt = tokenTileSm90(m);
+                const tiles = padded_n / 128;
+                const units = tiles * k_blocks;
+                const upper = @max(@as(u32, 1), @min(sms, units));
+                const lower = @max(@as(u32, 1), (upper * 9) / 10);
+                var best_ctas = upper;
+                var best_score: f64 = std.math.inf(f64);
+                const t_f: f64 = @floatFromInt(tt);
+                const units_f: f64 = @floatFromInt(units);
+                var c = lower;
+                while (c <= upper) : (c += 1) {
+                    const waves_f: f64 = @floatFromInt(types.ceilDiv(units, c));
+                    const compute = @max(units_f * 16384.0 / 2.605e6, waves_f * (0.30 + 0.0026 * t_f));
+                    const reduce_cost: f64 = @as(f64, @floatFromInt(partialCount(tiles, k_blocks, c))) * 2.0 * t_f * 512.0 / 3.025e6;
+                    const score = compute + reduce_cost;
+                    if (score < best_score) {
+                        best_score = score;
+                        best_ctas = c;
+                    }
+                }
+                const kid = decodeSm90KernelId(recipe, tt, has_bias);
+                return decodePlan(.sm90_decode, recipe, epilogue, kid, tiles, k_blocks, best_ctas);
+            }
+            if (n % 2 != 0) return error.UnsupportedShape;
 
-    // SM90a (Hopper)
-    if (dev.cc_major == 9 and dev.cc_minor == 0) {
-        if (recipe == .mxfp8 or has_residual or has_low_rank or transpose_a) return error.UnsupportedOnArch;
-        const k_blocks = types.ceilDiv(k, 128);
-        const decode_ok = m > 0 and m <= 128 and k % 128 == 0 and padded_n % 128 == 0 and n % 8 == 0 and (recipe == .fp8_rowwise or !has_bias);
-        if (decode_ok) {
-            const tt = tokenTileSm90(m);
-            const tiles = padded_n / 128;
-            const units = tiles * k_blocks;
-            const upper = @max(@as(u32, 1), @min(sms, units));
-            const lower = @max(@as(u32, 1), (upper * 9) / 10);
-            var best_ctas = upper;
-            var best_score: f64 = std.math.inf(f64);
-            const t_f: f64 = @floatFromInt(tt);
-            const units_f: f64 = @floatFromInt(units);
-            var c = lower;
-            while (c <= upper) : (c += 1) {
-                const waves_f: f64 = @floatFromInt(types.ceilDiv(units, c));
-                const compute = @max(units_f * 16384.0 / 2.605e6, waves_f * (0.30 + 0.0026 * t_f));
-                const reduce_cost: f64 = @as(f64, @floatFromInt(partialCount(tiles, k_blocks, c))) * 2.0 * t_f * 512.0 / 3.025e6;
-                const score = compute + reduce_cost;
-                if (score < best_score) {
-                    best_score = score;
-                    best_ctas = c;
+            const base_kid = gemmFp8Sm90KernelId(recipe, has_bias, fast_accum, false);
+            const base_kl = types.ops_kernels[base_kid].launch;
+            const pairs_m = types.ceilDiv(m, 2 * base_kl.tile_m);
+            const tiles_n = types.ceilDiv(padded_n, base_kl.tile_n);
+            const tiles = pairs_m * tiles_n;
+            const slots = @max(@as(u32, 1), sms / 2);
+
+            if (recipe != .fp8_rowwise and !has_bias and !fast_accum and tiles > slots) {
+                const tail = tiles % slots;
+                if (tail > 0) {
+                    const max_sp = @min(slots / tail, k_blocks / 4);
+                    const splits = @max(@as(u32, 1), @min(max_sp, 8));
+                    if (splits > 1) {
+                        const gain = (1.0 - 1.0 / @as(f64, @floatFromInt(splits))) / @as(f64, @floatFromInt(types.ceilDiv(tiles, slots)));
+                        if (gain >= 0.06) {
+                            const skid = gemmFp8Sm90KernelId(recipe, false, false, true);
+                            const skl = types.ops_kernels[skid].launch;
+                            const whole = tiles - tail;
+                            const groups: u64 = @as(u64, tail) * 2 * (skl.tile_m / 64);
+                            const partials_bytes: u64 = groups * splits * (skl.tile_n / 8) * 128 * 16;
+                            const counters_offset = types.alignUp(partials_bytes, 16);
+                            const total_ws = counters_offset + groups * 4;
+                            const clusters = @max(@as(u32, 1), @min(whole + tail * splits, slots));
+                            const raster = chooseRaster(dev.l2_cache_bytes, slots, pairs_m, tiles_n, 2 * skl.tile_m, skl.tile_n, k, 1, 3, 4, 128);
+                            return .{
+                                .path = .sm90_split,
+                                .recipe = recipe,
+                                .kernel_id = skid,
+                                .tail_kernel_id = skid,
+                                .tile_m = skl.tile_m,
+                                .tile_n = skl.tile_n,
+                                .tile_k = skl.tile_k,
+                                .ctas = 2 * clusters,
+                                .whole = whole,
+                                .splits = splits,
+                                .bands = pairs_m,
+                                .panel = raster.panel,
+                                .by_columns = raster.by_columns,
+                                .launch = .{
+                                    .grid = .{ 2 * clusters, 1, 1 },
+                                    .block = .{ skl.threads, 1, 1 },
+                                    .cluster = .{ 2, 1, 1 },
+                                    .shared_bytes = skl.shared_bytes,
+                                    .pdl = has_pdl,
+                                },
+                                .partials_bytes = partials_bytes,
+                                .counters_offset = counters_offset,
+                                .total_workspace_bytes = total_ws,
+                            };
+                        }
+                    }
                 }
             }
-            const kid = decodeSm90KernelId(recipe, tt, has_bias);
-            return decodePlan(.sm90_decode, recipe, epilogue, kid, tiles, k_blocks, best_ctas);
-        }
-        if (n % 2 != 0) return error.UnsupportedShape;
 
-        const base_kid = gemmFp8Sm90KernelId(recipe, has_bias, fast_accum, false);
-        const base_kl = types.ops_kernels[base_kid].launch;
-        const pairs_m = types.ceilDiv(m, 2 * base_kl.tile_m);
-        const tiles_n = types.ceilDiv(padded_n, base_kl.tile_n);
-        const tiles = pairs_m * tiles_n;
-        const slots = @max(@as(u32, 1), sms / 2);
+            const clusters = @max(@as(u32, 1), @min(tiles, slots));
+            const raster = chooseRaster(dev.l2_cache_bytes, slots, pairs_m, tiles_n, 2 * base_kl.tile_m, base_kl.tile_n, k, 1, 3, 4, 128);
+            return .{
+                .path = .sm90_tiled,
+                .recipe = recipe,
+                .kernel_id = base_kid,
+                .tail_kernel_id = base_kid,
+                .tile_m = base_kl.tile_m,
+                .tile_n = base_kl.tile_n,
+                .tile_k = base_kl.tile_k,
+                .ctas = 2 * clusters,
+                .bands = pairs_m,
+                .panel = raster.panel,
+                .by_columns = raster.by_columns,
+                .launch = .{
+                    .grid = .{ 2 * clusters, 1, 1 },
+                    .block = .{ base_kl.threads, 1, 1 },
+                    .cluster = .{ 2, 1, 1 },
+                    .shared_bytes = base_kl.shared_bytes,
+                    .pdl = has_pdl,
+                },
+            };
+        },
+        .sm100 => {
+            if (recipe == .fp8_block128_f32) {
+                if (transpose_a or has_low_rank) return error.UnsupportedOnArch;
+                const s89 = try selectGemmFp8Sm89(dev, .block128, .store, fast_accum, false, m, n, k);
+                return fromSm89(s89, recipe, false);
+            }
+            if (recipe == .fp8_block128_e8m0 and k > 45056) return error.UnsupportedShape;
+            if (transpose_a and (recipe != .mxfp8 or has_bias or has_residual or has_low_rank)) return error.UnsupportedOnArch;
+            if (has_low_rank and (recipe != .mxfp8 or has_residual)) return error.UnsupportedOnArch;
 
-        if (recipe != .fp8_rowwise and !has_bias and !fast_accum and tiles > slots) {
-            const tail = tiles % slots;
-            if (tail > 0) {
-                const max_sp = @min(slots / tail, k_blocks / 4);
-                const splits = @max(@as(u32, 1), @min(max_sp, 8));
-                if (splits > 1) {
-                    const gain = (1.0 - 1.0 / @as(f64, @floatFromInt(splits))) / @as(f64, @floatFromInt(types.ceilDiv(tiles, slots)));
-                    if (gain >= 0.06) {
-                        const skid = gemmFp8Sm90KernelId(recipe, false, false, true);
+            if (!transpose_a and !has_low_rank) {
+                if (blackwellDecode(.sm100_decode, recipe, epilogue, sms, m, n, padded_n, k)) |plan| return plan;
+            }
+            if (n % 8 != 0 and (recipe == .fp8_rowwise or has_bias or has_residual)) return error.UnsupportedShape;
+
+            const kid = gemmFp8Sm100KernelId(recipe, transpose_a, has_low_rank);
+            const kl = types.ops_kernels[kid].launch;
+            const tiles_m = types.ceilDiv(m, 256);
+            const tiles_n = types.ceilDiv(n, 256);
+            const total_tiles = tiles_m * tiles_n;
+            const slots = @max(@as(u32, 1), sms / 2);
+            const clusters = if (recipe == .fp8_block128_e8m0)
+                @max(@as(u32, 1), total_tiles)
+            else
+                @max(@as(u32, 1), @min(total_tiles, slots));
+            const raster = chooseRaster(dev.l2_cache_bytes, slots, tiles_m, tiles_n, 256, 256, k, 1, 3, 4, 128);
+            return .{
+                .path = .sm100_tiled,
+                .recipe = recipe,
+                .kernel_id = kid,
+                .tail_kernel_id = kid,
+                .tile_m = 256,
+                .tile_n = 256,
+                .tile_k = 128,
+                .ctas = 2 * clusters,
+                .bands = tiles_m,
+                .panel = raster.panel,
+                .by_columns = raster.by_columns,
+                .transpose_a = transpose_a,
+                .has_low_rank = has_low_rank,
+                .launch = .{
+                    .grid = .{ 2 * clusters, 1, 1 },
+                    .block = .{ kl.threads, 1, 1 },
+                    .cluster = .{ 2, 1, 1 },
+                    .shared_bytes = kl.shared_bytes,
+                    .pdl = has_pdl,
+                },
+            };
+        },
+        .sm120 => {
+            if (transpose_a) return error.UnsupportedOnArch;
+
+            const k_blocks = types.ceilDiv(k, 128);
+            if (!has_low_rank) {
+                if (blackwellDecode(.sm120_decode, recipe, epilogue, sms, m, n, padded_n, k)) |plan| return plan;
+            }
+            if (n % 2 != 0) return error.UnsupportedShape;
+
+            const bands = types.ceilDiv(m, 128);
+            const wide_cols = types.ceilDiv(n, 256);
+            const sq_cols = types.ceilDiv(n, 128);
+            const wide_id = gemmFp8Sm120WideId(recipe, has_low_rank, false);
+            const sq_id = gemmFp8Sm120SquareId(recipe, has_low_rank);
+            const wkl = types.ops_kernels[wide_id].launch;
+
+            var best_tail: u32 = 0;
+            if (bands * wide_cols > sms and !has_low_rank) {
+                var best_tail_cost: f64 = sm120TailCost(bands, wide_cols, sq_cols, sms, 0);
+                var t: u32 = 1;
+                while (t < bands) : (t += 1) {
+                    const c = sm120TailCost(bands, wide_cols, sq_cols, sms, t);
+                    if (c < best_tail_cost) {
+                        best_tail_cost = c;
+                        best_tail = t;
+                    }
+                }
+
+                if ((recipe == .mxfp8 or recipe == .fp8_rowwise) and k % 128 == 0 and padded_n % 128 == 0 and n % 8 == 0 and bands >= 1 and k_blocks >= 2) {
+                    const max_sp = @min(k_blocks, 8);
+                    var best_sp: u32 = 0;
+                    var best_sp_cost: f64 = best_tail_cost;
+                    var sp: u32 = 2;
+                    while (sp <= max_sp) : (sp += 1) {
+                        const body_waves = types.ceilDiv((bands - 1) * wide_cols, sms);
+                        const split_waves = types.ceilDiv(sp * wide_cols, sms);
+                        const cost = @as(f64, @floatFromInt(body_waves)) + @as(f64, @floatFromInt(split_waves)) * (1.0 / @as(f64, @floatFromInt(sp)) + 0.05) + 0.03 * @as(f64, @floatFromInt(sp)) + 0.24;
+                        if (cost < best_sp_cost) {
+                            best_sp_cost = cost;
+                            best_sp = sp;
+                        }
+                    }
+                    if (best_sp >= 2) {
+                        const skid = gemmFp8Sm120WideId(recipe, false, true);
                         const skl = types.ops_kernels[skid].launch;
-                        const whole = tiles - tail;
-                        const groups: u64 = @as(u64, tail) * 2 * (skl.tile_m / 64);
-                        const partials_bytes: u64 = groups * splits * (skl.tile_n / 8) * 128 * 16;
-                        const counters_offset = types.alignUp(partials_bytes, 16);
-                        const total_ws = counters_offset + groups * 4;
-                        const clusters = @max(@as(u32, 1), @min(whole + tail * splits, slots));
-                        const raster = chooseRaster(dev.l2_cache_bytes, slots, pairs_m, tiles_n, 2 * skl.tile_m, skl.tile_n, k, 1, 3, 4, 128);
+                        const ws: u64 = @as(u64, padded_n / 128) * best_sp * 2 * 128 * 128 * 4;
+                        const split_raster = chooseRaster(dev.l2_cache_bytes, sms, bands - 1, wide_cols, 128, 256, k, 1, 3, 4, 128);
                         return .{
-                            .path = .sm90_split,
+                            .path = .sm120_split,
                             .recipe = recipe,
                             .kernel_id = skid,
                             .tail_kernel_id = skid,
-                            .tile_m = skl.tile_m,
-                            .tile_n = skl.tile_n,
-                            .tile_k = skl.tile_k,
-                            .ctas = 2 * clusters,
-                            .whole = whole,
-                            .splits = splits,
-                            .bands = pairs_m,
-                            .panel = raster.panel,
-                            .by_columns = raster.by_columns,
+                            .reduce_kernel_id = decodeReduceKernelId(recipe, epilogue),
+                            .has_reduce = true,
+                            .tile_m = 128,
+                            .tile_n = 256,
+                            .tile_k = 128,
+                            .token_tile = 128,
+                            .ctas = (padded_n / 128) * best_sp,
+                            .splits = best_sp,
+                            .bands = bands,
+                            .panel = split_raster.panel,
+                            .by_columns = split_raster.by_columns,
                             .launch = .{
-                                .grid = .{ 2 * clusters, 1, 1 },
+                                .grid = .{ (bands - 1 + best_sp) * wide_cols, 1, 1 },
                                 .block = .{ skl.threads, 1, 1 },
-                                .cluster = .{ 2, 1, 1 },
                                 .shared_bytes = skl.shared_bytes,
+                                .pdl = has_pdl,
                             },
-                            .partials_bytes = partials_bytes,
-                            .counters_offset = counters_offset,
-                            .total_workspace_bytes = total_ws,
+                            .partials_bytes = ws,
+                            .total_workspace_bytes = ws,
                         };
                     }
                 }
             }
-        }
-
-        const clusters = @max(@as(u32, 1), @min(tiles, slots));
-        const raster = chooseRaster(dev.l2_cache_bytes, slots, pairs_m, tiles_n, 2 * base_kl.tile_m, base_kl.tile_n, k, 1, 3, 4, 128);
-        return .{
-            .path = .sm90_tiled,
-            .recipe = recipe,
-            .kernel_id = base_kid,
-            .tail_kernel_id = base_kid,
-            .tile_m = base_kl.tile_m,
-            .tile_n = base_kl.tile_n,
-            .tile_k = base_kl.tile_k,
-            .ctas = 2 * clusters,
-            .bands = pairs_m,
-            .panel = raster.panel,
-            .by_columns = raster.by_columns,
-            .launch = .{
-                .grid = .{ 2 * clusters, 1, 1 },
-                .block = .{ base_kl.threads, 1, 1 },
-                .cluster = .{ 2, 1, 1 },
-                .shared_bytes = base_kl.shared_bytes,
-            },
-        };
+            const wide_bands = bands - best_tail;
+            const raster = chooseRaster(dev.l2_cache_bytes, sms, wide_bands, wide_cols, 128, 256, k, 1, 3, 4, 128);
+            const tail_raster = chooseRaster(dev.l2_cache_bytes, sms, best_tail, sq_cols, 128, 128, k, 1, 3, 4, 128);
+            return .{
+                .path = .sm120_tiled,
+                .recipe = recipe,
+                .kernel_id = wide_id,
+                .tail_kernel_id = sq_id,
+                .tile_m = 128,
+                .tile_n = 256,
+                .tile_k = 128,
+                .ctas = 0,
+                .tail_bands = best_tail,
+                .bands = bands,
+                .panel = raster.panel,
+                .by_columns = raster.by_columns,
+                .tail_panel = tail_raster.panel,
+                .tail_by_columns = tail_raster.by_columns,
+                .has_low_rank = has_low_rank,
+                .launch = .{
+                    .grid = .{ wide_bands * wide_cols, 1, 1 },
+                    .block = .{ wkl.threads, 1, 1 },
+                    .shared_bytes = wkl.shared_bytes,
+                    .pdl = has_pdl,
+                },
+            };
+        },
     }
-
-    // SM100f (Blackwell tcgen05)
-    if (dev.cc_major == 10) {
-        if (recipe == .fp8_block128_f32) {
-            if (transpose_a or has_low_rank) return error.UnsupportedOnArch;
-            const s89 = try selectGemmFp8Sm89(dev, .block128, .store, fast_accum, false, m, n, k);
-            return fromSm89(s89, recipe, false);
-        }
-        if (recipe == .fp8_block128_e8m0 and k > 45056) return error.UnsupportedShape;
-        if (transpose_a and (recipe != .mxfp8 or has_bias or has_residual or has_low_rank)) return error.UnsupportedOnArch;
-        if (has_low_rank and (recipe != .mxfp8 or has_residual)) return error.UnsupportedOnArch;
-
-        if (!transpose_a and !has_low_rank) {
-            if (blackwellDecode(.sm100_decode, recipe, epilogue, sms, m, n, padded_n, k)) |plan| return plan;
-        }
-        if (n % 8 != 0 and (recipe == .fp8_rowwise or has_bias or has_residual)) return error.UnsupportedShape;
-
-        const kid = gemmFp8Sm100KernelId(recipe, transpose_a, has_low_rank);
-        const kl = types.ops_kernels[kid].launch;
-        const tiles_m = types.ceilDiv(m, 256);
-        const tiles_n = types.ceilDiv(n, 256);
-        const total_tiles = tiles_m * tiles_n;
-        const slots = @max(@as(u32, 1), sms / 2);
-        const clusters = if (recipe == .fp8_block128_e8m0)
-            @max(@as(u32, 1), total_tiles)
-        else
-            @max(@as(u32, 1), @min(total_tiles, slots));
-        const raster = chooseRaster(dev.l2_cache_bytes, slots, tiles_m, tiles_n, 256, 256, k, 1, 3, 4, 128);
-        return .{
-            .path = .sm100_tiled,
-            .recipe = recipe,
-            .kernel_id = kid,
-            .tail_kernel_id = kid,
-            .tile_m = 256,
-            .tile_n = 256,
-            .tile_k = 128,
-            .ctas = 2 * clusters,
-            .bands = tiles_m,
-            .panel = raster.panel,
-            .by_columns = raster.by_columns,
-            .transpose_a = transpose_a,
-            .has_low_rank = has_low_rank,
-            .launch = .{
-                .grid = .{ 2 * clusters, 1, 1 },
-                .block = .{ kl.threads, 1, 1 },
-                .cluster = .{ 2, 1, 1 },
-                .shared_bytes = kl.shared_bytes,
-            },
-        };
-    }
-
-    // SM120f (GeForce/Workstation Blackwell)
-    if (dev.cc_major == 12) {
-        if (transpose_a) return error.UnsupportedOnArch;
-
-        const k_blocks = types.ceilDiv(k, 128);
-        if (!has_low_rank) {
-            if (blackwellDecode(.sm120_decode, recipe, epilogue, sms, m, n, padded_n, k)) |plan| return plan;
-        }
-        if (n % 2 != 0) return error.UnsupportedShape;
-
-        const bands = types.ceilDiv(m, 128);
-        const wide_cols = types.ceilDiv(n, 256);
-        const sq_cols = types.ceilDiv(n, 128);
-        const wide_id = gemmFp8Sm120WideId(recipe, has_low_rank, false);
-        const sq_id = gemmFp8Sm120SquareId(recipe, has_low_rank);
-        const wkl = types.ops_kernels[wide_id].launch;
-
-        var best_tail: u32 = 0;
-        if (bands * wide_cols > sms and !has_low_rank) {
-            var best_tail_cost: f64 = sm120TailCost(bands, wide_cols, sq_cols, sms, 0);
-            var t: u32 = 1;
-            while (t < bands) : (t += 1) {
-                const c = sm120TailCost(bands, wide_cols, sq_cols, sms, t);
-                if (c < best_tail_cost) {
-                    best_tail_cost = c;
-                    best_tail = t;
-                }
-            }
-
-            if ((recipe == .mxfp8 or recipe == .fp8_rowwise) and k % 128 == 0 and padded_n % 128 == 0 and n % 8 == 0 and bands >= 1 and k_blocks >= 2) {
-                const max_sp = @min(k_blocks, 8);
-                var best_sp: u32 = 0;
-                var best_sp_cost: f64 = best_tail_cost;
-                var sp: u32 = 2;
-                while (sp <= max_sp) : (sp += 1) {
-                    const body_waves = types.ceilDiv((bands - 1) * wide_cols, sms);
-                    const split_waves = types.ceilDiv(sp * wide_cols, sms);
-                    const cost = @as(f64, @floatFromInt(body_waves)) + @as(f64, @floatFromInt(split_waves)) * (1.0 / @as(f64, @floatFromInt(sp)) + 0.05) + 0.03 * @as(f64, @floatFromInt(sp)) + 0.24;
-                    if (cost < best_sp_cost) {
-                        best_sp_cost = cost;
-                        best_sp = sp;
-                    }
-                }
-                if (best_sp >= 2) {
-                    const skid = gemmFp8Sm120WideId(recipe, false, true);
-                    const skl = types.ops_kernels[skid].launch;
-                    const ws: u64 = @as(u64, padded_n / 128) * best_sp * 2 * 128 * 128 * 4;
-                    const split_raster = chooseRaster(dev.l2_cache_bytes, sms, bands - 1, wide_cols, 128, 256, k, 1, 3, 4, 128);
-                    return .{
-                        .path = .sm120_split,
-                        .recipe = recipe,
-                        .kernel_id = skid,
-                        .tail_kernel_id = skid,
-                        .reduce_kernel_id = decodeReduceKernelId(recipe, epilogue),
-                        .has_reduce = true,
-                        .tile_m = 128,
-                        .tile_n = 256,
-                        .tile_k = 128,
-                        .token_tile = 128,
-                        .ctas = (padded_n / 128) * best_sp,
-                        .splits = best_sp,
-                        .bands = bands,
-                        .panel = split_raster.panel,
-                        .by_columns = split_raster.by_columns,
-                        .launch = .{
-                            .grid = .{ (bands - 1 + best_sp) * wide_cols, 1, 1 },
-                            .block = .{ skl.threads, 1, 1 },
-                            .shared_bytes = skl.shared_bytes,
-                            .pdl = true,
-                        },
-                        .partials_bytes = ws,
-                        .total_workspace_bytes = ws,
-                    };
-                }
-            }
-        }
-        const wide_bands = bands - best_tail;
-        const raster = chooseRaster(dev.l2_cache_bytes, sms, wide_bands, wide_cols, 128, 256, k, 1, 3, 4, 128);
-        const tail_raster = chooseRaster(dev.l2_cache_bytes, sms, best_tail, sq_cols, 128, 128, k, 1, 3, 4, 128);
-        return .{
-            .path = .sm120_tiled,
-            .recipe = recipe,
-            .kernel_id = wide_id,
-            .tail_kernel_id = sq_id,
-            .tile_m = 128,
-            .tile_n = 256,
-            .tile_k = 128,
-            .ctas = 0,
-            .tail_bands = best_tail,
-            .bands = bands,
-            .panel = raster.panel,
-            .by_columns = raster.by_columns,
-            .tail_panel = tail_raster.panel,
-            .tail_by_columns = tail_raster.by_columns,
-            .has_low_rank = has_low_rank,
-            .launch = .{
-                .grid = .{ wide_bands * wide_cols, 1, 1 },
-                .block = .{ wkl.threads, 1, 1 },
-                .shared_bytes = wkl.shared_bytes,
-            },
-        };
-    }
-
-    return error.UnsupportedOnArch;
 }
 
 fn gemmFp8Sm90GluKernelId(recipe: Recipe, act: GluAct) u16 {
@@ -1421,11 +1431,12 @@ fn gemmFp8Sm120GluKernelId(recipe: Recipe, act: GluAct) u16 {
 
 /// GLU and QKV both schedule the full projection. Hopper's tile_m is per
 /// CTA, SM100's is per cluster and SM120 uses one CTA per tile.
-fn fusedProjection(dev: types.DeviceInfo, kid: u16, m: u32, cols: u32, k: u32, h_bytes: u64) !ProjectionPlan {
+fn fusedProjection(dev: types.DeviceInfo, gen: types.SmGen, kid: u16, m: u32, cols: u32, k: u32, h_bytes: u64) !ProjectionPlan {
     const kl = types.ops_kernels[kid].launch;
-    const cluster: u32 = if (dev.cc_major == 12) 1 else 2;
+    const res = gen.resources();
+    const cluster: u32 = res.fused_proj_cluster_ctas;
     const slots = @max(@as(u32, 1), dev.sm_count / cluster);
-    const tile_m = if (dev.cc_major == 9) 2 * kl.tile_m else kl.tile_m;
+    const tile_m = res.fused_proj_tile_m_factor * kl.tile_m;
     const tm = types.ceilDiv(m, tile_m);
     const tn = types.ceilDiv(cols, kl.tile_n);
     const tiles = try types.toGridDim(@as(u64, tm) * tn);
@@ -1441,6 +1452,7 @@ fn fusedProjection(dev: types.DeviceInfo, kid: u16, m: u32, cols: u32, k: u32, h
             .block = .{ kl.threads, 1, 1 },
             .cluster = .{ cluster, 1, 1 },
             .shared_bytes = kl.shared_bytes,
+            .pdl = res.has_pdl,
         },
         .h_bytes = h_bytes,
         .total_workspace_bytes = h_bytes,
@@ -1458,7 +1470,8 @@ pub fn selectGemmGluQuantize(
     has_z_out: bool,
     fast_accum: bool,
 ) !ProjectionPlan {
-    if (dev.sm_arch < 89) return error.UnsupportedOnArch;
+    const gen = dev.smGen() orelse return error.UnsupportedOnArch;
+    if (!gen.resources().has_fp8) return error.UnsupportedOnArch;
     if (half > std.math.maxInt(u32) / 2) return error.InvalidShape;
     if (hidden == 0) return error.InvalidHidden;
     // Fused stores own a complete 128-column block. For a logical tail,
@@ -1468,7 +1481,7 @@ pub fn selectGemmGluQuantize(
     const h_scratch: u64 = if (full and recipe == .fp8_rowwise) @as(u64, m) * hidden * 2 else 0;
 
     // SM89 fused GLU check
-    if (dev.cc_major == 8 and !has_z_out and full) {
+    if (gen == .sm89 and !has_z_out and full) {
         const scaling = recipeToSm89Scaling(recipe);
         const store_plan = try selectGemmFp8Sm89(dev, scaling, .store, fast_accum, true, m, 2 * half, k);
         const glu_id = sm89GluKernelId(scaling, fast_accum);
@@ -1492,19 +1505,19 @@ pub fn selectGemmGluQuantize(
     }
 
     if (full) {
-        const kid: ?u16 = switch (dev.cc_major) {
-            9 => if (dev.cc_minor == 0 and (recipe == .fp8_block128_e8m0 or recipe == .fp8_block128_f32))
+        const kid: ?u16 = switch (gen) {
+            .sm90 => if (dev.isSm90a() and (recipe == .fp8_block128_e8m0 or recipe == .fp8_block128_f32))
                 gemmFp8Sm90GluKernelId(recipe, act)
             else
                 null,
-            10 => if (recipe != .mxfp8) null else if (act == .swiglu)
+            .sm100 => if (recipe != .mxfp8) null else if (act == .swiglu)
                 types.opsKernelId("gemm_mxfp8_glu_quantize_swiglu_sm100")
             else
                 types.opsKernelId("gemm_mxfp8_glu_quantize_geglu_tanh_sm100"),
-            12 => if (recipe == .fp8_rowwise and has_z_out) null else gemmFp8Sm120GluKernelId(recipe, act),
-            else => null,
+            .sm120 => if (recipe == .fp8_rowwise and has_z_out) null else gemmFp8Sm120GluKernelId(recipe, act),
+            .sm80, .sm86, .sm89 => null,
         };
-        if (kid) |id| return fusedProjection(dev, id, m, 2 * half, k, h_scratch);
+        if (kid) |id| return fusedProjection(dev, gen, id, m, 2 * half, k, h_scratch);
     }
 
     // Composed fallback: gemm_fp8 + glu_quantize (+ optional quantize_fp8_rowwise_bf16)
@@ -1524,31 +1537,35 @@ pub fn selectGemmMxfp8QkRmsNormRope(
     has_saved_qkv: bool,
     fast_accum: bool,
 ) !ProjectionPlan {
-    if (dev.sm_arch < 89) return error.UnsupportedOnArch;
+    const gen = dev.smGen() orelse return error.UnsupportedOnArch;
+    if (!gen.resources().has_fp8) return error.UnsupportedOnArch;
     if (attn_dim > std.math.maxInt(u32) / 3) return error.InvalidShape;
     _ = try norm.selectQkRmsNormRope(dev, head_dim, m, attn_dim);
-    if (dev.cc_major == 8 and head_dim == 128 and m > 0 and attn_dim % 256 == 0 and k % 128 == 0) {
-        const kid = if (fast_accum)
-            types.opsKernelId("gemm_mxfp8_qk_rms_norm_rope_d128_sm89_128x256_fast_accum")
-        else
-            types.opsKernelId("gemm_mxfp8_qk_rms_norm_rope_d128_sm89_128x256");
-        const sp = try sm89Projection(dev, kid, .mxfp8, .store, fast_accum, true, m, 3 * attn_dim, k);
-        return .{
-            .fused = true,
-            .kernel_id = kid,
-            .launch = sp.launch,
-            .sm89_plan = sp,
-            .total_workspace_bytes = sp.total_workspace_bytes,
-        };
-    }
-    if (head_dim == 128 and m > 0) {
-        if (dev.cc_major == 10 and attn_dim % 128 == 0 and k % 128 == 0)
-            return fusedProjection(dev, types.opsKernelId("gemm_mxfp8_qk_rms_norm_rope_d128_sm100"), m, 3 * attn_dim, k, 0);
-        if (dev.cc_major == 12 and attn_dim % 256 == 0)
-            return fusedProjection(dev, types.opsKernelId("gemm_mxfp8_qk_rms_norm_rope_d128_sm120_128x256x128"), m, 3 * attn_dim, k, 0);
+    if (head_dim == 128 and m > 0 and k % 128 == 0) {
+        switch (gen) {
+            .sm89 => if (attn_dim % 256 == 0) {
+                const kid = if (fast_accum)
+                    types.opsKernelId("gemm_mxfp8_qk_rms_norm_rope_d128_sm89_128x256_fast_accum")
+                else
+                    types.opsKernelId("gemm_mxfp8_qk_rms_norm_rope_d128_sm89_128x256");
+                const sp = try sm89Projection(dev, kid, .mxfp8, .store, fast_accum, true, m, 3 * attn_dim, k);
+                return .{
+                    .fused = true,
+                    .kernel_id = kid,
+                    .launch = sp.launch,
+                    .sm89_plan = sp,
+                    .total_workspace_bytes = sp.total_workspace_bytes,
+                };
+            },
+            .sm100 => if (attn_dim % 128 == 0)
+                return fusedProjection(dev, gen, types.opsKernelId("gemm_mxfp8_qk_rms_norm_rope_d128_sm100"), m, 3 * attn_dim, k, 0),
+            .sm120 => if (attn_dim % 256 == 0)
+                return fusedProjection(dev, gen, types.opsKernelId("gemm_mxfp8_qk_rms_norm_rope_d128_sm120_128x256x128"), m, 3 * attn_dim, k, 0),
+            .sm80, .sm86, .sm90 => {},
+        }
     }
 
-    const mm_plan = if (dev.cc_major == 8) blk: {
+    const mm_plan = if (gen == .sm89) blk: {
         const s89 = try selectGemmFp8Sm89(dev, .mxfp8, .store, fast_accum, false, m, 3 * attn_dim, k);
         break :blk fromSm89(s89, .mxfp8, false);
     } else try selectGemmFp8(dev, .mxfp8, m, 3 * attn_dim, 3 * attn_dim, k, false, false, false, false, fast_accum);

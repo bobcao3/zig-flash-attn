@@ -267,7 +267,7 @@ pub fn FlashAttnBwdSm90(
                     }
                     mbarrier.pipelineInitFence();
                 }
-                elect.reconverge();
+                nvptx.barWarpSync(.all);
             }
         }
 
@@ -291,7 +291,7 @@ pub fn FlashAttnBwdSm90(
                 Layout.copyTile(&tiles.k, args.k, &kv_full, work.kv_head, row, batch);
                 Layout.copyTile(&tiles.v, args.v, &kv_full, work.kv_head, row, batch);
             }
-            elect.reconverge();
+            nvptx.barWarpSync(.all);
             nvptx.griddepcontrol(.wait);
             const lse: [*]addrspace(.global) const f32 = @ptrFromInt(params.lse_log2);
             const dpsum: [*]addrspace(.global) const f32 = @ptrFromInt(params.dpsum);
@@ -334,7 +334,7 @@ pub fn FlashAttnBwdSm90(
                             batch,
                         );
                     }
-                    elect.reconverge();
+                    nvptx.barWarpSync(.all);
                     const vectors: u64 = work.batch * params.lse_batch_stride +
                         step.head * params.lse_head_stride + row;
                     inline for (0..block_m / 32) |element| {
@@ -366,7 +366,7 @@ pub fn FlashAttnBwdSm90(
                                 batch,
                             );
                         }
-                        elect.reconverge();
+                        nvptx.barWarpSync(.all);
                         inline for (0..block_m / 32) |element| {
                             const column = element * 32 + lane;
                             cp_async.copy(
@@ -414,7 +414,7 @@ pub fn FlashAttnBwdSm90(
                                 row,
                                 step.head,
                             );
-                            elect.reconverge();
+                            nvptx.barWarpSync(.all);
                         }
                     }
                     if (dq_split != .by_columns) {
@@ -427,9 +427,9 @@ pub fn FlashAttnBwdSm90(
                             row,
                             step.head,
                         );
-                        elect.reconverge();
+                        nvptx.barWarpSync(.all);
                     }
-                    tma.waitBulkReads();
+                    nvptx.cp_async_bulk.waitGroup(0, true);
                     if (count + staging_buffers < iterations) releaseStaging(buffer);
                 }
             }
@@ -912,7 +912,7 @@ pub fn FlashAttnBwdSm90(
             if (writes_dq or separate_do_pipeline) wgmma.wait(1);
             if (separate_do_pipeline) {
                 if (elect.oneSync()) _ = do_empty[stage].arrive();
-                elect.reconverge();
+                nvptx.barWarpSync(.all);
             }
             if (writes_dq) {
                 wgmma.fenceOperand(&dq_accumulator);
@@ -935,7 +935,7 @@ pub fn FlashAttnBwdSm90(
             wgmma.fenceOperand(&gradients.dk);
             wgmma.fenceOperand(&gradients.dv);
             if (elect.oneSync()) _ = query_empty[stage].arrive();
-            elect.reconverge();
+            nvptx.barWarpSync(.all);
         }
 
         fn addPivotSums(
@@ -1124,7 +1124,7 @@ pub fn FlashAttnBwdSm90SinglePdsStage(
                     do_empty.init(consumer_warps);
                     mbarrier.pipelineInitFence();
                 }
-                elect.reconverge();
+                nvptx.barWarpSync(.all);
             }
         }
 
@@ -1152,7 +1152,7 @@ pub fn FlashAttnBwdSm90SinglePdsStage(
                 Layout.copyTile(&tiles.k, args.k, &kv_full, work.kv_head, row, batch);
                 Layout.copyTile(&tiles.v, args.v, &kv_full, work.kv_head, row, batch);
             }
-            elect.reconverge();
+            nvptx.barWarpSync(.all);
             nvptx.griddepcontrol(.wait);
             const lse: [*]addrspace(.global) const f32 = @ptrFromInt(params.lse_log2);
             const dpsum: [*]addrspace(.global) const f32 = @ptrFromInt(params.dpsum);
@@ -1178,7 +1178,7 @@ pub fn FlashAttnBwdSm90SinglePdsStage(
                         batch,
                     );
                 }
-                elect.reconverge();
+                nvptx.barWarpSync(.all);
                 inline for (0..block_m / 32) |element| {
                     const column = element * 32 + lane;
                     cp_async.copy(
@@ -1193,7 +1193,7 @@ pub fn FlashAttnBwdSm90SinglePdsStage(
                     _ = do_full.arriveExpectTx(comptime tiling.tileBytes(block_m));
                     Layout.copyTile(&tiles.do, args.do, &do_full, step.head, row, batch);
                 }
-                elect.reconverge();
+                nvptx.barWarpSync(.all);
                 inline for (0..block_m / 32) |element| {
                     const column = element * 32 + lane;
                     cp_async.copy(
@@ -1231,8 +1231,8 @@ pub fn FlashAttnBwdSm90SinglePdsStage(
                         row,
                         step.head,
                     );
-                    elect.reconverge();
-                    tma.waitBulkReads();
+                    nvptx.barWarpSync(.all);
+                    nvptx.cp_async_bulk.waitGroup(0, true);
                     if (group == 0) {
                         nvptx.barrierArriveAligned(NamedBarrier.dq_empty.of(1), staging_threads);
                     } else if (iteration + 1 < iterations) {
@@ -1548,7 +1548,7 @@ pub fn FlashAttnBwdSm90SinglePdsStage(
                     wgmma.wait(1);
                     wgmma.fenceOperand(&dq);
                     if (elect.oneSync()) _ = do_empty.arrive();
-                    elect.reconverge();
+                    nvptx.barWarpSync(.all);
                     nvptx.barrierSyncAligned(NamedBarrier.dq_empty.of(group), staging_threads);
                     storeDq(dq);
                     nvptx.fenceProxyAsync(.shared);
@@ -1559,7 +1559,7 @@ pub fn FlashAttnBwdSm90SinglePdsStage(
                         wgmma.fenceOperand(&gradients.dv[half]);
                     }
                     if (elect.oneSync()) _ = query_empty[stage].arrive();
-                    elect.reconverge();
+                    nvptx.barWarpSync(.all);
                 }
             }
             storeDkv(params, work, gradients);

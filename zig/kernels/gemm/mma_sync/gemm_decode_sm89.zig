@@ -12,12 +12,10 @@ const nvptx = std.nvptx;
 const configs = @import("configs");
 const hw_base = @import("hw_base");
 const bf16 = hw_base.bf16;
-const cache = hw_base.cache;
 const fp8 = hw_base.fp8;
 const fp8_swizzled = fp8.swizzled;
 const epilogue = @import("activations").pointwise;
 const warp_functions = hw_base.warp;
-const quad_store = @import("gemm_common").quad_store;
 const configurations = configs.ops.gemm_fp8_sm89;
 
 const Chunk = bf16.Chunk;
@@ -47,7 +45,8 @@ inline fn loadRowwiseScale(base: u64, index: u32, stride: u32) f32 {
 
 inline fn biasPair(bias: u64, column: u32, columns: u32) @Vector(2, f32) {
     if (bias == 0 or column >= columns) return @splat(0);
-    return quad_store.biasPair(@ptrFromInt(bias), column);
+    const words: [*]addrspace(.global) const u32 = @ptrFromInt(bias);
+    return bf16.unpack(words[column / 2]);
 }
 
 pub fn Decode(comptime scaling: Scaling, comptime max_m: u32, comptime k_warps: u32) type {
@@ -133,16 +132,18 @@ pub fn Decode(comptime scaling: Scaling, comptime max_m: u32, comptime k_warps: 
             const a_atoms = (e8m0 & 16) != 0;
             const b_tile_row: u64 = (n_base / scale_group) * @as(u64, scale_b_rows);
 
-            const evict_first = cache.evictFirst();
-            const evict_last = cache.evictLast();
+            const evict_first = nvptx.cache.createpolicy(.evict_first, null, 1.0);
+            const evict_last = nvptx.cache.createpolicy(.evict_last, null, 1.0);
+
+            if (comptime hw_base.arch.has_pdl) nvptx.griddepcontrol(.wait);
 
             var sums: @Vector(4, f32) = @splat(0);
 
             if (warp_id < k_blocks) {
                 var blk: u32 = warp_id;
                 var cur_k_chunk: u64 = @as(u64, blk) * (scale_group / 16);
-                var cur_b_lo = cache.loadStreaming(b_chunks, cur_k_chunk, evict_first);
-                var cur_b_hi = cache.loadStreaming(b_chunks, cur_k_chunk + 4, evict_first);
+                var cur_b_lo = nvptx.cache.loadWithPolicy(.{ .l1_eviction_priority = .no_allocate }, &b_chunks[cur_k_chunk], evict_first);
+                var cur_b_hi = nvptx.cache.loadWithPolicy(.{ .l1_eviction_priority = .no_allocate }, &b_chunks[cur_k_chunk + 4], evict_first);
 
                 while (true) {
                     const next_blk = blk + k_warps;
@@ -151,24 +152,24 @@ pub fn Decode(comptime scaling: Scaling, comptime max_m: u32, comptime k_warps: 
                     var next_b_lo: Chunk = undefined;
                     var next_b_hi: Chunk = undefined;
                     if (has_next) {
-                        next_b_lo = cache.loadStreaming(b_chunks, next_k_chunk, evict_first);
-                        next_b_hi = cache.loadStreaming(b_chunks, next_k_chunk + 4, evict_first);
+                        next_b_lo = nvptx.cache.loadWithPolicy(.{ .l1_eviction_priority = .no_allocate }, &b_chunks[next_k_chunk], evict_first);
+                        next_b_hi = nvptx.cache.loadWithPolicy(.{ .l1_eviction_priority = .no_allocate }, &b_chunks[next_k_chunk + 4], evict_first);
                     }
 
                     const a0_lo: Chunk = if (a_row0_valid)
-                        cache.loadCached(a0_chunks, cur_k_chunk, evict_last)
+                        nvptx.cache.loadWithPolicy(.{ .l1_eviction_priority = .evict_last }, &a0_chunks[cur_k_chunk], evict_last)
                     else
                         @splat(0);
                     const a0_hi: Chunk = if (a_row0_valid)
-                        cache.loadCached(a0_chunks, cur_k_chunk + 4, evict_last)
+                        nvptx.cache.loadWithPolicy(.{ .l1_eviction_priority = .evict_last }, &a0_chunks[cur_k_chunk + 4], evict_last)
                     else
                         @splat(0);
                     const a1_lo: Chunk = if (a_row1_valid)
-                        cache.loadCached(a1_chunks, cur_k_chunk, evict_last)
+                        nvptx.cache.loadWithPolicy(.{ .l1_eviction_priority = .evict_last }, &a1_chunks[cur_k_chunk], evict_last)
                     else
                         @splat(0);
                     const a1_hi: Chunk = if (a_row1_valid)
-                        cache.loadCached(a1_chunks, cur_k_chunk + 4, evict_last)
+                        nvptx.cache.loadWithPolicy(.{ .l1_eviction_priority = .evict_last }, &a1_chunks[cur_k_chunk + 4], evict_last)
                     else
                         @splat(0);
 
@@ -248,6 +249,7 @@ pub fn Decode(comptime scaling: Scaling, comptime max_m: u32, comptime k_warps: 
                 warp_reduce[warp_id - 1][lane] = sums;
             }
             nvptx.barrierSyncAligned(.work_group, null);
+            if (comptime hw_base.arch.has_pdl) nvptx.griddepcontrol(.launch_dependents);
 
             if (warp_id != 0) return;
 
@@ -298,7 +300,7 @@ pub fn Decode(comptime scaling: Scaling, comptime max_m: u32, comptime k_warps: 
                             residual_ptr[(@as(u64, row) * residual_stride + n_base) / 8],
                         );
                     }
-                    quad_store.storeChunkCs(out, (@as(u64, row) * out_stride + n_base) / 8, chunk);
+                    nvptx.cache.store(.{ .operator = .cache_streaming }, &out[(@as(u64, row) * out_stride + n_base) / 8], chunk);
                 }
             }
         }
@@ -378,7 +380,7 @@ pub fn DecodeContiguous(comptime scaling: Scaling) type {
             k: u32,
             k_base: u32,
             tid: u32,
-            evict_last: cache.Policy,
+            evict_last: nvptx.cache.CachePolicy,
         ) void {
             const a_chunks: [*]addrspace(.global) const Chunk = @ptrCast(@alignCast(a));
             const total_vecs = m * (chunks_per_k_chunk * 32);
@@ -390,7 +392,7 @@ pub fn DecodeContiguous(comptime scaling: Scaling) type {
                 const l = rem % 32;
                 const k_off = k_base + s * 512 + l * 16;
                 const vec: Chunk = if (k_off < k)
-                    cache.loadCached(a_chunks, (@as(u64, r) * a_stride + k_off) / 16, evict_last)
+                    nvptx.cache.loadWithPolicy(.{ .l1_eviction_priority = .evict_last }, &a_chunks[(@as(u64, r) * a_stride + k_off) / 16], evict_last)
                 else
                     @splat(0);
                 inline for (0..4) |w| {
@@ -494,8 +496,10 @@ pub fn DecodeContiguous(comptime scaling: Scaling) type {
             const residual_ptr: [*]allowzero addrspace(.global) const Chunk = @ptrFromInt(residual);
             const act: epilogue.Activation = @fromBackingInt(@intCast(activation));
             const single_k_chunk = (k <= k_chunk);
-            const evict_first = cache.evictFirst();
-            const evict_last = cache.evictLast();
+            const evict_first = nvptx.cache.createpolicy(.evict_first, null, 1.0);
+            const evict_last = nvptx.cache.createpolicy(.evict_last, null, 1.0);
+
+            if (comptime hw_base.arch.has_pdl) nvptx.griddepcontrol(.wait);
 
             var sa_rows: [max_m]f32 = @splat(1.0);
             if (!block_scales and lane == 0) {
@@ -526,8 +530,8 @@ pub fn DecodeContiguous(comptime scaling: Scaling) type {
                     const full_pairs = rem_k / 1024;
                     var s: u32 = 0;
                     while (s < full_pairs * 2) : (s += 2) {
-                        const b0 = cache.loadStreaming(b_row_chunks, @as(u64, s) * 32, evict_first);
-                        const b1 = cache.loadStreaming(b_row_chunks, @as(u64, s + 1) * 32, evict_first);
+                        const b0 = nvptx.cache.loadWithPolicy(.{ .l1_eviction_priority = .no_allocate }, &b_row_chunks[@as(u64, s) * 32], evict_first);
+                        const b1 = nvptx.cache.loadWithPolicy(.{ .l1_eviction_priority = .no_allocate }, &b_row_chunks[@as(u64, s + 1) * 32], evict_first);
                         const lb0 = s * 4 + lane_blk;
                         const lb1 = (s + 1) * 4 + lane_blk;
                         const blk0 = k_base / scale_group + lb0;
@@ -546,7 +550,7 @@ pub fn DecodeContiguous(comptime scaling: Scaling) type {
                     while (s < chunks_per_k_chunk) : (s += 1) {
                         const k_off = k_base + s * 512 + lane * 16;
                         if (k_off < k) {
-                            const bv = cache.loadStreaming(b_row_chunks, @as(u64, s) * 32, evict_first);
+                            const bv = nvptx.cache.loadWithPolicy(.{ .l1_eviction_priority = .no_allocate }, &b_row_chunks[@as(u64, s) * 32], evict_first);
                             const lb = s * 4 + lane_blk;
                             const blk = k_base / scale_group + lb;
                             const sb: f32 = if (block_scales)
@@ -590,6 +594,9 @@ pub fn DecodeContiguous(comptime scaling: Scaling) type {
                     }
                 }
                 nvptx.barrierSyncAligned(.work_group, null);
+                if (comptime hw_base.arch.has_pdl) {
+                    if (total_groups - group <= grid_x) nvptx.griddepcontrol(.launch_dependents);
+                }
                 if (tid < m) {
                     const r = tid;
                     var vals: [8]f32 = undefined;
@@ -606,7 +613,7 @@ pub fn DecodeContiguous(comptime scaling: Scaling) type {
                             residual_ptr[(@as(u64, r) * residual_stride + n_base) / 8],
                         );
                     }
-                    quad_store.storeChunkCs(out, (@as(u64, r) * out_stride + n_base) / 8, chunk);
+                    nvptx.cache.store(.{ .operator = .cache_streaming }, &out[(@as(u64, r) * out_stride + n_base) / 8], chunk);
                 }
                 nvptx.barrierSyncAligned(.work_group, null);
             }

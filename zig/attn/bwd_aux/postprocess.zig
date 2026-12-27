@@ -5,6 +5,8 @@ const hw_base = @import("hw_base");
 const flash_bwd_preprocess = @import("preprocess.zig");
 const BackwardParams = @import("../params/BackwardParams.zig");
 
+const arch = hw_base.arch;
+const bf16 = hw_base.bf16;
 const fragments = hw_base.fragments;
 const thread = hw_base.thread;
 const Chunk = fragments.Chunk;
@@ -14,7 +16,7 @@ const auxiliary_threads = flash_bwd_preprocess.auxiliary_threads;
 const accumulator_elements = flash_bwd_preprocess.accumulator_elements;
 const fragmentOrderedChunk = flash_bwd_preprocess.fragmentOrderedChunk;
 const postprocess_rows = 16;
-const vector_reductions = nvptx.gpu.sm >= 90;
+const vector_reductions = arch.sm >= 90;
 
 const Row = [chunk_elements]f32;
 
@@ -119,24 +121,6 @@ fn joinRow(halves: [2]Accumulator) Row {
     return low ++ high;
 }
 
-fn unpackBf16Row(chunk: Chunk) Row {
-    var values: Row = undefined;
-    inline for (0..4) |pair| {
-        const unpacked = nvptx.Bf16x2.toF32(@fromBackingInt(chunk[pair]));
-        values[2 * pair] = unpacked[0];
-        values[2 * pair + 1] = unpacked[1];
-    }
-    return values;
-}
-
-fn packBf16Row(values: Row) Chunk {
-    var words: Chunk = undefined;
-    inline for (0..4) |pair| words[pair] = @backingInt(
-        nvptx.Bf16x2.fromF32(values[2 * pair], values[2 * pair + 1]),
-    );
-    return words;
-}
-
 pub fn FlashAttnBwdPostprocessConvertDq(comptime options: flash_bwd_preprocess.Options) type {
     const head_dim = options.head_dim;
     const row_chunks = options.rowChunks();
@@ -149,7 +133,9 @@ pub fn FlashAttnBwdPostprocessConvertDq(comptime options: flash_bwd_preprocess.O
         else
             0;
         const group_rows = if (warp_rows > 0) warp_rows else postprocess_rows;
-        var tile_gradients: [postprocess_rows * row_chunks][2]Accumulator addrspace(.shared) =
+        // Odd Accumulator (4-bank) row pitch eliminates 8-way SMEM bank conflicts across rows.
+        const grad_row_pitch = row_chunks * 2 + 1;
+        var tile_gradients: [postprocess_rows][grad_row_pitch]Accumulator addrspace(.shared) =
             undefined;
         var dq_stage: if (options.fragment_ordered_dq_accum)
             [postprocess_rows * stage_pitch]Chunk
@@ -199,8 +185,12 @@ pub fn FlashAttnBwdPostprocessConvertDq(comptime options: flash_bwd_preprocess.O
             num_batch: u32,
         ) callconv(.{ .nvptx_kernel = .{
             .required_work_group_size = .{ .x = auxiliary_threads },
-            .min_work_groups_per_sm = if (nvptx.gpu.sm == 90) 2048 / auxiliary_threads else null,
+            .min_work_groups_per_sm = if (arch.sm == 90) 2048 / auxiliary_threads else null,
         } }) void {
+            if (options.pdl) {
+                nvptx.griddepcontrol(.wait);
+                nvptx.griddepcontrol(.launch_dependents);
+            }
             const tile = flash_bwd_preprocess.rowTile(
                 postprocess_rows,
                 options.varlen_as_one_sequence,
@@ -217,7 +207,6 @@ pub fn FlashAttnBwdPostprocessConvertDq(comptime options: flash_bwd_preprocess.O
                 seqlen_q,
                 batch,
             );
-            if (options.pdl) nvptx.griddepcontrol(.wait);
             const fragment_order = options.fragment_ordered_dq_accum;
             const input: [*]addrspace(.global) const Accumulator = @ptrFromInt(dq_accum);
             const output: [*]addrspace(.global) Chunk = @ptrFromInt(dq);
@@ -281,11 +270,11 @@ pub fn FlashAttnBwdPostprocessConvertDq(comptime options: flash_bwd_preprocess.O
                                 const index = lse_base + row;
                                 const key_row: u64 = @intCast(key);
                                 const pivot_ds = sums[index] * (-1.0 / BackwardParams.pivot_sum_scale);
-                                const key_values = unpackBf16Row(key_words[
+                                const key_values = bf16.unpackChunk(key_words[
                                     (batch * k_batch_stride + key_row * k_row_stride +
                                         kv_head * k_head_stride) / chunk_elements + column
                                 ]);
-                                const query_values = unpackBf16Row(query_words[
+                                const query_values = bf16.unpackChunk(query_words[
                                     (batch * q_batch_stride + (sequence.offset_q + row) * q_row_stride +
                                         head * q_head_stride) / chunk_elements + column
                                 ]);
@@ -300,14 +289,12 @@ pub fn FlashAttnBwdPostprocessConvertDq(comptime options: flash_bwd_preprocess.O
                                     value.* = @mulAdd(f32, pivot_ds, key_value, value.*);
                                     gradient.* = scaled_ds * query_value;
                                 }
-                                tile_gradients[tile_row * row_chunks + column] = .{
-                                    key_gradient[0..4].*,
-                                    key_gradient[4..8].*,
-                                };
+                                tile_gradients[tile_row][column * 2] = key_gradient[0..4].*;
+                                tile_gradients[tile_row][column * 2 + 1] = key_gradient[4..8].*;
                             }
                         }
                         inline for (&values) |*value| value.* *= softmax_scale;
-                        dq_stage[tile_row * stage_pitch + column] = packBf16Row(values);
+                        dq_stage[tile_row * stage_pitch + column] = bf16.packChunk(values);
                     }
                 }
                 nvptx.barrierSyncAligned(.work_group, null);
@@ -349,11 +336,11 @@ pub fn FlashAttnBwdPostprocessConvertDq(comptime options: flash_bwd_preprocess.O
                             if (key >= 0) {
                                 const key_row: u64 = @intCast(key);
                                 const pivot_ds = sums[index] * (-1.0 / BackwardParams.pivot_sum_scale);
-                                const key_values = unpackBf16Row(key_words[
+                                const key_values = bf16.unpackChunk(key_words[
                                     (batch * k_batch_stride + key_row * k_row_stride +
                                         kv_head * k_head_stride) / chunk_elements + column
                                 ]);
-                                const query_values = unpackBf16Row(query_words[
+                                const query_values = bf16.unpackChunk(query_words[
                                     (batch * q_batch_stride + (sequence.offset_q + row) * q_row_stride +
                                         head * q_head_stride) / chunk_elements + column
                                 ]);
@@ -368,14 +355,15 @@ pub fn FlashAttnBwdPostprocessConvertDq(comptime options: flash_bwd_preprocess.O
                                     value.* = @mulAdd(f32, pivot_ds, key_value, value.*);
                                     gradient.* = scaled_ds * query_value;
                                 }
-                                tile_gradients[item] = .{ key_gradient[0..4].*, key_gradient[4..8].* };
+                                tile_gradients[tile_row][column * 2] = key_gradient[0..4].*;
+                                tile_gradients[tile_row][column * 2 + 1] = key_gradient[4..8].*;
                             }
                         }
                         inline for (&values) |*value| value.* *= softmax_scale;
                         const destination =
                             (batch * dq_batch_stride + (sequence.offset_q + row) * dq_row_stride +
                                 head * dq_head_stride) / chunk_elements + column;
-                        output[destination] = packBf16Row(values);
+                        output[destination] = bf16.packChunk(values);
                     }
                 }
                 if (!has_any_pivot) return;
@@ -404,11 +392,11 @@ pub fn FlashAttnBwdPostprocessConvertDq(comptime options: flash_bwd_preprocess.O
                     if (other < tile_row and tile_keys[other] == key) first = false;
                 }
                 if (first) {
-                    var sum = joinRow(tile_gradients[item]);
+                    var sum = joinRow(.{ tile_gradients[tile_row][column * 2], tile_gradients[tile_row][column * 2 + 1] });
                     inline for (0..group_rows) |offset| {
                         const other = first_row + offset;
                         if (other > tile_row and tile_keys[other] == key) {
-                            const values = joinRow(tile_gradients[other * row_chunks + column]);
+                            const values = joinRow(.{ tile_gradients[other][column * 2], tile_gradients[other][column * 2 + 1] });
                             inline for (&sum, values) |*total, value| total.* += value;
                         }
                     }
@@ -484,6 +472,7 @@ pub fn FlashAttnBwdFixDk(comptime options: flash_bwd_preprocess.Options) type {
             const states: [*]addrspace(.global) const u32 = @ptrFromInt(dk_states);
             const flag_idx: u64 = (@as(u64, accumulator_rows) - 1) * row_chunks + (row_chunks - 1);
             if (states[flag_idx] == 0) return;
+            if (options.pdl) nvptx.griddepcontrol(.launch_dependents);
             const input: [*]addrspace(.global) const Accumulator = @ptrFromInt(dk_accum);
             const output: [*]addrspace(.global) Chunk = @ptrFromInt(dk);
             const stride = nvptx.nctaid(0) * auxiliary_threads;
@@ -506,9 +495,9 @@ pub fn FlashAttnBwdFixDk(comptime options: flash_bwd_preprocess.Options) type {
                     const destination = (row / batch_rows * dk_batch_stride +
                         (row % batch_rows) * dk_row_stride + head * dk_head_stride) /
                         chunk_elements + column;
-                    var values = unpackBf16Row(output[destination]);
+                    var values = bf16.unpackChunk(output[destination]);
                     inline for (&values, corrections) |*value, correction| value.* += correction;
-                    output[destination] = packBf16Row(values);
+                    output[destination] = bf16.packChunk(values);
                 }
             }
         }

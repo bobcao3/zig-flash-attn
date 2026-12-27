@@ -57,10 +57,7 @@ pub const QuantizeFp8Plan = struct {
 };
 
 /// Linear kernels divide a u32 chunk index. Validate before rounding the grid up.
-pub fn chunkGrid(chunks: u64, threads: u32) !u32 {
-    if (chunks > std.math.maxInt(u32)) return error.GridDimOverflow;
-    return types.toGridDim(types.ceilDiv(chunks, threads));
-}
+pub const chunkGrid = types.chunkGrid;
 
 pub fn gridY(count: u64) !u32 {
     if (count > std.math.maxInt(u16)) return error.GridDimOverflow;
@@ -71,6 +68,15 @@ pub fn swizzledGrid(rows: u64, width: u64, block: u64) !u32 {
     const scale_rows = try types.toU32(types.alignUp(rows, atom_rows));
     const scale_width = try types.toU32(types.alignUp(width, atom_blocks * block));
     return chunkGrid(@as(u64, scale_rows) * (scale_width / swizzled_chunk_values), swizzled_threads);
+}
+
+/// Grid size for `BlockQuantizer`: on HBM Blackwell (`has_f32x2`, sm_100+), BF16 threads quantize
+/// 32 elements each via 2x 256-bit loads and 1x 256-bit streaming store.
+pub fn blockQuantizerGrid(gen: types.SmGen, elem: Element, rows: u64, width: u64, block: u64) !u32 {
+    const scale_rows = try types.toU32(types.alignUp(rows, atom_rows));
+    const scale_width = try types.toU32(types.alignUp(width, atom_blocks * block));
+    const thread_values: u64 = if (gen.resources().has_f32x2 and elem == .bf16) 32 else swizzled_chunk_values;
+    return chunkGrid(@as(u64, scale_rows) * (scale_width / thread_values), swizzled_threads);
 }
 
 fn swizzledId(comptime kind: swizzled.Quantizer, elem: Element, e8m0: bool) u16 {
@@ -91,8 +97,12 @@ fn linearId(comptime kind: linear.Quantizer, elem: Element, e8m0: bool) u16 {
     };
 }
 
-fn launch(kernel_id: u16, x: u32, y: u32) types.LaunchConfig {
-    return .{ .grid = .{ x, y, 1 }, .block = .{ types.ops_kernels[kernel_id].launch.threads, 1, 1 } };
+fn launch(kernel_id: u16, x: u32, y: u32, pdl: bool) types.LaunchConfig {
+    return .{
+        .grid = .{ x, y, 1 },
+        .block = .{ types.ops_kernels[kernel_id].launch.threads, 1, 1 },
+        .pdl = pdl,
+    };
 }
 
 pub fn selectQuantizeMxfp8(
@@ -103,7 +113,9 @@ pub fn selectQuantizeMxfp8(
     rows: u64,
     width: u64,
 ) !Plan {
-    if (dev.sm_arch < 89) return error.UnsupportedArch;
+    const gen = dev.smGen() orelse return error.UnsupportedArch;
+    const res = gen.resources();
+    if (!res.has_fp8) return error.UnsupportedArch;
     _ = try types.toU32(rows);
     _ = try types.toU32(width);
     const kid = switch (axis) {
@@ -114,9 +126,9 @@ pub fn selectQuantizeMxfp8(
     return .{
         .kernel_id = kid,
         .launch = if (axis == .row)
-            launch(kid, try swizzledGrid(rows, width, mxfp8_block), try gridY(matrices))
+            launch(kid, try blockQuantizerGrid(gen, elem, rows, width, mxfp8_block), try gridY(matrices), res.has_pdl)
         else
-            launch(kid, try types.toU32(types.alignUp(width, atom_rows)) / swizzled.tile, try gridY(types.alignUp(rows, atom_rows) / mxfp8_block)),
+            launch(kid, try types.toU32(types.alignUp(width, atom_rows)) / swizzled.tile, try gridY(types.alignUp(rows, atom_rows) / mxfp8_block), res.has_pdl),
     };
 }
 
@@ -130,7 +142,9 @@ pub fn selectQuantizeFp8(
     rows: u64,
     width: u64,
 ) !QuantizeFp8Plan {
-    if (dev.sm_arch < 89) return error.UnsupportedArch;
+    const gen = dev.smGen() orelse return error.UnsupportedArch;
+    const res = gen.resources();
+    if (!res.has_fp8) return error.UnsupportedArch;
     _ = try types.toU32(rows);
     _ = try types.toU32(width);
     switch (granularity) {
@@ -145,20 +159,17 @@ pub fn selectQuantizeFp8(
                 swizzledId(.rowwise, elem, false);
             const held = width <= held_rowwise_max_width;
             const grid = if (held) rows else types.ceilDiv(rows, swizzled_threads / 32);
-            return .{ .kernel_id = kid, .launch = launch(kid, try types.toGridDim(grid), 1), .held = held };
+            return .{ .kernel_id = kid, .launch = launch(kid, try types.toGridDim(grid), 1, res.has_pdl), .held = held };
         },
         .tensorwise => {
             const gx = @max(1, try chunkGrid(rows * (width / 8), linear_quantize_threads));
             const kid = linearId(.tensorwise, elem, false);
-            var plan: QuantizeFp8Plan = .{ .kernel_id = kid, .launch = launch(kid, gx, 1) };
+            var plan: QuantizeFp8Plan = .{ .kernel_id = kid, .launch = launch(kid, gx, 1, res.has_pdl) };
             if (dynamic_tensorwise) {
-                const use_pdl = dev.sm_arch >= 90;
                 const amax = linearId(.amax, elem, false);
-                plan.launch.pdl = use_pdl;
                 plan.amax_kernel_id = amax;
-                var amax_launch = launch(amax, @intCast(@max(1, @min(gx, 8 * @as(u64, dev.sm_count)))), 1);
-                amax_launch.pdl = use_pdl;
-                plan.amax_launch = amax_launch;
+                const amax_wave_ctas = @as(u64, res.maxCtasForThreads(linear_quantize_threads)) * @as(u64, @max(1, dev.sm_count));
+                plan.amax_launch = launch(amax, @intCast(@max(1, @min(gx, amax_wave_ctas))), 1, res.has_pdl);
             }
             return plan;
         },
@@ -170,15 +181,16 @@ pub fn selectQuantizeFp8(
                     try types.toGridDim(types.ceilDiv(rows, block128_tile) * (width / block128_tile))
                 else
                     try chunkGrid(rows * (width / 8), linear_quantize_threads);
-                return .{ .kernel_id = kid, .launch = launch(kid, gx, 1) };
+                return .{ .kernel_id = kid, .launch = launch(kid, gx, 1, res.has_pdl) };
             }
             if (tile) {
+                if (rows % block128_tile != 0) return error.InvalidShapeAlignment;
                 const kid = swizzledId(.tile128, elem, e8m0);
                 const gx = try types.toGridDim(atom_blocks * types.ceilDiv(width, atom_blocks * block128_tile));
-                return .{ .kernel_id = kid, .launch = launch(kid, gx, try gridY(rows / block128_tile)) };
+                return .{ .kernel_id = kid, .launch = launch(kid, gx, try gridY(rows / block128_tile), res.has_pdl) };
             }
             const kid = swizzledId(.block128, elem, e8m0);
-            return .{ .kernel_id = kid, .launch = launch(kid, try swizzledGrid(rows, width, block128_tile), 1) };
+            return .{ .kernel_id = kid, .launch = launch(kid, try blockQuantizerGrid(gen, elem, rows, width, block128_tile), 1, res.has_pdl) };
         },
     }
 }

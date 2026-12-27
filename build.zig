@@ -668,6 +668,17 @@ fn buildTestHost(
         }),
     });
     step.dependOn(&b.addRunArtifact(report_gen_tests).step);
+
+    const cupti_timer_tests = b.addTest(.{
+        .name = "cupti_timer_tests",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/cupti_timer.zig"),
+            .target = host_target,
+            .optimize = host_optimize,
+            .link_libc = true,
+        }),
+    });
+    step.dependOn(&b.addRunArtifact(cupti_timer_tests).step);
 }
 
 /// Mixed-architecture bundles include a separate ELF image for each target.

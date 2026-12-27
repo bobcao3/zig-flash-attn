@@ -311,15 +311,7 @@ pub fn copyPeer(destination: u32, source: anytype, comptime bytes: u32, barrier:
         : .{ .memory = true });
 }
 
-pub fn waitBulkReadsPending(comptime pending: u32) void {
-    nvptx.cp_async_bulk.waitGroup(pending, true);
-}
-
 pub const commitBulkGroup = nvptx.cp_async_bulk.commitGroup;
-
-pub fn waitBulkReads() void {
-    nvptx.cp_async_bulk.waitGroup(0, true);
-}
 
 pub fn copyBoxCtaGroup(
     map: *const TensorMap,

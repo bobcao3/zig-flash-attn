@@ -19,7 +19,7 @@ pub const Quantizer = enum {
 
 pub const threads = 256;
 pub const narrow_row_threads = 128;
-pub const column_threads = 512;
+pub const column_threads = 256;
 pub const chunk_values = 16;
 pub const tile = 128;
 pub const row_chunks = 4;

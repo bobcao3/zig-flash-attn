@@ -87,8 +87,6 @@ pub fn FlashAttnBwdSm100TwoCta(
         pub const tmem_warps: u32 = (2 << other_warp) - 1;
         pub const tmem_allocator_warp: u32 = other_warp;
         pub const tmem_barrier: nvptx.NamedBarrier = @fromBackingInt(2);
-        pub const fenceTmemBeforeSync = tcgen05.fenceBeforeSync;
-        pub const fenceTmemAfterSync = tcgen05.fenceAfterSync;
         pub const roles = .{
             .{ runReduce, reduce_warps, Sm100BwdTiling.num_regs.reduce },
             .{ runCompute, compute_warps, Sm100BwdTiling.num_regs.compute },
@@ -201,15 +199,15 @@ pub fn FlashAttnBwdSm100TwoCta(
                 }
                 mbarrier.pipelineInitFence();
             }
-            elect.reconverge();
+            nvptx.barWarpSync(.all);
         }
 
         pub fn finish() void {
-            tcgen05.fenceBeforeSync();
+            nvptx.tcgen05.fence(.before_thread_sync);
             cluster.sync();
             if (thread.warp() == other_warp) {
-                tcgen05.fenceAfterSync();
-                tcgen05.deallocate2Sm(tmem_base, tcgen05.capacity);
+                nvptx.tcgen05.fence(.after_thread_sync);
+                tcgen05.deallocate(.two, tmem_base, tcgen05.capacity);
             }
         }
 
@@ -281,7 +279,7 @@ pub fn FlashAttnBwdSm100TwoCta(
                     cluster.rankIn2Cta() * half_columns, head, row, batch,
                 });
             }
-            elect.reconverge();
+            nvptx.barWarpSync(.all);
         }
 
         fn copyClearedColumns(
@@ -308,7 +306,7 @@ pub fn FlashAttnBwdSm100TwoCta(
                     .count = half_boxes,
                 }, tile, map, tma_full, .{ cluster.rankIn2Cta() * half_columns, head, row, batch });
             }
-            elect.reconverge();
+            nvptx.barWarpSync(.all);
             mbarrier.wait(.cta, tma_full, phase);
             clearRows(tile, rows, valid);
             nvptx.barWarpSync(.all);
@@ -316,7 +314,7 @@ pub fn FlashAttnBwdSm100TwoCta(
                 cluster.leaderAddress(full),
                 bytes,
             );
-            elect.reconverge();
+            nvptx.barWarpSync(.all);
         }
 
         fn runLoad(params: BackwardParams, args: Args) void {
@@ -339,7 +337,7 @@ pub fn FlashAttnBwdSm100TwoCta(
                     .{ 0, work.kv_head, key_row, batch },
                 );
             }
-            elect.reconverge();
+            nvptx.barWarpSync(.all);
             var cleared: u32 = 0;
             var walk: Work.Walk = .{ .segment = work };
             var index: u32 = 0;
@@ -366,7 +364,7 @@ pub fn FlashAttnBwdSm100TwoCta(
                         .{ 0, work.kv_head, key_row, batch },
                     );
                 }
-                elect.reconverge();
+                nvptx.barWarpSync(.all);
                 if (index == 0) {
                     const valid_keys = SeqlenInfoQK.rowsBeforeEnd(
                         params.cu_seqlens_k,
@@ -410,7 +408,7 @@ pub fn FlashAttnBwdSm100TwoCta(
                         .{ 0, step.head, own_row, batch },
                     );
                 }
-                elect.reconverge();
+                nvptx.barWarpSync(.all);
                 const valid = SeqlenInfoQK.rowsBeforeEnd(
                     params.cu_seqlens_q,
                     params.num_batch,
@@ -543,7 +541,7 @@ pub fn FlashAttnBwdSm100TwoCta(
         fn mmaDv(tmem: u32, index: u32) void {
             mbarrier.wait(.cta, &p_ready, index);
             mbarrier.wait(.cta, &do_t_full, index);
-            tcgen05.fenceAfterSync();
+            nvptx.tcgen05.fence(.after_thread_sync);
             mmaGradient(tmem, dv_column, s_column, comptime groupOffsets(
                 query_rows - queries_per_compute_group / 2,
             ), &tiles.do_t, index > 0);
@@ -553,7 +551,7 @@ pub fn FlashAttnBwdSm100TwoCta(
         fn mmaDk(tmem: u32, index: u32) void {
             mbarrier.wait(.cta, &ds_ready, index);
             mbarrier.wait(.cta, &qt_full, index);
-            tcgen05.fenceAfterSync();
+            nvptx.tcgen05.fence(.after_thread_sync);
             mmaGradient(
                 tmem,
                 dk_column,
@@ -567,7 +565,7 @@ pub fn FlashAttnBwdSm100TwoCta(
 
         fn mmaDq(tmem: u32, index: u32) void {
             mbarrier.wait(.cta, &exchange_ready, index);
-            tcgen05.fenceAfterSync();
+            nvptx.tcgen05.fence(.after_thread_sync);
             tcgen05.mmaSsSteps2Sm(
                 &comptime tcgen05.rowOffsets(cluster_keys / 16, ds_row_bytes),
                 &comptime tcgen05.rowOffsets(cluster_keys / 16, swizzle_bytes),
@@ -595,17 +593,17 @@ pub fn FlashAttnBwdSm100TwoCta(
             const work = decodeWork(params) orelse return;
             const steps = work.remainingIterations(params);
             if (cluster.rankIn2Cta() != 0 or steps == 0) return;
-            tcgen05.fenceAfterSync();
+            nvptx.tcgen05.fence(.after_thread_sync);
             const tmem = tmem_base;
             mbarrier.wait(.cta, &k_full, 0);
             mbarrier.wait(.cta, &q_full, 0);
-            tcgen05.fenceAfterSync();
+            nvptx.tcgen05.fence(.after_thread_sync);
             mmaTransposedScores(tmem, s_column, &tiles.k, &tiles.q);
             tcgen05.commit(.cta_group_2, &s_full);
             tcgen05.commit(.cta_group_2, &q_empty);
             mbarrier.wait(.cta, &v_full, 0);
             mbarrier.wait(.cta, &do_full, 0);
-            tcgen05.fenceAfterSync();
+            nvptx.tcgen05.fence(.after_thread_sync);
             mmaTransposedScores(tmem, dp_column, &tiles.v, &tiles.do);
             tcgen05.commit(.cta_group_2, &dp_full);
             tcgen05.commit(.cta_group_2, &do_empty);
@@ -616,13 +614,13 @@ pub fn FlashAttnBwdSm100TwoCta(
                 const next = index + 1;
                 mbarrier.wait(.cta, &q_full, next);
                 if (index > 0) mbarrier.wait(.cta, &dq_empty, index - 1);
-                tcgen05.fenceAfterSync();
+                nvptx.tcgen05.fence(.after_thread_sync);
                 mmaTransposedScores(tmem, s_column, &tiles.k, &tiles.q);
                 tcgen05.commit(.cta_group_2, &s_full);
                 tcgen05.commit(.cta_group_2, &q_empty);
                 mmaDk(tmem, index);
                 mbarrier.wait(.cta, &do_full, next);
-                tcgen05.fenceAfterSync();
+                nvptx.tcgen05.fence(.after_thread_sync);
                 mmaTransposedScores(tmem, dp_column, &tiles.v, &tiles.do);
                 tcgen05.commit(.cta_group_2, &dp_full);
                 tcgen05.commit(.cta_group_2, &do_empty);
@@ -653,7 +651,7 @@ pub fn FlashAttnBwdSm100TwoCta(
             upper: i32,
         ) [pieces]@Vector(16, u32) {
             const dp = tcgen05.loadPieces(pieces, dp_address);
-            tcgen05.waitLoad();
+            nvptx.tcgen05.waitSyncAligned(.ld);
             var words: [pieces]@Vector(16, u32) = undefined;
             inline for (0..pieces) |piece_index| {
                 const piece: u32 = piece_index;
@@ -697,12 +695,12 @@ pub fn FlashAttnBwdSm100TwoCta(
                 const first =
                     (cluster.rankIn2Cta() * key_rows + (thread.warp() % 4) * 32) * ds_row_chunks;
                 const barrier = cluster.peerAddress(&exchange_full);
-                cluster.arriveExpectTx(barrier, bytes);
+                nvptx.mbarrier.arriveExpectTxCluster(barrier, bytes, null);
                 tma.copyPeer(cluster.peerAddress(&tiles.ds[first]), &tiles.exchange[
                     (thread.warp() % 4) * 32 * ds_row_chunks
                 ], bytes, barrier);
             }
-            elect.reconverge();
+            nvptx.barWarpSync(.all);
         }
 
         fn reduceDkvPartial(
@@ -760,17 +758,17 @@ pub fn FlashAttnBwdSm100TwoCta(
                 );
                 tma.commitBulkGroup();
             }
-            elect.reconverge();
+            nvptx.barWarpSync(.all);
         }
 
         fn waitStoreReads() void {
-            if (elect.oneSync()) tma.waitBulkReads();
-            elect.reconverge();
+            if (elect.oneSync()) nvptx.cp_async_bulk.waitGroup(0, true);
+            nvptx.barWarpSync(.all);
         }
 
         fn epilogueDkv(params: BackwardParams, args: Args, work: Work) void {
             mbarrier.wait(.cta, if (columnGroup() == 0) &dv_full else &dk_full, 0);
-            tcgen05.fenceAfterSync();
+            nvptx.tcgen05.fence(.after_thread_sync);
             const values_column: u32 = if (columnGroup() == 0) dv_column else dk_column;
             const pointer = if (columnGroup() == 0) params.dv else params.dk;
             const scale: f32 = if (columnGroup() == 0) 1 else params.softmax_scale;
@@ -780,11 +778,11 @@ pub fn FlashAttnBwdSm100TwoCta(
                 !accumulate and (thread.warp() % 4) * box_rows + box_rows <= ownKeys(work);
             inline for (0..padded / tcgen05.piece_columns) |chunk_index| {
                 const chunk: u32 = chunk_index;
-                const piece = tcgen05.load(tcgen05.piece_columns, tcgen05.warpAddress(
+                const piece = tcgen05.load(f32, .@"32x32b", tcgen05.piece_columns, .none, tcgen05.warpAddress(
                     tmem_base,
                     values_column + chunk * tcgen05.piece_columns,
                 ));
-                tcgen05.waitLoad();
+                nvptx.tcgen05.waitSyncAligned(.ld);
                 if (boxed) {
                     const box = chunk_index * tcgen05.piece_columns / box_columns;
                     const first_chunk = ((chunk_index * tcgen05.piece_columns) % box_columns) / 8;
@@ -867,10 +865,10 @@ pub fn FlashAttnBwdSm100TwoCta(
                     queries_per_compute_group, .all);
                 if (!inter_sequence) mbarrier.wait(.cta, &vectors_full[slot], index / 2);
                 mbarrier.wait(.cta, &s_full, index);
-                tcgen05.fenceAfterSync();
+                nvptx.tcgen05.fence(.after_thread_sync);
                 const scores = tcgen05.loadColumns(queries_per_compute_group, s_address);
-                tcgen05.waitLoad();
-                tcgen05.fenceBeforeSync();
+                nvptx.tcgen05.waitSyncAligned(.ld);
+                nvptx.tcgen05.fence(.before_thread_sync);
                 mbarrier.arrive(.leader_cta, &s_read);
                 const lse_negated =
                     tiles.lse_negated[slot][vectors..][0 .. queries_per_compute_group / 4];
@@ -881,8 +879,8 @@ pub fn FlashAttnBwdSm100TwoCta(
                     queries_per_compute_group,
                     probabilities,
                 ));
-                tcgen05.waitStore();
-                tcgen05.fenceBeforeSync();
+                nvptx.tcgen05.waitSyncAligned(.st);
+                nvptx.tcgen05.fence(.before_thread_sync);
                 mbarrier.arrive(.leader_cta, &p_ready);
                 if (f32x2.warpHasPivot(probabilities)) excludePivots(
                     params,
@@ -891,7 +889,7 @@ pub fn FlashAttnBwdSm100TwoCta(
                     &probabilities,
                 );
                 mbarrier.wait(.cta, &dp_full, index);
-                tcgen05.fenceAfterSync();
+                nvptx.tcgen05.fence(.after_thread_sync);
                 const dpsum_negated =
                     tiles.dpsum_negated[slot][vectors..][0 .. queries_per_compute_group / 4];
                 const words =
@@ -899,9 +897,9 @@ pub fn FlashAttnBwdSm100TwoCta(
                 mbarrier.arrive(.warp_synced, &vectors_empty[slot]);
                 if (index > 0) mbarrier.wait(.cta, &ds_empty, index - 1);
                 storeDs(words);
-                tcgen05.waitStore();
+                nvptx.tcgen05.waitSyncAligned(.st);
                 nvptx.fenceProxyAsync(.shared);
-                tcgen05.fenceBeforeSync();
+                nvptx.tcgen05.fence(.before_thread_sync);
                 if (group != cluster.rankIn2Cta()) sendDsExchange();
                 mbarrier.arrive(.warp_synced, &ds_stored);
                 mbarrier.arrive(.leader_cta, &ds_ready);
@@ -910,7 +908,7 @@ pub fn FlashAttnBwdSm100TwoCta(
         }
 
         pub fn runCompute(params: BackwardParams, args: Args) void {
-            tcgen05.fenceAfterSync();
+            nvptx.tcgen05.fence(.after_thread_sync);
             const work = decodeWork(params) orelse return;
             if (tiling.pdl) nvptx.griddepcontrol(.wait);
             if (work.remainingIterations(params) == 0) {
@@ -942,7 +940,7 @@ pub fn FlashAttnBwdSm100TwoCta(
         }
 
         pub fn runReduce(params: BackwardParams, args: Args) void {
-            tcgen05.fenceAfterSync();
+            nvptx.tcgen05.fence(.after_thread_sync);
             const work = decodeWork(params) orelse return;
             const steps = work.remainingIterations(params);
             if (steps == 0) return;
@@ -960,15 +958,15 @@ pub fn FlashAttnBwdSm100TwoCta(
                 mbarrier.wait(.cta, &ds_stored, index);
                 addPivotSum(params, walk.segment, step);
                 mbarrier.wait(.cta, &dq_full, index);
-                tcgen05.fenceAfterSync();
+                nvptx.tcgen05.fence(.after_thread_sync);
                 const values = tcgen05.loadColumns(half_columns, dq_address);
-                tcgen05.waitLoad();
-                tcgen05.fenceBeforeSync();
+                nvptx.tcgen05.waitSyncAligned(.ld);
+                nvptx.tcgen05.fence(.before_thread_sync);
                 mbarrier.arrive(.leader_cta, &dq_empty);
                 inline for (0..half_columns / dq_reduce_ncol) |chunk_index| {
                     const chunk: u32 = chunk_index;
-                    if (elect.oneSync()) tma.waitBulkReads();
-                    elect.reconverge();
+                    if (elect.oneSync()) nvptx.cp_async_bulk.waitGroup(0, true);
+                    nvptx.barWarpSync(.all);
                     tma.stageReduceRow(
                         reduce_chunks,
                         staging,
@@ -989,11 +987,11 @@ pub fn FlashAttnBwdSm100TwoCta(
                         );
                         tma.commitBulkGroup();
                     }
-                    elect.reconverge();
+                    nvptx.barWarpSync(.all);
                 }
             }
-            if (elect.oneSync()) tma.waitBulkReads();
-            elect.reconverge();
+            if (elect.oneSync()) nvptx.cp_async_bulk.waitGroup(0, true);
+            nvptx.barWarpSync(.all);
         }
 
         pub const Kernel = WarpSpecializedKernel(BackwardParams, @This());

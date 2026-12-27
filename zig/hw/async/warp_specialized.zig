@@ -33,13 +33,13 @@ pub fn WarpSpecializedKernel(comptime Params: type, comptime Roles: type) type {
             Roles.initialize();
             if (@hasDecl(Roles, "tmem_warps") and thread.warp() == Roles.tmem_allocator_warp) {
                 Roles.allocateTmem();
-                Roles.fenceTmemBeforeSync();
+                nvptx.tcgen05.fence(.before_thread_sync);
             }
             mbarrier.pipelineInitArrive(Roles.init_scope);
             const initializes = thread.warp() == Roles.initializer_warp;
             if (initializes) {
                 if (elect.oneSync()) tma.prefetchMaps(args);
-                elect.reconverge();
+                nvptx.barWarpSync(.all);
             }
             mbarrier.pipelineInitWait(
                 Roles.init_scope,
@@ -53,22 +53,16 @@ pub fn WarpSpecializedKernel(comptime Params: type, comptime Roles: type) type {
                     const tmem_threads = comptime @as(u32, @popCount(Roles.tmem_warps)) * 32;
                     nvptx.barrierSyncAligned(Roles.tmem_barrier, tmem_threads);
                 }
-                Roles.fenceTmemAfterSync();
+                nvptx.tcgen05.fence(.after_thread_sync);
             }
             comptime var first_warp: u32 = 0;
             inline for (Roles.roles) |role| {
                 const runRole, const warps, const registers = role;
                 if (thread.warp() >= first_warp and thread.warp() < first_warp + warps) {
                     if (registers > Roles.max_registers) {
-                        asm volatile (std.fmt.comptimePrint(
-                                "setmaxnreg.inc.sync.aligned.u32 {d};",
-                                .{registers},
-                            ));
+                        cluster.setMaxRegisters(.inc, registers);
                     } else if (registers < Roles.max_registers) {
-                        asm volatile (std.fmt.comptimePrint(
-                                "setmaxnreg.dec.sync.aligned.u32 {d};",
-                                .{registers},
-                            ));
+                        cluster.setMaxRegisters(.dec, registers);
                     }
                     runRole(params, args);
                 }

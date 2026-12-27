@@ -637,7 +637,7 @@ pub fn TableKernel(comptime block_rows: []const u32, comptime summarize: bool) t
         ) callconv(.{ .nvptx_kernel = .{
             .required_work_group_size = .{ .x = table_threads },
         } }) void {
-            if (comptime nvptx.gpu.sm >= 90) nvptx.griddepcontrol(.launch_dependents);
+            if (comptime hw_base.arch.has_pdl) nvptx.griddepcontrol(.launch_dependents);
             const sequences: Sequences = .{
                 .cu_seqlens_q = @ptrFromInt(cu_seqlens_q),
                 .cu_seqlens_k = @ptrFromInt(cu_seqlens_k),

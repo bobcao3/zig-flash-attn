@@ -13,7 +13,7 @@ const forward_tiling = variant.tiling;
 const Forward = tcgen05.fwd.FlashAttnFwdSm100(forward_tiling, variant.specialization);
 
 fn launch(params: ForwardParams, args: Forward.Args) void {
-    if (variant.specialization.scheduler_metadata) nvptx.griddepcontrol(.wait);
+    nvptx.griddepcontrol(.wait);
     Forward.Kernel.run(params, args);
     Forward.finish();
 }

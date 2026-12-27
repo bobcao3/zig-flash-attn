@@ -2,9 +2,10 @@ const std = @import("std");
 const nvptx = std.nvptx;
 const configs = @import("configs");
 const hw_base = @import("hw_base");
+const arch = hw_base.arch;
 const bf16 = hw_base.bf16;
-const cache = hw_base.cache;
 const fp8 = hw_base.fp8;
+const vec256 = hw_base.vec256;
 const warp = hw_base.warp;
 const configurations = configs.ops.rms_norm;
 const pair = hw_base.pair;
@@ -45,10 +46,11 @@ pub fn RmsNorm(comptime options: Options, comptime size: Size) type {
         const weight_element: Element = if (options.weight == .f32) .f32 else .bf16;
         const residual_element: Element = if (options.residual == .f32) .f32 else .bf16;
         /// A work item with at most two chunks loads its values of `w` and `r` together with its
-        /// values of `x`, so that the loads overlap. With four or more chunks, only the FP8
-        /// outputs without a residual preload them to avoid register spills; otherwise each slot
-        /// loads `w` and `r` after the reduction.
-        const preloaded = size.chunks_per_thread <= 2 or (quantized and options.residual == .none);
+        /// values of `x`, so that the loads overlap. With four or more chunks, FP8 outputs without
+        /// a residual preload BF16 weights (overlapping `w` with `x`), while FP32 weights above 4
+        /// chunks load from read-only cache after the reduction to prevent register spills.
+        const preloaded = size.chunks_per_thread <= 2 or
+            (quantized and options.residual == .none and (options.weight != .f32 or size.chunks_per_thread <= 4));
         /// A work item of four or more chunks spends enough instructions per row that removing the
         /// bounds checks of whole rows pays.
         const whole_path = size.chunks_per_thread >= 4;
@@ -139,7 +141,7 @@ pub fn RmsNorm(comptime options: Options, comptime size: Size) type {
             return struct {
                 row: u32,
                 lane: u32,
-                policy: cache.Policy,
+                policy: nvptx.cache.CachePolicy,
                 threads_per_row: u32,
                 /// The number of chunks of the row of `x`, or 0 past the last row.
                 chunks: u32,
@@ -195,7 +197,7 @@ pub fn RmsNorm(comptime options: Options, comptime size: Size) type {
             return .{
                 .row = row,
                 .lane = @workItemId(0),
-                .policy = if (share_policy) cache.evictFirst() else undefined,
+                .policy = if (share_policy) nvptx.cache.createpolicy(.evict_first, null, 1.0) else undefined,
                 .threads_per_row = @workGroupSize(0),
                 .chunks = if (row < rows) width / values_per_slot else 0,
             };
@@ -227,7 +229,7 @@ pub fn RmsNorm(comptime options: Options, comptime size: Size) type {
             epsilon: f32,
         ) callconv(.{ .nvptx_kernel = .{
             .max_work_group_size = .{ .x = size.threads },
-            .max_registers_per_work_item = if (nvptx.gpu.sm >= 100) size.max_registers else null,
+            .max_registers_per_work_item = if (arch.sm >= 100) size.max_registers else null,
         } }) void {
             @setEvalBranchQuota(20_000);
             const row = @workGroupId(0) * @workGroupSize(1) + @workItemId(1);
@@ -254,6 +256,7 @@ pub fn RmsNorm(comptime options: Options, comptime size: Size) type {
             };
             // Every work item of a work group takes the same branch, so that the barriers of the
             // row reduction stay aligned (PTX ISA 9.7.13.1).
+            if (comptime arch.has_pdl) nvptx.griddepcontrol(.wait);
             const whole_rows = (@workGroupId(0) + 1) * @workGroupSize(1) <= rows;
             if (whole_path and whole_rows and position.threads_per_row * slots * values_per_slot == width) {
                 processRow(position.asWhole(), inputs, operands);
@@ -307,7 +310,11 @@ pub fn RmsNorm(comptime options: Options, comptime size: Size) type {
                 return quantizeGroups(position, loaded_x, inv_rms, a, factors, codes, y_scales, y_scale_stride);
             }
             if (options.output == .fp8_tensorwise) {
-                return quantizeTensorwise(position, loaded_x, inv_rms, a, factors, codes, y_scales[0]);
+                const scale = nvptx.cache.loadNonCoherent(.cache_all_levels, &y_scales[0]);
+                return quantizeTensorwise(position, loaded_x, inv_rms, a, factors, codes, scale);
+            }
+            if (comptime (options.output == .bf16 or options.output == .f32)) {
+                if (comptime arch.has_pdl) nvptx.griddepcontrol(.launch_dependents);
             }
             inline for (loaded_x, 0..) |x_bits, slot| {
                 const chunk = position.chunk(slot);
@@ -323,6 +330,7 @@ pub fn RmsNorm(comptime options: Options, comptime size: Size) type {
                     },
                     .fp8_tensorwise, .fp8_rowwise => unreachable,
                     .fp8_blockwise, .fp8_blockwise_e8m0 => {
+                        comptime std.debug.assert(slots == 1);
                         var words: Packed(.bf16) = @splat(0);
                         if (holds) words = outputBf16(x_bits, inv_rms, a, factors, position, slot);
                         const amax = fp8.maxNanOverLanes(fp8.amaxOfBf16(words), chunks_per_scale_group);
@@ -330,12 +338,17 @@ pub fn RmsNorm(comptime options: Options, comptime size: Size) type {
                             fp8.e8m0OfBf16Amax(amax)
                         else
                             fp8.scaleOf(scale_format, amax);
+                        if (comptime arch.has_pdl) nvptx.griddepcontrol(.launch_dependents);
                         if (holds) {
                             const quantizer = fp8.Quantizer(scale_format).init(group_scale);
-                            codes[chunk] = quantizer.codes(words);
+                            nvptx.cache.store(.{ .operator = .cache_streaming }, &codes[chunk], quantizer.codes(words));
                             if (chunk % chunks_per_scale_group == 0) {
                                 const scale_group_index: u64 = chunk / chunks_per_scale_group;
-                                y_scales[scale_group_index * y_scale_stride + row] = group_scale;
+                                nvptx.cache.store(
+                                    .{ .operator = .cache_streaming },
+                                    &y_scales[scale_group_index * y_scale_stride + row],
+                                    group_scale,
+                                );
                             }
                         }
                     },
@@ -393,9 +406,14 @@ pub fn RmsNorm(comptime options: Options, comptime size: Size) type {
             };
             const group_lane = position.lane % chunks_per_scale_group;
             const first_chunk = position.lane - group_lane + group_lane * position.threads_per_row;
+            if (comptime arch.has_pdl) nvptx.griddepcontrol(.launch_dependents);
             if (group_lane < slots and first_chunk < position.chunks) {
                 const scale_group_index: u64 = first_chunk / chunks_per_scale_group;
-                y_scales[scale_group_index * y_scale_stride + position.row] = own_scale;
+                nvptx.cache.store(
+                    .{ .operator = .cache_streaming },
+                    &y_scales[scale_group_index * y_scale_stride + position.row],
+                    own_scale,
+                );
             }
             const warp_lane = (@workItemId(1) * @workGroupSize(0) + @workItemId(0)) % 32;
             const group_first = warp_lane - warp_lane % scale_block;
@@ -408,7 +426,7 @@ pub fn RmsNorm(comptime options: Options, comptime size: Size) type {
                     }
                     inline for (inv_scales, words, 0..) |inv, word, slot| {
                         if (position.holds(slot)) {
-                            codes[position.chunk(slot)] = quantizeMulCodes(false, word, inv, 1.0);
+                            nvptx.cache.store(.{ .operator = .cache_streaming }, &codes[position.chunk(slot)], quantizeMulCodes(false, word, inv, 1.0));
                         }
                     }
                 } else {
@@ -423,7 +441,7 @@ pub fn RmsNorm(comptime options: Options, comptime size: Size) type {
                     }
                     inline for (inv_scales, prescales, words, 0..) |inv, ps, word, slot| {
                         if (position.holds(slot)) {
-                            codes[position.chunk(slot)] = quantizeMulCodes(true, word, inv, ps);
+                            nvptx.cache.store(.{ .operator = .cache_streaming }, &codes[position.chunk(slot)], quantizeMulCodes(true, word, inv, ps));
                         }
                     }
                 }
@@ -459,7 +477,10 @@ pub fn RmsNorm(comptime options: Options, comptime size: Size) type {
                 amax = fp8.maxNan(amax, fp8.amaxOfBf16(result.*));
             }
             const scale = fp8.scaleOf(.f32, overRow(fp8.maxNan, false, position, amax));
-            if (in_rows and position.lane == 0) row_scale[0] = scale;
+            if (comptime arch.has_pdl) nvptx.griddepcontrol(.launch_dependents);
+            if (in_rows and position.lane == 0) {
+                nvptx.cache.store(.{ .operator = .cache_streaming }, &row_scale[0], scale);
+            }
             const Quantizer = fp8.Quantizer(.f32);
             storeCodes(Quantizer, position, codes, @splat(.init(scale)), results);
         }
@@ -485,15 +506,18 @@ pub fn RmsNorm(comptime options: Options, comptime size: Size) type {
                 }
             }
             const quantizer: fp8.TensorwiseQuantizer = .init(scale);
+            if (comptime arch.has_pdl) nvptx.griddepcontrol(.launch_dependents);
             if (quantizer.isPlainUpTo(fp8.amaxOfBf16(all_words))) {
                 inline for (words, 0..) |word, slot| {
                     if (position.holds(slot)) {
-                        codes[position.chunk(slot)] = quantizer.plainCodes(word);
+                        nvptx.cache.store(.{ .operator = .cache_streaming }, &codes[position.chunk(slot)], quantizer.plainCodes(word));
                     }
                 }
             } else {
                 inline for (words, 0..) |word, slot| {
-                    if (position.holds(slot)) codes[position.chunk(slot)] = quantizer.codes(word);
+                    if (position.holds(slot)) {
+                        nvptx.cache.store(.{ .operator = .cache_streaming }, &codes[position.chunk(slot)], quantizer.codes(word));
+                    }
                 }
             }
         }
@@ -514,12 +538,14 @@ pub fn RmsNorm(comptime options: Options, comptime size: Size) type {
             if (plain) {
                 inline for (quantizers, words, 0..) |quantizer, word, slot| {
                     if (position.holds(slot)) {
-                        codes[position.chunk(slot)] = quantizer.plainCodes(word);
+                        nvptx.cache.store(.{ .operator = .cache_streaming }, &codes[position.chunk(slot)], quantizer.plainCodes(word));
                     }
                 }
             } else {
                 inline for (quantizers, words, 0..) |quantizer, word, slot| {
-                    if (position.holds(slot)) codes[position.chunk(slot)] = quantizer.codes(word);
+                    if (position.holds(slot)) {
+                        nvptx.cache.store(.{ .operator = .cache_streaming }, &codes[position.chunk(slot)], quantizer.codes(word));
+                    }
                 }
             }
         }
@@ -530,8 +556,8 @@ pub fn RmsNorm(comptime options: Options, comptime size: Size) type {
             inv_scale: f32,
             prescale: f32,
         ) fp8.Codes {
-            const inv_pair = pair.splat(inv_scale);
-            const ps_pair = pair.splat(prescale);
+            const inv_pair: Pair = @splat(inv_scale);
+            const ps_pair: Pair = @splat(prescale);
             var quotients: [4]Pair = undefined;
             inline for (&quotients, 0..) |*q, word| {
                 const vals = bf16.unpack(words[word]);
@@ -571,7 +597,7 @@ pub fn RmsNorm(comptime options: Options, comptime size: Size) type {
                             squares[1] = bf16.fmaHalves(1, bits[word], bits[word], squares[1]);
                         }
                     } else {
-                        for (unpack(element, bits)) |values| squares = pair.fma(values, values, squares);
+                        for (unpack(element, bits)) |values| squares = pair.fma(.nearest_even, values, values, squares);
                     }
                 }
             }
@@ -632,8 +658,8 @@ pub fn RmsNorm(comptime options: Options, comptime size: Size) type {
             comptime slot: u32,
         ) SlotPairs {
             const x_values = unpack(options.x, x_bits);
-            const inv_rms_pair = pair.splat(inv_rms);
-            const a_inv_rms_pair = pair.splat(a * inv_rms);
+            const inv_rms_pair: Pair = @splat(inv_rms);
+            const a_inv_rms_pair: Pair = @splat(a * inv_rms);
             const w_values: SlotPairs = if (options.weight == .none)
                 undefined
             else
@@ -647,31 +673,38 @@ pub fn RmsNorm(comptime options: Options, comptime size: Size) type {
                 const scale = if (options.weight == .none)
                     a_inv_rms_pair
                 else
-                    pair.fma(w_values[index], inv_rms_pair, a_inv_rms_pair);
+                    pair.fma(.nearest_even, w_values[index], inv_rms_pair, a_inv_rms_pair);
                 result.* = if (options.residual == .none)
                     pair.mul(x_pair, scale)
                 else
-                    pair.fma(x_pair, scale, r_values[index]);
+                    pair.fma(.nearest_even, x_pair, scale, r_values[index]);
             }
             return results;
         }
 
-        /// Read-once inputs bypass L1 and use L2 evict-first.
-        inline fn loadPart(comptime streaming: bool, start: anytype, i: u32, policy: cache.Policy) std.meta.Elem(@TypeOf(start)) {
-            return if (streaming) cache.loadStreaming(start, i, policy) else start[i];
+        /// Read-once inputs bypass L1 and use L2 evict-first; broadcast weights use read-only cache.
+        inline fn loadPart(comptime streaming: bool, start: anytype, i: u32, policy: nvptx.cache.CachePolicy) std.meta.Elem(@TypeOf(start)) {
+            return if (streaming)
+                nvptx.cache.loadWithPolicy(.{ .l1_eviction_priority = .no_allocate }, &start[i], policy)
+            else
+                nvptx.cache.loadNonCoherent(.cache_all_levels, &start[i]);
         }
 
-        inline fn load(comptime element: Element, comptime streaming: bool, start: anytype, chunk: u32, shared: cache.Policy) Packed(element) {
-            const policy = if (streaming and !share_policy) cache.evictFirst() else shared;
+        inline fn load(comptime element: Element, comptime streaming: bool, start: anytype, chunk: u32, shared: nvptx.cache.CachePolicy) Packed(element) {
+            const policy = if (streaming and !share_policy) nvptx.cache.createpolicy(.evict_first, null, 1.0) else shared;
             switch (Packed(element)) {
                 HalfChunk => {
                     const halves: [*]allowzero addrspace(.global) const HalfChunk = @ptrCast(start);
                     return loadPart(streaming, halves, chunk, policy);
                 },
                 Chunk => return loadPart(streaming, start, chunk, policy),
-                else => return .{
-                    loadPart(streaming, start, 2 * chunk, policy),
-                    loadPart(streaming, start, 2 * chunk + 1, policy),
+                else => {
+                    const base: [*]addrspace(.global) const Chunk = @ptrCast(start);
+                    const aligned32 = (@intFromPtr(base) & 31) == 0;
+                    return if (streaming)
+                        vec256.loadWithPolicy(.{ .l1_eviction_priority = .no_allocate }, base + 2 * chunk, policy, aligned32)
+                    else
+                        vec256.load(.{ .operator = .cache_all_levels }, base + 2 * chunk, aligned32);
                 },
             }
         }
@@ -685,12 +718,12 @@ pub fn RmsNorm(comptime options: Options, comptime size: Size) type {
             switch (Packed(element)) {
                 HalfChunk => {
                     const halves: [*]allowzero addrspace(.global) HalfChunk = @ptrCast(start);
-                    halves[chunk] = bits;
+                    nvptx.cache.store(.{ .operator = .cache_streaming }, &halves[chunk], bits);
                 },
-                Chunk => start[chunk] = bits,
+                Chunk => nvptx.cache.store(.{ .operator = .cache_streaming }, &start[chunk], bits),
                 else => {
-                    start[2 * chunk] = bits[0];
-                    start[2 * chunk + 1] = bits[1];
+                    const base: [*]addrspace(.global) Chunk = @ptrCast(start);
+                    vec256.store(.{ .operator = .cache_streaming }, base + 2 * chunk, bits, (@intFromPtr(base) & 31) == 0);
                 },
             }
         }

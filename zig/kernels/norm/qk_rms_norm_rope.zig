@@ -8,9 +8,10 @@ const nvptx = std.nvptx;
 const math = nvptx.math;
 const configs = @import("configs");
 const hw_base = @import("hw_base");
+const arch = hw_base.arch;
 const bf16 = hw_base.bf16;
-const cache = hw_base.cache;
 const pair = hw_base.pair;
+const vec256 = hw_base.vec256;
 const warp = hw_base.warp;
 const configurations = configs.ops.qk_rms_norm_rope;
 
@@ -25,13 +26,17 @@ const kernel_convention: std.builtin.CallingConvention = .{ .nvptx_kernel = .{
 /// Rotate a BF16 pair without contracting multiply-adds.
 inline fn rotate(word: u32, cosine: f32, sine: f32) u32 {
     const x = bf16.unpack(word);
-    const a = pair.mul(pair.splat(x[0]), .{ cosine, sine });
-    const b = pair.mul(pair.splat(x[1]), .{ sine, cosine });
-    return bf16.pack(math.subF32(.nearest_even, .{}, a[0], b[0]), math.addF32(.nearest_even, .{}, a[1], b[1]));
+    const a = pair.mul(@splat(x[0]), .{ cosine, sine });
+    const b = pair.mul(@splat(x[1]), .{ sine, cosine });
+    const r = pair.add(a, .{ -b[0], b[1] });
+    return bf16.pack(r[0], r[1]);
 }
 
 /// Scale and round before rotating. A partial RoPE may end inside any chunk.
+/// Set `pin_rope` in standalone kernels to pin shared RoPE tables in L2 (`evict_last`);
+/// fused GEMM epilogues pass `false` to avoid adding a live 64-bit policy register.
 pub inline fn applyRopeChunk(
+    comptime pin_rope: bool,
     chunk: Words,
     coeff: f32,
     rope_addr: u64,
@@ -41,15 +46,23 @@ pub inline fn applyRopeChunk(
 ) Words {
     var out: Words = undefined;
     inline for (0..4) |p| {
-        const scaled = pair.mul(bf16.unpack(chunk[p]), pair.splat(coeff));
+        const scaled = pair.mul(bf16.unpack(chunk[p]), @splat(coeff));
         out[p] = bf16.pack(scaled[0], scaled[1]);
     }
     if (first >= rope_width) return out;
     const addr = rope_addr + (row * rope_width + first) * @sizeOf(f32);
     if (first + chunk_values <= rope_width and addr % 16 == 0) {
-        const rope: [*]addrspace(.global) const F32x4 = @ptrFromInt(addr);
-        const lo = rope[0];
-        const hi = rope[1];
+        const raw = if (pin_rope) blk: {
+            const evict_last = nvptx.cache.createpolicy(.evict_last, null, 1.0);
+            break :blk vec256.loadNonCoherentWithPolicy(
+                .{ .l1_eviction_priority = .evict_last },
+                @ptrFromInt(addr),
+                evict_last,
+                addr % 32 == 0,
+            );
+        } else vec256.loadNonCoherent(.cache_all_levels, @ptrFromInt(addr), addr % 32 == 0);
+        const lo: F32x4 = @bitCast(raw[0]);
+        const hi: F32x4 = @bitCast(raw[1]);
         return .{
             rotate(out[0], lo[0], lo[1]),
             rotate(out[1], lo[2], lo[3]),
@@ -68,9 +81,8 @@ pub inline fn applyRopeChunk(
 pub inline fn sumOfSquaresChunk(comptime lanes: u32, chunk: Words) f32 {
     var sum: f32 = 0;
     inline for (0..4) |i| {
-        const x = bf16.unpack(chunk[i]);
-        const sq = pair.mul(x, x);
-        const rounded = bf16.unpack(bf16.pack(sq[0], sq[1]));
+        const w: nvptx.Bf16x2 = @fromBackingInt(chunk[i]);
+        const rounded = nvptx.Bf16x2.toF32(w.mul(w));
         sum = math.addF32(.nearest_even, .{}, sum, rounded[0]);
         sum = math.addF32(.nearest_even, .{}, sum, rounded[1]);
     }
@@ -106,10 +118,13 @@ pub fn QkRmsNormRope(comptime head_dim: u32) type {
             const chunk = i % (3 * chunks_per_plane);
             const plane = chunk / chunks_per_plane;
             const column = (chunk % chunks_per_plane) * chunk_values;
-            const words = cache.loadWordsCs(z, i);
+            const evict_first = nvptx.cache.createpolicy(.evict_first, null, 1.0);
             const row_words = @as(u64, row) * chunks_per_plane;
+            if (comptime arch.has_pdl) nvptx.griddepcontrol(.wait);
+            const words = nvptx.cache.loadWithPolicy(.{ .l1_eviction_priority = .no_allocate }, &z[i], evict_first);
+            if (comptime arch.has_pdl) nvptx.griddepcontrol(.launch_dependents);
             if (plane == 2) {
-                kv[2 * row_words + chunks_per_plane + column / chunk_values] = words;
+                nvptx.cache.store(.{ .operator = .cache_streaming }, &kv[2 * row_words + chunks_per_plane + column / chunk_values], words);
                 return;
             }
             const sum = sumOfSquaresChunk(lanes, words);
@@ -117,13 +132,16 @@ pub fn QkRmsNormRope(comptime head_dim: u32) type {
             const root = math.rsqrtApproxF32(true, math.addF32(.nearest_even, .{}, mean, eps));
             const head = column / head_dim;
             const bf16_scales: [*]addrspace(.global) const u16 = @ptrCast(qk_scales);
-            const scale = if (scales_bf16 != 0) bf16.toF32(bf16_scales[head]) else qk_scales[head];
+            const scale = if (scales_bf16 != 0)
+                bf16.toF32(nvptx.cache.loadNonCoherent(.cache_all_levels, &bf16_scales[head]))
+            else
+                nvptx.cache.loadNonCoherent(.cache_all_levels, &qk_scales[head]);
             const coefficient = bf16.round(math.mulF32(.nearest_even, .{}, scale, root));
-            const out = applyRopeChunk(words, coefficient, @intFromPtr(rope), row, column % head_dim, rope_width);
+            const out = applyRopeChunk(true, words, coefficient, @intFromPtr(rope), row, column % head_dim, rope_width);
             if (plane == 0) {
-                q[row_words + column / chunk_values] = out;
+                nvptx.cache.store(.{ .operator = .cache_streaming }, &q[row_words + column / chunk_values], out);
             } else {
-                kv[2 * row_words + column / chunk_values] = out;
+                nvptx.cache.store(.{ .operator = .cache_streaming }, &kv[2 * row_words + column / chunk_values], out);
             }
         }
     };

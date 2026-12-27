@@ -30,9 +30,9 @@ pub fn Reduce(comptime recipe: Recipe, comptime epilogue: Epilogue) type {
         /// of `(padded_n / 128, ceil(m / 4))` work groups.
         pub fn kernel(
             partials: [*]addrspace(.global) const Quad,
-            y: [*]addrspace(.global) hw_base.cache.Codes,
+            y: [*]addrspace(.global) @Vector(2, u32),
             bias_addr: u64,
-            residual: [*]addrspace(.global) const [2]u32,
+            residual: [*]addrspace(.global) const @Vector(2, u32),
             scale_a: [*]addrspace(.global) const f32,
             scale_w: [*]addrspace(.global) const f32,
             m: u32,
@@ -53,20 +53,29 @@ pub fn Reduce(comptime recipe: Recipe, comptime epilogue: Epilogue) type {
             const first = schedule.owner(tile * blocks);
             const last = schedule.owner((tile + 1) * blocks - 1);
             if (first == last) return;
-            if (comptime nvptx.gpu.sm >= 90) nvptx.griddepcontrol(.wait);
 
             const quad = @workItemId(0) % threads_per_row;
             const column: u64 = tile * tile_columns + quad * columns_per_thread;
             const row: u64 = @workGroupId(1) * rows_per_work_group + @workItemId(0) / threads_per_row;
             if (column >= n or row >= m) return;
             const first_slot = 2 * first + @intFromBool(schedule.start(first) < tile * blocks);
-            var sum = partials[decode_schedule.partialQuadIndex(first_slot, token_tile, row, quad, threads_per_row)];
+            if (comptime hw_base.arch.has_pdl) nvptx.griddepcontrol(.wait);
+            const evict_first = nvptx.cache.createpolicy(.evict_first, null, 1.0);
+            var sum = nvptx.cache.loadWithPolicy(
+                .{ .l1_eviction_priority = .no_allocate },
+                &partials[decode_schedule.partialQuadIndex(first_slot, token_tile, row, quad, threads_per_row)],
+                evict_first,
+            );
             var c = first + 1;
             while (c <= last) : (c += partials_per_batch) {
                 var loaded: [partials_per_batch]Quad = undefined;
                 inline for (&loaded, 0..) |*partial, i| {
                     if (c + i <= last) {
-                        partial.* = partials[decode_schedule.partialQuadIndex(2 * (c + i), token_tile, row, quad, threads_per_row)];
+                        partial.* = nvptx.cache.loadWithPolicy(
+                            .{ .l1_eviction_priority = .no_allocate },
+                            &partials[decode_schedule.partialQuadIndex(2 * (c + i), token_tile, row, quad, threads_per_row)],
+                            evict_first,
+                        );
                     }
                 }
                 inline for (loaded, 0..) |partial, i| {
@@ -74,26 +83,34 @@ pub fn Reduce(comptime recipe: Recipe, comptime epilogue: Epilogue) type {
                 }
             }
             if (recipe == .fp8_rowwise) {
-                var column_scales: Quad = undefined;
-                inline for (0..columns_per_thread) |e| column_scales[e] = scale_w[column + e];
-                sum = mulRounded(mulRounded(sum, @splat(scale_a[row])), column_scales);
+                const scale_w_quads: [*]addrspace(.global) const Quad = @ptrCast(@alignCast(scale_w));
+                const column_scales = nvptx.cache.loadNonCoherent(.cache_all_levels, &scale_w_quads[column / columns_per_thread]);
+                const row_scale = nvptx.cache.loadNonCoherent(.cache_all_levels, &scale_a[row]);
+                sum = mulRounded(mulRounded(sum, @splat(row_scale)), column_scales);
             }
             if (epilogue == .residual) {
-                sum = addRounded(sum, unpack(residual[(row * n + column) / columns_per_thread]));
+                const res = nvptx.cache.loadWithPolicy(
+                    .{ .l1_eviction_priority = .no_allocate },
+                    &residual[(row * n + column) / columns_per_thread],
+                    evict_first,
+                );
+                sum = addRounded(sum, unpack(res));
             }
             // The residual entry also accepts a bias. Match the whole-tile
             // rounding order and keep the no-bias path free of global reads.
             if (epilogue.addsBias(bias_addr)) {
-                const bias: [*]addrspace(.global) const [2]u32 = @ptrFromInt(bias_addr);
-                sum = addRounded(sum, unpack(bias[column / columns_per_thread]));
+                const bias: [*]addrspace(.global) const @Vector(2, u32) = @ptrFromInt(bias_addr);
+                const bias_pair = nvptx.cache.loadNonCoherent(.cache_all_levels, &bias[column / columns_per_thread]);
+                sum = addRounded(sum, unpack(bias_pair));
             }
-            hw_base.cache.storeCodesCs(y, (row * n + column) / columns_per_thread, .{
+            if (comptime hw_base.arch.has_pdl) nvptx.griddepcontrol(.launch_dependents);
+            nvptx.cache.store(.{ .operator = .cache_streaming }, &y[(row * n + column) / columns_per_thread], .{
                 bf16.pack(sum[0], sum[1]),
                 bf16.pack(sum[2], sum[3]),
             });
         }
 
-        inline fn unpack(pairs: [2]u32) Quad {
+        inline fn unpack(pairs: @Vector(2, u32)) Quad {
             const low = bf16.unpack(pairs[0]);
             const high = bf16.unpack(pairs[1]);
             return .{ low[0], low[1], high[0], high[1] };

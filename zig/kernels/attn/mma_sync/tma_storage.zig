@@ -16,7 +16,6 @@ const tma = hw_async.tma;
 const TensorMap = tma.TensorMap;
 const Layout = tma.Layout;
 const prefetchMaps = tma.prefetchMaps;
-const waitBulkReads = tma.waitBulkReads;
 const reduceBox = tma.reduceBox;
 const commitBulkGroup = tma.commitBulkGroup;
 
@@ -154,7 +153,7 @@ pub fn SharedStorage(
                         if (first < load.tile_count) load.copyTile(load.first_tile + first, first);
                     }
                 }
-                elect.reconverge();
+                nvptx.barWarpSync(.all);
                 mbarrier.pipelineInitWait(.cta, warps * 32, .other);
                 mbarrier.wait(.cta, &query_full, 0);
             }
@@ -165,7 +164,7 @@ pub fn SharedStorage(
                     if (thread.warp() == 0 and stages - 1 < load.tile_count and elect.oneSync()) {
                         load.copyTile(load.first_tile + stages - 1, stages - 1);
                     }
-                    elect.reconverge();
+                    nvptx.barWarpSync(.all);
                 }
             }
 
@@ -203,7 +202,7 @@ pub fn SharedStorage(
                         load.batch,
                     );
                 }
-                elect.reconverge();
+                nvptx.barWarpSync(.all);
             }
 
             pub fn releaseKeys(load: *const Load, index: u32) void {
@@ -222,7 +221,7 @@ pub fn SharedStorage(
                     mbarrier.wait(.cta, &empty[state.index()], state.phase());
                     load.copyTile(load.first_tile + refill, state.index());
                 }
-                elect.reconverge();
+                nvptx.barWarpSync(.all);
             }
         };
     };
@@ -309,8 +308,8 @@ pub fn BackwardStorage(comptime tiling: configs.Sm80BwdTiling) type {
             }
 
             pub fn waitFree() void {
-                if (elect.oneSync()) waitBulkReads();
-                elect.reconverge();
+                if (elect.oneSync()) nvptx.cp_async_bulk.waitGroup(0, true);
+                nvptx.barWarpSync(.all);
             }
 
             pub fn store(row: u32, column: u32, pair: @Vector(2, f32)) void {
@@ -323,12 +322,12 @@ pub fn BackwardStorage(comptime tiling: configs.Sm80BwdTiling) type {
 
             pub fn publish(load: *const Load, column: u32, head: u32, row: u32) void {
                 nvptx.fenceProxyAsync(.shared);
-                elect.reconverge();
+                nvptx.barWarpSync(.all);
                 if (elect.oneSync()) {
                     reduceBox(load.maps.dq_accum, @ptrCast(&box().values[0]), column, head, row, 0);
                     commitBulkGroup();
                 }
-                elect.reconverge();
+                nvptx.barWarpSync(.all);
             }
         };
 
@@ -407,7 +406,7 @@ pub fn BackwardStorage(comptime tiling: configs.Sm80BwdTiling) type {
                     prefetchMaps(load.maps);
                     if (work.iterations() > 0) load.copyQuery(work, 0, block_n);
                 }
-                elect.reconverge();
+                nvptx.barWarpSync(.all);
                 mbarrier.pipelineInitWait(.cta, threads, .other);
                 if (work.iterations() == 0) return;
                 mbarrier.wait(.cta, &q_full[0], 0);
@@ -442,7 +441,7 @@ pub fn BackwardStorage(comptime tiling: configs.Sm80BwdTiling) type {
 
             pub fn prefetch(load: *const Load, next: u32, count: u32, work: anytype) void {
                 if (stages == 2 and next < count and issues()) load.copyQuery(work, next, 0);
-                elect.reconverge();
+                nvptx.barWarpSync(.all);
             }
 
             pub fn release(load: *const Load, iteration: u32, count: u32, work: anytype) void {
@@ -450,7 +449,7 @@ pub fn BackwardStorage(comptime tiling: configs.Sm80BwdTiling) type {
                 if (stages == 1 and next < count) {
                     nvptx.barrierSyncAligned(.work_group, null);
                     if (issues()) load.copyQuery(work, next, 0);
-                    elect.reconverge();
+                    nvptx.barWarpSync(.all);
                 }
             }
 

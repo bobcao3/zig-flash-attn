@@ -812,6 +812,7 @@ pub fn Gemm(comptime variant: Variant, comptime kind: Kind, comptime tiling: Til
             @setEvalBranchQuota(40_000);
             const steps = schedule.steps();
             if (steps == 0) return;
+            if (comptime hw_base.arch.has_pdl) nvptx.griddepcontrol(.wait);
             var copier: Copier = .init(schedule);
             inline for (0..prefetch) |s| {
                 if (s < steps) copier.copy(problem, schedule, s);
@@ -859,6 +860,9 @@ pub fn Gemm(comptime variant: Variant, comptime kind: Kind, comptime tiling: Til
                     warp.addWarpSums(&sums, current);
                     const whole = cursor.whole(schedule) or
                         warp.addParts(problem, schedule, cursor, tile, &sums);
+                    if (step + 1 == steps) {
+                        if (comptime hw_base.arch.has_pdl) nvptx.griddepcontrol(.launch_dependents);
+                    }
                     if (whole) {
                         if (with_low_rank) warp.addLowRank(problem, output.low_rank, tile, &sums);
                         warp.finish(problem, output, tile, &sums);
@@ -1826,20 +1830,20 @@ pub fn Gemm(comptime variant: Variant, comptime kind: Kind, comptime tiling: Til
             return bf16.pack(v[h * 2] + 0.0, v[h * 2 + 1] + 0.0);
         }
 
-        /// The values of `h` are BF16 values, so the upper 16 bits of an amax hold all of its bits.
-        var glu_amax: [if (kind == .glu and block_scales) tile_m else 0][warps_n]u16 addrspace(.shared) = undefined;
         /// Per-warp sum of squares for fusing head_dim=128 Q/K RMSNorm across warp pairs (0,1) and (2,3).
         var qkv_sq: [if (kind == .qk_rms_norm_rope) spatial_warps * warp_m else 0]f32 addrspace(.shared) = undefined;
 
-        inline fn gluValues(comptime activation: GluActivation, up: Chunk, gate: Chunk, limit: f32) [8]f32 {
-            var values: [8]f32 = undefined;
-            inline for (&values, bf16.unpackChunk(up), bf16.unpackChunk(gate)) |*value, u, g| {
-                value.* = switch (activation) {
-                    .swiglu => glu_math.swiglu(u, g, limit),
-                    .geglu_tanh => glu_math.gegluTanh(u, g),
+        inline fn gluChunk(comptime activation: GluActivation, up: Chunk, gate: Chunk, limit: f32) Chunk {
+            var result: Chunk = undefined;
+            inline for (0..4) |w| {
+                const u = bf16.unpack(up[w]);
+                const g = bf16.unpack(gate[w]);
+                result[w] = switch (activation) {
+                    .swiglu => glu_math.swiglu2(u, g, limit),
+                    .geglu_tanh => glu_math.gegluTanh2(u, g),
                 };
             }
-            return values;
+            return result;
         }
 
         /// Each quad holds one 32-column MXFP8 block after the transpose.
@@ -1857,6 +1861,7 @@ pub fn Gemm(comptime variant: Variant, comptime kind: Kind, comptime tiling: Til
             const quad = warp.lane % 4;
             const column = tile.column_offset + warp.n * (warp_n / halves) + quad * 8;
             var products: [a_fragments][2]Chunk = undefined;
+            var block_amaxes: [if (block_scales) a_fragments else 0][2]f32 = undefined;
             inline for (sums, 0..) |row_fragments, i| {
                 inline for (0..2) |h| {
                     var up_pairs: [half_fragments]u32 = undefined;
@@ -1874,55 +1879,73 @@ pub fn Gemm(comptime variant: Variant, comptime kind: Kind, comptime tiling: Til
                         tile.m_offset + tile_row;
                     if (row < problem.m) {
                         const index = (@as(u64, row) * glu.z_stride + column) / 8;
-                        if (glu.z_up != 0) quad_store.storeChunkCs(@ptrFromInt(glu.z_up), index, up);
-                        if (glu.z_gate != 0) quad_store.storeChunkCs(@ptrFromInt(glu.z_gate), index, gate);
+                        if (glu.z_up != 0) {
+                            const z_up: [*]addrspace(.global) Chunk = @ptrFromInt(glu.z_up);
+                            nvptx.cache.store(.{ .operator = .cache_streaming }, &z_up[index], up);
+                        }
+                        if (glu.z_gate != 0) {
+                            const z_gate: [*]addrspace(.global) Chunk = @ptrFromInt(glu.z_gate);
+                            nvptx.cache.store(.{ .operator = .cache_streaming }, &z_gate[index], gate);
+                        }
                         // Rowwise output needs no inter-lane reduction. Skip activation
                         // entirely on padding, and keep its temporaries local to the store.
                         if (variant.scaling == .rowwise and column < glu.hidden) {
-                            const values = gluValues(activation, up, gate, glu.limit);
                             const index_h = (@as(u64, row) * glu.code_stride + column) / 8;
-                            quad_store.storeChunkCs(@ptrFromInt(glu.codes), index_h, bf16.packChunk(values));
+                            const h_out: [*]addrspace(.global) Chunk = @ptrFromInt(glu.codes);
+                            nvptx.cache.store(.{ .operator = .cache_streaming }, &h_out[index_h], gluChunk(activation, up, gate, glu.limit));
                         }
                     }
                     if (variant.scaling == .rowwise) continue;
-                    var values = gluValues(activation, up, gate, glu.limit);
+                    var chunk = gluChunk(activation, up, gate, glu.limit);
                     if (atom_scales) {
-                        if (row >= problem.m) values = @splat(0);
-                        const amax = fp8.maxNanOverLanes(fp8.amaxOf(values), 4);
+                        if (row >= problem.m) chunk = @splat(0);
+                        const amax = fp8.maxNanOverLanes(fp8.amaxOfBf16(chunk), 4);
                         const scaling: fp8_swizzled.Scaling(.e8m0) = .init(amax);
                         if (row < problem.m) {
-                            quad_store.storeCodesCsAddr(
-                                glu.codes + @as(u64, row) * glu.code_stride + column,
-                                fp8_swizzled.scaledCodes8(values, scaling.factor),
-                            );
+                            const codes_ptr: *addrspace(.global) fp8.Codes =
+                                @ptrFromInt(glu.codes + @as(u64, row) * glu.code_stride + column);
+                            nvptx.cache.store(.{ .operator = .cache_streaming }, codes_ptr, fp8_swizzled.quantizeBf16Chunk(.e8m0, chunk, scaling));
                         }
                         if (quad == 0) {
                             const scales: [*]addrspace(.global) u8 = @ptrFromInt(glu.scales);
-                            scales[fp8_swizzled.atomIndex(row, column / 32, glu.scale_spans)] = scaling.scale;
+                            nvptx.cache.store(
+                                .{ .operator = .cache_streaming },
+                                &scales[fp8_swizzled.atomIndex(row, column / 32, glu.scale_spans)],
+                                scaling.scale,
+                            );
                         }
                     } else if (block_scales) {
-                        products[i][h] = bf16.packChunk(values);
-                        const amax = fp8.maxNanOverLanes(fp8.amaxOfBf16(products[i][h]), 4);
-                        if (quad == 0) glu_amax[tile_row][warp.n] = @truncate(@as(u32, @bitCast(amax)) >> 16);
+                        products[i][h] = chunk;
+                        block_amaxes[i][h] = fp8.maxNanOverLanes(fp8.amaxOfBf16(chunk), 4);
                     }
                 }
             }
             if (!block_scales) return;
+            // Reuse the K-loop ring buffer as `[warps_n][tile_m]f32` (0 static SMEM, 1-way banks).
+            nvptx.barrierSyncAligned(.work_group, null);
+            const glu_amax: *addrspace(.shared) [warps_n][tile_m]f32 = @ptrCast(@alignCast(&shared_storage));
+            if (quad == 0) {
+                inline for (0..a_fragments) |i| {
+                    inline for (0..2) |h| {
+                        const tile_row = warp.m + fragmentRow(i, h, warp.lane);
+                        glu_amax[warp.n][tile_row] = block_amaxes[i][h];
+                    }
+                }
+            }
             nvptx.barrierSyncAligned(.work_group, null);
             inline for (products, 0..) |row_products, i| {
                 inline for (row_products, 0..) |chunk, h| {
                     const tile_row = warp.m + fragmentRow(i, h, warp.lane);
                     const row = tile.m_offset + tile_row;
-                    var amax = bf16.toF32(glu_amax[tile_row][0]);
+                    var amax = glu_amax[0][tile_row];
                     inline for (1..warps_n) |w| {
-                        amax = fp8.maxNan(amax, bf16.toF32(glu_amax[tile_row][w]));
+                        amax = fp8.maxNan(amax, glu_amax[w][tile_row]);
                     }
                     const scaling: fp8_swizzled.Scaling(format) = .init(amax);
                     if (row < problem.m) {
-                        quad_store.storeCodesCsAddr(
-                            glu.codes + @as(u64, row) * glu.code_stride + column,
-                            fp8_swizzled.scaledCodes8(bf16.unpackChunk(chunk), scaling.factor),
-                        );
+                        const codes_ptr: *addrspace(.global) fp8.Codes =
+                            @ptrFromInt(glu.codes + @as(u64, row) * glu.code_stride + column);
+                        nvptx.cache.store(.{ .operator = .cache_streaming }, codes_ptr, fp8_swizzled.quantizeBf16Chunk(format, chunk, scaling));
                     }
                     if (warp.n == 0) fp8_swizzled.writeBlock128ScaleAndPad(
                         format,
@@ -1946,8 +1969,8 @@ pub fn Gemm(comptime variant: Variant, comptime kind: Kind, comptime tiling: Til
             if (output.residual == 0 or row >= problem.m or column >= problem.columns) return @splat(0);
             const index = (@as(u64, row) * output.residual_stride + column) / 2;
             if (output.residual_f32) {
-                const pairs: [*]addrspace(.global) const [2]f32 = @ptrFromInt(output.residual);
-                return pairs[index];
+                const pairs: [*]addrspace(.global) const @Vector(2, f32) = @ptrFromInt(output.residual);
+                return nvptx.cache.load(.{ .operator = .cache_streaming }, &pairs[index]);
             }
             const words: [*]addrspace(.global) const u32 = @ptrFromInt(output.residual);
             return bf16.unpack(words[index]);
@@ -1955,7 +1978,8 @@ pub fn Gemm(comptime variant: Variant, comptime kind: Kind, comptime tiling: Til
 
         inline fn biasPair(bias: u64, column: u32, columns: u32) @Vector(2, f32) {
             if (bias == 0 or column >= columns) return @splat(0);
-            return quad_store.biasPair(@ptrFromInt(bias), column);
+            const words: [*]addrspace(.global) const u32 = @ptrFromInt(bias);
+            return bf16.unpack(words[column / 2]);
         }
 
         /// After a transpose in the quad, work item `q` holds the 8 columns of fragment `4 s + q`
@@ -2024,9 +2048,9 @@ pub fn Gemm(comptime variant: Variant, comptime kind: Kind, comptime tiling: Til
                                         residual[(@as(u64, row) * output.residual_stride + column) / 8],
                                     );
                                 }
-                                quad_store.storeChunkCs(
-                                    output.out,
-                                    (@as(u64, row) * output.out_stride + column) / 8,
+                                nvptx.cache.store(
+                                    .{ .operator = .cache_streaming },
+                                    &output.out[(@as(u64, row) * output.out_stride + column) / 8],
                                     chunk,
                                 );
                             }
@@ -2238,6 +2262,7 @@ pub const FewRowsMxfp8 = struct {
             sources.sa[j] = scaleRowAddr(scale_a, safe_a, row_atoms);
         }
 
+        if (comptime hw_base.arch.has_pdl) nvptx.griddepcontrol(.wait);
         var totals: [a_tiles]Sums = @splat(@splat(0));
         var k_turn = warp;
         var current = if (k_turn < row_atoms) sources.load(k_turn) else undefined;
@@ -2256,6 +2281,7 @@ pub const FewRowsMxfp8 = struct {
             partials[warp][a_row + 1][group_id + 8] = totals[j][3];
         }
         nvptx.barrierSyncAligned(.work_group, null);
+        if (comptime hw_base.arch.has_pdl) nvptx.griddepcontrol(.launch_dependents);
 
         if (tid < max_m * 2) {
             const row = tid / 2;
@@ -2270,21 +2296,39 @@ pub const FewRowsMxfp8 = struct {
                 }
                 if (residual != 0) {
                     if (e8m0 & 8 != 0) {
-                        const res_f32: [*]addrspace(.global) const f32 = @ptrFromInt(residual);
                         const base = @as(u64, row) * residual_stride + col;
-                        inline for (0..8) |e| vals[e] += res_f32[base + e];
+                        if ((residual & 15) == 0 and (residual_stride & 3) == 0) {
+                            const res_quads: [*]addrspace(.global) const @Vector(4, f32) = @ptrFromInt(residual);
+                            const r0 = nvptx.cache.load(.{ .operator = .cache_streaming }, &res_quads[base / 4]);
+                            const r1 = nvptx.cache.load(.{ .operator = .cache_streaming }, &res_quads[base / 4 + 1]);
+                            inline for (0..4) |e| {
+                                vals[e] += r0[e];
+                                vals[4 + e] += r1[e];
+                            }
+                        } else {
+                            const res_pairs: [*]addrspace(.global) const @Vector(2, f32) = @ptrFromInt(residual);
+                            inline for (0..4) |p| {
+                                const rp = nvptx.cache.load(.{ .operator = .cache_streaming }, &res_pairs[base / 2 + p]);
+                                vals[2 * p] += rp[0];
+                                vals[2 * p + 1] += rp[1];
+                            }
+                        }
                     } else {
                         const res_chunks: [*]addrspace(.global) const Chunk = @ptrFromInt(residual);
-                        const r = bf16.unpackChunk(res_chunks[(@as(u64, row) * residual_stride + col) / 8]);
+                        const r = bf16.unpackChunk(
+                            nvptx.cache.load(.{ .operator = .cache_streaming }, &res_chunks[(@as(u64, row) * residual_stride + col) / 8]),
+                        );
                         inline for (0..8) |e| vals[e] += r[e];
                     }
                 }
                 if (bias != 0) {
                     const bias_chunks: [*]addrspace(.global) const Chunk = @ptrFromInt(bias);
-                    const bv = bf16.unpackChunk(bias_chunks[col / 8]);
+                    const bv = bf16.unpackChunk(
+                        nvptx.cache.loadNonCoherent(.cache_all_levels, &bias_chunks[col / 8]),
+                    );
                     inline for (0..8) |e| vals[e] += bv[e];
                 }
-                quad_store.storeChunkCs(out, (@as(u64, row) * out_stride + col) / 8, bf16.packChunk(vals));
+                nvptx.cache.store(.{ .operator = .cache_streaming }, &out[(@as(u64, row) * out_stride + col) / 8], bf16.packChunk(vals));
             }
         }
     }

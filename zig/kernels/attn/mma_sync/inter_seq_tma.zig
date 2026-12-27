@@ -109,7 +109,7 @@ pub fn Kernel(comptime head_dim: u32, comptime packs: bool, comptime scheduling:
                 mbarrier.pipelineInitFence();
                 tma.prefetchMaps(args);
             }
-            elect.reconverge();
+            nvptx.barWarpSync(.all);
             nvptx.griddepcontrol(.wait);
             if (thread.warp() == producer_warp) {
                 const ctas = if (clc) params.num_sm else nvptx.nctaid(0);

@@ -267,7 +267,7 @@ inline fn storeChunk(
         chunk = epilogue.addChunk(chunk, residual[index]);
     }
     const out: [*]addrspace(.global) Chunk = @ptrFromInt(output.out);
-    hw_base.cache.storeWordsCs(out, (@as(u64, row) * output.out_stride + column) / 8, chunk);
+    nvptx.cache.store(.{ .operator = .cache_streaming }, &out[(@as(u64, row) * output.out_stride + column) / 8], chunk);
 }
 
 pub fn Tiled(comptime kind: Kind, comptime tiling: Tiling) type {
@@ -321,6 +321,7 @@ pub fn Tiled(comptime kind: Kind, comptime tiling: Tiling) type {
                 const u_start: u32 = @intCast((@as(u64, wg0) * tu) / nctaid);
                 break :blk 0x8000_0000 | u_start;
             };
+            if (comptime hw_base.arch.has_pdl) nvptx.griddepcontrol(.wait);
 
             while (true) {
                 var accumulators: Accumulators = @splat(@splat(@splat(0)));
@@ -486,27 +487,36 @@ pub fn Tiled(comptime kind: Kind, comptime tiling: Tiling) type {
                     );
                 } else (problem.splits == 1 or addSplits(problem, split, tid, live, sums));
 
+                var has_next = false;
+                var next_cursor: u32 = 0;
+                if (is_persistent) {
+                    if (!in_sk) {
+                        const next_dp = cursor + nctaid;
+                        if (next_dp < problem.dp_tiles) {
+                            has_next = true;
+                            next_cursor = next_dp;
+                        } else if (problem.dp_tiles < total_tiles) {
+                            const sk_units = (total_tiles - problem.dp_tiles) * all_k_tiles;
+                            const u_start: u32 = @intCast((@as(u64, wg) * sk_units) / nctaid);
+                            const ue: u32 = @intCast((@as(u64, wg + 1) * sk_units) / nctaid);
+                            if (u_start < ue) {
+                                has_next = true;
+                                next_cursor = 0x8000_0000 | u_start;
+                            }
+                        }
+                    } else if (next_u < u_end) {
+                        has_next = true;
+                        next_cursor = 0x8000_0000 | next_u;
+                    }
+                }
+                if (!has_next) {
+                    if (comptime hw_base.arch.has_pdl) nvptx.griddepcontrol(.launch_dependents);
+                }
                 if (do_finish) {
                     finish(output, m, columns, m_offset, position.column_tile, warp_row, warp_n, lane, live, sums);
                 }
-                if (!is_persistent) break;
-                if (!in_sk) {
-                    const next_dp = cursor + nctaid;
-                    if (next_dp < problem.dp_tiles) {
-                        cursor = next_dp;
-                    } else if (problem.dp_tiles < total_tiles) {
-                        const sk_units = (total_tiles - problem.dp_tiles) * all_k_tiles;
-                        const u_start: u32 = @intCast((@as(u64, wg) * sk_units) / nctaid);
-                        const ue: u32 = @intCast((@as(u64, wg + 1) * sk_units) / nctaid);
-                        if (u_start >= ue) break;
-                        cursor = 0x8000_0000 | u_start;
-                    } else {
-                        break;
-                    }
-                } else {
-                    if (next_u >= u_end) break;
-                    cursor = 0x8000_0000 | next_u;
-                }
+                if (!has_next) break;
+                cursor = next_cursor;
                 nvptx.barrierSyncAligned(.work_group, null);
             }
         }
@@ -941,9 +951,12 @@ pub fn Tiled(comptime kind: Kind, comptime tiling: Tiling) type {
                                 const out_row = m_offset + row;
                                 const out_column = column_tile * tiling.tile_n + column;
                                 if (out_row < m and out_column < columns) {
-                                    const out: [*]addrspace(.global) [2]f32 = @ptrFromInt(output.out);
-                                    out[(@as(u64, out_row) * output.out_stride + out_column) / 2] =
-                                        .{ v0, v1 };
+                                    const out: [*]addrspace(.global) @Vector(2, f32) = @ptrFromInt(output.out);
+                                    nvptx.cache.store(
+                                        .{ .operator = .cache_streaming },
+                                        &out[(@as(u64, out_row) * output.out_stride + out_column) / 2],
+                                        .{ v0, v1 },
+                                    );
                                 }
                             } else {
                                 const pair: *addrspace(.shared) u32 =
@@ -1013,7 +1026,7 @@ pub fn Tiled(comptime kind: Kind, comptime tiling: Tiling) type {
             // unrolled, and overlap two independent chunks for activations.
             // On Hopper (`sm_90`), omitting the single-trip loop header on
             // `.none` preserves `LDSM`/`HMMA` overlap in `ptxas`.
-            if (comptime activation == .none and nvptx.gpu.sm == 90) {
+            if (comptime activation == .none and hw_base.arch.sm == 90) {
                 inline for (0..passes) |pass| {
                     storePass(activation, staged, output, m, columns, tile_row, tile_column, tid + @as(u32, pass) * threads);
                 }
@@ -1144,6 +1157,7 @@ pub fn FewRowsGemm(comptime kind: Kind, comptime shape: FewRows) type {
                 row.* = operands.a + @as(u64, @min(a_row, m - 1)) * operands.a_stride;
             }
 
+            if (comptime hw_base.arch.has_pdl) nvptx.griddepcontrol(.wait);
             var totals: [a_tiles]Sums = @splat(@splat(0));
             const groups = (problem.k + warp_k - 1) / warp_k;
             // Each warp loads its next `k_turn` before it multiplies the current one.
@@ -1167,6 +1181,7 @@ pub fn FewRowsGemm(comptime kind: Kind, comptime shape: FewRows) type {
                 partials[warp][a_row + 1][group_id + 8] = total[3];
             }
             nvptx.barrierSyncAligned(.work_group, null);
+            if (comptime hw_base.arch.has_pdl) nvptx.griddepcontrol(.launch_dependents);
             switch (kind) {
                 .store_f32 => storeF32(partials, output, m, columns, first_column, tid),
                 else => switch (activationOf(output)) {
@@ -1240,16 +1255,20 @@ pub fn FewRowsGemm(comptime kind: Kind, comptime shape: FewRows) type {
             if (row >= @min(m, shape.max_m) or column >= columns) return;
             var values = warpSum(4, partials, row, (tid % 4) * 4);
             if (output.bias_up != 0) {
-                const biases: [*]addrspace(.global) const [2]u32 = @ptrFromInt(output.bias_up);
-                const words = biases[column / 4];
+                const biases: [*]addrspace(.global) const @Vector(2, u32) = @ptrFromInt(output.bias_up);
+                const words = nvptx.cache.loadNonCoherent(.cache_all_levels, &biases[column / 4]);
                 inline for (0..2) |w| {
                     const pair = bf16.unpack(words[w]);
                     values[2 * w] += pair[0];
                     values[2 * w + 1] += pair[1];
                 }
             }
-            const out: [*]addrspace(.global) [4]f32 = @ptrFromInt(output.out);
-            out[(@as(u64, row) * output.out_stride + column) / 4] = values;
+            const out: [*]addrspace(.global) @Vector(4, f32) = @ptrFromInt(output.out);
+            nvptx.cache.store(
+                .{ .operator = .cache_streaming },
+                &out[(@as(u64, row) * output.out_stride + column) / 4],
+                values,
+            );
         }
     };
 }

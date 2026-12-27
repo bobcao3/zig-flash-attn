@@ -13,6 +13,8 @@ pub const Major = tmem.Major;
 pub const kMajorDescriptor = tmem.kMajorDescriptor;
 pub const kMajorOffsets = tmem.kMajorOffsets;
 pub const address = tmem.address;
+pub const deallocate = tmem.deallocate;
+pub const load = tmem.load;
 pub const store = tmem.store;
 
 pub fn sharedAddress(pointer: anytype) u32 {
@@ -67,21 +69,9 @@ pub fn allocate(slot: *addrspace(.shared) u32, comptime columns: u32) void {
     tmem.relinquishAllocPermit(.one);
 }
 
-pub fn deallocate(base: u32, comptime columns: u32) void {
-    tmem.deallocate(.one, base, columns);
-}
-
 pub fn allocate2Sm(slot: *addrspace(.shared) u32, comptime columns: u32) void {
     tmem.allocate(.two, slot, columns);
     tmem.relinquishAllocPermit(.two);
-}
-
-pub fn deallocate2Sm(base: u32, comptime columns: u32) void {
-    tmem.deallocate(.two, base, columns);
-}
-
-pub fn load(comptime count: u32, tensor_address: u32) @Vector(count, f32) {
-    return tmem.load(f32, .@"32x32b", count, .none, tensor_address);
 }
 
 pub const piece_columns = 32;
@@ -90,7 +80,7 @@ pub fn loadColumns(comptime count: u32, tensor_address: u32) @Vector(count, f32)
     var values: @Vector(count, f32) = undefined;
     inline for (0..count / piece_columns) |piece_index| {
         const piece: u32 = piece_index;
-        const part = load(piece_columns, tensor_address + piece * piece_columns);
+        const part = tmem.load(f32, .@"32x32b", piece_columns, .none, tensor_address + piece * piece_columns);
         inline for (0..piece_columns) |column| values[piece * piece_columns + column] =
             part[column];
     }
@@ -101,7 +91,7 @@ pub fn loadPieces(comptime count: u32, tensor_address: u32) [count]@Vector(piece
     var pieces: [count]@Vector(piece_columns, f32) = undefined;
     inline for (&pieces, 0..) |*piece, piece_index| {
         const index: u32 = piece_index;
-        piece.* = load(piece_columns, tensor_address + index * piece_columns);
+        piece.* = tmem.load(f32, .@"32x32b", piece_columns, .none, tensor_address + index * piece_columns);
     }
     return pieces;
 }
@@ -118,22 +108,6 @@ pub fn storeColumns(tensor_address: u32, values: anytype) void {
         store(tensor_address + start, part);
         start += width;
     }
-}
-
-pub fn waitLoad() void {
-    nvptx.tcgen05.waitSyncAligned(.ld);
-}
-
-pub fn waitStore() void {
-    nvptx.tcgen05.waitSyncAligned(.st);
-}
-
-pub fn fenceBeforeSync() void {
-    nvptx.tcgen05.fence(.before_thread_sync);
-}
-
-pub fn fenceAfterSync() void {
-    nvptx.tcgen05.fence(.after_thread_sync);
 }
 
 fn mmaStepsText(

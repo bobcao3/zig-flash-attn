@@ -11,9 +11,9 @@
 //!   PTX ISA 9.7.8.9) with 4x grid-stride unrolling.
 //! - `sol_copy_bw`: streams `ld.global.cs.v4.u32` -> `st.global.cs.v4.u32`
 //!   across two buffers (`2 * bytes` total memory traffic).
-//! - `sol_l2_flush`: streams 128-bit write-back stores (`st.global.wb.v4.u32`,
-//!   PTX ISA 9.7.8.9) over a `>= 2 * L2` buffer to evict resident lines from L2
-//!   outside CUDA timing events.
+//! - `sol_l2_flush`: streams 128-bit read-allocate loads (`ld.global.ca.v4.u32`,
+//!   PTX ISA 9.7.8.8) over a `>= 2 * L2` buffer to evict prior lines cleanly
+//!   without leaving dirty writebacks in L2 before timed benchmark kernels run.
 
 const std = @import("std");
 const nvptx = std.nvptx;
@@ -52,17 +52,22 @@ inline fn storeGlobalV4(addr: u64, v0: u32, v1: u32, v2: u32, v3: u32) void {
         : .{ .memory = true });
 }
 
-inline fn storeGlobalWbV4(addr: u64, v0: u32, v1: u32, v2: u32, v3: u32) void {
-    // PTX ISA 9.7.8.9: `.wb` (cache write-back at all coherent levels) allocates
-    // lines in L2 so writing a `>= 2 * L2` buffer evicts prior benchmark tensors.
-    asm volatile ("st.global.wb.v4.u32 [%[addr]], {%[v0], %[v1], %[v2], %[v3]};"
-        :
+inline fn loadGlobalCaV4(addr: u64) Vec4 {
+    var r0: u32 = undefined;
+    var r1: u32 = undefined;
+    var r2: u32 = undefined;
+    var r3: u32 = undefined;
+    // PTX ISA 9.7.8.8: `.ca` (cache at all levels) fills L1/L2 with clean lines
+    // so reading a `>= 2 * L2` buffer evicts prior benchmark tensors without
+    // leaving dirty writebacks in L2.
+    asm volatile ("ld.global.ca.v4.u32 {%[r0], %[r1], %[r2], %[r3]}, [%[addr]];"
+        : [r0] "=r" (r0),
+          [r1] "=r" (r1),
+          [r2] "=r" (r2),
+          [r3] "=r" (r3),
         : [addr] "l" (addr),
-          [v0] "r" (v0),
-          [v1] "r" (v1),
-          [v2] "r" (v2),
-          [v3] "r" (v3),
         : .{ .memory = true });
+    return .{ .r0 = r0, .r1 = r1, .r2 = r2, .r3 = r3 };
 }
 
 fn solReadBw(
@@ -162,25 +167,37 @@ fn solCopyBw(
 }
 
 fn solL2Flush(
-    buf: [*]addrspace(.global) u8,
+    buf: [*]addrspace(.global) const u8,
+    sink: [*]addrspace(.global) u32,
     num_vec4: u64,
-    val: u32,
 ) callconv(.{ .nvptx_kernel = .{
     .required_work_group_size = .{ .x = threads },
 } }) void {
     const base_addr: u64 = @intFromPtr(buf);
-    const stride: u64 = @as(u64, nvptx.nctaid(0)) * threads;
-    const stride4: u64 = stride * 4;
-    var idx: u64 = @as(u64, @workGroupId(0)) * threads + @workItemId(0);
+    const tid: u64 = @workItemId(0);
+    const grid_stride: u64 = @as(u64, nvptx.nctaid(0)) * threads * 4;
+    var cta_base: u64 = @as(u64, @workGroupId(0)) * threads * 4;
+    var acc: u32 = 0;
 
-    while (idx + stride * 3 < num_vec4) : (idx += stride4) {
-        storeGlobalWbV4(base_addr + idx * 16, val, val, val, val);
-        storeGlobalWbV4(base_addr + (idx + stride) * 16, val, val, val, val);
-        storeGlobalWbV4(base_addr + (idx + stride * 2) * 16, val, val, val, val);
-        storeGlobalWbV4(base_addr + (idx + stride * 3) * 16, val, val, val, val);
+    while (cta_base + threads * 4 <= num_vec4) : (cta_base += grid_stride) {
+        const v_idx = cta_base + tid;
+        const v0 = loadGlobalCaV4(base_addr + v_idx * 16);
+        const v1 = loadGlobalCaV4(base_addr + (v_idx + threads) * 16);
+        const v2 = loadGlobalCaV4(base_addr + (v_idx + threads * 2) * 16);
+        const v3 = loadGlobalCaV4(base_addr + (v_idx + threads * 3) * 16);
+        acc ^= (v0.r0 +% v0.r1 +% v0.r2 +% v0.r3);
+        acc ^= (v1.r0 +% v1.r1 +% v1.r2 +% v1.r3);
+        acc ^= (v2.r0 +% v2.r1 +% v2.r2 +% v2.r3);
+        acc ^= (v3.r0 +% v3.r1 +% v3.r2 +% v3.r3);
     }
-    while (idx < num_vec4) : (idx += stride) {
-        storeGlobalWbV4(base_addr + idx * 16, val, val, val, val);
+    var idx = cta_base + tid;
+    while (idx < num_vec4) : (idx += threads) {
+        const v = loadGlobalCaV4(base_addr + idx * 16);
+        acc ^= (v.r0 +% v.r1 +% v.r2 +% v.r3);
+    }
+
+    if (acc == 0xdeadbeef) {
+        sink[@workGroupId(0)] = acc;
     }
 }
 
