@@ -36,6 +36,7 @@ fn kernels() []const ops.Kernel {
         for (@typeInfo(Epilogue).@"enum".field_names) |epilogue| {
             list = list ++ .{ops.Kernel{
                 .name = "gemm_decode_reduce_" ++ recipe ++ "_" ++ epilogue,
+                .abi = .reduce,
                 .launch = .{ .threads = threads, .tile_n = tile_columns, .tile_m = rows_per_work_group },
             }};
         }

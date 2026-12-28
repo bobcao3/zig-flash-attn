@@ -256,7 +256,7 @@ fn saturatingAdd(left: u32, right: u32) u32 {
 }
 
 fn warpInclusiveSums(comptime count: usize, values: [count]u32) [count]u32 {
-    const up = nvptx.ShuffleClamp.fromWidth(.up, 32);
+    const up = comptime nvptx.ShuffleClamp.fromWidth(.up, 32);
     var sums = values;
     inline for (.{ 1, 2, 4, 8, 16 }) |distance| {
         var previous: [count]u32 = undefined;
@@ -281,7 +281,7 @@ fn ctaSums(
     totals: *addrspace(.shared) [count][threads / nvptx.warp_size]u32,
 ) Sums(count) {
     const warps = threads / nvptx.warp_size;
-    const idx = nvptx.ShuffleClamp.fromWidth(.idx, 32);
+    const idx = comptime nvptx.ShuffleClamp.fromWidth(.idx, 32);
     var result: Sums(count) = undefined;
     result.inclusive = warpInclusiveSums(count, values);
     if (thread.lane() == nvptx.warp_size - 1) {

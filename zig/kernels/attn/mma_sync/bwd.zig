@@ -485,7 +485,7 @@ pub fn FlashAttnBwdSm80(
                     operands.key.chunk(Storage.vTile(), j * 16, k_step * 2),
                 );
             }
-            if (tiling.valueTile() != .own) nvptx.barrierSyncAligned(.work_group, null);
+            if (comptime tiling.valueTile() != .own) nvptx.barrierSyncAligned(.work_group, null);
             return values;
         }
 

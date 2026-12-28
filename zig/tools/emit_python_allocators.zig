@@ -1497,25 +1497,25 @@ fn emitLeaf(
         }
     }
 
-    // 4. Emit workspace sizing and allocation (if present in this branch).
+    // 4. Emit workspace sizing and allocation ONLY for mandatory (`MutTensor`) workspaces.
+    // Optional (`?MutTensor`) scratch workspaces are configured explicitly via cuBLAS-style
+    // `zigfa.set_workspace` / `zigfa.allocate_workspace` (default 0 bytes; zero per-op alloc).
     if (leaf.ws_out_idx) |ws_i| {
         if (leaf.ws_buf) |ws_buf| {
             comptime var wi: usize = 0;
             inline for (s_info.field_names, s_info.field_types) |fname, ft| {
                 const k = comptime tl.ParamKind.fromZigType(ft);
                 if (k == .mut_tensor or k == .opt_mut_tensor) {
-                    if (wi == ws_i) {
+                    if (wi == ws_i and k == .mut_tensor) {
                         const bytes_expr = ws_buf.workspace_bytes_expr orelse "0";
                         if (std.mem.eql(u8, bytes_expr, "0")) {
-                            if (k == .mut_tensor) {
-                                try w.indent(depth);
-                                try w.print("if {s} is None:\n", .{fname});
-                                try w.indent(depth + 1);
-                                try w.print(
-                                    "{s} = torch.empty((0,), dtype=torch.uint8, device={s})\n",
-                                    .{ fname, ws_buf.device_expr },
-                                );
-                            }
+                            try w.indent(depth);
+                            try w.print("if {s} is None:\n", .{fname});
+                            try w.indent(depth + 1);
+                            try w.print(
+                                "{s} = torch.empty((0,), dtype=torch.uint8, device={s})\n",
+                                .{ fname, ws_buf.device_expr },
+                            );
                         } else {
                             try w.indent(depth);
                             try w.print("if {s} is None:\n", .{fname});
@@ -1543,17 +1543,10 @@ fn emitLeaf(
                             try w.indent(depth + 2);
                             try w.print("_ws_bytes = {s}\n", .{cse_b.exprs[0]});
                             try w.indent(depth + 1);
-                            if (k == .opt_mut_tensor) {
-                                try w.print(
-                                    "{s} = None if _ws_bytes == 0 else torch.empty((_ws_bytes,), dtype=torch.uint8, device={s})\n",
-                                    .{ fname, ws_buf.device_expr },
-                                );
-                            } else {
-                                try w.print(
-                                    "{s} = torch.empty((_ws_bytes,), dtype=torch.uint8, device={s})\n",
-                                    .{ fname, ws_buf.device_expr },
-                                );
-                            }
+                            try w.print(
+                                "{s} = torch.empty((_ws_bytes,), dtype=torch.uint8, device={s})\n",
+                                .{ fname, ws_buf.device_expr },
+                            );
                         }
                     }
                     wi += 1;

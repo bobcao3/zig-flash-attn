@@ -101,8 +101,6 @@ def zig_arguments() -> list[str]:
     arguments = ["build", "--summary", "all"]
     if os.environ.get("ZIGFA_VERBOSE") == "1":
         arguments.append("--verbose")
-    if os.environ.get("ZIGFA_PROFILE") == "1":
-        arguments.append("-Dprofile")
     for option, variable in (
         ("ptxas", "PTXAS"),
         ("target", "ZIGFA_TARGET"),
@@ -111,15 +109,8 @@ def zig_arguments() -> list[str]:
         value = os.environ.get(variable, "").strip()
         if value:
             arguments.append(f"-D{option}={value}")
-    for option, variable in (
-        ("sm", "ZIGFA_SM"),
-        ("source", "ZIGFA_SOURCE"),
-        ("module", "ZIGFA_MODULE"),
-        ("head-dim", "ZIGFA_HEAD_DIM"),
-        ("variant", "ZIGFA_VARIANT"),
-    ):
-        for value in filter(None, (v.strip() for v in os.environ.get(variable, "").split(","))):
-            arguments.append(f"-D{option}={value}")
+    for value in filter(None, (v.strip() for v in os.environ.get("ZIGFA_SM", "").split(","))):
+        arguments.append(f"-Dsm={value}")
     return arguments
 
 
@@ -181,15 +172,6 @@ class BuildKernels(build_py):
         run_zig(zig_arguments())
         super().run()
         installed = ROOT / "zig-out"
-        partial = [
-            name
-            for name in ("kernels.declared", "ops.declared")
-            if (installed / name).read_text().split()[:1] == ["partial"]
-        ]
-        if partial and os.environ.get("ZIGFA_ALLOW_PARTIAL") != "1":
-            raise RuntimeError(
-                f"the kernel build is partial ({', '.join(partial)}); set ZIGFA_ALLOW_PARTIAL=1 to package it anyway"
-            )
         package_dest = Path(self.build_lib) / "zigfa"
         package_dest.mkdir(parents=True, exist_ok=True)
         shutil.copy2(installed / "lib" / "libzigfa.so", package_dest / "libzigfa.so")
@@ -199,7 +181,7 @@ class BuildKernels(build_py):
         cubin_dest.mkdir(parents=True)
         for name in declared_cubin_names(installed):
             shutil.copy2(installed / "cubin" / f"{name}.cubin", cubin_dest / f"{name}.cubin")
-        for listing in ("kernels.manifest", "kernels.declared", "ops.manifest", "ops.declared"):
+        for listing in ("kernels.manifest", "ops.manifest"):
             shutil.copy2(installed / listing, cubin_dest / listing)
 
 

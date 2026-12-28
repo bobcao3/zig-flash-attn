@@ -396,6 +396,18 @@ pub const qk_rms_norm_rope_cases: []const kc.KernelCase(launch.QkRmsNormRopePara
         .tolerances = .{ .q_out = tol_qk_rope, .kv_out = tol_qk_rope },
     },
     .{
+        .id = "qk_rms_norm_rope_d128_bf16_37x1152",
+        .min_sm_arch = 89,
+        .inputs = .{
+            .z = ib.gaussian(.{ Axis.fixed(37), Axis.fixed(1152) }, .bf16, 1.0),
+            .qk_scales = ib.positiveScale(.{Axis.fixed(3)}, .bf16),
+            .rope = ib.ropeFreqs(Axis.fixed(37), 128),
+            .eps = 1e-6,
+            .head_dim = 128,
+        },
+        .tolerances = .{ .q_out = tol_qk_rope, .kv_out = tol_qk_rope },
+    },
+    .{
         .id = "qk_rms_norm_rope_d128_bf16_1024x6144",
         .dynamic_group = "qk_rms_norm_rope_d128_bf16_d6144",
         .benchmark = true,

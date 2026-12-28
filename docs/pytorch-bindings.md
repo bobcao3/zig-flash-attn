@@ -73,7 +73,7 @@ At runtime, all calls converge on the same launcher:
 
 ## Python API and autograd rules
 
-- Allocate every output tensor and workspace buffer through the generated `allocate_<op>_outputs(...)` helper in `src/zigfa/_output_allocators.py`, then call `torch.ops.zfa.zfa_<op>.default(...)`. Do not hand-write `torch.empty*`, workspace sizing formulas, or symbolic fallbacks in `src/zigfa/{elementwise,norm,quantize,activations,gemm,attn}.py`. Under `torch.compile` and AOTInductor, Inductor lowers `torch.empty` to `empty_strided_cuda` or `aoti_torch_empty_strided` (bypassing `c10::Dispatcher`), reinplaces the mutating op, and reuses dead buffers across chains via `std::move`.
+- Allocate every output tensor and workspace buffer through the generated `allocate_<op>_outputs(...)` helper in `src/zigfa/_output_allocators.py`, then call `torch.ops.zfa.zfa_<op>.default(...)`. Do not hand-write `torch.empty*`, workspace sizing formulas, or symbolic fallbacks in `src/zigfa/{elementwise,norm,quantize,activations,gemm,attn}.py`. Under `torch.compile` and AOTInductor, Inductor lowers `torch.empty` to `empty_strided_cuda` or `aoti_torch_empty_strided` (bypassing `c10::Dispatcher`), reinplaces the mutating op, and reuses dead buffers across op sequences via `std::move`.
 - Expose a plain Python function for inference-only ops.
 - Wrap forward and backward in one `torch.autograd.Function` for differentiable ops.
 - Allocate optional outputs only when requested by a static `bool` flag (such as `return_lse=True`) or required for backward (`torch.is_grad_enabled()` and any input has `requires_grad=True`). Provide `@typing.overload` signatures for `Literal[False]` and `Literal[True]`.
@@ -852,6 +852,6 @@ Every bound op must pass seven checks before landing:
 - Launching inside `with torch.cuda.stream(torch.cuda.Stream()):` produces accurate results with no default-stream synchronization.
 - Passing an invalid dtype, shape, or layout raises a Python `RuntimeError` that contains the Zig error name and leaks zero tensor handles.
 - Differentiable ops match reference gradients in Eager and `torch.compile(fullgraph=True)`, including stride-0 gradients from `loss.sum().backward()`, for both `return_<opt>=False` and `return_<opt>=True`.
-- Generated C++ under `cpp_wrapper=True` contains zero `aoti_torch_call_dispatcher` calls, zero `aoti_torch_new_tensor_handle` calls, direct `aoti_torch_cuda_zfa_<op>` calls, and `// reuse` buffer reuse across multi-op chains.
+- Generated C++ under `cpp_wrapper=True` contains zero `aoti_torch_call_dispatcher` calls, zero `aoti_torch_new_tensor_handle` calls, direct `aoti_torch_cuda_zfa_<op>` calls, and `// reuse` buffer reuse across multi-op sequences.
 - `torch.export.export` with `torch.export.Dim`, `torch._inductor.aoti_compile_and_package`, and `torch._inductor.aoti_load_package` succeed across unseen shapes, and the packaged `.wrapper.cpp` contains zero `aoti_torch_proxy_executor_call_function` calls.
 - `ldd libzigfa.so` lists only `libc`, `linux-vdso`, and `ld-linux`, with no links to `libstdc++`, `libtorch`, `libcuda`, or `libpython`.

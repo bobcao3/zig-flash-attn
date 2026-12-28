@@ -1403,6 +1403,64 @@ def _outputs_match(got: tuple[Tensor, ...], expected: tuple[Tensor, ...], label:
         raise AssertionError(f"{label}[{idx}]: bitwise mismatch for non-float dtype {a.dtype}")
 
 
+def _ws_outputs_match(
+    got: tuple[Tensor, ...],
+    expected: tuple[Tensor, ...],
+    case: dict[str, Any],
+    label: str,
+) -> None:
+    """Compare ws=0 and ws=32MiB outputs, honoring declared case tolerances across algorithms."""
+    try:
+        _outputs_match(got, expected, label)
+        return
+    except AssertionError:
+        pass
+
+    if len(got) != len(expected):
+        raise AssertionError(f"{label}: output count mismatch ({len(got)} != {len(expected)})")
+    tolerances = case.get("tolerances") or {}
+    tol_list = [v for v in tolerances.values() if v is not None]
+    for idx, (a, b) in enumerate(zip(got, expected)):
+        if a.shape != b.shape:
+            raise AssertionError(f"{label}[{idx}]: shape mismatch {tuple(a.shape)} != {tuple(b.shape)}")
+        a_u8 = a.dtype == torch.uint8 or (_E8M0_DTYPE is not None and a.dtype == _E8M0_DTYPE)
+        b_u8 = b.dtype == torch.uint8 or (_E8M0_DTYPE is not None and b.dtype == _E8M0_DTYPE)
+        if a.dtype != b.dtype and not (a_u8 and b_u8):
+            raise AssertionError(f"{label}[{idx}]: dtype mismatch {a.dtype} != {b.dtype}")
+        a_raw = a.detach().contiguous().reshape(-1).view(torch.uint8)
+        b_raw = b.detach().contiguous().reshape(-1).view(torch.uint8)
+        if torch.equal(a_raw, b_raw):
+            continue
+        tol_spec = tol_list[idx] if idx < len(tol_list) else None
+        tol_obj = None
+        if isinstance(tol_spec, dict):
+            tol_obj = tol_spec.get("on_split_k") or tol_spec.get("default") or tol_spec
+        if isinstance(tol_obj, dict) and tol_obj.get("kind") == "atol_rtol":
+            # Two valid algorithms each within (atol, rtol) of reference satisfy 2x triangle bound.
+            atol = 2.0 * float(tol_obj.get("atol", 0.0))
+            rtol = 2.0 * float(tol_obj.get("rtol", 0.0))
+            max_out = float(tol_obj.get("max_outlier_fraction", 0.0))
+            af = a.float()
+            bf = b.float()
+            diff = (af - bf).abs()
+            ok = diff <= (atol + rtol * torch.maximum(af.abs(), bf.abs()))
+            bad_frac = float((~ok).float().mean().item()) if ok.numel() > 0 else 0.0
+            if bad_frac <= max_out:
+                continue
+            max_diff = diff.max().item() if diff.numel() > 0 else 0.0
+            raise AssertionError(
+                f"{label}[{idx}]: ws=0 vs ws=32MiB exceeded case tolerance "
+                f"(bad_frac={bad_frac:.4g} > {max_out}, max_abs_diff={max_diff:.6g})"
+            )
+        if isinstance(tol_obj, dict) and tol_obj.get("kind") == "ulp" and a.element_size() == 1:
+            max_ulp = max(2 * int(tol_obj.get("max_ulp", 1)), 1)
+            ulp_diff = (a_raw.to(torch.int16) - b_raw.to(torch.int16)).abs().max().item() if a_raw.numel() > 0 else 0
+            if ulp_diff <= max_ulp:
+                continue
+            raise AssertionError(f"{label}[{idx}]: ws=0 vs ws=32MiB exceeded ULP tolerance ({ulp_diff} > {max_ulp})")
+        _outputs_match((a,), (b,), f"{label}[{idx}]")
+
+
 def _check_outputs_finite(op_name: str, outputs: tuple[Tensor, ...], case: dict[str, Any]) -> None:
     tolerances = case.get("tolerances") or {}
     tol_list = [v for v in tolerances.values() if v is not None]
@@ -1761,6 +1819,8 @@ def run_test_bindings(
             return 1
 
         zigfa = _import_zigfa()
+        if zigfa.workspace_bytes() != 0:
+            raise AssertionError(f"default zigfa.workspace_bytes() must be 0, got {zigfa.workspace_bytes()}")
         eligible: list[dict[str, Any]] = []
         for case in all_cases:
             min_sm = int(case.get("min_sm_arch", 80))
@@ -1774,82 +1834,116 @@ def run_test_bindings(
 
         compile_ids = {str(c["id"]) for c in _select_compile_cases(eligible)}
 
-        # 1. Eager (+ representative torch.compile(fullgraph=True, dynamic=True, cpp_wrapper=True)).
-        for case in eligible:
-            case_id = str(case["id"])
-            out_specs = _normalize_out_specs(case.get("outputs"))
-            is_cpu_case = op_name == "randn" and bool((out_specs.get("out") or {}).get("is_cpu", False))
-            exec_dev = "cpu" if is_cpu_case else "cuda"
-            try:
-                inputs = build_case_inputs(op_name, case, device=exec_dev)
-                eager_outputs = _invoke_public_op(zigfa, op_name, inputs, out_specs)
-                _check_outputs_finite(op_name, eager_outputs, case)
+        def _may_require_ws_at_zero(op: str, inp: dict[str, Any], ospecs: dict[str, dict[str, Any]]) -> bool:
+            if op == "gemm_glu_quantize":
+                return True
+            if op == "gemm_mxfp8_qk_rms_norm_rope":
+                return not _is_requested_output(ospecs, "z_out")
+            if op == "glu_quantize":
+                return int(inp.get("format", 0)) == 3
+            if op == "attn_fwd":
+                return sm_arch == 90
+            return False
 
-                if check_accuracy and ref_fn is not None and op_name not in ("attn_bwd", "inter_seq_attn_bwd"):
-                    with torch.no_grad():
-                        ref_dict = _call_ref_fn(ref_fn, inputs, out_specs)
-                        ref_tensors = tuple(
-                            _cast_ref_output_if_needed(op_name, k, v, inputs, out_specs.get(k))
-                            for k, v in ref_dict.items()
-                            if v is not None
-                        )
-                    if len(ref_tensors) == len(eager_outputs):
-                        _outputs_match(eager_outputs, ref_tensors, f"accuracy({op_name}/{case_id})")
+        try:
+            # 1. Eager (+ representative torch.compile(fullgraph=True, dynamic=True, cpp_wrapper=True)).
+            for case in eligible:
+                case_id = str(case["id"])
+                out_specs = _normalize_out_specs(case.get("outputs"))
+                is_cpu_case = op_name == "randn" and bool((out_specs.get("out") or {}).get("is_cpu", False))
+                exec_dev = "cpu" if is_cpu_case else "cuda"
+                try:
+                    zigfa.set_workspace(None)
+                    inputs = build_case_inputs(op_name, case, device=exec_dev)
 
-                summary["eager"].append(
-                    {
-                        "case_id": case_id,
-                        "status": "passed",
-                        "shapes": [list(t.shape) for t in eager_outputs],
-                        "dtypes": [str(t.dtype) for t in eager_outputs],
-                    }
-                )
-
-                if case_id in compile_ids and not is_cpu_case:
+                    # First verify strict 0-byte workspace behavior.
+                    ws0_outputs: tuple[Tensor, ...] | None = None
                     try:
-                        _run_compile_check(zigfa, op_name, case, inputs, out_specs, eager_outputs)
-                        summary["compile"].append({"case_id": case_id, "status": "passed"})
-                    except Exception as exc:
-                        summary["passed"] = False
-                        summary["compile"].append(
-                            {"case_id": case_id, "status": "failed", "error": f"{type(exc).__name__}: {exc}"}
-                        )
-                        print(f"  FAIL compile {op_name}/{case_id}: {exc}", file=sys.stderr)
-                        traceback.print_exc(file=sys.stderr)
-            except Exception as exc:
-                summary["passed"] = False
-                summary["eager"].append(
-                    {"case_id": case_id, "status": "failed", "error": f"{type(exc).__name__}: {exc}"}
-                )
-                print(f"  FAIL eager {op_name}/{case_id}: {exc}", file=sys.stderr)
-                traceback.print_exc(file=sys.stderr)
-            finally:
-                if torch.cuda.is_available():
-                    torch.cuda.synchronize()
+                        ws0_outputs = _invoke_public_op(zigfa, op_name, inputs, out_specs)
+                        _check_outputs_finite(op_name, ws0_outputs, case)
+                    except RuntimeError as ws0_exc:
+                        if not (_may_require_ws_at_zero(op_name, inputs, out_specs) and "WorkspaceRequired" in str(ws0_exc)):
+                            raise
 
-        # 2. Grouped AOTInductor (`torch.export` + `aoti_compile_and_package` + `aoti_load_package`).
-        groups: dict[str, list[dict[str, Any]]] = {}
-        for case in eligible:
-            grp = case.get("dynamic_group")
-            if grp:
-                groups.setdefault(str(grp), []).append(case)
+                    # Next verify with explicit 32 MiB cuBLAS-style workspace.
+                    if not is_cpu_case:
+                        zigfa.allocate_workspace(32 * 1024 * 1024)
+                    eager_outputs = _invoke_public_op(zigfa, op_name, inputs, out_specs)
+                    _check_outputs_finite(op_name, eager_outputs, case)
+                    if ws0_outputs is not None:
+                        _ws_outputs_match(ws0_outputs, eager_outputs, case, f"ws0_vs_ws32m({op_name}/{case_id})")
 
-        for grp_name, grp_cases in groups.items():
-            if len(grp_cases) < 2:
-                continue
-            try:
-                res = _run_grouped_aoti_check(zigfa, op_name, grp_name, grp_cases)
-                summary["aoti"].append(res)
-            except Exception as exc:
-                summary["passed"] = False
-                summary["aoti"].append(
-                    {"group": grp_name, "status": "failed", "error": f"{type(exc).__name__}: {exc}"}
-                )
-                print(f"  FAIL aoti {op_name}/{grp_name}: {exc}", file=sys.stderr)
-                traceback.print_exc(file=sys.stderr)
-            finally:
-                if torch.cuda.is_available():
-                    torch.cuda.synchronize()
+                    if check_accuracy and ref_fn is not None and op_name not in ("attn_bwd", "inter_seq_attn_bwd"):
+                        with torch.no_grad():
+                            ref_dict = _call_ref_fn(ref_fn, inputs, out_specs)
+                            ref_tensors = tuple(
+                                _cast_ref_output_if_needed(op_name, k, v, inputs, out_specs.get(k))
+                                for k, v in ref_dict.items()
+                                if v is not None
+                            )
+                        if len(ref_tensors) == len(eager_outputs):
+                            _outputs_match(eager_outputs, ref_tensors, f"accuracy({op_name}/{case_id})")
+
+                    summary["eager"].append(
+                        {
+                            "case_id": case_id,
+                            "status": "passed",
+                            "shapes": [list(t.shape) for t in eager_outputs],
+                            "dtypes": [str(t.dtype) for t in eager_outputs],
+                        }
+                    )
+
+                    if case_id in compile_ids and not is_cpu_case:
+                        try:
+                            _run_compile_check(zigfa, op_name, case, inputs, out_specs, eager_outputs)
+                            if ws0_outputs is not None:
+                                zigfa.set_workspace(None)
+                                _run_compile_check(zigfa, op_name, case, inputs, out_specs, ws0_outputs)
+                            summary["compile"].append({"case_id": case_id, "status": "passed"})
+                        except Exception as exc:
+                            summary["passed"] = False
+                            summary["compile"].append(
+                                {"case_id": case_id, "status": "failed", "error": f"{type(exc).__name__}: {exc}"}
+                            )
+                            print(f"  FAIL compile {op_name}/{case_id}: {exc}", file=sys.stderr)
+                            traceback.print_exc(file=sys.stderr)
+                except Exception as exc:
+                    summary["passed"] = False
+                    summary["eager"].append(
+                        {"case_id": case_id, "status": "failed", "error": f"{type(exc).__name__}: {exc}"}
+                    )
+                    print(f"  FAIL eager {op_name}/{case_id}: {exc}", file=sys.stderr)
+                    traceback.print_exc(file=sys.stderr)
+                finally:
+                    if torch.cuda.is_available():
+                        torch.cuda.synchronize()
+
+            # 2. Grouped AOTInductor (`torch.export` + `aoti_compile_and_package` + `aoti_load_package`).
+            zigfa.allocate_workspace(32 * 1024 * 1024)
+            groups: dict[str, list[dict[str, Any]]] = {}
+            for case in eligible:
+                grp = case.get("dynamic_group")
+                if grp:
+                    groups.setdefault(str(grp), []).append(case)
+
+            for grp_name, grp_cases in groups.items():
+                if len(grp_cases) < 2:
+                    continue
+                try:
+                    res = _run_grouped_aoti_check(zigfa, op_name, grp_name, grp_cases)
+                    summary["aoti"].append(res)
+                except Exception as exc:
+                    summary["passed"] = False
+                    summary["aoti"].append(
+                        {"group": grp_name, "status": "failed", "error": f"{type(exc).__name__}: {exc}"}
+                    )
+                    print(f"  FAIL aoti {op_name}/{grp_name}: {exc}", file=sys.stderr)
+                    traceback.print_exc(file=sys.stderr)
+                finally:
+                    if torch.cuda.is_available():
+                        torch.cuda.synchronize()
+        finally:
+            zigfa.set_workspace(None)
 
     if out_path:
         _atomic_write_json(Path(out_path), summary)

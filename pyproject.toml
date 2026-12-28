@@ -25,3 +25,17 @@ where = ["src"]
 
 [tool.setuptools.package-data]
 zigfa = ["py.typed"]
+
+[tool.uv]
+cache-keys = [
+    { file = "pyproject.toml" },
+    { file = "setup.py" },
+    { file = "VERSION" },
+    { file = "build.zig" },
+    { file = "build.zig.zon" },
+    { file = "src/zigfa/**/*.py" },
+    { file = "zig/**/*.zig" },
+    { env = "ZIGFA_SM" },
+    { env = "ZIGFA_TARGET" },
+    { env = "ZIGFA_CPU" },
+]

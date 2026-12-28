@@ -2,10 +2,8 @@
 //! `qk_rms_norm_rope`.
 
 const std = @import("std");
-const abi = @import("configs").ops.abi;
 const types = @import("../select/types.zig");
 const bind = @import("../abi/bind.zig");
-const driver = @import("../cuda/driver.zig");
 const device = @import("../cuda/device.zig");
 const registry = @import("../cuda/registry.zig");
 const sel = @import("../select/norm.zig");
@@ -543,8 +541,7 @@ fn launchRmsNormImpl(p: RmsNormArgs, stream: bind.CUstream) !void {
 
     const dev = try device.getInfo(dev_id);
     const plan = try sel.selectRmsNorm(dev, opts, rows, width);
-    const func = try registry.getOpsFunctionWithSmem(dev_id, plan.kernel_id, plan.launch.shared_bytes);
-    try driver.launchArgs(abi.RmsNorm, func, plan.launch, stream, .{
+    try registry.launchWithSmem(dev_id, plan.kernel, plan.launch, stream, .{
         .x = x_dl.addr(),
         .x_stride = x_view.row_stride,
         .w = w_ptr,
@@ -641,9 +638,7 @@ pub const qk_rms_norm_rope = struct {
 
         const dev = try device.getInfo(z.device.device_id);
         const plan = try sel.selectQkRmsNormRope(dev, p.head_dim, rows, attn_dim);
-        const func = try registry.getOpsFunction(z.device.device_id, plan.kernel_id);
-
-        try driver.launchArgs(abi.QkRope, func, plan.launch, stream, .{
+        try registry.launch(z.device.device_id, plan.kernel, plan.launch, stream, .{
             .z = z.addr(),
             .q = p.q_out.dl.addr(),
             .kv = p.kv_out.dl.addr(),

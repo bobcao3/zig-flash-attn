@@ -35,6 +35,7 @@ const kernels = kernels: {
         for (token_tiles) |tokens| {
             list = list ++ .{ops.Kernel{
                 .name = kernelName(recipe, tokens),
+                .abi = .sm120_decode,
                 .launch = .{
                     .threads = threads,
                     .shared_bytes = sharedBytes(tokens),

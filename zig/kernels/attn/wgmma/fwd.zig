@@ -348,15 +348,16 @@ pub fn FlashAttnFwdSm90(
                 u32,
                 consumerWarp() / warps_per_group,
                 0,
-                nvptx.ShuffleClamp.fromWidth(.idx, 32),
+                comptime nvptx.ShuffleClamp.fromWidth(.idx, 32),
                 .all,
             );
             const query = Operands.kMajor(wgmma.address(&tiles.q) + group * 64 * swizzle_bytes);
             const turn: nvptx.NamedBarrier = @fromBackingInt(@intCast(1 + group));
+            const consumer_groups = comptime tiling.consumerGroups();
             const successor: nvptx.NamedBarrier =
-                @fromBackingInt(@intCast(1 + (group + 1) % tiling.consumerGroups()));
+                @fromBackingInt(@intCast(1 + (group + 1) % consumer_groups));
             const raise_vote: nvptx.NamedBarrier =
-                @fromBackingInt(@intCast(2 + tiling.consumerGroups() + group));
+                @fromBackingInt(@intCast(2 + consumer_groups + group));
             const scheduler_barrier_threads = 2 * warps_per_group * 32;
             if (use_scheduler_barrier and group == 0) nvptx.barrierArriveAligned(
                 turn,

@@ -172,8 +172,8 @@ pub fn locate(
     if (num_batch == 0) return null;
     const m_cu_seqlens: [*]addrspace(.global) const i32 = @ptrFromInt(cu_seqlens);
     const lane = thread.lane();
-    const up = nvptx.ShuffleClamp.fromWidth(.up, 32);
-    const idx = nvptx.ShuffleClamp.fromWidth(.idx, 32);
+    const up = comptime nvptx.ShuffleClamp.fromWidth(.up, 32);
+    const idx = comptime nvptx.ShuffleClamp.fromWidth(.idx, 32);
     var first_block: u32 = 0;
     var first_batch: u32 = 0;
     while (first_batch < num_batch) : (first_batch += 32) {

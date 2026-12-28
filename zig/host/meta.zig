@@ -10,6 +10,7 @@ pub const cuda = struct {
     pub const driver = @import("cuda/driver.zig");
     pub const device = @import("cuda/device.zig");
     pub const registry = @import("cuda/registry.zig");
+    pub const workspace = @import("cuda/workspace.zig");
 };
 pub const launch = struct {
     pub const elementwise = @import("launch/elementwise.zig");

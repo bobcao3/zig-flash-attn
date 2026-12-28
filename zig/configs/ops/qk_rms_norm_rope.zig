@@ -22,6 +22,7 @@ fn kernels() []const ops.Kernel {
     for (head_dims) |head_dim| {
         list = list ++ .{ops.Kernel{
             .name = kernelName(head_dim),
+            .abi = .qk_rope,
             .launch = .{ .threads = threads },
         }};
     }

@@ -165,13 +165,9 @@ pub fn getAttnFunction(device_id: i32, mod_idx: u16, kind: types.AttnKernelKind)
     return func;
 }
 
-pub fn getOpsFunction(device_id: i32, kernel_id: u16) !driver.CUfunction {
-    return getOpsFunctionWithSmem(device_id, kernel_id, 0);
-}
-
 /// Grow the opt-in limit under the device lock in the function's owning context.
 /// A smaller concurrent launch must never lower another launch's limit.
-pub fn getOpsFunctionWithSmem(device_id: i32, kernel_id: u16, requested: u32) !driver.CUfunction {
+fn getOpsFunctionRaw(device_id: i32, kernel_id: u16, requested: u32) !driver.CUfunction {
     if (device_id < 0 or device_id >= device.max_devices) return error.InvalidDevice;
     if (kernel_id >= types.ops_kernel_count) return error.InvalidKernelId;
     const cache = &caches[@intCast(device_id)];
@@ -210,4 +206,38 @@ pub fn getOpsFunctionWithSmem(device_id: i32, kernel_id: u16, requested: u32) !d
     }
     cache.ops_funcs[kernel_id].store(@intFromPtr(func), .release);
     return func;
+}
+
+pub fn getFunction(device_id: i32, kernel: anytype) !driver.Function(@TypeOf(kernel).Abi) {
+    return getFunctionWithSmem(device_id, kernel, 0);
+}
+
+pub fn getFunctionWithSmem(device_id: i32, kernel: anytype, requested: u32) !driver.Function(@TypeOf(kernel).Abi) {
+    const K = @TypeOf(kernel);
+    comptime std.debug.assert(K == types.Kernel(K.Abi));
+    if (kernel.id >= types.ops_kernel_count) return error.InvalidKernelId;
+    std.debug.assert(types.ops_kernels[kernel.id].abi == K.abi_kind);
+    return .{ .raw = try getOpsFunctionRaw(device_id, kernel.id, requested) };
+}
+
+pub fn launch(
+    device_id: i32,
+    kernel: anytype,
+    cfg: types.LaunchConfig,
+    stream: driver.CUstream,
+    args: @TypeOf(kernel).Abi,
+) !void {
+    const func = try getFunction(device_id, kernel);
+    try func.launch(cfg, stream, args);
+}
+
+pub fn launchWithSmem(
+    device_id: i32,
+    kernel: anytype,
+    cfg: types.LaunchConfig,
+    stream: driver.CUstream,
+    args: @TypeOf(kernel).Abi,
+) !void {
+    const func = try getFunctionWithSmem(device_id, kernel, cfg.shared_bytes);
+    try func.launch(cfg, stream, args);
 }

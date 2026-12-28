@@ -3,7 +3,7 @@ const ops = @import("root.zig");
 
 pub const ScaleFormat = ops.ScaleFormat;
 
-pub const Activation = enum { swiglu, geglu_tanh };
+pub const Activation = ops.GluActivation;
 
 /// `rowwise` writes BF16 `h` for `quantize_fp8_rowwise_bf16`, while `rowwise_one_pass_*`
 /// write FP8 codes and row scales in one pass (narrow: 128T x 1 chunk <= 2048,
@@ -28,16 +28,16 @@ pub fn threadsOf(format: Format) u32 {
 }
 
 pub fn kernelName(comptime format: Format, comptime activation: Activation) []const u8 {
-    const prefix = switch (format) {
-        .mxfp8 => "glu_quantize_mxfp8_",
-        .block128_e8m0 => "glu_quantize_fp8_block128_e8m0_",
-        .block128_f32 => "glu_quantize_fp8_block128_f32_",
-        .rowwise => "glu_bf16_",
-        .rowwise_one_pass_narrow => "glu_quantize_fp8_rowwise_narrow_",
-        .rowwise_one_pass_mid => "glu_quantize_fp8_rowwise_mid_",
-        .rowwise_one_pass => "glu_quantize_fp8_rowwise_",
+    const gate_act = activation.gateActivationName();
+    return switch (format) {
+        .mxfp8 => "glu_" ++ gate_act ++ "_quantize_mxfp8",
+        .block128_e8m0 => "glu_" ++ gate_act ++ "_quantize_fp8_block128_e8m0",
+        .block128_f32 => "glu_" ++ gate_act ++ "_quantize_fp8_block128_f32",
+        .rowwise => "glu_" ++ gate_act ++ "_bf16",
+        .rowwise_one_pass_narrow => "glu_" ++ gate_act ++ "_quantize_fp8_rowwise_narrow",
+        .rowwise_one_pass_mid => "glu_" ++ gate_act ++ "_quantize_fp8_rowwise_mid",
+        .rowwise_one_pass => "glu_" ++ gate_act ++ "_quantize_fp8_rowwise",
     };
-    return prefix ++ @tagName(activation);
 }
 
 /// Wide (`row_chunks = 6`) GEGLU spills registers, so wide GEGLU takes the two-kernel path;
@@ -62,6 +62,11 @@ fn kernels() []const ops.Kernel {
             if (!hasKernel(format, activation)) continue;
             list = list ++ .{ops.Kernel{
                 .name = kernelName(format, activation),
+                .abi = switch (format) {
+                    .mxfp8, .block128_e8m0, .block128_f32 => .glu_block,
+                    .rowwise => .glu_row,
+                    .rowwise_one_pass_narrow, .rowwise_one_pass_mid, .rowwise_one_pass => .glu_row_quant,
+                },
                 .launch = .{ .threads = threadsOf(format) },
             }};
         }

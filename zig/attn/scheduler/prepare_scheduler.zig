@@ -26,7 +26,7 @@ pub fn lengthClass(length: u32) u32 {
 }
 
 fn warpInclusiveSum(value: u32) u32 {
-    const up = nvptx.ShuffleClamp.fromWidth(.up, 32);
+    const up = comptime nvptx.ShuffleClamp.fromWidth(.up, 32);
     var sum = value;
     inline for (.{ 1, 2, 4, 8, 16 }) |distance| {
         const previous_sum = nvptx.shflSync(.up, u32, sum, distance, up, .all);

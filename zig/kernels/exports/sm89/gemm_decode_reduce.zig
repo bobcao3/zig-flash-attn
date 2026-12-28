@@ -6,9 +6,11 @@ const abi = configs.ops.abi;
 const configurations = configs.ops.gemm_decode_reduce;
 
 comptime {
+    var exporter = abi.Exporter(configurations.modules[0]).init();
     for (std.enums.values(configurations.Recipe)) |recipe| {
         for (std.enums.values(configurations.Epilogue)) |epilogue| {
-            abi.exportKernel(abi.Reduce, &gemm_decode_reduce.Reduce(recipe, epilogue).kernel, configurations.kernelName(recipe, epilogue));
+            exporter.exportKernel(abi.Reduce, &gemm_decode_reduce.Reduce(recipe, epilogue).kernel, configurations.kernelName(recipe, epilogue));
         }
     }
+    exporter.finish();
 }

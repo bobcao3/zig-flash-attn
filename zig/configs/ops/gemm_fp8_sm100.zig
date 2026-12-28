@@ -34,9 +34,6 @@ pub const scale_atom_bytes = 512;
 pub const scale_stage_bytes = 3 * scale_atom_bytes;
 pub const shared_bytes = tile_alignment + stages * (value_stage_bytes + scale_stage_bytes);
 pub const output_bytes = half * chunk_columns * 2;
-pub const weight_span_bytes = 2 * 32 * 4;
-pub const weight_spans = 88;
-pub const weight_table_bytes = weight_spans * weight_span_bytes;
 pub const band_rows = 8;
 
 pub const Tile = raster.Tile;
@@ -62,28 +59,32 @@ pub fn name(comptime recipe: Recipe, comptime operation: Operation) []const u8 {
         .gemm => "",
         .gemm_tn => "_tn",
         .gemm_low_rank => "_low_rank",
-        .gemm_glu_quantize_swiglu => "_glu_quantize_swiglu",
-        .gemm_glu_quantize_geglu_tanh => "_glu_quantize_geglu_tanh",
+        .gemm_glu_quantize_swiglu => "_glu_" ++ ops.GluActivation.swiglu.gateActivationName() ++ "_quantize",
+        .gemm_glu_quantize_geglu_tanh => "_glu_" ++ ops.GluActivation.geglu_tanh.gateActivationName() ++ "_quantize",
         .gemm_qk_rms_norm_rope => std.fmt.comptimePrint("_qk_rms_norm_rope_d{d}", .{qkv_head_dim}),
     };
     return "gemm_" ++ @tagName(recipe) ++ op_suffix ++ "_sm100";
 }
 
 fn kernel(comptime recipe: Recipe, comptime operation: Operation) ops.Kernel {
-    const extra_bytes: u32 = if (recipe == .fp8_block128)
-        weight_table_bytes
-    else if (operation == .gemm_qk_rms_norm_rope)
-        0
-    else
-        output_bytes;
-    return .{ .name = name(recipe, operation), .launch = .{
-        .threads = threads,
-        .shared_bytes = shared_bytes + extra_bytes,
-        .tile_m = tile,
-        .tile_n = tile,
-        .tile_k = k_block,
-        .stages = stages,
-    } };
+    const extra_bytes: u32 = if (operation == .gemm_qk_rms_norm_rope) 0 else output_bytes;
+    return .{
+        .name = name(recipe, operation),
+        .abi = switch (operation) {
+            .gemm, .gemm_tn => .sm100_store,
+            .gemm_low_rank => .sm100_low_rank,
+            .gemm_glu_quantize_swiglu, .gemm_glu_quantize_geglu_tanh => .sm100_glu,
+            .gemm_qk_rms_norm_rope => .sm100_qkv,
+        },
+        .launch = .{
+            .threads = threads,
+            .shared_bytes = shared_bytes + extra_bytes,
+            .tile_m = tile,
+            .tile_n = tile,
+            .tile_k = k_block,
+            .stages = stages,
+        },
+    };
 }
 
 pub const modules: []const ops.Module = &.{.{

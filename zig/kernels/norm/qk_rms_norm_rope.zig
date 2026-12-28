@@ -114,20 +114,26 @@ pub fn QkRmsNormRope(comptime head_dim: u32) type {
             const chunks_per_plane = attn_dim / chunk_values;
             const i = @workGroupId(0) * threads + @workItemId(0);
             const row = i / (3 * chunks_per_plane);
-            if (row >= rows) return;
-            const chunk = i % (3 * chunks_per_plane);
+            const valid = row < rows;
+            const chunk = if (valid) i % (3 * chunks_per_plane) else 0;
             const plane = chunk / chunks_per_plane;
             const column = (chunk % chunks_per_plane) * chunk_values;
             const evict_first = nvptx.cache.createpolicy(.evict_first, null, 1.0);
             const row_words = @as(u64, row) * chunks_per_plane;
             if (comptime arch.has_pdl) nvptx.griddepcontrol(.wait);
-            const words = nvptx.cache.loadWithPolicy(.{ .l1_eviction_priority = .no_allocate }, &z[i], evict_first);
+            const words: Words = if (valid)
+                nvptx.cache.loadWithPolicy(.{ .l1_eviction_priority = .no_allocate }, &z[i], evict_first)
+            else
+                @splat(0);
             if (comptime arch.has_pdl) nvptx.griddepcontrol(.launch_dependents);
+            // Keep all lanes in the warp converged across `shfl.sync(.all)` (PTX ISA 9.7.14.4)
+            // even when a warp spans Q/K and V planes or trails past `rows`.
+            const sum = sumOfSquaresChunk(lanes, words);
+            if (!valid) return;
             if (plane == 2) {
                 nvptx.cache.store(.{ .operator = .cache_streaming }, &kv[2 * row_words + chunks_per_plane + column / chunk_values], words);
                 return;
             }
-            const sum = sumOfSquaresChunk(lanes, words);
             const mean = math.mulF32(.nearest_even, .{}, sum, inverse_head_dim);
             const root = math.rsqrtApproxF32(true, math.addF32(.nearest_even, .{}, mean, eps));
             const head = column / head_dim;

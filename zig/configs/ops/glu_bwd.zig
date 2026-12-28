@@ -11,11 +11,11 @@ pub const operands_threads = 256;
 pub const Outputs = enum { operands, bf16 };
 
 pub fn kernelName(comptime outputs: Outputs, comptime activation: Activation) []const u8 {
-    const prefix = switch (outputs) {
-        .operands => "glu_quantize_mxfp8_bwd_",
-        .bf16 => "glu_bwd_",
+    const gate_act = activation.gateActivationName();
+    return switch (outputs) {
+        .operands => "glu_" ++ gate_act ++ "_quantize_mxfp8_bwd",
+        .bf16 => "glu_" ++ gate_act ++ "_bwd",
     };
-    return prefix ++ @tagName(activation);
 }
 
 pub const modules: []const ops.Module = &.{.{
@@ -33,6 +33,7 @@ fn kernels() []const ops.Kernel {
         for (std.enums.values(Activation)) |activation| {
             list = list ++ .{ops.Kernel{
                 .name = kernelName(outputs, activation),
+                .abi = if (outputs == .operands) .glu_operands else .glu_backward,
                 .launch = .{ .threads = if (outputs == .operands) operands_threads else threads },
             }};
         }

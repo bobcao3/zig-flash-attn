@@ -49,7 +49,12 @@ inline fn biasPair(bias: u64, column: u32, columns: u32) @Vector(2, f32) {
     return bf16.unpack(words[column / 2]);
 }
 
-pub fn Decode(comptime scaling: Scaling, comptime max_m: u32, comptime k_warps: u32) type {
+pub fn Decode(
+    comptime scaling: Scaling,
+    comptime activation: epilogue.Activation,
+    comptime max_m: u32,
+    comptime k_warps: u32,
+) type {
     comptime {
         if (scaling == .mxfp8) @compileError("Decode handles non-MXFP8 scaling only");
         if (max_m != 8 and max_m != 16) @compileError("max_m must be 8 or 16");
@@ -92,7 +97,6 @@ pub fn Decode(comptime scaling: Scaling, comptime max_m: u32, comptime k_warps: 
             m: u32,
             n: u32,
             k: u32,
-            activation: u32,
             panel: u32,
             along_m: u32,
             data_parallel_tiles: u32,
@@ -279,7 +283,6 @@ pub fn Decode(comptime scaling: Scaling, comptime max_m: u32, comptime k_warps: 
             const col = n_base + q * 2;
             const b_pair = biasPair(bias, col, n);
             const residual_ptr: [*]allowzero addrspace(.global) const Chunk = @ptrFromInt(residual);
-            const act: epilogue.Activation = @fromBackingInt(@intCast(activation));
             const halves: u32 = if (rows_hi) 2 else 1;
 
             inline for (0..halves) |h| {
@@ -291,9 +294,7 @@ pub fn Decode(comptime scaling: Scaling, comptime max_m: u32, comptime k_warps: 
                 const row = group_id + @as(u32, h) * 8;
                 if (q == 0 and row < m) {
                     var chunk: Chunk = .{ w0, w1, w2, w3 };
-                    switch (act) {
-                        inline else => |a_tag| chunk = epilogue.activateChunk(a_tag, chunk),
-                    }
+                    chunk = epilogue.activateChunk(activation, chunk);
                     if (residual != 0) {
                         chunk = epilogue.addChunk(
                             chunk,
@@ -345,7 +346,7 @@ inline fn e4m3x4ToF32x4(word: u32) @Vector(4, f32) {
 /// of `B` via 2x-pipelined 512-byte `L1::no_allocate` / `L2::evict_first` loads (1024 contiguous
 /// bytes in flight per warp), with low register usage (`STACK:0`) for 3-5 CTAs/SM occupancy and
 /// zero wave tail on `grid = 3 * sm_count`.
-pub fn DecodeContiguous(comptime scaling: Scaling) type {
+pub fn DecodeContiguous(comptime scaling: Scaling, comptime activation: epilogue.Activation) type {
     comptime {
         if (scaling == .mxfp8) @compileError("DecodeContiguous handles non-MXFP8 scaling only");
     }
@@ -467,7 +468,6 @@ pub fn DecodeContiguous(comptime scaling: Scaling) type {
             m: u32,
             n: u32,
             k: u32,
-            activation: u32,
             panel: u32,
             along_m: u32,
             data_parallel_tiles: u32,
@@ -494,7 +494,6 @@ pub fn DecodeContiguous(comptime scaling: Scaling) type {
             const a_atoms = (e8m0 & 16) != 0;
             const k_blocks = k / scale_group;
             const residual_ptr: [*]allowzero addrspace(.global) const Chunk = @ptrFromInt(residual);
-            const act: epilogue.Activation = @fromBackingInt(@intCast(activation));
             const single_k_chunk = (k <= k_chunk);
             const evict_first = nvptx.cache.createpolicy(.evict_first, null, 1.0);
             const evict_last = nvptx.cache.createpolicy(.evict_last, null, 1.0);
@@ -604,9 +603,7 @@ pub fn DecodeContiguous(comptime scaling: Scaling) type {
                         vals[c] = out_smem[r][c];
                     }
                     var chunk = bf16.packChunk(vals);
-                    switch (act) {
-                        inline else => |a_tag| chunk = epilogue.activateChunk(a_tag, chunk),
-                    }
+                    chunk = epilogue.activateChunk(activation, chunk);
                     if (residual != 0) {
                         chunk = epilogue.addChunk(
                             chunk,

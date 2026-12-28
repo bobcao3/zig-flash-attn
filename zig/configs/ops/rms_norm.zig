@@ -145,6 +145,7 @@ pub const modules: []const ops.Module = modules: {
         var kernels: [options_sizes.len]ops.Kernel = undefined;
         for (&kernels, options_sizes) |*kernel, size| kernel.* = .{
             .name = kernelName(options, size),
+            .abi = .rms_norm,
             .launch = .{
                 .threads = size.threads,
                 .max_width = size.maxWidth(),

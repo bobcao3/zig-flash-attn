@@ -42,7 +42,7 @@ fn kernels() [recipes.len * token_tiles.len]ops.Kernel {
     var list: [recipes.len * token_tiles.len]ops.Kernel = undefined;
     inline for (recipes, 0..) |recipe, r| {
         inline for (token_tiles, 0..) |tokens, t| {
-            list[r * token_tiles.len + t] = .{ .name = name(recipe, tokens), .launch = .{
+            list[r * token_tiles.len + t] = .{ .name = name(recipe, tokens), .abi = .sm100_decode, .launch = .{
                 .threads = threads,
                 .shared_bytes = sharedBytes(recipe, tokens),
                 .tile_m = tile_rows,

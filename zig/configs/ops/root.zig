@@ -27,6 +27,20 @@ pub const gemm_decode_sm120 = @import("gemm_decode_sm120.zig");
 pub const gemm_decode_reduce = @import("gemm_decode_reduce.zig");
 
 pub const ScaleFormat = enum { f32, e8m0 };
+pub const Activation = enum(u32) { none, silu, gelu_tanh, gelu };
+pub const GluActivation = enum(u32) {
+    swiglu,
+    geglu_tanh,
+
+    /// Canonical gate activation token for dataflow-ordered kernel names (`_glu_silu_quantize`,
+    /// `_glu_gelu_tanh_quantize`), avoiding `_glu` + `_swiglu` stutter.
+    pub fn gateActivationName(comptime self: GluActivation) []const u8 {
+        return switch (self) {
+            .swiglu => "silu",
+            .geglu_tanh => "gelu_tanh",
+        };
+    }
+};
 
 pub const Family = enum {
     elementwise,
@@ -56,6 +70,7 @@ pub const Launch = struct {
 
 pub const Kernel = struct {
     name: []const u8,
+    abi: abi.Kind,
     launch: Launch,
 };
 
@@ -72,14 +87,98 @@ pub const Module = struct {
     kernels: []const Kernel,
 };
 
-pub const modules: []const Module = axpby.modules ++ randn.modules ++
-    rms_norm.modules ++ qk_rms_norm_rope.modules ++
-    quantize_fp8_linear.modules ++ quantize_fp8_swizzled.modules ++
-    glu_quantize.modules ++ glu_bwd.modules ++
-    gemm_bf16_sm80.modules ++ gemm_fp8_sm89.modules ++
-    gemm_fp8_sm90.modules ++ gemm_fp8_sm100.modules ++ gemm_fp8_sm120.modules ++
-    gemm_decode_sm90.modules ++ gemm_decode_sm100.modules ++ gemm_decode_sm120.modules ++
-    gemm_decode_reduce.modules;
+pub const Source = enum {
+    axpby,
+    randn,
+    rms_norm,
+    qk_rms_norm_rope,
+    quantize_fp8_linear,
+    quantize_fp8_swizzled,
+    glu_quantize,
+    glu_bwd,
+    gemm_bf16_sm80,
+    gemm_fp8_sm89,
+    gemm_fp8_sm90,
+    gemm_fp8_sm100,
+    gemm_fp8_sm120,
+    gemm_decode_sm90,
+    gemm_decode_sm100,
+    gemm_decode_sm120,
+    gemm_decode_reduce,
+
+    pub fn modulesOf(comptime self: Source) []const Module {
+        return switch (self) {
+            .axpby => axpby.modules,
+            .randn => randn.modules,
+            .rms_norm => rms_norm.modules,
+            .qk_rms_norm_rope => qk_rms_norm_rope.modules,
+            .quantize_fp8_linear => quantize_fp8_linear.modules,
+            .quantize_fp8_swizzled => quantize_fp8_swizzled.modules,
+            .glu_quantize => glu_quantize.modules,
+            .glu_bwd => glu_bwd.modules,
+            .gemm_bf16_sm80 => gemm_bf16_sm80.modules,
+            .gemm_fp8_sm89 => gemm_fp8_sm89.modules,
+            .gemm_fp8_sm90 => gemm_fp8_sm90.modules,
+            .gemm_fp8_sm100 => gemm_fp8_sm100.modules,
+            .gemm_fp8_sm120 => gemm_fp8_sm120.modules,
+            .gemm_decode_sm90 => gemm_decode_sm90.modules,
+            .gemm_decode_sm100 => gemm_decode_sm100.modules,
+            .gemm_decode_sm120 => gemm_decode_sm120.modules,
+            .gemm_decode_reduce => gemm_decode_reduce.modules,
+        };
+    }
+};
+
+pub const modules: []const Module = blk: {
+    @setEvalBranchQuota(4_000_000);
+    var total: usize = 0;
+    for (std.enums.values(Source)) |src| total += src.modulesOf().len;
+    var list: [total]Module = undefined;
+    var cursor: usize = 0;
+    for (std.enums.values(Source)) |src| {
+        const ms = src.modulesOf();
+        @memcpy(list[cursor .. cursor + ms.len], ms);
+        cursor += ms.len;
+    }
+    const final = list;
+    break :blk &final;
+};
+
+pub const ResolvedKernel = struct {
+    index: u16,
+    abi: abi.Kind,
+};
+
+pub fn kernelOffset(comptime source: Source) usize {
+    return comptime blk: {
+        @setEvalBranchQuota(4_000_000);
+        var offset: usize = 0;
+        for (std.enums.values(Source)) |src| {
+            if (src == source) break :blk offset;
+            for (src.modulesOf()) |m| offset += m.kernels.len;
+        }
+        unreachable;
+    };
+}
+
+/// Resolves a kernel within a single `Source`, returning its global index in `ops_kernels`
+/// and its authoritative `abi.Kind`. Fails compilation if `symbol_name` is not registered
+/// in `source`.
+pub fn findInSource(comptime source: Source, comptime symbol_name: []const u8) ResolvedKernel {
+    return comptime blk: {
+        @setEvalBranchQuota(4_000_000);
+        var idx = kernelOffset(source);
+        for (source.modulesOf()) |m| {
+            for (m.kernels) |k| {
+                if (std.mem.eql(u8, k.name, symbol_name)) {
+                    break :blk .{ .index = @intCast(idx), .abi = k.abi };
+                }
+                idx += 1;
+            }
+        }
+        @compileError("Kernel '" ++ symbol_name ++ "' not found in ops.Source." ++ @tagName(source));
+    };
+}
 
 pub fn ptxTarget(comptime arch: u32) []const u8 {
     return std.fmt.comptimePrint("sm_{d}", .{arch});
@@ -138,15 +237,37 @@ pub fn defaultTargets(comptime module: Module) []const []const u8 {
     };
 }
 
+pub const max_kernels_per_module: usize = 16;
+
 comptime {
-    @setEvalBranchQuota(4_000_000);
-    var names: []const []const u8 = &.{};
-    for (modules) |module| {
-        for (module.kernels) |kernel| {
-            for (names) |name| {
-                if (std.mem.eql(u8, name, kernel.name)) @compileError("two kernels are named " ++ name);
+    if (!@import("builtin").cpu.arch.isNvptx()) {
+        @setEvalBranchQuota(32_000_000);
+        abi.validateAllAbiStructs();
+        var mod_names: [modules.len][]const u8 = undefined;
+        var total_kernels: usize = 0;
+        for (modules, 0..) |module, mi| {
+            for (mod_names[0..mi]) |existing| {
+                if (std.mem.eql(u8, existing, module.name)) @compileError("two ops.Modules are named " ++ module.name);
             }
-            names = names ++ .{kernel.name};
+            mod_names[mi] = module.name;
+            total_kernels += module.kernels.len;
+        }
+        var names: [total_kernels][]const u8 = undefined;
+        var count: usize = 0;
+        for (modules) |module| {
+            if (module.kernels.len > max_kernels_per_module) {
+                @compileError(std.fmt.comptimePrint(
+                    "ops.Module '{s}' has {d} kernels (max {d}); split into parallel modules using module.variant + build_options (see zig/configs/ops/gemm_fp8_sm89.zig)",
+                    .{ module.name, module.kernels.len, max_kernels_per_module },
+                ));
+            }
+            for (module.kernels) |kernel| {
+                for (names[0..count]) |name| {
+                    if (std.mem.eql(u8, name, kernel.name)) @compileError("two kernels are named " ++ name);
+                }
+                names[count] = kernel.name;
+                count += 1;
+            }
         }
     }
 }

@@ -4,22 +4,20 @@ const std = @import("std");
 const configs = @import("configs");
 const types = @import("types.zig");
 
+const abi = configs.ops.abi;
+
 pub const RandnDtype = configs.ops.randn.Dtype;
 
 pub const RandnPlan = struct {
-    kernel_id: u16,
+    kernel: types.Kernel(abi.Randn),
     launch: types.LaunchConfig,
 };
 
 pub fn selectRandn(dev: types.DeviceInfo, dtype: RandnDtype, count: u64) !RandnPlan {
     const gen = dev.smGen() orelse return error.UnsupportedArch;
 
-    const kernel_id = switch (dtype) {
-        .f32 => types.opsKernelId("randn_f32"),
-        .bf16 => types.opsKernelId("randn_bf16"),
-        .f16 => types.opsKernelId("randn_f16"),
-        .fp8_e4m3 => types.opsKernelId("randn_fp8_e4m3"),
-        .fp8_e5m2 => types.opsKernelId("randn_fp8_e5m2"),
+    const kernel = switch (dtype) {
+        inline else => |dt| types.kernel(.randn, configs.ops.randn.kernelName(dt)),
     };
 
     const threads: u32 = configs.ops.randn.threads;
@@ -27,7 +25,7 @@ pub fn selectRandn(dev: types.DeviceInfo, dtype: RandnDtype, count: u64) !RandnP
 
     if (count == 0) {
         return .{
-            .kernel_id = kernel_id,
+            .kernel = kernel,
             .launch = .{
                 .grid = .{ 0, 1, 1 },
                 .block = block,
@@ -42,7 +40,7 @@ pub fn selectRandn(dev: types.DeviceInfo, dtype: RandnDtype, count: u64) !RandnP
     const gx = try types.toGridDim(types.ceilDiv(groups, @as(u64, threads)));
 
     return .{
-        .kernel_id = kernel_id,
+        .kernel = kernel,
         .launch = .{
             .grid = .{ gx, 1, 1 },
             .block = block,
@@ -52,10 +50,10 @@ pub fn selectRandn(dev: types.DeviceInfo, dtype: RandnDtype, count: u64) !RandnP
     };
 }
 
-pub const Element = enum { bf16, f32 };
+pub const Element = configs.ops.axpby.Element;
 
 pub const AxpbyPlan = struct {
-    kernel_id: u16,
+    kernel: types.Kernel(abi.Axpby),
     launch: types.LaunchConfig,
 };
 
@@ -72,9 +70,8 @@ pub fn selectAxpby(
     const gen = dev.smGen() orelse return error.UnsupportedArch;
     const res = gen.resources();
 
-    const kernel_id = switch (elem) {
-        .bf16 => types.opsKernelId("axpby_bf16"),
-        .f32 => types.opsKernelId("axpby_f32"),
+    const kernel = switch (elem) {
+        inline else => |e| types.kernel(.axpby, configs.ops.axpby.kernelName(e)),
     };
 
     const threads: u32 = configs.ops.axpby.threads;
@@ -83,7 +80,7 @@ pub fn selectAxpby(
 
     if (count == 0) {
         return .{
-            .kernel_id = kernel_id,
+            .kernel = kernel,
             .launch = .{
                 .grid = .{ 0, 1, 1 },
                 .block = block,
@@ -127,7 +124,7 @@ pub fn selectAxpby(
     };
 
     return .{
-        .kernel_id = kernel_id,
+        .kernel = kernel,
         .launch = .{
             .grid = .{ gx, 1, 1 },
             .block = block,

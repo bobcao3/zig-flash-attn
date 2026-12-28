@@ -1,7 +1,8 @@
 //! Pure CPU kernel selection and launch configuration for GLU activation/quantization and backward ops.
-//! Zero CUDA driver imports; all kernel symbols are verified at compile time via `opsKernelId`.
+//! Zero CUDA driver imports; all kernels resolve to ABI-branded handles from `configs.ops`.
 
 const ops = @import("configs").ops;
+const abi = ops.abi;
 const types = @import("types.zig");
 const quantize = @import("quantize.zig");
 
@@ -38,21 +39,74 @@ pub const atom_blocks: u64 = quantize.atom_blocks;
 pub const mxfp8_block: u64 = quantize.mxfp8_block;
 pub const block128_tile: u64 = quantize.block128_tile;
 
+pub const GluBwdKernel = union(enum) {
+    bf16: types.Kernel(abi.GluBackward),
+    operands: types.Kernel(abi.GluOperands),
+
+    pub inline fn id(self: @This()) u16 {
+        return switch (self) {
+            inline else => |k| k.id,
+        };
+    }
+
+    pub inline fn name(self: @This()) [:0]const u8 {
+        return switch (self) {
+            inline else => |k| k.name(),
+        };
+    }
+};
+
 pub const Plan = struct {
-    kernel_id: u16,
+    kernel: GluBwdKernel,
     launch: types.LaunchConfig,
 };
 
+pub const GluQuantizeKernel = union(enum) {
+    block: types.Kernel(abi.GluBlock),
+    row: types.Kernel(abi.GluRow),
+    row_quant: types.Kernel(abi.GluRowQuant),
+
+    pub inline fn id(self: @This()) u16 {
+        return switch (self) {
+            inline else => |k| k.id,
+        };
+    }
+
+    pub inline fn name(self: @This()) [:0]const u8 {
+        return switch (self) {
+            inline else => |k| k.name(),
+        };
+    }
+
+    pub inline fn launchMeta(self: @This()) types.OpsLaunch {
+        return switch (self) {
+            inline else => |k| k.launch(),
+        };
+    }
+};
+
 pub const GluQuantizePlan = struct {
-    kernel_id: u16,
+    kernel: GluQuantizeKernel,
     launch: types.LaunchConfig,
     second: ?quantize.QuantizeFp8Plan = null,
     workspace_bytes: u64 = 0,
 };
 
-fn gluId(comptime format: ops.glu_quantize.Format, act: GluAct) u16 {
+fn gluBlockKernel(comptime format: ops.glu_quantize.Format, act: GluAct) types.Kernel(abi.GluBlock) {
     return switch (act) {
-        inline else => |a| types.opsKernelId(ops.glu_quantize.kernelName(format, @field(ops.glu_quantize.Activation, @tagName(a)))),
+        inline else => |a| types.kernel(.glu_quantize, ops.glu_quantize.kernelName(format, @field(ops.glu_quantize.Activation, @tagName(a)))),
+    };
+}
+
+fn gluRowKernel(act: GluAct) types.Kernel(abi.GluRow) {
+    return switch (act) {
+        inline else => |a| types.kernel(.glu_quantize, ops.glu_quantize.kernelName(.rowwise, @field(ops.glu_quantize.Activation, @tagName(a)))),
+    };
+}
+
+fn gluRowQuantKernel(comptime format: ops.glu_quantize.Format, act: GluAct) types.Kernel(abi.GluRowQuant) {
+    return switch (act) {
+        inline else => |a| types.kernel(.glu_quantize, ops.glu_quantize.kernelName(format, @field(ops.glu_quantize.Activation, @tagName(a)))),
     };
 }
 
@@ -77,6 +131,7 @@ pub fn selectGluQuantize(
     rows: u64,
     padded: u64,
     hidden: u64,
+    max_workspace_bytes: u64,
 ) !GluQuantizePlan {
     const gen = dev.smGen() orelse return error.UnsupportedArch;
     if (!gen.resources().has_fp8) return error.UnsupportedArch;
@@ -86,6 +141,11 @@ pub fn selectGluQuantize(
     if (hidden > padded) return error.HiddenExceedsPadded;
     if (padded % glu_chunk_values != 0) return error.InvalidPaddedAlignment;
     if (hidden % glu_chunk_values != 0) return error.InvalidHiddenAlignment;
+
+    const ws_bytes = gluQuantizeWorkspaceBytes(format, act, rows, hidden);
+    if (ws_bytes > max_workspace_bytes) {
+        return if (max_workspace_bytes == 0) error.WorkspaceRequired else error.WorkspaceTooSmall;
+    }
 
     var second: ?quantize.QuantizeFp8Plan = null;
     const one_pass = if (format == .fp8_rowwise) rowwiseOnePassKind(act, hidden) else null;
@@ -98,23 +158,23 @@ pub fn selectGluQuantize(
             break :blk try quantize.chunkGrid(rows * (hidden / glu_chunk_values), glu_threads);
         },
     };
-    const kernel_id = switch (format) {
-        .mxfp8 => gluId(.mxfp8, act),
-        .fp8_block128_e8m0 => gluId(.block128_e8m0, act),
-        .fp8_block128_f32 => gluId(.block128_f32, act),
+    const kernel: GluQuantizeKernel = switch (format) {
+        .mxfp8 => .{ .block = gluBlockKernel(.mxfp8, act) },
+        .fp8_block128_e8m0 => .{ .block = gluBlockKernel(.block128_e8m0, act) },
+        .fp8_block128_f32 => .{ .block = gluBlockKernel(.block128_f32, act) },
         .fp8_rowwise => if (one_pass) |kind| switch (kind) {
-            .rowwise_one_pass_narrow => gluId(.rowwise_one_pass_narrow, act),
-            .rowwise_one_pass_mid => gluId(.rowwise_one_pass_mid, act),
-            .rowwise_one_pass => types.opsKernelId(ops.glu_quantize.kernelName(.rowwise_one_pass, .swiglu)),
+            .rowwise_one_pass_narrow => .{ .row_quant = gluRowQuantKernel(.rowwise_one_pass_narrow, act) },
+            .rowwise_one_pass_mid => .{ .row_quant = gluRowQuantKernel(.rowwise_one_pass_mid, act) },
+            .rowwise_one_pass => .{ .row_quant = types.kernel(.glu_quantize, ops.glu_quantize.kernelName(.rowwise_one_pass, .swiglu)) },
             else => unreachable,
-        } else gluId(.rowwise, act),
+        } else .{ .row = gluRowKernel(act) },
     };
-    const block_threads = types.ops_kernels[kernel_id].launch.threads;
+    const block_threads = kernel.launchMeta().threads;
     return .{
-        .kernel_id = kernel_id,
+        .kernel = kernel,
         .launch = .{ .grid = .{ gx, 1, 1 }, .block = .{ block_threads, 1, 1 }, .pdl = gen.resources().has_pdl },
         .second = second,
-        .workspace_bytes = gluQuantizeWorkspaceBytes(format, act, rows, hidden),
+        .workspace_bytes = ws_bytes,
     };
 }
 
@@ -134,13 +194,13 @@ pub fn selectGluBwd(
     const scale_rows: u64 = try types.toU32(types.alignUp(rows, atom_rows));
     const operands = mode == .mxfp8_operands;
     return .{
-        .kernel_id = switch (act) {
+        .kernel = switch (act) {
             inline else => |a| blk: {
                 const activation = @field(ops.glu_bwd.Activation, @tagName(a));
                 break :blk if (operands)
-                    types.opsKernelId(ops.glu_bwd.kernelName(.operands, activation))
+                    .{ .operands = types.kernel(.glu_bwd, ops.glu_bwd.kernelName(.operands, activation)) }
                 else
-                    types.opsKernelId(ops.glu_bwd.kernelName(.bf16, activation));
+                    .{ .bf16 = types.kernel(.glu_bwd, ops.glu_bwd.kernelName(.bf16, activation)) };
             },
         },
         .launch = .{

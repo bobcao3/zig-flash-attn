@@ -412,6 +412,160 @@ pub const gemm_fp8_cases: []const KernelCase(gemm_launch.GemmFp8Params) = &.{
             .tolerances = .{ .out = tol_gemm_fp8, .workspace = null },
         };
     },
+    blk: {
+        const a_pair = ib.fp8Rowwise("a", .{ Axis.fixed(1024), Axis.fixed(64) }, 0.50);
+        const b_pair = ib.fp8Rowwise("b", .{ Axis.fixed(512), Axis.fixed(64) }, 0.50);
+        break :blk .{
+            .id = "gemm_fp8_rowwise_1024x512x64",
+            .min_sm_arch = 89,
+            .inputs = .{
+                .a = a_pair.data,
+                .b = b_pair.data,
+                .b_up = null,
+                .a_scale = a_pair.scale,
+                .b_scale = b_pair.scale,
+                .up_scale = null,
+                .bias = null,
+                .bias_up = null,
+                .residual = null,
+                .activation = .none,
+                .fast_accum = false,
+            },
+            .tolerances = .{ .out = tol_gemm_fp8, .workspace = null },
+        };
+    },
+    blk: {
+        const a_pair = ib.fp8Rowwise("a", .{ Axis.fixed(1024), Axis.fixed(64) }, 0.50);
+        const b_pair = ib.fp8Rowwise("b", .{ Axis.fixed(512), Axis.fixed(64) }, 0.50);
+        break :blk .{
+            .id = "gemm_fp8_fast_accum_rowwise_1024x512x64",
+            .min_sm_arch = 89,
+            .inputs = .{
+                .a = a_pair.data,
+                .b = b_pair.data,
+                .b_up = null,
+                .a_scale = a_pair.scale,
+                .b_scale = b_pair.scale,
+                .up_scale = null,
+                .bias = null,
+                .bias_up = null,
+                .residual = null,
+                .activation = .none,
+                .fast_accum = true,
+            },
+            .tolerances = .{ .out = tol_gemm_fp8, .workspace = null },
+        };
+    },
+    blk: {
+        const a_pair = ib.fp8Rowwise("a", .{ Axis.fixed(300), Axis.fixed(192) }, 0.35);
+        const b_pair = ib.fp8Rowwise("b", .{ Axis.fixed(512), Axis.fixed(192) }, 0.35);
+        break :blk .{
+            .id = "gemm_fp8_rowwise_300x512x192",
+            .min_sm_arch = 89,
+            .inputs = .{
+                .a = a_pair.data,
+                .b = b_pair.data,
+                .b_up = null,
+                .a_scale = a_pair.scale,
+                .b_scale = b_pair.scale,
+                .up_scale = null,
+                .bias = null,
+                .bias_up = null,
+                .residual = null,
+                .activation = .none,
+                .fast_accum = false,
+            },
+            .tolerances = .{ .out = tol_gemm_fp8, .workspace = null },
+        };
+    },
+    blk: {
+        const a_pair = ib.fp8Rowwise("a", .{ Axis.fixed(300), Axis.fixed(192) }, 0.35);
+        const b_pair = ib.fp8Rowwise("b", .{ Axis.fixed(512), Axis.fixed(192) }, 0.35);
+        break :blk .{
+            .id = "gemm_fp8_fast_accum_rowwise_300x512x192",
+            .min_sm_arch = 89,
+            .inputs = .{
+                .a = a_pair.data,
+                .b = b_pair.data,
+                .b_up = null,
+                .a_scale = a_pair.scale,
+                .b_scale = b_pair.scale,
+                .up_scale = null,
+                .bias = null,
+                .bias_up = null,
+                .residual = null,
+                .activation = .none,
+                .fast_accum = true,
+            },
+            .tolerances = .{ .out = tol_gemm_fp8, .workspace = null },
+        };
+    },
+    blk: {
+        const a_pair = ib.fp8Rowwise("a", .{ Axis.fixed(512), Axis.fixed(4096) }, 0.125);
+        const b_pair = ib.fp8Rowwise("b", .{ Axis.fixed(512), Axis.fixed(4096) }, 0.125);
+        break :blk .{
+            .id = "gemm_fp8_rowwise_512x512x4096",
+            .min_sm_arch = 89,
+            .inputs = .{
+                .a = a_pair.data,
+                .b = b_pair.data,
+                .b_up = null,
+                .a_scale = a_pair.scale,
+                .b_scale = b_pair.scale,
+                .up_scale = null,
+                .bias = null,
+                .bias_up = null,
+                .residual = null,
+                .activation = .none,
+                .fast_accum = false,
+            },
+            .tolerances = .{ .out = tol_gemm_fp8, .workspace = null },
+        };
+    },
+    blk: {
+        const a_pair = ib.fp8Rowwise("a", .{ Axis.fixed(512), Axis.fixed(4096) }, 0.125);
+        const b_pair = ib.fp8Rowwise("b", .{ Axis.fixed(512), Axis.fixed(4096) }, 0.125);
+        break :blk .{
+            .id = "gemm_fp8_fast_accum_rowwise_512x512x4096",
+            .min_sm_arch = 89,
+            .inputs = .{
+                .a = a_pair.data,
+                .b = b_pair.data,
+                .b_up = null,
+                .a_scale = a_pair.scale,
+                .b_scale = b_pair.scale,
+                .up_scale = null,
+                .bias = null,
+                .bias_up = null,
+                .residual = null,
+                .activation = .none,
+                .fast_accum = true,
+            },
+            .tolerances = .{ .out = tol_gemm_fp8, .workspace = null },
+        };
+    },
+    blk: {
+        const a_pair = ib.fp8Rowwise("a", .{ Axis.fixed(64), Axis.fixed(4096) }, 0.125);
+        const b_pair = ib.fp8Rowwise("b", .{ Axis.fixed(512), Axis.fixed(4096) }, 0.125);
+        break :blk .{
+            .id = "gemm_fp8_fast_accum_rowwise_64x512x4096",
+            .min_sm_arch = 89,
+            .inputs = .{
+                .a = a_pair.data,
+                .b = b_pair.data,
+                .b_up = null,
+                .a_scale = a_pair.scale,
+                .b_scale = b_pair.scale,
+                .up_scale = null,
+                .bias = null,
+                .bias_up = null,
+                .residual = null,
+                .activation = .none,
+                .fast_accum = true,
+            },
+            .tolerances = .{ .out = tol_gemm_fp8, .workspace = null },
+        };
+    },
 };
 
 fn gemmMxfp8Case(comptime id: []const u8, comptime m: u64, comptime fast_accum: bool, comptime bench: bool) KernelCase(gemm_launch.GemmMxfp8Params) {
@@ -580,6 +734,90 @@ pub const gemm_mxfp8_cases: []const KernelCase(gemm_launch.GemmMxfp8Params) = &.
                 .up = null,
                 .transpose_a = true,
                 .fast_accum = false,
+            },
+            .tolerances = .{ .out = tol_gemm_fp8, .workspace = null },
+        };
+    },
+    blk: {
+        const a_pair = ib.mxfp8Block32("a", .{ Axis.fixed(300), Axis.fixed(512) }, 0.25);
+        const b_pair = ib.mxfp8Block32("b", .{ Axis.fixed(512), Axis.fixed(512) }, 0.25);
+        break :blk .{
+            .id = "gemm_mxfp8_300x512x512",
+            .min_sm_arch = 89,
+            .inputs = .{
+                .a = a_pair.data,
+                .b = b_pair.data,
+                .a_scale = a_pair.scale,
+                .b_scale = b_pair.scale,
+                .bias = null,
+                .residual = null,
+                .low = null,
+                .up = null,
+                .transpose_a = false,
+                .fast_accum = false,
+            },
+            .tolerances = .{ .out = tol_gemm_fp8, .workspace = null },
+        };
+    },
+    blk: {
+        const a_pair = ib.mxfp8Block32("a", .{ Axis.fixed(300), Axis.fixed(512) }, 0.25);
+        const b_pair = ib.mxfp8Block32("b", .{ Axis.fixed(512), Axis.fixed(512) }, 0.25);
+        break :blk .{
+            .id = "gemm_mxfp8_fast_accum_300x512x512",
+            .min_sm_arch = 89,
+            .inputs = .{
+                .a = a_pair.data,
+                .b = b_pair.data,
+                .a_scale = a_pair.scale,
+                .b_scale = b_pair.scale,
+                .bias = null,
+                .residual = null,
+                .low = null,
+                .up = null,
+                .transpose_a = false,
+                .fast_accum = true,
+            },
+            .tolerances = .{ .out = tol_gemm_fp8, .workspace = null },
+        };
+    },
+    blk: {
+        const a_pair = ib.mxfp8Block32("a", .{ Axis.fixed(512), Axis.fixed(1024) }, 0.20);
+        const b_pair = ib.mxfp8Block32("b", .{ Axis.fixed(512), Axis.fixed(1024) }, 0.20);
+        break :blk .{
+            .id = "gemm_mxfp8_512x512x1024",
+            .min_sm_arch = 89,
+            .inputs = .{
+                .a = a_pair.data,
+                .b = b_pair.data,
+                .a_scale = a_pair.scale,
+                .b_scale = b_pair.scale,
+                .bias = null,
+                .residual = null,
+                .low = null,
+                .up = null,
+                .transpose_a = false,
+                .fast_accum = false,
+            },
+            .tolerances = .{ .out = tol_gemm_fp8, .workspace = null },
+        };
+    },
+    blk: {
+        const a_pair = ib.mxfp8Block32("a", .{ Axis.fixed(512), Axis.fixed(1024) }, 0.20);
+        const b_pair = ib.mxfp8Block32("b", .{ Axis.fixed(512), Axis.fixed(1024) }, 0.20);
+        break :blk .{
+            .id = "gemm_mxfp8_fast_accum_512x512x1024",
+            .min_sm_arch = 89,
+            .inputs = .{
+                .a = a_pair.data,
+                .b = b_pair.data,
+                .a_scale = a_pair.scale,
+                .b_scale = b_pair.scale,
+                .bias = null,
+                .residual = null,
+                .low = null,
+                .up = null,
+                .transpose_a = false,
+                .fast_accum = true,
             },
             .tolerances = .{ .out = tol_gemm_fp8, .workspace = null },
         };
@@ -830,6 +1068,110 @@ pub const gemm_glu_quantize_cases: []const KernelCase(gemm_launch.GemmGluQuantiz
             .tolerances = .{
                 .h_out = tol_glu_codes,
                 .h_scale_out = tol_glu_scale_f32,
+                .z_out = null,
+                .workspace = null,
+            },
+        };
+    },
+    blk: {
+        const a_pair = ib.fp8Rowwise("a", .{ Axis.fixed(256), Axis.fixed(64) }, 0.50);
+        const w1_pair = ib.fp8Rowwise("w1", .{ Axis.fixed(512), Axis.fixed(64) }, 0.50);
+        break :blk .{
+            .id = "gemm_fp8_glu_quantize_rowwise_swiglu_256x512x64",
+            .min_sm_arch = 89,
+            .inputs = .{
+                .a = a_pair.data,
+                .w1 = w1_pair.data,
+                .a_scale = a_pair.scale,
+                .w1_scale = w1_pair.scale,
+                .format = .fp8_rowwise,
+                .activation = .swiglu,
+                .gate_first = true,
+                .clamp_limit = std.math.inf(f64),
+                .hidden = 256,
+                .fast_accum = false,
+            },
+            .tolerances = .{
+                .h_out = tol_glu_codes,
+                .h_scale_out = tol_glu_scale_f32,
+                .z_out = null,
+                .workspace = null,
+            },
+        };
+    },
+    blk: {
+        const a_pair = ib.fp8Rowwise("a", .{ Axis.fixed(512), Axis.fixed(512) }, 0.20);
+        const w1_pair = ib.fp8Rowwise("w1", .{ Axis.fixed(1024), Axis.fixed(512) }, 0.20);
+        break :blk .{
+            .id = "gemm_fp8_glu_quantize_fast_accum_rowwise_swiglu_512x1024x512",
+            .min_sm_arch = 89,
+            .inputs = .{
+                .a = a_pair.data,
+                .w1 = w1_pair.data,
+                .a_scale = a_pair.scale,
+                .w1_scale = w1_pair.scale,
+                .format = .fp8_rowwise,
+                .activation = .swiglu,
+                .gate_first = true,
+                .clamp_limit = std.math.inf(f64),
+                .hidden = 512,
+                .fast_accum = true,
+            },
+            .tolerances = .{
+                .h_out = tol_glu_codes,
+                .h_scale_out = tol_glu_scale_f32,
+                .z_out = null,
+                .workspace = null,
+            },
+        };
+    },
+    blk: {
+        const a_pair = ib.fp8RowBlock128("a", .{ Axis.fixed(2321), Axis.fixed(512) }, 0.20, .f32, true);
+        const w1_pair = ib.fp8Tile128x128("w1", .{ Axis.fixed(8192), Axis.fixed(512) }, 0.20, .f32, true);
+        break :blk .{
+            .id = "gemm_fp8_glu_quantize_block128_f32_swiglu_2321x8192x512",
+            .min_sm_arch = 89,
+            .inputs = .{
+                .a = a_pair.data,
+                .w1 = w1_pair.data,
+                .a_scale = a_pair.scale,
+                .w1_scale = w1_pair.scale,
+                .format = .fp8_block128_f32,
+                .activation = .swiglu,
+                .gate_first = true,
+                .clamp_limit = std.math.inf(f64),
+                .hidden = 4096,
+                .fast_accum = false,
+            },
+            .tolerances = .{
+                .h_out = tol_glu_codes,
+                .h_scale_out = tol_glu_scale_f32,
+                .z_out = null,
+                .workspace = null,
+            },
+        };
+    },
+    blk: {
+        const a_pair = ib.fp8RowBlock128("a", .{ Axis.fixed(2048), Axis.fixed(512) }, 0.20, .e8m0, true);
+        const w1_pair = ib.fp8Tile128x128("w1", .{ Axis.fixed(8192), Axis.fixed(512) }, 0.20, .e8m0, true);
+        break :blk .{
+            .id = "gemm_fp8_glu_quantize_block128_e8m0_swiglu_2048x8192x512",
+            .min_sm_arch = 89,
+            .inputs = .{
+                .a = a_pair.data,
+                .w1 = w1_pair.data,
+                .a_scale = a_pair.scale,
+                .w1_scale = w1_pair.scale,
+                .format = .fp8_block128_e8m0,
+                .activation = .swiglu,
+                .gate_first = true,
+                .clamp_limit = std.math.inf(f64),
+                .hidden = 4096,
+                .fast_accum = false,
+            },
+            .tolerances = .{
+                .h_out = tol_glu_codes,
+                .h_scale_out = tol_glu_scale_e8m0,
                 .z_out = null,
                 .workspace = null,
             },

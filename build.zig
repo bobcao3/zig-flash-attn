@@ -50,10 +50,6 @@ fn instance(comptime source: Source, comptime variant: []const u8, head_dim: u32
     return std.fmt.comptimePrint("{s}{s}_hd{d}", .{ @tagName(source), variant, head_dim });
 }
 
-fn variantOptionName(comptime variant: []const u8) []const u8 {
-    return if (variant.len == 0) "unrestricted" else variant[1..];
-}
-
 fn ptxTarget(comptime source: Source) []const u8 {
     return switch (source.arch()) {
         80 => "sm_80",
@@ -104,15 +100,7 @@ pub fn build(b: *std.Build) void {
     const optimize = optimize_option orelse .fast;
     const ptxas_option = b.option([]const u8, "ptxas", "Path to ptxas");
     const profile = b.option(bool, "profile", "Record kernel zones into a profile buffer") orelse false;
-    const sources = b.option([]const []const u8, "source", "Only build these kernel sources");
-    const module_names = b.option([]const []const u8, "module", "Only build these op modules");
     const targets = b.option([]const []const u8, "sm", "Only assemble cubins for these targets");
-    const head_dims = b.option([]const []const u8, "head-dim", "Only build these attention head dimensions");
-    const variant_names = b.option(
-        []const []const u8,
-        "variant",
-        "Only build these attention variants, named without the leading underscore or as unrestricted",
-    );
     const filter = b.option([]const u8, "filter", "Filter ops or case IDs for test/bench/test-torch");
     const force = b.option(bool, "force", "Force GPU test/test-torch steps to rerun even on cache hit") orelse false;
     const python_opt = b.option([]const u8, "python", "Python interpreter with PyTorch for reference generation and test-torch");
@@ -147,8 +135,8 @@ pub fn build(b: *std.Build) void {
     const host_step = b.step("host", "Build libzigfa.so and generate src/zigfa/_output_allocators.py");
 
     var cubins: std.ArrayList(CubinEntry) = .empty;
-    buildAttn(b, attn_step, optimize, profile, ptxas, fatbinary, sources, targets, head_dims, variant_names, &cubins);
-    buildOps(b, ops_step, optimize_option, optimize, ptxas, fatbinary, sources, module_names, targets, &cubins);
+    buildAttn(b, attn_step, optimize, profile, ptxas, fatbinary, targets, &cubins);
+    buildOps(b, ops_step, optimize_option, optimize, ptxas, fatbinary, targets, &cubins);
     const sol_cubin = buildSolCubin(b, ops_step, optimize, ptxas, fatbinary, targets);
 
     const native_target = b.graph.host;
@@ -621,7 +609,9 @@ fn buildTestHost(
             },
         }),
     });
-    step.dependOn(&b.addRunArtifact(host_tests).step);
+    const run_host_tests = b.addRunArtifact(host_tests);
+    run_host_tests.has_side_effects = true;
+    step.dependOn(&run_host_tests.step);
 
     const sol_tests = b.addTest(.{
         .name = "sol_bench_tests",
@@ -748,17 +738,10 @@ fn buildAttn(
     profile: bool,
     ptxas: []const u8,
     fatbinary: []const u8,
-    sources: ?[]const []const u8,
     targets: ?[]const []const u8,
-    head_dims: ?[]const []const u8,
-    variant_names: ?[]const []const u8,
     cubins: *std.ArrayList(CubinEntry),
 ) void {
     var manifest: std.Io.Writer.Allocating = .init(b.allocator);
-    var declared: std.Io.Writer.Allocating = .init(b.allocator);
-    if (sources != null or targets != null or head_dims != null or variant_names != null) {
-        declared.writer.writeAll("partial\n") catch @panic("OOM");
-    }
     manifest.writer.writeAll("# name") catch @panic("OOM");
     inline for (@typeInfo(configurations.Launch).@"struct".field_names) |field_name| {
         manifest.writer.print(" {s}", .{field_name}) catch @panic("OOM");
@@ -772,12 +755,7 @@ fn buildAttn(
                 const variant = comptime variants[index].specialization.name();
                 const launch = comptime configurations.launch(source, head_dim, index);
                 const name = comptime instance(source, variant, head_dim);
-                declared.writer.print("{s}\n", .{name}) catch @panic("OOM");
-                if (selected(sources, @tagName(source)) and
-                    selectedHeadDim(head_dims, head_dim) and
-                    selected(variant_names, variantOptionName(variant)) and
-                    addAttnInstance(b, step, source, index, head_dim, optimize, profile, ptxas, fatbinary, targets, cubins))
-                {
+                if (addAttnInstance(b, step, source, index, head_dim, optimize, profile, ptxas, fatbinary, targets, cubins)) {
                     manifest.writer.writeAll(name) catch @panic("OOM");
                     inline for (@typeInfo(
                         configurations.Launch,
@@ -796,12 +774,7 @@ fn buildAttn(
         }
     }
     const files = b.addWriteFiles();
-    inline for (.{
-        .{ "kernels.manifest", &manifest },
-        .{ "kernels.declared", &declared },
-    }) |output| {
-        step.dependOn(&b.addInstallFile(files.add(output[0], output[1].written()), output[0]).step);
-    }
+    step.dependOn(&b.addInstallFile(files.add("kernels.manifest", manifest.written()), "kernels.manifest").step);
 }
 
 fn buildOps(
@@ -811,17 +784,11 @@ fn buildOps(
     optimize: std.lang.Optimize,
     ptxas: []const u8,
     fatbinary: []const u8,
-    sources: ?[]const []const u8,
-    module_names: ?[]const []const u8,
     targets: ?[]const []const u8,
     cubins: *std.ArrayList(CubinEntry),
 ) void {
     @setEvalBranchQuota(400_000);
     var manifest: std.Io.Writer.Allocating = .init(b.allocator);
-    var declared: std.Io.Writer.Allocating = .init(b.allocator);
-    if (sources != null or module_names != null or targets != null) {
-        declared.writer.writeAll("partial\n") catch @panic("OOM");
-    }
     manifest.writer.writeAll("# kernel module arch") catch @panic("OOM");
     inline for (@typeInfo(ops.Launch).@"struct".field_names) |field_name| {
         manifest.writer.print(" {s}", .{field_name}) catch @panic("OOM");
@@ -831,60 +798,39 @@ fn buildOps(
     if (optimize_option) |mode| {
         manifest.writer.print(" -Dkernel-optimize={t}", .{mode}) catch @panic("OOM");
     }
-    const filters = .{ .{ "source", sources }, .{ "module", module_names }, .{ "sm", targets } };
-    inline for (filters) |filter| {
-        for (filter[1] orelse &.{}) |value| {
-            manifest.writer.print(" -D{s}={s}", .{ filter[0], value }) catch @panic("OOM");
-        }
+    for (targets orelse &.{}) |value| {
+        manifest.writer.print(" -Dsm={s}", .{value}) catch @panic("OOM");
     }
     manifest.writer.writeByte('\n') catch @panic("OOM");
 
     var module_installs: std.ArrayList(*std.Build.Step) = .empty;
     inline for (ops.modules) |module| {
-        inline for (module.kernels) |kernel| {
-            declared.writer.print("{s}\n", .{kernel.name}) catch @panic("OOM");
+        const module_targets = selectedOpsTargets(b, module, targets);
+        manifest.writer.print("# targets {s}", .{module.name}) catch @panic("OOM");
+        for (module_targets) |target| {
+            manifest.writer.print(" {s}", .{target}) catch @panic("OOM");
         }
-        if (selected(sources, module.source) and selected(module_names, module.name)) {
-            const module_targets = selectedOpsTargets(b, module, targets);
-            manifest.writer.print("# targets {s}", .{module.name}) catch @panic("OOM");
-            for (module_targets) |target| {
-                manifest.writer.print(" {s}", .{target}) catch @panic("OOM");
+        manifest.writer.writeByte('\n') catch @panic("OOM");
+        inline for (module.kernels) |kernel| {
+            manifest.writer.print("{s} {s} {d}", .{ kernel.name, module.name, module.arch }) catch
+                @panic("OOM");
+            inline for (@typeInfo(ops.Launch).@"struct".field_names) |field_name| {
+                manifest.writer.print(" {d}", .{@field(kernel.launch, field_name)}) catch
+                    @panic("OOM");
             }
             manifest.writer.writeByte('\n') catch @panic("OOM");
-            inline for (module.kernels) |kernel| {
-                manifest.writer.print("{s} {s} {d}", .{ kernel.name, module.name, module.arch }) catch
-                    @panic("OOM");
-                inline for (@typeInfo(ops.Launch).@"struct".field_names) |field_name| {
-                    manifest.writer.print(" {d}", .{@field(kernel.launch, field_name)}) catch
-                        @panic("OOM");
-                }
-                manifest.writer.writeByte('\n') catch @panic("OOM");
-            }
-            addOpsModule(b, module, optimize, ptxas, fatbinary, module_targets, &module_installs, cubins);
         }
+        addOpsModule(b, module, optimize, ptxas, fatbinary, module_targets, &module_installs, cubins);
     }
     const files = b.addWriteFiles();
-    inline for (.{
-        .{ "ops.manifest", &manifest },
-        .{ "ops.declared", &declared },
-    }) |output| {
-        const install = b.addInstallFile(files.add(output[0], output[1].written()), output[0]);
-        for (module_installs.items) |module_install| install.step.dependOn(module_install);
-        step.dependOn(&install.step);
-    }
+    const install = b.addInstallFile(files.add("ops.manifest", manifest.written()), "ops.manifest");
+    for (module_installs.items) |module_install| install.step.dependOn(module_install);
+    step.dependOn(&install.step);
 }
 
 fn selected(filter: ?[]const []const u8, name: []const u8) bool {
     const names = filter orelse return true;
     for (names) |candidate| if (std.mem.eql(u8, candidate, name)) return true;
-    return false;
-}
-
-fn selectedHeadDim(filter: ?[]const []const u8, head_dim: u32) bool {
-    const values = filter orelse return true;
-    for (values) |text| {
-        if ((std.fmt.parseInt(u32, text, 10) catch 0) == head_dim) return true;
-    }
     return false;
 }
 
@@ -1138,11 +1084,16 @@ fn opsModulePtx(
         .gemm_mma_sync, .gemm_tcgen05, .gemm_sm120 => device_gemm_common.addImport("norm", device_norm),
         else => {},
     }
+    const build_options = b.addOptions();
+    build_options.addOption(usize, "variant", module.variant);
     const root_mod = b.createModule(.{
         .root_source_file = b.path(module.export_path),
         .target = device_target,
         .optimize = optimize,
-        .imports = &.{.{ .name = "configs", .module = device_configs }},
+        .imports = &.{
+            .{ .name = "build_options", .module = build_options.createModule() },
+            .{ .name = "configs", .module = device_configs },
+        },
     });
     switch (module.family) {
         .elementwise => root_mod.addImport("elementwise", b.createModule(.{
@@ -1166,20 +1117,15 @@ fn opsModulePtx(
                 .{ .name = "norm", .module = device_norm },
             },
         })),
-        .norm => {
-            const build_options = b.addOptions();
-            build_options.addOption(usize, "variant", module.variant);
-            root_mod.addImport("build_options", build_options.createModule());
-            root_mod.addImport("norm", b.createModule(.{
-                .root_source_file = b.path("zig/kernels/norm/root.zig"),
-                .target = device_target,
-                .optimize = optimize,
-                .imports = &.{
-                    .{ .name = "configs", .module = device_configs },
-                    .{ .name = "hw_base", .module = device_hw_base },
-                },
-            }));
-        },
+        .norm => root_mod.addImport("norm", b.createModule(.{
+            .root_source_file = b.path("zig/kernels/norm/root.zig"),
+            .target = device_target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "configs", .module = device_configs },
+                .{ .name = "hw_base", .module = device_hw_base },
+            },
+        })),
         .quantize => root_mod.addImport("quantize", b.createModule(.{
             .root_source_file = b.path("zig/kernels/quantize/root.zig"),
             .target = device_target,

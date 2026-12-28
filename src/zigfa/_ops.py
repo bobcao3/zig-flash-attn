@@ -5,6 +5,7 @@ from __future__ import annotations
 import ctypes
 import functools
 import os
+import threading
 from pathlib import Path
 from typing import Callable
 
@@ -30,6 +31,14 @@ _DLL.zig_register_all_ops.argtypes = [ctypes.c_char_p]
 _DLL.zig_register_all_ops.restype = ctypes.c_int
 _DLL.zig_set_cubin_dir.argtypes = [ctypes.c_char_p]
 _DLL.zig_set_cubin_dir.restype = ctypes.c_int
+_DLL.zig_set_workspace.argtypes = [ctypes.c_int32, ctypes.c_uint64, ctypes.c_uint64]
+_DLL.zig_set_workspace.restype = ctypes.c_int
+_DLL.zig_set_stream_workspace.argtypes = [ctypes.c_int32, ctypes.c_void_p, ctypes.c_uint64, ctypes.c_uint64]
+_DLL.zig_set_stream_workspace.restype = ctypes.c_int
+_DLL.zig_clear_stream_workspace.argtypes = [ctypes.c_int32, ctypes.c_void_p]
+_DLL.zig_clear_stream_workspace.restype = ctypes.c_int
+_DLL.zig_get_workspace_bytes.argtypes = [ctypes.c_int32, ctypes.c_void_p]
+_DLL.zig_get_workspace_bytes.restype = ctypes.c_uint64
 _DLL.zig_op_workspace_bytes.argtypes = [
     ctypes.c_uint32,
     ctypes.c_int32,
@@ -174,3 +183,133 @@ def randn_cpu(out: torch.Tensor, key: int, mean: float, std: float) -> None:
     )
     if rc != 0:
         raise RuntimeError(f"zig_randn_cpu failed with code {rc}")
+
+
+_WORKSPACE_LOCK = threading.Lock()
+_DEVICE_WORKSPACES: dict[int, torch.Tensor] = {}
+_STREAM_WORKSPACES: dict[tuple[int, int], torch.Tensor] = {}
+
+
+def _last_error_str(fallback: str) -> str:
+    msg = _DLL.zig_last_error()
+    return msg.decode() if msg else fallback
+
+
+def _resolve_cuda_device(device: int | str | torch.device | None) -> torch.device:
+    if device is None:
+        return torch.device("cuda", torch.cuda.current_device())
+    if isinstance(device, int):
+        return torch.device("cuda", device)
+    dev = device if isinstance(device, torch.device) else torch.device(device)
+    if dev.type != "cuda":
+        raise ValueError(f"workspace requires a CUDA device, got {dev}")
+    idx = torch.cuda.current_device() if dev.index is None else int(dev.index)
+    return torch.device("cuda", idx)
+
+
+def _stream_handle(stream: torch.cuda.Stream | None) -> int:
+    if stream is None:
+        return 0
+    return int(stream.cuda_stream)
+
+
+def set_workspace(
+    buffer: torch.Tensor | None,
+    *,
+    device: int | str | torch.device | None = None,
+    stream: torch.cuda.Stream | None = None,
+) -> None:
+    """Bind an explicit cuBLAS-style scratch workspace tensor (or `None` to unbind).
+
+    By default zigfa uses a 0-byte workspace and performs no per-op workspace allocation.
+    When `stream is None`, updates the per-device default workspace (default 0 B).
+    When `stream` is given, sets a per-stream override (`buffer=None` clears the override
+    so the stream falls back to the device default; pass an empty 0-byte CUDA tensor or
+    call `allocate_workspace(0, stream=s)` to explicitly cap a stream to 0 bytes).
+    """
+    stream_id = _stream_handle(stream)
+    if buffer is None:
+        dev = _resolve_cuda_device(device)
+        dev_id = int(dev.index)
+        with _WORKSPACE_LOCK:
+            if stream_id == 0:
+                if _DLL.zig_set_workspace(dev_id, 0, 0) != 0:
+                    raise RuntimeError(_last_error_str("zig_set_workspace failed"))
+                _DEVICE_WORKSPACES.pop(dev_id, None)
+            else:
+                if _DLL.zig_clear_stream_workspace(dev_id, ctypes.c_void_p(stream_id)) != 0:
+                    raise RuntimeError(_last_error_str("zig_clear_stream_workspace failed"))
+                _STREAM_WORKSPACES.pop((dev_id, stream_id), None)
+        return
+
+    if not isinstance(buffer, torch.Tensor):
+        raise TypeError(f"workspace buffer must be a torch.Tensor or None, got {type(buffer).__name__}")
+    if not buffer.is_cuda:
+        raise ValueError(f"workspace buffer must be a CUDA tensor, got {buffer.device}")
+    if not buffer.is_contiguous():
+        raise ValueError("workspace buffer must be contiguous")
+
+    buf_dev_id = 0 if buffer.device.index is None else int(buffer.device.index)
+    if device is not None:
+        req_dev = _resolve_cuda_device(device)
+        if int(req_dev.index) != buf_dev_id:
+            raise ValueError(f"workspace buffer is on cuda:{buf_dev_id}, expected {req_dev}")
+
+    nbytes = int(buffer.numel() * buffer.element_size())
+    ptr = int(buffer.data_ptr()) if nbytes > 0 else 0
+    if nbytes > 0 and (ptr % 16) != 0:
+        raise ValueError(f"workspace buffer data_ptr must be 16-byte aligned, got 0x{ptr:x}")
+
+    with _WORKSPACE_LOCK:
+        if stream_id == 0:
+            if _DLL.zig_set_workspace(buf_dev_id, ptr, nbytes) != 0:
+                raise RuntimeError(_last_error_str("zig_set_workspace failed"))
+            if nbytes > 0:
+                _DEVICE_WORKSPACES[buf_dev_id] = buffer
+            else:
+                _DEVICE_WORKSPACES.pop(buf_dev_id, None)
+        else:
+            if _DLL.zig_set_stream_workspace(buf_dev_id, ctypes.c_void_p(stream_id), ptr, nbytes) != 0:
+                raise RuntimeError(_last_error_str("zig_set_stream_workspace failed"))
+            if nbytes > 0:
+                _STREAM_WORKSPACES[(buf_dev_id, stream_id)] = buffer
+            else:
+                _STREAM_WORKSPACES.pop((buf_dev_id, stream_id), None)
+
+
+def allocate_workspace(
+    nbytes: int,
+    *,
+    device: int | str | torch.device | None = None,
+    stream: torch.cuda.Stream | None = None,
+) -> torch.Tensor | None:
+    """Allocate and bind an explicit CUDA uint8 workspace buffer of `nbytes` bytes.
+
+    `nbytes == 0` binds a 0-byte workspace and releases any previously held buffer.
+    Returns the bound buffer (or `None` when `nbytes == 0`).
+    """
+    nbytes = int(nbytes)
+    if nbytes < 0:
+        raise ValueError(f"workspace nbytes must be >= 0, got {nbytes}")
+    dev = _resolve_cuda_device(device)
+    if nbytes == 0:
+        if stream is None:
+            set_workspace(None, device=dev)
+        else:
+            empty = torch.empty((0,), dtype=torch.uint8, device=dev)
+            set_workspace(empty, device=dev, stream=stream)
+        return None
+    buf = torch.empty((nbytes,), dtype=torch.uint8, device=dev)
+    set_workspace(buf, device=dev, stream=stream)
+    return buf
+
+
+def workspace_bytes(
+    *,
+    device: int | str | torch.device | None = None,
+    stream: torch.cuda.Stream | None = None,
+) -> int:
+    """Return the effective configured scratch workspace size in bytes (default 0)."""
+    dev = _resolve_cuda_device(device)
+    stream_id = _stream_handle(stream)
+    return int(_DLL.zig_get_workspace_bytes(int(dev.index), ctypes.c_void_p(stream_id) if stream_id else None))

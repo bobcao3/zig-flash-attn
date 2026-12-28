@@ -443,12 +443,15 @@ fn cubinMatchesOpForArch(op_name: []const u8, sm_arch: u32, cubin_stem: []const 
     if (std.mem.eql(u8, op_name, "glu_bwd") or std.mem.eql(u8, op_name, "glu_quantize_mxfp8_bwd")) {
         return std.mem.startsWith(u8, cubin_stem, "glu_bwd");
     }
-    if (std.mem.eql(u8, op_name, "gemm_bf16")) return std.mem.eql(u8, cubin_stem, "gemm_bf16_sm80");
+    if (std.mem.eql(u8, op_name, "gemm_bf16")) return std.mem.startsWith(u8, cubin_stem, "gemm_bf16_");
     if (std.mem.startsWith(u8, op_name, "gemm_")) {
         if (std.mem.startsWith(u8, cubin_stem, "gemm_decode_reduce")) {
             return sm_arch >= 90;
         }
-        if (std.mem.startsWith(u8, cubin_stem, "gemm_fp8_") or std.mem.startsWith(u8, cubin_stem, "gemm_decode_")) {
+        if (std.mem.startsWith(u8, cubin_stem, "gemm_fp8_") or
+            std.mem.startsWith(u8, cubin_stem, "gemm_mxfp8_") or
+            std.mem.startsWith(u8, cubin_stem, "gemm_decode_"))
+        {
             return cubinMatchesArchSuffix(cubin_stem, sm_arch);
         }
         return false;

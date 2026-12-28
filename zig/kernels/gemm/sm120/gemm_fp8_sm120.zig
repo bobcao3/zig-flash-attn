@@ -322,7 +322,7 @@ pub fn Gemm(comptime tile: Tile, comptime epilogue: Epilogue) type {
                                 if (i + 1 < m_tiles) nvptx.barWarpSync(.all);
                             }
                         } else {
-                            // Single-row chain across all N fragments: preload B once for all K-steps,
+                            // Single-row sweep across all N fragments: preload B once for all K-steps,
                             // accumulate each A row into a 1-row partial (halving partial regs 64 -> 32
                             // and eliminating duplicate A `ldmatrix` reads), then promote once per
                             // 128-K block into FP32 `sums`.

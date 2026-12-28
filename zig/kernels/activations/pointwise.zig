@@ -2,6 +2,7 @@
 //! operations on BF16 tensors round.
 
 const std = @import("std");
+const configs = @import("configs");
 const hw_base = @import("hw_base");
 const bf16 = hw_base.bf16;
 const cuda_math = hw_base.cuda_math;
@@ -9,7 +10,7 @@ const pair = hw_base.pair;
 
 const Chunk = bf16.Chunk;
 
-pub const Activation = enum(u32) { none, silu, gelu_tanh, gelu };
+pub const Activation = configs.ops.Activation;
 
 pub inline fn activate(comptime activation: Activation, x: f32) f32 {
     return switch (activation) {

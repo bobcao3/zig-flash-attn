@@ -69,7 +69,6 @@ const Output = struct {
     residual: u64 = 0,
     out_stride: u32,
     residual_stride: u32 = 0,
-    activation: u32 = 0,
 };
 
 pub fn Entry(comptime kind: Kind, comptime Body: type) type {
@@ -108,7 +107,6 @@ pub fn Entry(comptime kind: Kind, comptime Body: type) type {
             by_columns: u32,
             splits: u32,
             dp_tiles: u32,
-            activation: u32,
         ) callconv(convention) void {
             Body.run(
                 .{ .a = a, .b_up = b, .b_gate = b, .a_stride = a_stride, .b_stride = b_stride },
@@ -130,7 +128,6 @@ pub fn Entry(comptime kind: Kind, comptime Body: type) type {
                     .residual = residual,
                     .out_stride = out_stride,
                     .residual_stride = residual_stride,
-                    .activation = activation,
                 },
             );
         }
@@ -193,7 +190,6 @@ pub fn Entry(comptime kind: Kind, comptime Body: type) type {
             by_columns: u32,
             splits: u32,
             dp_tiles: u32,
-            activation: u32,
         ) callconv(convention) void {
             Body.run(
                 .{
@@ -221,7 +217,6 @@ pub fn Entry(comptime kind: Kind, comptime Body: type) type {
                     .residual = residual,
                     .out_stride = out_stride,
                     .residual_stride = residual_stride,
-                    .activation = activation,
                 },
             );
         }
@@ -233,10 +228,6 @@ const mma_options: nvptx.matrix.MmaOptions = .{
     .accumulator = .f32,
     .element = .bf16,
 };
-
-inline fn activationOf(output: Output) Activation {
-    return @fromBackingInt(output.activation);
-}
 
 inline fn biasedChunk(sums: [8]f32, bias: u64, column: u32) Chunk {
     if (bias == 0) return bf16.packChunk(sums);
@@ -270,7 +261,7 @@ inline fn storeChunk(
     nvptx.cache.store(.{ .operator = .cache_streaming }, &out[(@as(u64, row) * output.out_stride + column) / 8], chunk);
 }
 
-pub fn Tiled(comptime kind: Kind, comptime tiling: Tiling) type {
+pub fn Tiled(comptime kind: Kind, comptime activation: Activation, comptime tiling: Tiling) type {
     const row_chunks = tiling.tile_k / 8;
     const copy_rows = tiling.threads() / row_chunks;
     const half = tiling.tile_n / 2;
@@ -602,7 +593,7 @@ pub fn Tiled(comptime kind: Kind, comptime tiling: Tiling) type {
             return @min(tiling.warp_m / 16, (row_fragments -| warp_row + warps_m - 1) / warps_m);
         }
 
-        /// A long chain of `mma` instructions into one FP32 accumulator loses precision, so
+        /// Long sequences of `mma` instructions into one FP32 accumulator lose precision, so
         /// `store_f32` sums each run of `configurations.run_k` values of k in fresh accumulators.
         const run_tiles = configurations.run_k / tiling.tile_k;
 
@@ -969,17 +960,14 @@ pub fn Tiled(comptime kind: Kind, comptime tiling: Tiling) type {
             }
             if (kind == .store_f32) return;
             nvptx.barrierSyncAligned(.work_group, null);
-            switch (activationOf(output)) {
-                inline else => |activation| store(
-                    activation,
-                    staged,
-                    output,
-                    m,
-                    columns,
-                    m_offset,
-                    column_tile * block_columns,
-                ),
-            }
+            store(
+                staged,
+                output,
+                m,
+                columns,
+                m_offset,
+                column_tile * block_columns,
+            );
         }
 
         inline fn chunkAt(tile: *addrspace(.shared) const Staged, row: u32, column: u32) Chunk {
@@ -988,7 +976,6 @@ pub fn Tiled(comptime kind: Kind, comptime tiling: Tiling) type {
         }
 
         inline fn storePass(
-            comptime activation: Activation,
             staged: *addrspace(.shared) const Staged,
             output: Output,
             m: u32,
@@ -1010,7 +997,6 @@ pub fn Tiled(comptime kind: Kind, comptime tiling: Tiling) type {
         }
 
         inline fn store(
-            comptime activation: Activation,
             staged: *addrspace(.shared) const Staged,
             output: Output,
             m: u32,
@@ -1028,7 +1014,7 @@ pub fn Tiled(comptime kind: Kind, comptime tiling: Tiling) type {
             // `.none` preserves `LDSM`/`HMMA` overlap in `ptxas`.
             if (comptime activation == .none and hw_base.arch.sm == 90) {
                 inline for (0..passes) |pass| {
-                    storePass(activation, staged, output, m, columns, tile_row, tile_column, tid + @as(u32, pass) * threads);
+                    storePass(staged, output, m, columns, tile_row, tile_column, tid + @as(u32, pass) * threads);
                 }
             } else {
                 const batch = if (activation == .none) passes else if (passes % 2 == 0) 2 else 1;
@@ -1036,7 +1022,7 @@ pub fn Tiled(comptime kind: Kind, comptime tiling: Tiling) type {
                 var first: u32 = 0;
                 while (first < passes) : (first += batch) {
                     inline for (0..batch) |offset| {
-                        storePass(activation, staged, output, m, columns, tile_row, tile_column, tid + (first + @as(u32, offset)) * threads);
+                        storePass(staged, output, m, columns, tile_row, tile_column, tid + (first + @as(u32, offset)) * threads);
                     }
                 }
             }
@@ -1048,7 +1034,7 @@ pub fn Tiled(comptime kind: Kind, comptime tiling: Tiling) type {
 /// B are the up rows and the gate rows of 8 columns of C. The rows of B form the A operand of
 /// `mma`, and the rows of A form the B operand of `mma`, 8 rows at a time. A sum over k may add its
 /// terms in any order, so the two operands only need to agree on the value of k at each position.
-pub fn FewRowsGemm(comptime kind: Kind, comptime shape: FewRows) type {
+pub fn FewRowsGemm(comptime kind: Kind, comptime activation: Activation, comptime shape: FewRows) type {
     const a_tiles = shape.max_m / 8;
     const warp_k = shape.warp_k;
     const row_chunks = warp_k / 32;
@@ -1097,7 +1083,7 @@ pub fn FewRowsGemm(comptime kind: Kind, comptime shape: FewRows) type {
             high: [row_chunks]Chunk,
             a: [a_tiles][row_chunks]Chunk,
 
-            /// Fresh accumulators for each `k_turn` keep the chains of `mma` instructions short.
+            /// Fresh accumulators for each `k_turn` keep the MMA promotion intervals short.
             inline fn multiply(loaded: Loaded, totals: *[a_tiles]Sums) void {
                 var sums: [a_tiles]Sums = @splat(@splat(0));
                 inline for (0..row_chunks) |h| {
@@ -1184,17 +1170,14 @@ pub fn FewRowsGemm(comptime kind: Kind, comptime shape: FewRows) type {
             if (comptime hw_base.arch.has_pdl) nvptx.griddepcontrol(.launch_dependents);
             switch (kind) {
                 .store_f32 => storeF32(partials, output, m, columns, first_column, tid),
-                else => switch (activationOf(output)) {
-                    inline else => |activation| storeBf16(
-                        activation,
-                        partials,
-                        output,
-                        m,
-                        columns,
-                        first_column,
-                        tid,
-                    ),
-                },
+                else => storeBf16(
+                    partials,
+                    output,
+                    m,
+                    columns,
+                    first_column,
+                    tid,
+                ),
             }
         }
 
@@ -1220,7 +1203,6 @@ pub fn FewRowsGemm(comptime kind: Kind, comptime shape: FewRows) type {
         }
 
         inline fn storeBf16(
-            comptime activation: Activation,
             partials: *addrspace(.shared) const Partials,
             output: Output,
             m: u32,

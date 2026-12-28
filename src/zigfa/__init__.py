@@ -1,6 +1,7 @@
 """Pure-Zig CUDA kernels (FlashAttention, GEMM, RMSNorm, FP8/MXFP8 quantization, elementwise) for PyTorch."""
 
 from . import _ops  # noqa: F401
+from ._ops import allocate_workspace, set_workspace, workspace_bytes
 from .attn import (
     InterSequenceMetadata,
     flash_attn_func,
@@ -52,6 +53,7 @@ from .quantize import (
 
 __all__ = [
     "InterSequenceMetadata",
+    "allocate_workspace",
     "axpby",
     "flash_attn_func",
     "flash_attn_inter_sequence_func",
@@ -90,4 +92,6 @@ __all__ = [
     "rms_norm_quantize_fp8",
     "rms_norm_residual",
     "rms_norm_residual_quantize_fp8",
+    "set_workspace",
+    "workspace_bytes",
 ]

@@ -70,7 +70,7 @@ In files that compile only for `sm_90a`, `sm_100f`, or `sm_120f`, call `nvptx.gr
 
 Set `LaunchConfig.pdl = gen.resources().has_pdl` in every host selector that launches a PDL kernel. The flag `has_pdl` in `zig/host/select/types.zig` is `false` on `sm80`, `sm86`, and `sm89`, and `true` on `sm90`, `sm100`, and `sm120`.
 
-Apply the same rule to secondary launches (`Amax`, `Reduce`, and composed chains) and tail launches (`tail_launch` and `sm120` square tail bands). Never set `LaunchConfig.pdl = true` on `sm80`, `sm86`, or `sm89`. Never set `LaunchConfig.pdl = true` on a kernel that omits `ACQBULK`.
+Apply the same rule to secondary launches (`Amax`, `Reduce`, and composed launches) and tail launches (`tail_launch` and `sm120` square tail bands). Never set `LaunchConfig.pdl = true` on `sm80`, `sm86`, or `sm89`. Never set `LaunchConfig.pdl = true` on a kernel that omits `ACQBULK`.
 
 ## Allowed work in the Pre-wait prologue
 
@@ -224,4 +224,4 @@ Verify four properties across all compiled op cubins:
 	LD_LIBRARY_PATH=zig-out/lib ./zig-out/bin/gpu_runner verify --cubins=zig-out/cubin --refs=zig-out/test-bundle/refs
 ```
 
-5. Stress back-to-back CUDA-graph chains on `sm_90a`, `sm_100f`, and `sm_120f` (including back-to-back `tcgen05` GEMMs on `sm_100f`) and compare output tensors bitwise against stream-synchronized runs.
+5. Stress back-to-back CUDA-graph sequences on `sm_90a`, `sm_100f`, and `sm_120f` (including back-to-back `tcgen05` GEMMs on `sm_100f`) and compare output tensors bitwise against stream-synchronized runs.

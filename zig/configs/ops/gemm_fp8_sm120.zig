@@ -99,60 +99,78 @@ pub fn gluKernelName(
     comptime activation: Epilogue,
     comptime tile: Tile,
 ) []const u8 {
-    return std.fmt.comptimePrint("gemm_{s}_glu_quantize_{s}_sm120_{d}x{d}x{d}", .{
+    const gate_act = switch (activation) {
+        .swiglu => ops.GluActivation.swiglu.gateActivationName(),
+        .geglu_tanh => ops.GluActivation.geglu_tanh.gateActivationName(),
+        else => unreachable,
+    };
+    return std.fmt.comptimePrint("gemm_{s}_glu_{s}_quantize_sm120_{d}x{d}x{d}", .{
         @tagName(recipe),
-        @tagName(activation),
+        gate_act,
         tile.m,
         tile.n,
         tile.k,
     });
 }
 
-const kernels = kernels: {
+pub const module_recipes = std.enums.values(Recipe);
+
+fn recipeKernels(comptime recipe: Recipe) []const ops.Kernel {
     var list: []const ops.Kernel = &.{};
-    for (std.enums.values(Recipe)) |recipe| {
-        for (tiles) |tile| {
+    for (tiles) |tile| {
+        list = list ++ .{ops.Kernel{
+            .name = kernelName(recipe, tile),
+            .abi = .sm120_store,
+            .launch = tile.launch(),
+        }};
+        if (hasSplit(tile)) {
             list = list ++ .{ops.Kernel{
-                .name = kernelName(recipe, tile),
+                .name = splitKernelName(recipe, tile),
+                .abi = .sm120_split,
                 .launch = tile.launch(),
             }};
-            if (hasSplit(tile)) {
+        }
+        if (recipe == .mxfp8) {
+            list = list ++ .{ops.Kernel{
+                .name = lowRankKernelName(tile),
+                .abi = .sm120_low_rank,
+                .launch = tile.launch(),
+            }};
+        }
+        if (recipe == .mxfp8 and hasGlu(tile)) {
+            list = list ++ .{ops.Kernel{
+                .name = qkRmsNormRopeKernelName(tile),
+                .abi = .sm120_qkv,
+                .launch = tile.launch(),
+            }};
+        }
+        if (hasGlu(tile)) {
+            for ([_]Epilogue{ .swiglu, .geglu_tanh }) |activation| {
                 list = list ++ .{ops.Kernel{
-                    .name = splitKernelName(recipe, tile),
+                    .name = gluKernelName(recipe, activation, tile),
+                    .abi = .sm120_glu,
                     .launch = tile.launch(),
                 }};
-            }
-            if (recipe == .mxfp8) {
-                list = list ++ .{ops.Kernel{
-                    .name = lowRankKernelName(tile),
-                    .launch = tile.launch(),
-                }};
-            }
-            if (recipe == .mxfp8 and hasGlu(tile)) {
-                list = list ++ .{ops.Kernel{
-                    .name = qkRmsNormRopeKernelName(tile),
-                    .launch = tile.launch(),
-                }};
-            }
-            if (hasGlu(tile)) {
-                for ([_]Epilogue{ .swiglu, .geglu_tanh }) |activation| {
-                    list = list ++ .{ops.Kernel{
-                        .name = gluKernelName(recipe, activation, tile),
-                        .launch = tile.launch(),
-                    }};
-                }
             }
         }
     }
-    break :kernels list;
-};
+    return list;
+}
 
-pub const modules: []const ops.Module = &.{.{
-    .name = "gemm_fp8_sm120",
-    .source = "gemm_fp8_sm120",
-    .export_path = "zig/kernels/exports/sm120/gemm_fp8.zig",
-    .family = .gemm_sm120,
-    .arch = 120,
-    .targets = &.{"sm_120f"},
-    .kernels = kernels,
-}};
+pub const modules: []const ops.Module = modules: {
+    var list: [module_recipes.len]ops.Module = undefined;
+    for (module_recipes, 0..) |recipe, index| {
+        list[index] = .{
+            .name = std.fmt.comptimePrint("gemm_{s}_sm120", .{@tagName(recipe)}),
+            .source = "gemm_fp8_sm120",
+            .export_path = "zig/kernels/exports/sm120/gemm_fp8.zig",
+            .family = .gemm_sm120,
+            .variant = index,
+            .arch = 120,
+            .targets = &.{"sm_120f"},
+            .kernels = recipeKernels(recipe),
+        };
+    }
+    const final = list;
+    break :modules &final;
+};

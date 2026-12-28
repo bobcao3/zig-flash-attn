@@ -45,19 +45,24 @@ pub const Variant = struct {
 
 pub const token_tiles = [_]u32{ 8, 16, 32, 64, 128 };
 
-const recipe_epilogues = [_]struct { Recipe, Epilogue }{
-    .{ .fp8_block128_e8m0, .store },
-    .{ .fp8_block128_f32, .store },
-    .{ .fp8_rowwise, .store },
-    .{ .fp8_rowwise, .bias },
+pub const ModuleSpec = struct {
+    recipe: Recipe,
+    epilogue: Epilogue,
+};
+
+pub const module_specs = [_]ModuleSpec{
+    .{ .recipe = .fp8_block128_e8m0, .epilogue = .store },
+    .{ .recipe = .fp8_block128_f32, .epilogue = .store },
+    .{ .recipe = .fp8_rowwise, .epilogue = .store },
+    .{ .recipe = .fp8_rowwise, .epilogue = .bias },
 };
 
 pub const variants = variants: {
-    var list: [recipe_epilogues.len * token_tiles.len]Variant = undefined;
-    for (recipe_epilogues, 0..) |pair, index| {
+    var list: [module_specs.len * token_tiles.len]Variant = undefined;
+    for (module_specs, 0..) |spec, index| {
         for (token_tiles, 0..) |tokens, within| list[index * token_tiles.len + within] = .{
-            .recipe = pair[0],
-            .epilogue = pair[1],
+            .recipe = spec.recipe,
+            .epilogue = spec.epilogue,
             .tokens = tokens,
         };
     }
@@ -72,29 +77,50 @@ pub fn kernelName(comptime variant: Variant) []const u8 {
     );
 }
 
-const kernels = kernels: {
-    var list: [variants.len]ops.Kernel = undefined;
-    for (variants, &list) |variant, *kernel| kernel.* = .{
-        .name = kernelName(variant),
-        .launch = .{
-            .threads = threads,
-            .shared_bytes = variant.sharedBytes(),
-            .tile_m = weight_rows,
-            .tile_n = variant.tokens,
-            .tile_k = k_block,
-            .stages = variant.stages(),
-        },
-    };
-    const final = list;
-    break :kernels &final;
-};
+pub fn moduleName(comptime spec: ModuleSpec) []const u8 {
+    const suffix = if (spec.epilogue == .bias) "_bias" else "";
+    return std.fmt.comptimePrint("gemm_decode_{s}{s}_sm90", .{ @tagName(spec.recipe), suffix });
+}
 
-pub const modules: []const ops.Module = &.{.{
-    .name = "gemm_decode_sm90",
-    .source = "gemm_decode_sm90",
-    .export_path = "zig/kernels/exports/sm90/gemm_decode.zig",
-    .family = .gemm_wgmma,
-    .arch = 90,
-    .targets = &.{"sm_90a"},
-    .kernels = kernels,
-}};
+fn specKernels(comptime spec: ModuleSpec) []const ops.Kernel {
+    var list: [token_tiles.len]ops.Kernel = undefined;
+    for (token_tiles, &list) |tokens, *kernel| {
+        const variant: Variant = .{
+            .recipe = spec.recipe,
+            .epilogue = spec.epilogue,
+            .tokens = tokens,
+        };
+        kernel.* = .{
+            .name = kernelName(variant),
+            .abi = .sm90_decode,
+            .launch = .{
+                .threads = threads,
+                .shared_bytes = variant.sharedBytes(),
+                .tile_m = weight_rows,
+                .tile_n = variant.tokens,
+                .tile_k = k_block,
+                .stages = variant.stages(),
+            },
+        };
+    }
+    const final = list;
+    return &final;
+}
+
+pub const modules: []const ops.Module = modules: {
+    var list: [module_specs.len]ops.Module = undefined;
+    for (module_specs, 0..) |spec, index| {
+        list[index] = .{
+            .name = moduleName(spec),
+            .source = "gemm_decode_sm90",
+            .export_path = "zig/kernels/exports/sm90/gemm_decode.zig",
+            .family = .gemm_wgmma,
+            .variant = index,
+            .arch = 90,
+            .targets = &.{"sm_90a"},
+            .kernels = specKernels(spec),
+        };
+    }
+    const final = list;
+    break :modules &final;
+};

@@ -7,8 +7,8 @@ const driver = @import("../cuda/driver.zig");
 const device = @import("../cuda/device.zig");
 const registry = @import("../cuda/registry.zig");
 const tma = @import("../cuda/tma.zig");
+const workspace = @import("../cuda/workspace.zig");
 const types = @import("../select/types.zig");
-const abi = @import("configs").ops.abi;
 const norm = @import("norm.zig");
 const activations = @import("activations.zig");
 const quantize = @import("quantize.zig");
@@ -93,7 +93,7 @@ pub const GemmMxfp8QkRmsNormRopeParams = struct {
 fn gemmFp8PlanIsSplitK(plan: sel.GemmFp8Plan) bool {
     return switch (plan.path) {
         .sm89_tiled => if (plan.sm89_plan) |sp| sp.data_parallel_tiles < sp.tiles_m * sp.tiles_n else false,
-        .sm90_decode, .sm100_decode, .sm120_decode => plan.has_reduce,
+        .sm90_decode, .sm100_decode, .sm120_decode => plan.reduce_kernel != null,
         .sm90_split, .sm120_split => plan.splits > 1,
         .sm90_tiled, .sm100_tiled, .sm120_tiled => false,
     };
@@ -133,7 +133,7 @@ pub const gemm_bf16 = struct {
                 .store_f32
             else
                 .store_bf16;
-            return sel.gemmWorkspaceBytes(dev, kind, @intCast(w.m), @intCast(w.n), @intCast(w.k));
+            return sel.gemmWorkspaceBytes(dev, kind, @intCast(w.m), @intCast(w.n), @intCast(w.k), std.math.maxInt(u64));
         }
 
         pub fn boundBytes(eval: anytype, w: anytype) @TypeOf(eval.*).Extent {
@@ -213,7 +213,7 @@ pub const gemm_bf16 = struct {
         };
     }
 
-    pub fn isSplitK(dev: bind.DeviceInfo, p: Params) bool {
+    pub fn isSplitK(dev: bind.DeviceInfo, p: Params, max_workspace_bytes: u64) bool {
         const m = prodLeadingDims(p.a.dl);
         const k = lastDim(p.a.dl);
         const n = lastDim(p.out.dl);
@@ -224,7 +224,7 @@ pub const gemm_bf16 = struct {
             .store_f32
         else
             .store_bf16;
-        const plan = sel.selectGemmSm80(dev, kind, m, n, k);
+        const plan = sel.selectGemmSm80(dev, kind, p.activation, m, n, k, max_workspace_bytes);
         return plan.splits > 1 or plan.dp_tiles < plan.tiles_m * plan.tiles_n;
     }
 
@@ -240,7 +240,7 @@ pub const gemm_fp8 = struct {
 
     // Layout inference, split-K reporting and dispatch must agree on the scaling
     // recipe, logical output width and entry point.
-    fn select(dev: bind.DeviceInfo, args: anytype, m: u32, n: u32, padded_n: u32, k: u32) !sel.GemmFp8Plan {
+    fn select(dev: bind.DeviceInfo, args: anytype, m: u32, n: u32, padded_n: u32, k: u32, max_workspace_bytes: u64) !sel.GemmFp8Plan {
         const runtime = @TypeOf(args) == Params;
         const sa = if (runtime) try ScaleDescriptor.fromDL(args.a_scale.dl) else args.a_scale;
         const sb = if (runtime) try ScaleDescriptor.fromDL(args.b_scale.dl) else args.b_scale;
@@ -252,16 +252,16 @@ pub const gemm_fp8 = struct {
         };
         const gated = args.b_up != null;
         if (!gated and args.activation == .none and (scaling == .rowwise or (scaling == .block128 and sa.is4DScaleAtom())))
-            return sel.selectGemmFp8(dev, recipe, m, n, padded_n, k, args.bias != null, args.residual != null, false, false, args.fast_accum);
+            return sel.selectGemmFp8(dev, recipe, m, n, padded_n, k, args.bias != null, args.residual != null, false, false, args.fast_accum, max_workspace_bytes);
 
-        const sp = try sel.selectGemmFp8Sm89(dev, scaling, if (gated) .gated else .store, args.fast_accum, true, m, n, k);
+        const sp = try sel.selectGemmFp8Sm89(dev, scaling, if (gated) .gated else .store, args.activation, args.fast_accum, true, m, n, k, max_workspace_bytes);
         return sel.fromSm89(sp, recipe, false);
     }
 
     pub const Workspace = struct {
         pub fn exactBytes(dev: bind.DeviceInfo, w: anytype) !u64 {
             if (w.m == 0 or w.n == 0 or w.k == 0) return 0;
-            const plan = try select(dev, w.args, try types.toU32(w.m), try types.toU32(w.n), try types.toU32(w.padded_n), try types.toU32(w.k));
+            const plan = try select(dev, w.args, try types.toU32(w.m), try types.toU32(w.n), try types.toU32(w.padded_n), try types.toU32(w.k), std.math.maxInt(u64));
             return plan.total_workspace_bytes;
         }
 
@@ -333,14 +333,14 @@ pub const gemm_fp8 = struct {
         };
     }
 
-    pub fn isSplitK(dev: bind.DeviceInfo, p: Params) bool {
+    pub fn isSplitK(dev: bind.DeviceInfo, p: Params, max_workspace_bytes: u64) bool {
         const m = prodLeadingDims(p.a.dl);
         const k = lastDim(p.a.dl);
         const padded_n = prodLeadingDims(p.b.dl);
         const n = lastDim(p.out.dl);
         if (m == 0 or n == 0 or k == 0) return false;
 
-        const plan = select(dev, p, m, n, padded_n, k) catch return false;
+        const plan = select(dev, p, m, n, padded_n, k, max_workspace_bytes) catch return false;
         return gemmFp8PlanIsSplitK(plan);
     }
 
@@ -381,6 +381,7 @@ pub const gemm_mxfp8 = struct {
                 w.args.low != null and w.args.up != null,
                 false,
                 w.args.fast_accum,
+                std.math.maxInt(u64),
             ));
         }
 
@@ -458,7 +459,7 @@ pub const gemm_mxfp8 = struct {
         };
     }
 
-    pub fn isSplitK(dev: bind.DeviceInfo, p: Params) bool {
+    pub fn isSplitK(dev: bind.DeviceInfo, p: Params, max_workspace_bytes: u64) bool {
         if (p.transpose_a) return false;
         const m = prodLeadingDims(p.a.dl);
         const k = lastDim(p.a.dl);
@@ -477,6 +478,7 @@ pub const gemm_mxfp8 = struct {
             p.low != null and p.up != null,
             false,
             p.fast_accum,
+            max_workspace_bytes,
         ) catch return false;
         return gemmFp8PlanIsSplitK(plan);
     }
@@ -507,6 +509,7 @@ pub const gemm_glu_quantize = struct {
                 try types.toU32(w.k),
                 w.has_z,
                 w.fast_accum,
+                std.math.maxInt(u64),
             ));
         }
 
@@ -600,13 +603,13 @@ pub const gemm_glu_quantize = struct {
         };
     }
 
-    pub fn isSplitK(dev: bind.DeviceInfo, p: Params) bool {
+    pub fn isSplitK(dev: bind.DeviceInfo, p: Params, max_workspace_bytes: u64) bool {
         const m = prodLeadingDims(p.a.dl);
         const k = lastDim(p.a.dl);
         const half = prodLeadingDims(p.w1.dl) / 2;
         if (m == 0 or half == 0 or k == 0 or p.hidden <= 0) return false;
         const hidden: u32 = @intCast(p.hidden);
-        const plan = sel.selectGemmGluQuantize(dev, p.format, p.activation, m, half, hidden, k, p.z_out != null, p.fast_accum) catch return false;
+        const plan = sel.selectGemmGluQuantize(dev, p.format, p.activation, m, half, hidden, k, p.z_out != null, p.fast_accum, max_workspace_bytes) catch return false;
         if (plan.sm89_plan) |sp| return sp.data_parallel_tiles < sp.tiles_m * sp.tiles_n;
         return if (plan.mm_plan) |mp| gemmFp8PlanIsSplitK(mp) else false;
     }
@@ -634,6 +637,7 @@ pub const gemm_mxfp8_qk_rms_norm_rope = struct {
                 @intCast(w.head_dim),
                 w.has_z,
                 w.fast_accum,
+                std.math.maxInt(u64),
             ));
         }
 
@@ -706,13 +710,13 @@ pub const gemm_mxfp8_qk_rms_norm_rope = struct {
         };
     }
 
-    pub fn isSplitK(dev: bind.DeviceInfo, p: Params) bool {
+    pub fn isSplitK(dev: bind.DeviceInfo, p: Params, max_workspace_bytes: u64) bool {
         const m = prodLeadingDims(p.a.dl);
         const k = lastDim(p.a.dl);
         const attn_dim = lastDim(p.q_out.dl);
         if (m == 0 or attn_dim == 0 or k == 0 or p.head_dim <= 0) return false;
         const head_dim: u32 = @intCast(p.head_dim);
-        const plan = sel.selectGemmMxfp8QkRmsNormRope(dev, m, attn_dim, k, head_dim, p.z_out != null, p.fast_accum) catch return false;
+        const plan = sel.selectGemmMxfp8QkRmsNormRope(dev, m, attn_dim, k, head_dim, p.z_out != null, p.fast_accum, max_workspace_bytes) catch return false;
         if (plan.sm89_plan) |sp| return sp.data_parallel_tiles < sp.tiles_m * sp.tiles_n;
         return if (plan.mm_plan) |mp| gemmFp8PlanIsSplitK(mp) else false;
     }
@@ -728,11 +732,12 @@ fn optMutAddr(t: ?bind.MutTensor) u64 {
     return if (t) |x| x.dl.addr() else 0;
 }
 
-fn requireWorkspace(ws: ?bind.MutTensor, required: u64) !u64 {
+fn requireWorkspaceSlice(ws: workspace.Slice, required: u64) !u64 {
     if (required == 0) return 0;
-    const w = ws orelse return error.WorkspaceTooSmall;
-    if (w.dl.nbytes() < required) return error.WorkspaceTooSmall;
-    return w.dl.addr();
+    if (ws.bytes < required or ws.ptr == 0) {
+        return if (ws.bytes == 0) error.WorkspaceRequired else error.WorkspaceTooSmall;
+    }
+    return ws.ptr;
 }
 
 fn prodLeadingDims(dl: *const bind.DLTensor) u32 {
@@ -789,15 +794,15 @@ pub fn launchGemmBf16(p: GemmBf16Params, stream: bind.CUstream) !void {
     if (m == 0 or n == 0 or k == 0) return;
 
     const kind: sel.GemmKind = if (p.b_up != null) .gated else if (p.out.dl.isF32()) .store_f32 else .store_bf16;
-    const plan = sel.selectGemmSm80(dev, kind, m, n, k);
+    const ws_slice = try workspace.resolve(dev.device_id, stream, p.workspace);
+    const plan = sel.selectGemmSm80(dev, kind, p.activation, m, n, k, ws_slice.bytes);
     const tiles = plan.tiles_m * plan.tiles_n;
-    const ws = try requireWorkspace(p.workspace, plan.total_workspace_bytes);
+    const ws = try requireWorkspaceSlice(ws_slice, plan.total_workspace_bytes);
     const counters = offset(ws, plan.counters_offset);
     if (ws != 0) {
         try driver.memsetD32Async(counters, 0, if (plan.splits > 1) tiles else tiles - plan.dp_tiles, stream);
     }
 
-    const func = try registry.getOpsFunction(dev.device_id, plan.kernel_id);
     const a = p.a.dl.addr();
     const b = p.b.dl.addr();
     const out = p.out.dl.addr();
@@ -807,11 +812,10 @@ pub fn launchGemmBf16(p: GemmBf16Params, stream: bind.CUstream) !void {
     const b_stride = rowStrideElems(p.b.dl);
     const out_stride = rowStrideElems(p.out.dl);
     const res_stride = residualStride(p.residual);
-    const act: u32 = @intCast(@backingInt(p.activation));
-    switch (kind) {
-        .store_bf16 => {
+    switch (plan.kernel) {
+        .bf16 => |kern| {
             const width = n - plan.tail_n;
-            try driver.launchArgs(abi.Sm80Bf16, func, plan.launch, stream, .{
+            try registry.launch(dev.device_id, kern, plan.launch, stream, .{
                 .a = a,
                 .b = b,
                 .out = out,
@@ -830,12 +834,10 @@ pub fn launchGemmBf16(p: GemmBf16Params, stream: bind.CUstream) !void {
                 .by_columns = plan.by_columns,
                 .splits = plan.splits,
                 .dp_tiles = plan.dp_tiles,
-                .activation = act,
             });
-            if (plan.tail_n == 0) return;
-            const tail = try registry.getOpsFunction(dev.device_id, plan.tail_kernel_id);
+            const tail_kern = plan.tail_kernel orelse return;
             const bytes = @as(u64, width) * 2;
-            try driver.launchArgs(abi.Sm80Bf16, tail, plan.tail_launch, stream, .{
+            try registry.launch(dev.device_id, tail_kern, plan.tail_launch, stream, .{
                 .a = a,
                 .b = b + bytes * b_stride,
                 .out = out + bytes,
@@ -854,10 +856,9 @@ pub fn launchGemmBf16(p: GemmBf16Params, stream: bind.CUstream) !void {
                 .by_columns = plan.tail_by_columns,
                 .splits = 1,
                 .dp_tiles = plan.tail_tiles_m * plan.tail_tiles_n,
-                .activation = act,
             });
         },
-        .store_f32 => try driver.launchArgs(abi.Sm80F32, func, plan.launch, stream, .{
+        .f32 => |kern| try registry.launch(dev.device_id, kern, plan.launch, stream, .{
             .a = a,
             .b = b,
             .out = out,
@@ -875,7 +876,7 @@ pub fn launchGemmBf16(p: GemmBf16Params, stream: bind.CUstream) !void {
             .splits = plan.splits,
             .dp_tiles = plan.dp_tiles,
         }),
-        .gated => try driver.launchArgs(abi.Sm80Gated, func, plan.launch, stream, .{
+        .gated => |kern| try registry.launch(dev.device_id, kern, plan.launch, stream, .{
             .a = a,
             .b = b,
             .b_up = p.b_up.?.dl.addr(),
@@ -896,7 +897,6 @@ pub fn launchGemmBf16(p: GemmBf16Params, stream: bind.CUstream) !void {
             .by_columns = plan.by_columns,
             .splits = plan.splits,
             .dp_tiles = plan.dp_tiles,
-            .activation = act,
         }),
     }
 }
@@ -926,11 +926,11 @@ const Product = struct {
     up: ?bind.Tensor = null,
 };
 
-fn launchSm89(dev_id: i32, plan: sel.GemmFp8Sm89Plan, p: Product, epilogue: ?GemmFp8Params, workspace: u64, stream: bind.CUstream) !void {
+fn launchSm89(dev_id: i32, plan: sel.GemmFp8Sm89Plan, p: Product, epilogue: ?GemmFp8Params, ws_ptr: u64, stream: bind.CUstream) !void {
     const m = prodLeadingDims(p.a.dl);
     const k = lastDim(p.a.dl);
     const n = lastDim(p.out.dl);
-    const ws = try Sm89Workspace.prepare(plan, workspace, stream);
+    const ws = try Sm89Workspace.prepare(plan, ws_ptr, stream);
     const block = plan.scaling == .block128;
     const atom = block and isScale4DAtom(p.a_scale);
     const sa = scaleRowsCols(p.a_scale, k, block, atom);
@@ -952,49 +952,9 @@ fn launchSm89(dev_id: i32, plan: sel.GemmFp8Sm89Plan, p: Product, epilogue: ?Gem
     const b_stride = rowStrideElems(p.b.dl);
     const out_stride = rowStrideElems(p.out.dl);
     const res_stride = residualStride(p.residual);
-    const act: u32 = if (epilogue) |e| @intCast(@backingInt(e.activation)) else 0;
     const low_rank = p.low != null and p.up != null;
-    const func = try registry.getOpsFunction(dev_id, if (low_rank) plan.low_rank_kernel_id else plan.kernel_id);
-    if (plan.kind == .gated) {
-        const e = epilogue.?;
-        const up_scale = e.up_scale orelse return error.MissingScaleUp;
-        const su = scaleRowsCols(up_scale, k, block, false);
-        if (up_scale.dl.isE8m0()) flags |= 4;
-        return driver.launchArgs(abi.Sm89Gated, func, plan.launch, stream, .{
-            .a = a,
-            .gate = b,
-            .up = e.b_up.?.dl.addr(),
-            .scale_a = scale_a,
-            .scale_gate = scale_b,
-            .scale_up = up_scale.dl.addr(),
-            .out = out,
-            .bias_gate = bias,
-            .bias_up = optAddr(e.bias_up),
-            .residual = res,
-            .workspace = ws.partials,
-            .counters = ws.counters,
-            .a_stride = a_stride,
-            .b_stride = b_stride,
-            .sa_rows = sa.rows,
-            .sa_blocks = sa.blocks,
-            .sg_rows = sb.rows,
-            .sg_blocks = sb.blocks,
-            .su_rows = su.rows,
-            .su_blocks = su.blocks,
-            .flags = flags,
-            .out_stride = out_stride,
-            .res_stride = res_stride,
-            .m = m,
-            .n = n,
-            .k = k,
-            .activation = act,
-            .panel = plan.panel,
-            .along_m = plan.along_m,
-            .dp_tiles = plan.data_parallel_tiles,
-        });
-    }
     if (low_rank) {
-        return driver.launchArgs(abi.Sm89LowRank, func, plan.launch, stream, .{
+        return registry.launch(dev_id, plan.low_rank_kernel.?, plan.launch, stream, .{
             .a = a,
             .b = b,
             .scale_a = scale_a,
@@ -1018,73 +978,111 @@ fn launchSm89(dev_id: i32, plan: sel.GemmFp8Sm89Plan, p: Product, epilogue: ?Gem
             .m = m,
             .n = n,
             .k = k,
-            .activation = act,
             .rank = lastDim(p.low.?.dl),
             .panel = plan.panel,
             .along_m = plan.along_m,
             .dp_tiles = plan.data_parallel_tiles,
         });
     }
-    const width = n - plan.tail_n;
-    try driver.launchArgs(abi.Sm89Store, func, plan.launch, stream, .{
-        .a = a,
-        .b = b,
-        .scale_a = scale_a,
-        .scale_b = scale_b,
-        .out = out,
-        .bias = bias,
-        .residual = res,
-        .workspace = ws.partials,
-        .counters = ws.counters,
-        .a_stride = a_stride,
-        .b_stride = b_stride,
-        .sa_rows = sa.rows,
-        .sa_blocks = sa.blocks,
-        .sb_rows = sb.rows,
-        .sb_blocks = sb.blocks,
-        .flags = flags,
-        .out_stride = out_stride,
-        .res_stride = res_stride,
-        .m = m,
-        .n = width,
-        .k = k,
-        .activation = act,
-        .panel = plan.panel,
-        .along_m = plan.along_m,
-        .dp_tiles = plan.data_parallel_tiles,
-    });
-    if (plan.tail_n == 0) return;
-    const tail = try registry.getOpsFunction(dev_id, plan.tail_kernel_id);
-    const scale_row: u64 = if (block) width / 128 else width;
-    const scale_offset = scale_row * sb.rows * p.b_scale.dl.elemBytes();
-    const bytes = @as(u64, width) * 2;
-    try driver.launchArgs(abi.Sm89Store, tail, plan.tail_launch, stream, .{
-        .a = a,
-        .b = b + @as(u64, width) * b_stride,
-        .scale_a = scale_a,
-        .scale_b = scale_b + scale_offset,
-        .out = out + bytes,
-        .bias = offset(bias, bytes),
-        .residual = offset(res, bytes),
-        .workspace = 0,
-        .counters = 0,
-        .a_stride = a_stride,
-        .b_stride = b_stride,
-        .sa_rows = sa.rows,
-        .sa_blocks = sa.blocks,
-        .sb_rows = sb.rows,
-        .sb_blocks = sb.blocks,
-        .flags = flags,
-        .out_stride = out_stride,
-        .res_stride = res_stride,
-        .m = m,
-        .n = plan.tail_n,
-        .k = k,
-        .activation = act,
-        .panel = plan.tail_panel,
-        .along_m = plan.tail_along_m,
-        .dp_tiles = plan.tail_tiles_m * plan.tail_tiles_n,
-    });
+    switch (plan.kernel) {
+        .gated => |kern| {
+            const e = epilogue.?;
+            const up_scale = e.up_scale orelse return error.MissingScaleUp;
+            const su = scaleRowsCols(up_scale, k, block, false);
+            if (up_scale.dl.isE8m0()) flags |= 4;
+            return registry.launch(dev_id, kern, plan.launch, stream, .{
+                .a = a,
+                .gate = b,
+                .up = e.b_up.?.dl.addr(),
+                .scale_a = scale_a,
+                .scale_gate = scale_b,
+                .scale_up = up_scale.dl.addr(),
+                .out = out,
+                .bias_gate = bias,
+                .bias_up = optAddr(e.bias_up),
+                .residual = res,
+                .workspace = ws.partials,
+                .counters = ws.counters,
+                .a_stride = a_stride,
+                .b_stride = b_stride,
+                .sa_rows = sa.rows,
+                .sa_blocks = sa.blocks,
+                .sg_rows = sb.rows,
+                .sg_blocks = sb.blocks,
+                .su_rows = su.rows,
+                .su_blocks = su.blocks,
+                .flags = flags,
+                .out_stride = out_stride,
+                .res_stride = res_stride,
+                .m = m,
+                .n = n,
+                .k = k,
+                .panel = plan.panel,
+                .along_m = plan.along_m,
+                .dp_tiles = plan.data_parallel_tiles,
+            });
+        },
+        .store => |kern| {
+            const width = n - plan.tail_n;
+            try registry.launch(dev_id, kern, plan.launch, stream, .{
+                .a = a,
+                .b = b,
+                .scale_a = scale_a,
+                .scale_b = scale_b,
+                .out = out,
+                .bias = bias,
+                .residual = res,
+                .workspace = ws.partials,
+                .counters = ws.counters,
+                .a_stride = a_stride,
+                .b_stride = b_stride,
+                .sa_rows = sa.rows,
+                .sa_blocks = sa.blocks,
+                .sb_rows = sb.rows,
+                .sb_blocks = sb.blocks,
+                .flags = flags,
+                .out_stride = out_stride,
+                .res_stride = res_stride,
+                .m = m,
+                .n = width,
+                .k = k,
+                .panel = plan.panel,
+                .along_m = plan.along_m,
+                .dp_tiles = plan.data_parallel_tiles,
+            });
+            const tail_kern = plan.tail_kernel orelse return;
+            const scale_row: u64 = if (block) width / 128 else width;
+            const scale_offset = scale_row * sb.rows * p.b_scale.dl.elemBytes();
+            const bytes = @as(u64, width) * 2;
+            try registry.launch(dev_id, tail_kern, plan.tail_launch, stream, .{
+                .a = a,
+                .b = b + @as(u64, width) * b_stride,
+                .scale_a = scale_a,
+                .scale_b = scale_b + scale_offset,
+                .out = out + bytes,
+                .bias = offset(bias, bytes),
+                .residual = offset(res, bytes),
+                .workspace = 0,
+                .counters = 0,
+                .a_stride = a_stride,
+                .b_stride = b_stride,
+                .sa_rows = sa.rows,
+                .sa_blocks = sa.blocks,
+                .sb_rows = sb.rows,
+                .sb_blocks = sb.blocks,
+                .flags = flags,
+                .out_stride = out_stride,
+                .res_stride = res_stride,
+                .m = m,
+                .n = plan.tail_n,
+                .k = k,
+                .panel = plan.tail_panel,
+                .along_m = plan.tail_along_m,
+                .dp_tiles = plan.tail_tiles_m * plan.tail_tiles_n,
+            });
+        },
+        .glu, .qkv => unreachable,
+    }
 }
 
 pub fn launchGemmFp8(p: GemmFp8Params, stream: bind.CUstream) !void {
@@ -1103,8 +1101,9 @@ pub fn launchGemmFp8(p: GemmFp8Params, stream: bind.CUstream) !void {
         .residual = p.residual,
         .out = p.out,
     };
-    const plan = try gemm_fp8.select(dev, p, m, n, prodLeadingDims(p.b.dl), k);
-    const ws = try requireWorkspace(p.workspace, plan.total_workspace_bytes);
+    const ws_slice = try workspace.resolve(dev.device_id, stream, p.workspace);
+    const plan = try gemm_fp8.select(dev, p, m, n, prodLeadingDims(p.b.dl), k, ws_slice.bytes);
+    const ws = try requireWorkspaceSlice(ws_slice, plan.total_workspace_bytes);
     if (plan.sm89_plan) |sp| return launchSm89(dev.device_id, sp, product, p, ws, stream);
     return launchProduct(dev, plan, product, ws, stream);
 }
@@ -1118,7 +1117,8 @@ pub fn launchGemmMxfp8(p: GemmMxfp8Params, stream: bind.CUstream) !void {
     const n = lastDim(p.out.dl);
     if (m == 0 or n == 0 or k == 0) return;
     if ((p.low == null) != (p.up == null)) return error.MissingLowRank;
-    const plan = try sel.selectGemmFp8(dev, .mxfp8, m, n, padded_n, k, p.bias != null, p.residual != null, p.low != null, p.transpose_a, p.fast_accum);
+    const ws_slice = try workspace.resolve(dev.device_id, stream, p.workspace);
+    const plan = try sel.selectGemmFp8(dev, .mxfp8, m, n, padded_n, k, p.bias != null, p.residual != null, p.low != null, p.transpose_a, p.fast_accum, ws_slice.bytes);
     return launchProduct(dev, plan, .{
         .a = p.a,
         .b = p.b,
@@ -1129,7 +1129,7 @@ pub fn launchGemmMxfp8(p: GemmMxfp8Params, stream: bind.CUstream) !void {
         .low = p.low,
         .up = p.up,
         .out = p.out,
-    }, try requireWorkspace(p.workspace, plan.total_workspace_bytes), stream);
+    }, try requireWorkspaceSlice(ws_slice, plan.total_workspace_bytes), stream);
 }
 
 fn fp8Map(addr: u64, rows: u32, cols: u32, tile_rows: u32) !driver.CUtensorMap {
@@ -1159,96 +1159,101 @@ fn launchProduct(dev: types.DeviceInfo, plan: sel.GemmFp8Plan, p: Product, ws: u
     const out = p.out.dl.addr();
     const bias = optAddr(p.bias);
     const res = optAddr(p.residual);
-    const func = try registry.getOpsFunction(dev.device_id, plan.kernel_id);
-    switch (plan.path) {
-        .sm89_tiled => unreachable,
-        .sm90_decode, .sm100_decode, .sm120_decode => {
+    switch (plan.kernel) {
+        .sm89_store, .sm89_gated, .sm89_low_rank => unreachable,
+        .sm90_decode => |kern| {
             const w_map = try fp8Map(b, padded_n, k, 128);
             const x_map = try fp8Map(a, m, k, plan.token_tile);
-            switch (plan.path) {
-                .sm90_decode => try driver.launchArgs(abi.Sm90Decode, func, plan.launch, stream, .{
-                    .w_map = w_map,
-                    .a_map = x_map,
-                    .y = out,
-                    .workspace = ws,
-                    .s_a = sa,
-                    .s_w = sb,
-                    .bias = bias,
-                    .m = m,
-                    .n = n,
-                    .tiles = padded_n / 128,
-                    .k_blocks = k_blocks,
-                    .scale_blocks = scale_blocks,
-                }),
-                .sm100_decode => {
-                    const x_scale = if (plan.recipe == .fp8_rowwise) x_map else try scaleMap(p.a_scale);
-                    const w_scale = if (plan.recipe == .mxfp8) try scaleMap(p.b_scale) else x_scale;
-                    const blocks = if (plan.recipe == .fp8_block128_e8m0) scale_blocks / 4 else k_blocks;
-                    try driver.launchArgs(abi.Sm100Decode, func, plan.launch, stream, .{
-                        .weight_map = w_map,
-                        .activation_map = x_map,
-                        .weight_scale_map = w_scale,
-                        .activation_scale_map = x_scale,
-                        .weight_words = sb,
-                        .row_scales = sa,
-                        .column_scales = sb,
-                        .bias = bias,
-                        .residual = res,
-                        .y = out,
-                        .workspace = ws,
-                        .m = m,
-                        .n = n,
-                        .k_blocks = k_blocks,
-                        .tiles = padded_n / 128,
-                        .scale_blocks = blocks,
-                        .y_stride = out_stride,
-                        .residual_stride = res_stride,
-                    });
-                },
-                .sm120_decode => try driver.launchArgs(abi.Sm120Decode, func, plan.launch, stream, .{
-                    .map_w = w_map,
-                    .map_x = x_map,
-                    .out = out,
-                    .bias = bias,
-                    .residual = res,
-                    .scale_x = sa,
-                    .scale_w = sb,
-                    .partials = ws,
-                    .m = m,
-                    .n = n,
-                    .padded_n = padded_n,
-                    .k = k,
-                    .ctas = plan.ctas,
-                }),
-                else => unreachable,
-            }
+            try registry.launch(dev.device_id, kern, plan.launch, stream, .{
+                .w_map = w_map,
+                .a_map = x_map,
+                .y = out,
+                .workspace = ws,
+                .s_a = sa,
+                .s_w = sb,
+                .bias = bias,
+                .m = m,
+                .n = n,
+                .tiles = padded_n / 128,
+                .k_blocks = k_blocks,
+                .scale_blocks = scale_blocks,
+            });
         },
-        .sm90_tiled, .sm90_split => {
+        .sm100_decode => |kern| {
+            const w_map = try fp8Map(b, padded_n, k, 128);
+            const x_map = try fp8Map(a, m, k, plan.token_tile);
+            const x_scale = if (plan.recipe == .fp8_rowwise) x_map else try scaleMap(p.a_scale);
+            const w_scale = if (plan.recipe == .mxfp8) try scaleMap(p.b_scale) else x_scale;
+            const blocks = if (plan.recipe == .fp8_block128_e8m0) scale_blocks / 4 else k_blocks;
+            try registry.launch(dev.device_id, kern, plan.launch, stream, .{
+                .weight_map = w_map,
+                .activation_map = x_map,
+                .weight_scale_map = w_scale,
+                .activation_scale_map = x_scale,
+                .weight_words = sb,
+                .row_scales = sa,
+                .column_scales = sb,
+                .bias = bias,
+                .residual = res,
+                .y = out,
+                .workspace = ws,
+                .m = m,
+                .n = n,
+                .k_blocks = k_blocks,
+                .tiles = padded_n / 128,
+                .scale_blocks = blocks,
+                .y_stride = out_stride,
+                .residual_stride = res_stride,
+            });
+        },
+        .sm120_decode => |kern| {
+            const w_map = try fp8Map(b, padded_n, k, 128);
+            const x_map = try fp8Map(a, m, k, plan.token_tile);
+            try registry.launch(dev.device_id, kern, plan.launch, stream, .{
+                .map_w = w_map,
+                .map_x = x_map,
+                .out = out,
+                .bias = bias,
+                .residual = res,
+                .scale_x = sa,
+                .scale_w = sb,
+                .partials = ws,
+                .m = m,
+                .n = n,
+                .padded_n = padded_n,
+                .k = k,
+                .ctas = plan.ctas,
+            });
+        },
+        .sm90_store => |kern| {
             const a_map = try fp8Map(a, m, k, plan.tile_m);
             const b_map = try fp8Map(b, padded_n, k, plan.tile_n / 2);
             const tiles_n = types.ceilDiv(padded_n, plan.tile_n);
-            if (plan.path == .sm90_tiled) {
-                return driver.launchArgs(abi.Sm90Store, func, plan.launch, stream, .{
-                    .a_map = a_map,
-                    .b_map = b_map,
-                    .y = out,
-                    .s_a = sa,
-                    .s_b = sb,
-                    .bias = bias,
-                    .m = m,
-                    .width = n,
-                    .k_blocks = k_blocks,
-                    .scale_blocks = scale_blocks,
-                    .tiles_n = tiles_n,
-                    .panel = plan.panel,
-                    .by_columns = plan.by_columns,
-                });
-            }
+            return registry.launch(dev.device_id, kern, plan.launch, stream, .{
+                .a_map = a_map,
+                .b_map = b_map,
+                .y = out,
+                .s_a = sa,
+                .s_b = sb,
+                .bias = bias,
+                .m = m,
+                .width = n,
+                .k_blocks = k_blocks,
+                .scale_blocks = scale_blocks,
+                .tiles_n = tiles_n,
+                .panel = plan.panel,
+                .by_columns = plan.by_columns,
+            });
+        },
+        .sm90_split => |kern| {
+            const a_map = try fp8Map(a, m, k, plan.tile_m);
+            const b_map = try fp8Map(b, padded_n, k, plan.tile_n / 2);
+            const tiles_n = types.ceilDiv(padded_n, plan.tile_n);
             const counters = ws + plan.counters_offset;
             const pairs_m = types.ceilDiv(m, 2 * plan.tile_m);
             const groups = (pairs_m * tiles_n - plan.whole) * 2 * (plan.tile_m / 64);
             try driver.memsetD32Async(counters, 0, groups, stream);
-            return driver.launchArgs(abi.Sm90Split, func, plan.launch, stream, .{
+            return registry.launch(dev.device_id, kern, plan.launch, stream, .{
                 .a_map = a_map,
                 .b_map = b_map,
                 .y = out,
@@ -1267,7 +1272,42 @@ fn launchProduct(dev: types.DeviceInfo, plan: sel.GemmFp8Plan, p: Product, ws: u
                 .by_columns = plan.by_columns,
             });
         },
-        .sm100_tiled => {
+        .sm100_low_rank => |kern| {
+            const a_map = try fp8Map(a, m, k, 128);
+            const b_map = try fp8Map(b, padded_n, k, 128);
+            const a_scale = try scaleMap(p.a_scale);
+            const b_scale = try scaleMap(p.b_scale);
+            const y_map = try tma.encode2D(tma.DATA_TYPE_BFLOAT16, out, m, n, @as(u64, out_stride) * 2, 32, 64, tma.SWIZZLE_128B);
+            const tm = types.ceilDiv(m, 256);
+            const tn = types.ceilDiv(n, 256);
+            const rank = lastDim(p.low.?.dl);
+            const rank_step = @import("configs").ops.gemm_fp8_sm100.rank_step;
+            if (rank == 0 or rank % rank_step != 0 or rank != lastDim(p.up.?.dl)) return error.InvalidShape;
+            const stride = @as(u64, rank) * 2;
+            const low = try tma.encode2D(tma.DATA_TYPE_BFLOAT16, optAddr(p.low), m, rank, stride, 128, 64, tma.SWIZZLE_128B);
+            const up = try tma.encode2D(tma.DATA_TYPE_BFLOAT16, optAddr(p.up), n, rank, stride, 128, 64, tma.SWIZZLE_128B);
+            return registry.launch(dev.device_id, kern, plan.launch, stream, .{
+                .a_map = a_map,
+                .b_map = b_map,
+                .a_scale_map = a_scale,
+                .b_scale_map = b_scale,
+                .y_map = y_map,
+                .low_map = low,
+                .up_map = up,
+                .bias = bias,
+                .residual = res,
+                .rows = m,
+                .width = n,
+                .k_blocks = k_blocks,
+                .tiles_m = tm,
+                .tiles_n = tn,
+                .scale_blocks = k_blocks,
+                .rank_steps = rank / rank_step,
+                .panel = plan.panel,
+                .by_columns = plan.by_columns,
+            });
+        },
+        .sm100_store => |kern| {
             const a_map = if (plan.transpose_a) try fp8Map(a, k, m, 128) else try fp8Map(a, m, k, 128);
             const b_map = if (plan.transpose_a) try fp8Map(b, k, n, 128) else try fp8Map(b, padded_n, k, 128);
             const a_scale = if (plan.recipe == .fp8_rowwise) a_map else try scaleMap(p.a_scale);
@@ -1276,35 +1316,7 @@ fn launchProduct(dev: types.DeviceInfo, plan: sel.GemmFp8Plan, p: Product, ws: u
             const tm = types.ceilDiv(m, 256);
             const tn = types.ceilDiv(n, 256);
             const blocks = if (plan.recipe == .fp8_block128_e8m0) scale_blocks / 4 else if (plan.transpose_a) types.ceilDiv(m, 128) else k_blocks;
-            if (plan.has_low_rank) {
-                const rank = lastDim(p.low.?.dl);
-                const rank_step = @import("configs").ops.gemm_fp8_sm100.rank_step;
-                if (rank == 0 or rank % rank_step != 0 or rank != lastDim(p.up.?.dl)) return error.InvalidShape;
-                const stride = @as(u64, rank) * 2;
-                const low = try tma.encode2D(tma.DATA_TYPE_BFLOAT16, optAddr(p.low), m, rank, stride, 128, 64, tma.SWIZZLE_128B);
-                const up = try tma.encode2D(tma.DATA_TYPE_BFLOAT16, optAddr(p.up), n, rank, stride, 128, 64, tma.SWIZZLE_128B);
-                return driver.launchArgs(abi.Sm100LowRank, func, plan.launch, stream, .{
-                    .a_map = a_map,
-                    .b_map = b_map,
-                    .a_scale_map = a_scale,
-                    .b_scale_map = b_scale,
-                    .y_map = y_map,
-                    .low_map = low,
-                    .up_map = up,
-                    .bias = bias,
-                    .residual = res,
-                    .rows = m,
-                    .width = n,
-                    .k_blocks = k_blocks,
-                    .tiles_m = tm,
-                    .tiles_n = tn,
-                    .scale_blocks = blocks,
-                    .rank_steps = rank / rank_step,
-                    .panel = plan.panel,
-                    .by_columns = plan.by_columns,
-                });
-            }
-            return driver.launchArgs(abi.Sm100Store, func, plan.launch, stream, .{
+            return registry.launch(dev.device_id, kern, plan.launch, stream, .{
                 .a_map = a_map,
                 .b_map = b_map,
                 .a_scale_map = a_scale,
@@ -1327,73 +1339,76 @@ fn launchProduct(dev: types.DeviceInfo, plan: sel.GemmFp8Plan, p: Product, ws: u
                 .by_columns = plan.by_columns,
             });
         },
-        .sm120_tiled, .sm120_split => {
+        .sm120_split => |kern| {
+            const a_map = try fp8Map(a, m, k, 128);
+            const b_map = try fp8Map(b, padded_n, k, 256);
+            try registry.launch(dev.device_id, kern, plan.launch, stream, .{
+                .map_a = a_map,
+                .map_b = b_map,
+                .out = out,
+                .bias = bias,
+                .residual = res,
+                .scale_a = sa,
+                .scale_b = sb,
+                .m = m,
+                .n = n,
+                .padded_n = padded_n,
+                .k = k,
+                .partials = ws,
+                .splits = plan.splits,
+                .panel = plan.panel,
+                .by_columns = plan.by_columns,
+            });
+        },
+        .sm120_low_rank => |kern| {
+            const a_map = try fp8Map(a, m, k, 128);
+            const b_map = try fp8Map(b, padded_n, k, 256);
+            return registry.launch(dev.device_id, kern, plan.launch, stream, .{
+                .map_a = a_map,
+                .map_b = b_map,
+                .out = out,
+                .bias = bias,
+                .residual = res,
+                .scale_a = sa,
+                .scale_b = sb,
+                .m = m,
+                .n = n,
+                .padded_n = padded_n,
+                .k = k,
+                .low = optAddr(p.low),
+                .up = optAddr(p.up),
+                .rank = lastDim(p.low.?.dl),
+                .panel = plan.panel,
+                .by_columns = plan.by_columns,
+            });
+        },
+        .sm120_store => |kern| {
             const a_map = try fp8Map(a, m, k, 128);
             const b_map = try fp8Map(b, padded_n, k, 256);
             const split_row = (plan.bands - plan.tail_bands) * 128;
-            if (plan.path == .sm120_split) {
-                try driver.launchArgs(abi.Sm120Split, func, plan.launch, stream, .{
-                    .map_a = a_map,
-                    .map_b = b_map,
-                    .out = out,
-                    .bias = bias,
-                    .residual = res,
-                    .scale_a = sa,
-                    .scale_b = sb,
-                    .m = m,
-                    .n = n,
-                    .padded_n = padded_n,
-                    .k = k,
-                    .partials = ws,
-                    .splits = plan.splits,
-                    .panel = plan.panel,
-                    .by_columns = plan.by_columns,
-                });
-            } else if (plan.has_low_rank) {
-                return driver.launchArgs(abi.Sm120LowRank, func, plan.launch, stream, .{
-                    .map_a = a_map,
-                    .map_b = b_map,
-                    .out = out,
-                    .bias = bias,
-                    .residual = res,
-                    .scale_a = sa,
-                    .scale_b = sb,
-                    .m = m,
-                    .n = n,
-                    .padded_n = padded_n,
-                    .k = k,
-                    .low = optAddr(p.low),
-                    .up = optAddr(p.up),
-                    .rank = lastDim(p.low.?.dl),
-                    .panel = plan.panel,
-                    .by_columns = plan.by_columns,
-                });
-            } else {
-                try driver.launchArgs(abi.Sm120Store, func, plan.launch, stream, .{
-                    .map_a = a_map,
-                    .map_b = b_map,
-                    .out = out,
-                    .bias = bias,
-                    .residual = res,
-                    .scale_a = sa,
-                    .scale_b = sb,
-                    .m = @min(m, split_row),
-                    .n = n,
-                    .padded_n = padded_n,
-                    .k = k,
-                    .panel = plan.panel,
-                    .by_columns = plan.by_columns,
-                });
-            }
-            if (plan.tail_bands != 0) {
+            try registry.launch(dev.device_id, kern, plan.launch, stream, .{
+                .map_a = a_map,
+                .map_b = b_map,
+                .out = out,
+                .bias = bias,
+                .residual = res,
+                .scale_a = sa,
+                .scale_b = sb,
+                .m = @min(m, split_row),
+                .n = n,
+                .padded_n = padded_n,
+                .k = k,
+                .panel = plan.panel,
+                .by_columns = plan.by_columns,
+            });
+            if (plan.tail_kernel) |tail_kern| {
                 const rows = m - split_row;
                 const bytes = @as(u64, split_row) * n * 2;
                 const sa_offset = if (plan.recipe == .fp8_rowwise)
                     @as(u64, split_row) * 4
                 else
                     @as(u64, split_row / 128) * (p.a_scale.dl.nbytes() / plan.bands);
-                const tail = try registry.getOpsFunction(dev.device_id, plan.tail_kernel_id);
-                const kl = types.ops_kernels[plan.tail_kernel_id].launch;
+                const kl = tail_kern.launch();
                 const cfg: types.LaunchConfig = .{
                     .grid = .{ plan.tail_bands * types.ceilDiv(n, 128), 1, 1 },
                     .block = .{ kl.threads, 1, 1 },
@@ -1402,7 +1417,7 @@ fn launchProduct(dev: types.DeviceInfo, plan: sel.GemmFp8Plan, p: Product, ws: u
                 };
                 const tail_a = try fp8Map(a + @as(u64, split_row) * k, rows, k, 128);
                 const tail_b = try fp8Map(b, padded_n, k, 128);
-                try driver.launchArgs(abi.Sm120Store, tail, cfg, stream, .{
+                try registry.launch(dev.device_id, tail_kern, cfg, stream, .{
                     .map_a = tail_a,
                     .map_b = tail_b,
                     .out = out + bytes,
@@ -1421,13 +1436,12 @@ fn launchProduct(dev: types.DeviceInfo, plan: sel.GemmFp8Plan, p: Product, ws: u
         },
     }
 
-    if (plan.has_reduce) {
+    if (plan.reduce_kernel) |reduce_kern| {
         const start: u64 = if (plan.path == .sm120_split) (plan.bands - 1) * 128 else 0;
         const rows = m - @as(u32, @intCast(start));
         const bytes = start * n * 2;
         const row_scales = if (plan.recipe == .fp8_rowwise) sa + start * 4 else sa;
-        const reduce = try registry.getOpsFunction(dev.device_id, plan.reduce_kernel_id);
-        try driver.launchArgs(abi.Reduce, reduce, .{
+        try registry.launch(dev.device_id, reduce_kern, .{
             .grid = .{ padded_n / 128, types.ceilDiv(rows, 4), 1 },
             .block = .{ 128, 1, 1 },
             .pdl = plan.launch.pdl,
@@ -1480,8 +1494,9 @@ pub fn launchGemmGluQuantize(p: GemmGluQuantizeParams, stream: bind.CUstream) !v
     const hidden = try types.toU32(@intCast(p.hidden));
     if (m == 0 or half == 0 or k == 0) return;
 
-    const plan = try sel.selectGemmGluQuantize(dev, p.format, p.activation, m, half, hidden, k, p.z_out != null, p.fast_accum);
-    const ws = try requireWorkspace(p.workspace, plan.total_workspace_bytes);
+    const ws_slice = try workspace.resolve(dev.device_id, stream, p.workspace);
+    const plan = try sel.selectGemmGluQuantize(dev, p.format, p.activation, m, half, hidden, k, p.z_out != null, p.fast_accum, ws_slice.bytes);
+    const ws = try requireWorkspaceSlice(ws_slice, plan.total_workspace_bytes);
     if (!plan.fused) {
         var shape = [_]i64{ m, 2 * half };
         const z = try project(dev, plan, p, p.w1, p.w1_scale, &shape, ws, stream);
@@ -1508,7 +1523,6 @@ pub fn launchGemmGluQuantize(p: GemmGluQuantizeParams, stream: bind.CUstream) !v
         }, stream);
     }
 
-    const func = try registry.getOpsFunction(dev.device_id, plan.kernel_id);
     const codes = if (plan.h_bytes != 0) ws + plan.z_bytes else p.h_out.dl.addr();
     const scales = p.h_scale_out.dl.addr();
     const z = optMutAddr(p.z_out);
@@ -1518,62 +1532,62 @@ pub fn launchGemmGluQuantize(p: GemmGluQuantizeParams, stream: bind.CUstream) !v
     const b = p.w1.dl.addr();
     const sa = p.a_scale.dl.addr();
     const sb = p.w1_scale.dl.addr();
-    if (plan.sm89_plan) |sp| {
-        const scratch = try Sm89Workspace.prepare(sp, ws + plan.scratchOffset(), stream);
-        const block = sp.scaling == .block128;
-        const atom = block and isScale4DAtom(p.a_scale);
-        const x = scaleRowsCols(p.a_scale, k, block, atom);
-        const w = scaleRowsCols(p.w1_scale, k, block, false);
-        var flags: u32 = 0;
-        if (p.a_scale.dl.isE8m0()) flags |= 1;
-        if (p.w1_scale.dl.isE8m0()) flags |= 6;
-        if (atom) flags |= 16;
-        if (p.h_scale_out.dl.isE8m0()) flags |= 32;
+    switch (plan.kernel) {
+        .sm89_glu => |kern| {
+            const sp = plan.sm89_plan.?;
+            const scratch = try Sm89Workspace.prepare(sp, ws + plan.scratchOffset(), stream);
+            const block = sp.scaling == .block128;
+            const atom = block and isScale4DAtom(p.a_scale);
+            const x = scaleRowsCols(p.a_scale, k, block, atom);
+            const w = scaleRowsCols(p.w1_scale, k, block, false);
+            var flags: u32 = 0;
+            if (p.a_scale.dl.isE8m0()) flags |= 1;
+            if (p.w1_scale.dl.isE8m0()) flags |= 6;
+            if (atom) flags |= 16;
 
-        const b2 = b + @as(u64, half) * k;
-        const sb2 = sb + p.w1_scale.dl.nbytes() / 2;
-        const spans = if (p.format == .mxfp8) hidden / 128 else types.ceilDiv(hidden, 512);
-        try driver.launchArgs(abi.Sm89Glu, func, plan.launch, stream, .{
-            .a = a,
-            .gate = if (p.gate_first) b else b2,
-            .up = if (p.gate_first) b2 else b,
-            .scale_a = sa,
-            .scale_gate = if (p.gate_first) sb else sb2,
-            .scale_up = if (p.gate_first) sb2 else sb,
-            .z_gate = 0,
-            .z_up = 0,
-            .codes = codes,
-            .h_scales = scales,
-            .workspace = scratch.partials,
-            .counters = scratch.counters,
-            .a_stride = rowStrideElems(p.a.dl),
-            .b_stride = rowStrideElems(p.w1.dl),
-            .sa_rows = x.rows,
-            .sa_blocks = x.blocks,
-            .sg_rows = w.rows,
-            .sg_blocks = w.blocks,
-            .su_rows = w.rows,
-            .su_blocks = w.blocks,
-            .flags = flags,
-            .z_stride = 0,
-            .code_stride = lastDim(p.h_out.dl),
-            .scale_span = spans,
-            .m = m,
-            .half = half,
-            .hidden = hidden,
-            .k = k,
-            .activation = @intCast(@backingInt(p.activation)),
-            .limit = limit,
-            .panel = sp.panel,
-            .along_m = sp.along_m,
-            .dp_tiles = sp.data_parallel_tiles,
-        });
-    } else {
-        const gen = dev.smGen() orelse return error.UnsupportedOnArch;
-        const a_map = try fp8Map(a, m, k, 128);
-        const b_map = try fp8Map(b, 2 * half, k, gen.resources().glu_b_map_rows);
-        switch (gen) {
-            .sm90 => try driver.launchArgs(abi.Sm90Glu, func, plan.launch, stream, .{
+            const b2 = b + @as(u64, half) * k;
+            const sb2 = sb + p.w1_scale.dl.nbytes() / 2;
+            const spans = if (p.format == .mxfp8) hidden / 128 else types.ceilDiv(hidden, 512);
+            try registry.launch(dev.device_id, kern, plan.launch, stream, .{
+                .a = a,
+                .gate = if (p.gate_first) b else b2,
+                .up = if (p.gate_first) b2 else b,
+                .scale_a = sa,
+                .scale_gate = if (p.gate_first) sb else sb2,
+                .scale_up = if (p.gate_first) sb2 else sb,
+                .z_gate = 0,
+                .z_up = 0,
+                .codes = codes,
+                .h_scales = scales,
+                .workspace = scratch.partials,
+                .counters = scratch.counters,
+                .a_stride = rowStrideElems(p.a.dl),
+                .b_stride = rowStrideElems(p.w1.dl),
+                .sa_rows = x.rows,
+                .sa_blocks = x.blocks,
+                .sg_rows = w.rows,
+                .sg_blocks = w.blocks,
+                .su_rows = w.rows,
+                .su_blocks = w.blocks,
+                .flags = flags,
+                .z_stride = 0,
+                .code_stride = lastDim(p.h_out.dl),
+                .scale_span = spans,
+                .m = m,
+                .half = half,
+                .hidden = hidden,
+                .k = k,
+                .limit = limit,
+                .panel = sp.panel,
+                .along_m = sp.along_m,
+                .dp_tiles = sp.data_parallel_tiles,
+            });
+        },
+        .sm90_glu => |kern| {
+            const gen = dev.smGen() orelse return error.UnsupportedOnArch;
+            const a_map = try fp8Map(a, m, k, 128);
+            const b_map = try fp8Map(b, 2 * half, k, gen.resources().glu_b_map_rows);
+            try registry.launch(dev.device_id, kern, plan.launch, stream, .{
                 .a_map = a_map,
                 .b_map = b_map,
                 .codes = codes,
@@ -1590,35 +1604,43 @@ pub fn launchGemmGluQuantize(p: GemmGluQuantizeParams, stream: bind.CUstream) !v
                 .limit = limit,
                 .panel = plan.panel,
                 .by_columns = plan.by_columns,
-            }),
-            .sm100 => {
-                const stride = @as(u64, half) * 2;
-                const z_map = if (z != 0)
-                    try tma.encode3D(tma.DATA_TYPE_BFLOAT16, z, m, 2, half, 2 * stride, stride, 32, 1, 64, tma.SWIZZLE_128B)
-                else
-                    a_map;
-                try driver.launchArgs(abi.Sm100Glu, func, plan.launch, stream, .{
-                    .a_map = a_map,
-                    .b_map = b_map,
-                    .a_scale_map = try scaleMap(p.a_scale),
-                    .b_scale_map = try scaleMap(p.w1_scale),
-                    .z_map = z_map,
-                    .codes = codes,
-                    .h_scales = scales,
-                    .z = z,
-                    .rows = m,
-                    .hidden = hidden,
-                    .k_blocks = types.ceilDiv(k, 128),
-                    .tiles_m = types.ceilDiv(m, 256),
-                    .tiles_n = half / 128,
-                    .b_blocks = half / 128,
-                    .gate_first = gate,
-                    .limit = limit,
-                    .panel = plan.panel,
-                    .by_columns = plan.by_columns,
-                });
-            },
-            .sm120 => try driver.launchArgs(abi.Sm120Glu, func, plan.launch, stream, .{
+            });
+        },
+        .sm100_glu => |kern| {
+            const gen = dev.smGen() orelse return error.UnsupportedOnArch;
+            const a_map = try fp8Map(a, m, k, 128);
+            const b_map = try fp8Map(b, 2 * half, k, gen.resources().glu_b_map_rows);
+            const stride = @as(u64, half) * 2;
+            const z_map = if (z != 0)
+                try tma.encode3D(tma.DATA_TYPE_BFLOAT16, z, m, 2, half, 2 * stride, stride, 32, 1, 64, tma.SWIZZLE_128B)
+            else
+                a_map;
+            try registry.launch(dev.device_id, kern, plan.launch, stream, .{
+                .a_map = a_map,
+                .b_map = b_map,
+                .a_scale_map = try scaleMap(p.a_scale),
+                .b_scale_map = try scaleMap(p.w1_scale),
+                .z_map = z_map,
+                .codes = codes,
+                .h_scales = scales,
+                .z = z,
+                .rows = m,
+                .hidden = hidden,
+                .k_blocks = types.ceilDiv(k, 128),
+                .tiles_m = types.ceilDiv(m, 256),
+                .tiles_n = half / 128,
+                .b_blocks = half / 128,
+                .gate_first = gate,
+                .limit = limit,
+                .panel = plan.panel,
+                .by_columns = plan.by_columns,
+            });
+        },
+        .sm120_glu => |kern| {
+            const gen = dev.smGen() orelse return error.UnsupportedOnArch;
+            const a_map = try fp8Map(a, m, k, 128);
+            const b_map = try fp8Map(b, 2 * half, k, gen.resources().glu_b_map_rows);
+            try registry.launch(dev.device_id, kern, plan.launch, stream, .{
                 .map_a = a_map,
                 .map_b = b_map,
                 .codes = codes,
@@ -1634,9 +1656,9 @@ pub fn launchGemmGluQuantize(p: GemmGluQuantizeParams, stream: bind.CUstream) !v
                 .limit = limit,
                 .panel = plan.panel,
                 .by_columns = plan.by_columns,
-            }),
-            .sm80, .sm86, .sm89 => unreachable,
-        }
+            });
+        },
+        .composed, .sm89_qkv, .sm100_qkv, .sm120_qkv => unreachable,
     }
     if (plan.h_bytes != 0)
         try quantize.launchQuantizeFp8RowwiseBf16(dev.device_id, codes, p.h_out.dl.addr(), scales, m, hidden, stream);
@@ -1654,8 +1676,9 @@ pub fn launchGemmMxfp8QkRmsNormRope(p: GemmMxfp8QkRmsNormRopeParams, stream: bin
     if (!p.rope.dl.isContiguous() or !p.qk_scales.dl.isContiguous()) return error.ExpectedContiguous;
     if (dim % head_dim != 0 or p.qk_scales.dl.numel() != dim / head_dim) return error.InvalidScaleCount;
     const width = try @import("../select/norm.zig").ropeWidth(p.rope.dl.numel(), m, head_dim);
-    const plan = try sel.selectGemmMxfp8QkRmsNormRope(dev, m, dim, k, head_dim, p.z_out != null, p.fast_accum);
-    const ws = try requireWorkspace(p.workspace, plan.total_workspace_bytes);
+    const ws_slice = try workspace.resolve(dev.device_id, stream, p.workspace);
+    const plan = try sel.selectGemmMxfp8QkRmsNormRope(dev, m, dim, k, head_dim, p.z_out != null, p.fast_accum, ws_slice.bytes);
+    const ws = try requireWorkspaceSlice(ws_slice, plan.total_workspace_bytes);
     if (!plan.fused) {
         var shape = [_]i64{ m, 3 * dim };
         const z = try project(dev, plan, p, p.b, p.b_scale, &shape, ws, stream);
@@ -1670,7 +1693,6 @@ pub fn launchGemmMxfp8QkRmsNormRope(p: GemmMxfp8QkRmsNormRopeParams, stream: bin
         }, stream);
     }
 
-    const func = try registry.getOpsFunction(dev.device_id, plan.kernel_id);
     const q = p.q_out.dl.addr();
     const kv = p.kv_out.dl.addr();
     const z = optMutAddr(p.z_out);
@@ -1678,76 +1700,85 @@ pub fn launchGemmMxfp8QkRmsNormRope(p: GemmMxfp8QkRmsNormRopeParams, stream: bin
     const rope = p.rope.dl.addr();
     const bf16: u32 = @intFromBool(p.qk_scales.dl.isBf16());
     const eps: f32 = @floatCast(p.eps);
-    if (plan.sm89_plan) |sp| {
-        const scratch = try Sm89Workspace.prepare(sp, ws, stream);
-        return driver.launchArgs(abi.Sm89Qkv, func, plan.launch, stream, .{
-            .a = p.a.dl.addr(),
-            .b = p.b.dl.addr(),
-            .scale_a = p.a_scale.dl.addr(),
-            .scale_b = p.b_scale.dl.addr(),
-            .q = q,
-            .kv = kv,
-            .z = z,
-            .qk_scales = scales,
-            .rope = rope,
-            .workspace = scratch.partials,
-            .counters = scratch.counters,
-            .a_stride = rowStrideElems(p.a.dl),
-            .b_stride = rowStrideElems(p.b.dl),
-            .scales_bf16 = bf16,
-            .m = m,
-            .attn_dim = dim,
-            .k = k,
-            .rope_width = width,
-            .eps = eps,
-            .panel = sp.panel,
-            .along_m = sp.along_m,
-            .dp_tiles = sp.data_parallel_tiles,
-        });
+    switch (plan.kernel) {
+        .sm89_qkv => |kern| {
+            const sp = plan.sm89_plan.?;
+            const scratch = try Sm89Workspace.prepare(sp, ws, stream);
+            return registry.launch(dev.device_id, kern, plan.launch, stream, .{
+                .a = p.a.dl.addr(),
+                .b = p.b.dl.addr(),
+                .scale_a = p.a_scale.dl.addr(),
+                .scale_b = p.b_scale.dl.addr(),
+                .q = q,
+                .kv = kv,
+                .z = z,
+                .qk_scales = scales,
+                .rope = rope,
+                .workspace = scratch.partials,
+                .counters = scratch.counters,
+                .a_stride = rowStrideElems(p.a.dl),
+                .b_stride = rowStrideElems(p.b.dl),
+                .scales_bf16 = bf16,
+                .m = m,
+                .attn_dim = dim,
+                .k = k,
+                .rope_width = width,
+                .eps = eps,
+                .panel = sp.panel,
+                .along_m = sp.along_m,
+                .dp_tiles = sp.data_parallel_tiles,
+            });
+        },
+        .sm100_qkv => |kern| {
+            const gen = dev.smGen() orelse return error.UnsupportedOnArch;
+            const a_map = try fp8Map(p.a.dl.addr(), m, k, 128);
+            const b_map = try fp8Map(p.b.dl.addr(), 3 * dim, k, gen.resources().qkv_b_map_rows);
+            return registry.launch(dev.device_id, kern, plan.launch, stream, .{
+                .a_map = a_map,
+                .b_map = b_map,
+                .a_scale_map = try scaleMap(p.a_scale),
+                .b_scale_map = try scaleMap(p.b_scale),
+                .q = q,
+                .kv = kv,
+                .z = z,
+                .qk_scales = scales,
+                .rope = rope,
+                .scales_bf16 = bf16,
+                .rows = m,
+                .attn_dim = dim,
+                .k_blocks = types.ceilDiv(k, 128),
+                .tiles_m = types.ceilDiv(m, 256),
+                .tiles_n = types.ceilDiv(3 * dim, 256),
+                .rope_width = width,
+                .eps = eps,
+                .panel = plan.panel,
+                .by_columns = plan.by_columns,
+            });
+        },
+        .sm120_qkv => |kern| {
+            const gen = dev.smGen() orelse return error.UnsupportedOnArch;
+            const a_map = try fp8Map(p.a.dl.addr(), m, k, 128);
+            const b_map = try fp8Map(p.b.dl.addr(), 3 * dim, k, gen.resources().qkv_b_map_rows);
+            return registry.launch(dev.device_id, kern, plan.launch, stream, .{
+                .map_a = a_map,
+                .map_b = b_map,
+                .q = q,
+                .kv = kv,
+                .z = z,
+                .scale_a = p.a_scale.dl.addr(),
+                .scale_b = p.b_scale.dl.addr(),
+                .qk_scales = scales,
+                .rope = rope,
+                .scales_bf16 = bf16,
+                .m = m,
+                .attn_dim = dim,
+                .k = k,
+                .rope_width = width,
+                .eps = eps,
+                .panel = plan.panel,
+                .by_columns = plan.by_columns,
+            });
+        },
+        .composed, .sm89_glu, .sm90_glu, .sm100_glu, .sm120_glu => unreachable,
     }
-    const gen = dev.smGen() orelse return error.UnsupportedOnArch;
-    const a_map = try fp8Map(p.a.dl.addr(), m, k, 128);
-    const b_map = try fp8Map(p.b.dl.addr(), 3 * dim, k, gen.resources().qkv_b_map_rows);
-    if (gen == .sm100) {
-        return driver.launchArgs(abi.Sm100Qkv, func, plan.launch, stream, .{
-            .a_map = a_map,
-            .b_map = b_map,
-            .a_scale_map = try scaleMap(p.a_scale),
-            .b_scale_map = try scaleMap(p.b_scale),
-            .q = q,
-            .kv = kv,
-            .z = z,
-            .qk_scales = scales,
-            .rope = rope,
-            .scales_bf16 = bf16,
-            .rows = m,
-            .attn_dim = dim,
-            .k_blocks = types.ceilDiv(k, 128),
-            .tiles_m = types.ceilDiv(m, 256),
-            .tiles_n = types.ceilDiv(3 * dim, 256),
-            .rope_width = width,
-            .eps = eps,
-            .panel = plan.panel,
-            .by_columns = plan.by_columns,
-        });
-    }
-    try driver.launchArgs(abi.Sm120Qkv, func, plan.launch, stream, .{
-        .map_a = a_map,
-        .map_b = b_map,
-        .q = q,
-        .kv = kv,
-        .z = z,
-        .scale_a = p.a_scale.dl.addr(),
-        .scale_b = p.b_scale.dl.addr(),
-        .qk_scales = scales,
-        .rope = rope,
-        .scales_bf16 = bf16,
-        .m = m,
-        .attn_dim = dim,
-        .k = k,
-        .rope_width = width,
-        .eps = eps,
-        .panel = plan.panel,
-        .by_columns = plan.by_columns,
-    });
 }

@@ -7,9 +7,11 @@ const configurations = configs.ops.gemm_decode_sm120;
 const decode = gemm_sm120.gemm_decode_sm120;
 
 comptime {
+    var exporter = abi.Exporter(configurations.modules[0]).init();
     for (std.enums.values(configurations.Recipe)) |recipe| {
         for (configurations.token_tiles) |tokens| {
-            abi.exportKernel(abi.Sm120Decode, &decode.Decode(tokens).Kernel(recipe).kernel, configurations.kernelName(recipe, tokens));
+            exporter.exportKernel(abi.Sm120Decode, &decode.Decode(tokens).Kernel(recipe).kernel, configurations.kernelName(recipe, tokens));
         }
     }
+    exporter.finish();
 }

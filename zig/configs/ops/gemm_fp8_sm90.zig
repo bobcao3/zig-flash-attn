@@ -112,10 +112,17 @@ fn gluVariants() [6]Variant {
 }
 
 pub fn kernelName(comptime variant: Variant) []const u8 {
-    if (variant.glu()) return std.fmt.comptimePrint(
-        "gemm_{s}_glu_quantize_{s}_sm90",
-        .{ @tagName(variant.recipe), @tagName(variant.epilogue) },
-    );
+    if (variant.glu()) {
+        const gate_act = switch (variant.epilogue) {
+            .swiglu => ops.GluActivation.swiglu.gateActivationName(),
+            .geglu_tanh => ops.GluActivation.geglu_tanh.gateActivationName(),
+            else => unreachable,
+        };
+        return std.fmt.comptimePrint(
+            "gemm_{s}_glu_{s}_quantize_sm90",
+            .{ @tagName(variant.recipe), gate_act },
+        );
+    }
     const suffix = switch (variant.epilogue) {
         .store => "",
         .bias => "_bias",
@@ -134,6 +141,7 @@ const kernels = kernels: {
     var list: [variants.len]ops.Kernel = undefined;
     for (variants, &list) |variant, *kernel| kernel.* = .{
         .name = kernelName(variant),
+        .abi = if (variant.glu()) .sm90_glu else if (variant.split_tail) .sm90_split else .sm90_store,
         .launch = .{
             .threads = variant.threads(),
             .shared_bytes = variant.sharedBytes(),

@@ -974,6 +974,11 @@ pub fn FlashAttnBwdSm90(
                         splitOwner(0, consumerWarp()) == rank,
                         splitOwner(1, consumerWarp()) == rank,
                     };
+                comptime {
+                    if (2 * (padded / 8) * consumer_threads * 16 > @offsetOf(Tiles, "staging")) {
+                        @compileError("exchangePartials overflows into staging");
+                    }
+                }
                 exchangePartials(padded / 8, wgmma.address(&tiles.k), &values, owned, splits);
                 inline for (0..padded / 8) |quad| {
                     inline for (0..4) |element| {
@@ -1587,6 +1592,11 @@ pub fn FlashAttnBwdSm90SinglePdsStage(
                     splitOwner(0, consumerWarp()) == rank,
                     splitOwner(1, consumerWarp()) == rank,
                 };
+                comptime {
+                    if (2 * (halves * quads) * consumer_threads * 16 > @offsetOf(Tiles, "staging")) {
+                        @compileError("exchangePartials overflows into staging");
+                    }
+                }
                 exchangePartials(halves * quads, wgmma.address(&tiles.k), &values, owned, splits);
                 inline for (0..halves) |half| {
                     inline for (0..quads) |quad| {

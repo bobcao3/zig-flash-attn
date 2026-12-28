@@ -259,13 +259,6 @@ def allocate_glu_quantize_outputs(z, *, format=0, activation=0, gate_first=False
             h_out = torch.empty((z.shape[0], hidden), dtype=torch.float8_e4m3fn, device=z.device)
         if h_scale_out is None:
             h_scale_out = torch.empty((z.shape[0], 1), dtype=torch.float32, device=z.device)
-        if workspace is None:
-            _dev_id = 0 if z.device.index is None else z.device.index
-            if not _is_compiling():
-                _ws_bytes = _ops.query_ws_bytes(7, _dev_id, _ops.dtype_id(z.dtype), z.ndim, *z.shape, int(format), int(activation), 1 if gate_first else 0, int(hidden), 0, 0, 0)
-            else:
-                _ws_bytes = ((z.shape[0] * hidden) * 2)
-            workspace = None if _ws_bytes == 0 else torch.empty((_ws_bytes,), dtype=torch.uint8, device=z.device)
         return (h_out, h_scale_out, workspace)
     raise ValueError(f"Invalid format for glu_quantize: {format}")
 
@@ -331,26 +324,10 @@ def allocate_gemm_bf16_outputs(a, b, *, b_up=None, bias=None, bias_up=None, resi
         if _out_dtype == torch.bfloat16:
             if out is None:
                 out = torch.empty((*a.shape[:-1], b.shape[0]), dtype=torch.bfloat16, device=a.device)
-            if workspace is None:
-                _dev_id = 0 if a.device.index is None else a.device.index
-                if not _is_compiling():
-                    _ws_bytes = _ops.query_ws_bytes(10, _dev_id, _ops.dtype_id(a.dtype), a.ndim, *a.shape, _ops.dtype_id(b.dtype), b.ndim, *b.shape, *_opt_tensor_flat(b_up), *_opt_tensor_flat(bias), *_opt_tensor_flat(bias_up), *_opt_tensor_flat(residual), int(activation), 2, _ops.dtype_id(out.dtype), 0, 0)
-                else:
-                    _w0 = math.prod(a.shape[:-1])
-                    _ws_bytes = (((32 * ((_w0 + 255) * (b.shape[0] + 255))) + ((((_w0 + 63) // 64) * ((b.shape[0] + 31) // 32)) * 4)) + 256)
-                workspace = None if _ws_bytes == 0 else torch.empty((_ws_bytes,), dtype=torch.uint8, device=a.device)
             return (out, workspace)
         elif _out_dtype == torch.float32:
             if out is None:
                 out = torch.empty((*a.shape[:-1], b.shape[0]), dtype=torch.float32, device=a.device)
-            if workspace is None:
-                _dev_id = 0 if a.device.index is None else a.device.index
-                if not _is_compiling():
-                    _ws_bytes = _ops.query_ws_bytes(10, _dev_id, _ops.dtype_id(a.dtype), a.ndim, *a.shape, _ops.dtype_id(b.dtype), b.ndim, *b.shape, *_opt_tensor_flat(b_up), *_opt_tensor_flat(bias), *_opt_tensor_flat(bias_up), *_opt_tensor_flat(residual), int(activation), 2, _ops.dtype_id(out.dtype), 0, 0)
-                else:
-                    _w0 = math.prod(a.shape[:-1])
-                    _ws_bytes = (((32 * ((_w0 + 255) * (b.shape[0] + 255))) + ((((_w0 + 63) // 64) * ((b.shape[0] + 31) // 32)) * 4)) + 256)
-                workspace = None if _ws_bytes == 0 else torch.empty((_ws_bytes,), dtype=torch.uint8, device=a.device)
             return (out, workspace)
         raise ValueError(f"Unsupported out_dtype for gemm_bf16: {_out_dtype}")
     else:
@@ -358,14 +335,6 @@ def allocate_gemm_bf16_outputs(a, b, *, b_up=None, bias=None, bias_up=None, resi
         if _out_dtype == torch.bfloat16:
             if out is None:
                 out = torch.empty((*a.shape[:-1], b.shape[0]), dtype=torch.bfloat16, device=a.device)
-            if workspace is None:
-                _dev_id = 0 if a.device.index is None else a.device.index
-                if not _is_compiling():
-                    _ws_bytes = _ops.query_ws_bytes(10, _dev_id, _ops.dtype_id(a.dtype), a.ndim, *a.shape, _ops.dtype_id(b.dtype), b.ndim, *b.shape, *_opt_tensor_flat(b_up), *_opt_tensor_flat(bias), *_opt_tensor_flat(bias_up), *_opt_tensor_flat(residual), int(activation), 2, _ops.dtype_id(out.dtype), 0, 0)
-                else:
-                    _w0 = math.prod(a.shape[:-1])
-                    _ws_bytes = (((64 * ((_w0 + 255) * (b.shape[0] + 255))) + ((((_w0 + 63) // 64) * ((b.shape[0] + 31) // 32)) * 4)) + 256)
-                workspace = None if _ws_bytes == 0 else torch.empty((_ws_bytes,), dtype=torch.uint8, device=a.device)
             return (out, workspace)
         raise ValueError(f"Unsupported out_dtype for gemm_bf16: {_out_dtype}")
 
@@ -374,14 +343,6 @@ def allocate_gemm_fp8_outputs(a, b, a_scale, b_scale, *, b_up=None, up_scale=Non
     _n = out.shape[-1] if out is not None else (b.shape[0] if n is None else n)
     if out is None:
         out = torch.empty((*a.shape[:-1], _n), dtype=torch.bfloat16, device=a.device)
-    if workspace is None:
-        _dev_id = 0 if a.device.index is None else a.device.index
-        if not _is_compiling():
-            _ws_bytes = _ops.query_ws_bytes(11, _dev_id, _ops.dtype_id(a.dtype), a.ndim, *a.shape, _ops.dtype_id(b.dtype), b.ndim, *b.shape, *_opt_tensor_flat(b_up), _ops.dtype_id(a_scale.dtype), a_scale.ndim, *a_scale.shape, _ops.dtype_id(b_scale.dtype), b_scale.ndim, *b_scale.shape, *_opt_tensor_flat(up_scale), *_opt_tensor_flat(bias), *_opt_tensor_flat(bias_up), *_opt_tensor_flat(residual), int(activation), 1 if fast_accum else 0, 2, _ops.dtype_id(out.dtype), 1, _n, 0)
-        else:
-            _DEV_CC_MAJOR, _DEV_SM_COUNT = _ops.device_cc_and_sm(_dev_id)
-            _ws_bytes = torch.sym_max((((262144 * _DEV_SM_COUNT) + ((((math.prod(a.shape[:-1]) + 31) // 32) * ((b.shape[0] + 31) // 32)) * 4)) + 4096), ((((b.shape[0] + 127) // 128) * 1048576) + 4096))
-        workspace = None if _ws_bytes == 0 else torch.empty((_ws_bytes,), dtype=torch.uint8, device=a.device)
     return (out, workspace)
 
 
@@ -390,14 +351,6 @@ def allocate_gemm_mxfp8_outputs(a, b, a_scale, b_scale, *, bias=None, residual=N
         _n = out.shape[-1] if out is not None else (b.shape[0] if n is None else n)
         if out is None:
             out = torch.empty((*a.shape[:-1], _n), dtype=torch.bfloat16, device=a.device)
-        if workspace is None:
-            _dev_id = 0 if a.device.index is None else a.device.index
-            if not _is_compiling():
-                _ws_bytes = _ops.query_ws_bytes(12, _dev_id, _ops.dtype_id(a.dtype), a.ndim, *a.shape, _ops.dtype_id(b.dtype), b.ndim, *b.shape, _ops.dtype_id(a_scale.dtype), a_scale.ndim, *a_scale.shape, _ops.dtype_id(b_scale.dtype), b_scale.ndim, *b_scale.shape, *_opt_tensor_flat(bias), *_opt_tensor_flat(residual), *_opt_tensor_flat(low), *_opt_tensor_flat(up), 1 if transpose_a else 0, 1 if fast_accum else 0, 2, _ops.dtype_id(out.dtype), 1, _n, 0)
-            else:
-                _DEV_CC_MAJOR, _DEV_SM_COUNT = _ops.device_cc_and_sm(_dev_id)
-                _ws_bytes = torch.sym_max((((262144 * _DEV_SM_COUNT) + ((((math.prod(a.shape[:-1]) + 31) // 32) * ((b.shape[0] + 31) // 32)) * 4)) + 4096), ((((b.shape[0] + 127) // 128) * 1048576) + 4096))
-            workspace = None if _ws_bytes == 0 else torch.empty((_ws_bytes,), dtype=torch.uint8, device=a.device)
         return (out, workspace)
     else:
         if out is None:
@@ -415,15 +368,6 @@ def allocate_gemm_glu_quantize_outputs(a, w1, a_scale, w1_scale, *, format=0, ac
                 h_scale_out = torch.empty((((a.shape[0] + 127) // 128), _t0, 32, 16), dtype=torch.uint8, device=a.device)
             if z_out is None:
                 z_out = torch.empty((a.shape[0], w1.shape[0]), dtype=torch.bfloat16, device=a.device)
-            if workspace is None:
-                _dev_id = 0 if a.device.index is None else a.device.index
-                if not _is_compiling():
-                    _ws_bytes = _ops.query_ws_bytes(13, _dev_id, _ops.dtype_id(a.dtype), a.ndim, *a.shape, _ops.dtype_id(w1.dtype), w1.ndim, *w1.shape, _ops.dtype_id(a_scale.dtype), a_scale.ndim, *a_scale.shape, _ops.dtype_id(w1_scale.dtype), w1_scale.ndim, *w1_scale.shape, int(format), int(activation), 1 if gate_first else 0, int(hidden), 1 if fast_accum else 0, 0, 0, 2, 0, 0, 0)
-                else:
-                    _DEV_CC_MAJOR, _DEV_SM_COUNT = _ops.device_cc_and_sm(_dev_id)
-                    _w0 = (2 * (w1.shape[0] // 2))
-                    _ws_bytes = torch.sym_max((((262144 * _DEV_SM_COUNT) + ((((a.shape[0] + 31) // 32) * ((_w0 + 31) // 32)) * 4)) + 4096), ((((_w0 + 127) // 128) * 1048576) + 4096))
-                workspace = None if _ws_bytes == 0 else torch.empty((_ws_bytes,), dtype=torch.uint8, device=a.device)
             return (h_out, h_scale_out, z_out, workspace)
         else:
             _t0 = ((hidden + 127) // 128)
@@ -431,16 +375,6 @@ def allocate_gemm_glu_quantize_outputs(a, w1, a_scale, w1_scale, *, format=0, ac
                 h_out = torch.empty((a.shape[0], (_t0 * 128)), dtype=torch.float8_e4m3fn, device=a.device)
             if h_scale_out is None:
                 h_scale_out = torch.empty((((a.shape[0] + 127) // 128), _t0, 32, 16), dtype=torch.uint8, device=a.device)
-            if workspace is None:
-                _dev_id = 0 if a.device.index is None else a.device.index
-                if not _is_compiling():
-                    _ws_bytes = _ops.query_ws_bytes(13, _dev_id, _ops.dtype_id(a.dtype), a.ndim, *a.shape, _ops.dtype_id(w1.dtype), w1.ndim, *w1.shape, _ops.dtype_id(a_scale.dtype), a_scale.ndim, *a_scale.shape, _ops.dtype_id(w1_scale.dtype), w1_scale.ndim, *w1_scale.shape, int(format), int(activation), 1 if gate_first else 0, int(hidden), 1 if fast_accum else 0, 0, 0, 0, 0)
-                else:
-                    _DEV_CC_MAJOR, _DEV_SM_COUNT = _ops.device_cc_and_sm(_dev_id)
-                    _w0 = (w1.shape[0] // 2)
-                    _w1 = (2 * _w0)
-                    _ws_bytes = (((((a.shape[0] * (4 * _w0)) + 15) // 16) * 16) + torch.sym_max((((262144 * _DEV_SM_COUNT) + ((((a.shape[0] + 31) // 32) * ((_w1 + 31) // 32)) * 4)) + 4096), ((((_w1 + 127) // 128) * 1048576) + 4096)))
-                workspace = None if _ws_bytes == 0 else torch.empty((_ws_bytes,), dtype=torch.uint8, device=a.device)
             return (h_out, h_scale_out, None, workspace)
     elif format == 1:
         if return_z_out or z_out is not None:
@@ -450,31 +384,12 @@ def allocate_gemm_glu_quantize_outputs(a, w1, a_scale, w1_scale, *, format=0, ac
                 h_scale_out = torch.empty((((a.shape[0] + 127) // 128), ((hidden + 511) // 512), 32, 16), dtype=torch.uint8, device=a.device)
             if z_out is None:
                 z_out = torch.empty((a.shape[0], w1.shape[0]), dtype=torch.bfloat16, device=a.device)
-            if workspace is None:
-                _dev_id = 0 if a.device.index is None else a.device.index
-                if not _is_compiling():
-                    _ws_bytes = _ops.query_ws_bytes(13, _dev_id, _ops.dtype_id(a.dtype), a.ndim, *a.shape, _ops.dtype_id(w1.dtype), w1.ndim, *w1.shape, _ops.dtype_id(a_scale.dtype), a_scale.ndim, *a_scale.shape, _ops.dtype_id(w1_scale.dtype), w1_scale.ndim, *w1_scale.shape, int(format), int(activation), 1 if gate_first else 0, int(hidden), 1 if fast_accum else 0, 0, 0, 2, 0, 0, 0)
-                else:
-                    _DEV_CC_MAJOR, _DEV_SM_COUNT = _ops.device_cc_and_sm(_dev_id)
-                    _w0 = (2 * (w1.shape[0] // 2))
-                    _ws_bytes = torch.sym_max((((262144 * _DEV_SM_COUNT) + ((((a.shape[0] + 31) // 32) * ((_w0 + 31) // 32)) * 4)) + 4096), ((((_w0 + 127) // 128) * 1048576) + 4096))
-                workspace = None if _ws_bytes == 0 else torch.empty((_ws_bytes,), dtype=torch.uint8, device=a.device)
             return (h_out, h_scale_out, z_out, workspace)
         else:
             if h_out is None:
                 h_out = torch.empty((a.shape[0], hidden), dtype=torch.float8_e4m3fn, device=a.device)
             if h_scale_out is None:
                 h_scale_out = torch.empty((((a.shape[0] + 127) // 128), ((hidden + 511) // 512), 32, 16), dtype=torch.uint8, device=a.device)
-            if workspace is None:
-                _dev_id = 0 if a.device.index is None else a.device.index
-                if not _is_compiling():
-                    _ws_bytes = _ops.query_ws_bytes(13, _dev_id, _ops.dtype_id(a.dtype), a.ndim, *a.shape, _ops.dtype_id(w1.dtype), w1.ndim, *w1.shape, _ops.dtype_id(a_scale.dtype), a_scale.ndim, *a_scale.shape, _ops.dtype_id(w1_scale.dtype), w1_scale.ndim, *w1_scale.shape, int(format), int(activation), 1 if gate_first else 0, int(hidden), 1 if fast_accum else 0, 0, 0, 0, 0)
-                else:
-                    _DEV_CC_MAJOR, _DEV_SM_COUNT = _ops.device_cc_and_sm(_dev_id)
-                    _w0 = (w1.shape[0] // 2)
-                    _w1 = (2 * _w0)
-                    _ws_bytes = (((((a.shape[0] * (4 * _w0)) + 15) // 16) * 16) + torch.sym_max((((262144 * _DEV_SM_COUNT) + ((((a.shape[0] + 31) // 32) * ((_w1 + 31) // 32)) * 4)) + 4096), ((((_w1 + 127) // 128) * 1048576) + 4096)))
-                workspace = None if _ws_bytes == 0 else torch.empty((_ws_bytes,), dtype=torch.uint8, device=a.device)
             return (h_out, h_scale_out, None, workspace)
     elif format == 2:
         if return_z_out or z_out is not None:
@@ -484,31 +399,12 @@ def allocate_gemm_glu_quantize_outputs(a, w1, a_scale, w1_scale, *, format=0, ac
                 h_scale_out = torch.empty((((a.shape[0] + 127) // 128), ((hidden + 511) // 512), 32, 16), dtype=torch.float32, device=a.device)
             if z_out is None:
                 z_out = torch.empty((a.shape[0], w1.shape[0]), dtype=torch.bfloat16, device=a.device)
-            if workspace is None:
-                _dev_id = 0 if a.device.index is None else a.device.index
-                if not _is_compiling():
-                    _ws_bytes = _ops.query_ws_bytes(13, _dev_id, _ops.dtype_id(a.dtype), a.ndim, *a.shape, _ops.dtype_id(w1.dtype), w1.ndim, *w1.shape, _ops.dtype_id(a_scale.dtype), a_scale.ndim, *a_scale.shape, _ops.dtype_id(w1_scale.dtype), w1_scale.ndim, *w1_scale.shape, int(format), int(activation), 1 if gate_first else 0, int(hidden), 1 if fast_accum else 0, 0, 0, 2, 0, 0, 0)
-                else:
-                    _DEV_CC_MAJOR, _DEV_SM_COUNT = _ops.device_cc_and_sm(_dev_id)
-                    _w0 = (2 * (w1.shape[0] // 2))
-                    _ws_bytes = torch.sym_max((((262144 * _DEV_SM_COUNT) + ((((a.shape[0] + 31) // 32) * ((_w0 + 31) // 32)) * 4)) + 4096), ((((_w0 + 127) // 128) * 1048576) + 4096))
-                workspace = None if _ws_bytes == 0 else torch.empty((_ws_bytes,), dtype=torch.uint8, device=a.device)
             return (h_out, h_scale_out, z_out, workspace)
         else:
             if h_out is None:
                 h_out = torch.empty((a.shape[0], hidden), dtype=torch.float8_e4m3fn, device=a.device)
             if h_scale_out is None:
                 h_scale_out = torch.empty((((a.shape[0] + 127) // 128), ((hidden + 511) // 512), 32, 16), dtype=torch.float32, device=a.device)
-            if workspace is None:
-                _dev_id = 0 if a.device.index is None else a.device.index
-                if not _is_compiling():
-                    _ws_bytes = _ops.query_ws_bytes(13, _dev_id, _ops.dtype_id(a.dtype), a.ndim, *a.shape, _ops.dtype_id(w1.dtype), w1.ndim, *w1.shape, _ops.dtype_id(a_scale.dtype), a_scale.ndim, *a_scale.shape, _ops.dtype_id(w1_scale.dtype), w1_scale.ndim, *w1_scale.shape, int(format), int(activation), 1 if gate_first else 0, int(hidden), 1 if fast_accum else 0, 0, 0, 0, 0)
-                else:
-                    _DEV_CC_MAJOR, _DEV_SM_COUNT = _ops.device_cc_and_sm(_dev_id)
-                    _w0 = (w1.shape[0] // 2)
-                    _w1 = (2 * _w0)
-                    _ws_bytes = (((((a.shape[0] * (4 * _w0)) + 15) // 16) * 16) + torch.sym_max((((262144 * _DEV_SM_COUNT) + ((((a.shape[0] + 31) // 32) * ((_w1 + 31) // 32)) * 4)) + 4096), ((((_w1 + 127) // 128) * 1048576) + 4096)))
-                workspace = None if _ws_bytes == 0 else torch.empty((_ws_bytes,), dtype=torch.uint8, device=a.device)
             return (h_out, h_scale_out, None, workspace)
     elif format == 3:
         if return_z_out or z_out is not None:
@@ -518,31 +414,12 @@ def allocate_gemm_glu_quantize_outputs(a, w1, a_scale, w1_scale, *, format=0, ac
                 h_scale_out = torch.empty((a.shape[0], 1), dtype=torch.float32, device=a.device)
             if z_out is None:
                 z_out = torch.empty((a.shape[0], w1.shape[0]), dtype=torch.bfloat16, device=a.device)
-            if workspace is None:
-                _dev_id = 0 if a.device.index is None else a.device.index
-                if not _is_compiling():
-                    _ws_bytes = _ops.query_ws_bytes(13, _dev_id, _ops.dtype_id(a.dtype), a.ndim, *a.shape, _ops.dtype_id(w1.dtype), w1.ndim, *w1.shape, _ops.dtype_id(a_scale.dtype), a_scale.ndim, *a_scale.shape, _ops.dtype_id(w1_scale.dtype), w1_scale.ndim, *w1_scale.shape, int(format), int(activation), 1 if gate_first else 0, int(hidden), 1 if fast_accum else 0, 0, 0, 2, 0, 0, 0)
-                else:
-                    _DEV_CC_MAJOR, _DEV_SM_COUNT = _ops.device_cc_and_sm(_dev_id)
-                    _w0 = (2 * (w1.shape[0] // 2))
-                    _ws_bytes = (((((a.shape[0] * (2 * hidden)) + 15) // 16) * 16) + torch.sym_max((((262144 * _DEV_SM_COUNT) + ((((a.shape[0] + 31) // 32) * ((_w0 + 31) // 32)) * 4)) + 4096), ((((_w0 + 127) // 128) * 1048576) + 4096)))
-                workspace = None if _ws_bytes == 0 else torch.empty((_ws_bytes,), dtype=torch.uint8, device=a.device)
             return (h_out, h_scale_out, z_out, workspace)
         else:
             if h_out is None:
                 h_out = torch.empty((a.shape[0], hidden), dtype=torch.float8_e4m3fn, device=a.device)
             if h_scale_out is None:
                 h_scale_out = torch.empty((a.shape[0], 1), dtype=torch.float32, device=a.device)
-            if workspace is None:
-                _dev_id = 0 if a.device.index is None else a.device.index
-                if not _is_compiling():
-                    _ws_bytes = _ops.query_ws_bytes(13, _dev_id, _ops.dtype_id(a.dtype), a.ndim, *a.shape, _ops.dtype_id(w1.dtype), w1.ndim, *w1.shape, _ops.dtype_id(a_scale.dtype), a_scale.ndim, *a_scale.shape, _ops.dtype_id(w1_scale.dtype), w1_scale.ndim, *w1_scale.shape, int(format), int(activation), 1 if gate_first else 0, int(hidden), 1 if fast_accum else 0, 0, 0, 0, 0)
-                else:
-                    _DEV_CC_MAJOR, _DEV_SM_COUNT = _ops.device_cc_and_sm(_dev_id)
-                    _w0 = (w1.shape[0] // 2)
-                    _w1 = (2 * _w0)
-                    _ws_bytes = ((((((a.shape[0] * (4 * _w0)) + 15) // 16) * 16) + ((((a.shape[0] * (2 * hidden)) + 15) // 16) * 16)) + torch.sym_max((((262144 * _DEV_SM_COUNT) + ((((a.shape[0] + 31) // 32) * ((_w1 + 31) // 32)) * 4)) + 4096), ((((_w1 + 127) // 128) * 1048576) + 4096)))
-                workspace = None if _ws_bytes == 0 else torch.empty((_ws_bytes,), dtype=torch.uint8, device=a.device)
             return (h_out, h_scale_out, None, workspace)
     raise ValueError(f"Invalid format for gemm_glu_quantize: {format}")
 
@@ -556,15 +433,6 @@ def allocate_gemm_mxfp8_qk_rms_norm_rope_outputs(a, b, a_scale, b_scale, qk_scal
             kv_out = torch.empty((a.shape[0], (2 * _t0)), dtype=torch.bfloat16, device=a.device)
         if z_out is None:
             z_out = torch.empty((a.shape[0], b.shape[0]), dtype=torch.bfloat16, device=a.device)
-        if workspace is None:
-            _dev_id = 0 if a.device.index is None else a.device.index
-            if not _is_compiling():
-                _ws_bytes = _ops.query_ws_bytes(14, _dev_id, _ops.dtype_id(a.dtype), a.ndim, *a.shape, _ops.dtype_id(b.dtype), b.ndim, *b.shape, _ops.dtype_id(a_scale.dtype), a_scale.ndim, *a_scale.shape, _ops.dtype_id(b_scale.dtype), b_scale.ndim, *b_scale.shape, _ops.dtype_id(qk_scales.dtype), qk_scales.ndim, *qk_scales.shape, _ops.dtype_id(rope.dtype), rope.ndim, *rope.shape, int(head_dim), 1 if fast_accum else 0, 0, 0, 2, 0, 0, 0)
-            else:
-                _DEV_CC_MAJOR, _DEV_SM_COUNT = _ops.device_cc_and_sm(_dev_id)
-                _w0 = (3 * (b.shape[0] // 3))
-                _ws_bytes = torch.sym_max((((262144 * _DEV_SM_COUNT) + ((((a.shape[0] + 31) // 32) * ((_w0 + 31) // 32)) * 4)) + 4096), ((((_w0 + 127) // 128) * 1048576) + 4096))
-            workspace = None if _ws_bytes == 0 else torch.empty((_ws_bytes,), dtype=torch.uint8, device=a.device)
         return (q_out, kv_out, z_out, workspace)
     else:
         _t0 = (b.shape[0] // 3)
@@ -572,16 +440,6 @@ def allocate_gemm_mxfp8_qk_rms_norm_rope_outputs(a, b, a_scale, b_scale, qk_scal
             q_out = torch.empty((a.shape[0], _t0), dtype=torch.bfloat16, device=a.device)
         if kv_out is None:
             kv_out = torch.empty((a.shape[0], (2 * _t0)), dtype=torch.bfloat16, device=a.device)
-        if workspace is None:
-            _dev_id = 0 if a.device.index is None else a.device.index
-            if not _is_compiling():
-                _ws_bytes = _ops.query_ws_bytes(14, _dev_id, _ops.dtype_id(a.dtype), a.ndim, *a.shape, _ops.dtype_id(b.dtype), b.ndim, *b.shape, _ops.dtype_id(a_scale.dtype), a_scale.ndim, *a_scale.shape, _ops.dtype_id(b_scale.dtype), b_scale.ndim, *b_scale.shape, _ops.dtype_id(qk_scales.dtype), qk_scales.ndim, *qk_scales.shape, _ops.dtype_id(rope.dtype), rope.ndim, *rope.shape, int(head_dim), 1 if fast_accum else 0, 0, 0, 0, 0)
-            else:
-                _DEV_CC_MAJOR, _DEV_SM_COUNT = _ops.device_cc_and_sm(_dev_id)
-                _w0 = (b.shape[0] // 3)
-                _w1 = (3 * _w0)
-                _ws_bytes = (((((a.shape[0] * (6 * _w0)) + 15) // 16) * 16) + torch.sym_max((((262144 * _DEV_SM_COUNT) + ((((a.shape[0] + 31) // 32) * ((_w1 + 31) // 32)) * 4)) + 4096), ((((_w1 + 127) // 128) * 1048576) + 4096)))
-            workspace = None if _ws_bytes == 0 else torch.empty((_ws_bytes,), dtype=torch.uint8, device=a.device)
         return (q_out, kv_out, None, workspace)
 
 
@@ -591,28 +449,12 @@ def allocate_attn_fwd_outputs(q, k, v, *, cu_seqlens_q=None, cu_seqlens_k=None, 
             out = torch.empty(q.shape, dtype=q.dtype, device=q.device)
         if lse is None:
             lse = torch.empty((q.shape[0], q.shape[2], q.shape[1]), dtype=torch.float32, device=q.device)
-        if workspace is None:
-            _dev_id = 0 if q.device.index is None else q.device.index
-            if not _is_compiling():
-                _ws_bytes = _ops.query_ws_bytes(15, _dev_id, _ops.dtype_id(q.dtype), q.ndim, *q.shape, _ops.dtype_id(k.dtype), k.ndim, *k.shape, _ops.dtype_id(v.dtype), v.ndim, *v.shape, *_opt_tensor_flat(cu_seqlens_q), *_opt_tensor_flat(cu_seqlens_k), int(max_seqlen_q), int(max_seqlen_k), int(window_left), int(window_right), 0, 0, 0)
-            else:
-                _DEV_CC_MAJOR, _DEV_SM_COUNT = _ops.device_cc_and_sm(_dev_id)
-                _w0 = ((q.shape[0] * q.shape[2]) * ((q.shape[1] + 63) // 64))
-                _ws_bytes = (((((((_w0 * 4) + 16) + ((torch.sym_max(_w0, (16 * _DEV_SM_COUNT)) * 4096) * ((q.shape[3] // 8) + 1))) + 255) // 256) * 256) + 512)
-            workspace = None if _ws_bytes == 0 else torch.empty((_ws_bytes,), dtype=torch.uint8, device=q.device)
         return (out, lse, workspace)
     else:
         if out is None:
             out = torch.empty(q.shape, dtype=q.dtype, device=q.device)
         if lse is None:
             lse = torch.empty((q.shape[1], q.shape[0]), dtype=torch.float32, device=q.device)
-        if workspace is None:
-            _dev_id = 0 if q.device.index is None else q.device.index
-            if not _is_compiling():
-                _ws_bytes = _ops.query_ws_bytes(15, _dev_id, _ops.dtype_id(q.dtype), q.ndim, *q.shape, _ops.dtype_id(k.dtype), k.ndim, *k.shape, _ops.dtype_id(v.dtype), v.ndim, *v.shape, *_opt_tensor_flat(cu_seqlens_q), *_opt_tensor_flat(cu_seqlens_k), int(max_seqlen_q), int(max_seqlen_k), int(window_left), int(window_right), 0, 0, 0)
-            else:
-                _ws_bytes = (((((q.shape[0] * 8) + 255) // 256) * 256) + 512)
-            workspace = None if _ws_bytes == 0 else torch.empty((_ws_bytes,), dtype=torch.uint8, device=q.device)
         return (out, lse, workspace)
 
 

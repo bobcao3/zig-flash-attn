@@ -1,12 +1,11 @@
 //! Host launchers for `glu_quantize`, `glu_bwd`, and `glu_quantize_mxfp8_bwd`.
 
 const std = @import("std");
-const abi = @import("configs").ops.abi;
 const quantize = @import("quantize.zig");
 const bind = @import("../abi/bind.zig");
-const driver = @import("../cuda/driver.zig");
 const device = @import("../cuda/device.zig");
 const registry = @import("../cuda/registry.zig");
+const workspace = @import("../cuda/workspace.zig");
 const types = @import("../select/types.zig");
 const select = @import("../select/activations.zig");
 
@@ -168,8 +167,8 @@ pub const glu_quantize = struct {
 
         const dev_id = z.device.device_id;
         const dev = try device.getInfo(dev_id);
-        const plan = try select.selectGluQuantize(dev, format, act, rows, padded, hidden);
-        const func = try registry.getOpsFunction(dev_id, plan.kernel_id);
+        const ws_slice = try workspace.resolve(dev_id, stream, p.workspace);
+        const plan = try select.selectGluQuantize(dev, format, act, rows, padded, hidden, ws_slice.bytes);
         const codes = p.h_out.dl.addr();
         const scales = p.h_scale_out.dl.addr();
         const m = try types.toU32(rows);
@@ -178,44 +177,50 @@ pub const glu_quantize = struct {
         const gate: u32 = @intFromBool(p.gate_first);
         const limit = clampLimitF32(p.clamp_limit);
 
-        if (format != .fp8_rowwise) {
-            const block = if (format == .mxfp8) select.mxfp8_block else select.block128_tile;
-            const scale_width = try types.toU32(types.alignUp(hidden, select.atom_blocks * block));
-            try driver.launchArgs(abi.GluBlock, func, plan.launch, stream, .{
-                .z = z.addr(),
-                .codes = codes,
-                .scales = scales,
-                .rows = m,
-                .padded = half,
-                .hidden = n,
-                .zero_pad = @intFromBool(zero_pad),
-                .scale_width = scale_width,
-                .gate_first = gate,
-                .limit = limit,
-            });
-        } else if (plan.second) |second| {
-            const ws = (p.workspace orelse return error.MissingWorkspace).dl;
-            if (ws.nbytes() < plan.workspace_bytes) return error.WorkspaceTooSmall;
-            try driver.launchArgs(abi.GluRow, func, plan.launch, stream, .{
-                .z = z.addr(),
-                .out = ws.addr(),
-                .rows = m,
-                .padded = half,
-                .hidden = n,
-                .gate_first = gate,
-                .limit = limit,
-            });
-            try quantize.launchRowwise(dev_id, second, ws.addr(), codes, scales, m, n, stream);
-        } else {
-            try driver.launchArgs(abi.GluRowQuant, func, plan.launch, stream, .{
-                .z = z.addr(),
-                .codes = codes,
-                .scales = scales,
-                .padded = half,
-                .hidden = n,
-                .gate_first = gate,
-                .limit = limit,
-            });
+        switch (plan.kernel) {
+            .block => |k| {
+                const block = if (format == .mxfp8) select.mxfp8_block else select.block128_tile;
+                const scale_width = try types.toU32(types.alignUp(hidden, select.atom_blocks * block));
+                try registry.launch(dev_id, k, plan.launch, stream, .{
+                    .z = z.addr(),
+                    .codes = codes,
+                    .scales = scales,
+                    .rows = m,
+                    .padded = half,
+                    .hidden = n,
+                    .zero_pad = @intFromBool(zero_pad),
+                    .scale_width = scale_width,
+                    .gate_first = gate,
+                    .limit = limit,
+                });
+            },
+            .row => |k| {
+                const second = plan.second.?;
+                if (ws_slice.bytes < plan.workspace_bytes or ws_slice.ptr == 0) {
+                    return if (ws_slice.bytes == 0) error.WorkspaceRequired else error.WorkspaceTooSmall;
+                }
+                try registry.launch(dev_id, k, plan.launch, stream, .{
+                    .z = z.addr(),
+                    .out = ws_slice.ptr,
+                    .rows = m,
+                    .padded = half,
+                    .hidden = n,
+                    .gate_first = gate,
+                    .limit = limit,
+                });
+                try quantize.launchRowwise(dev_id, second, ws_slice.ptr, codes, scales, m, n, stream);
+            },
+            .row_quant => |k| {
+                try registry.launch(dev_id, k, plan.launch, stream, .{
+                    .z = z.addr(),
+                    .codes = codes,
+                    .scales = scales,
+                    .padded = half,
+                    .hidden = n,
+                    .gate_first = gate,
+                    .limit = limit,
+                });
+            },
         }
     }
 };
@@ -291,9 +296,8 @@ pub const glu_bwd = struct {
 
         const dev = try device.getInfo(dh.device.device_id);
         const plan = try select.selectGluBwd(dev, .bf16, act, rows, hidden);
-        const func = try registry.getOpsFunction(dh.device.device_id, plan.kernel_id);
 
-        try driver.launchArgs(abi.GluBackward, func, plan.launch, stream, .{
+        try registry.launch(dh.device.device_id, plan.kernel.bf16, plan.launch, stream, .{
             .dh = dh.addr(),
             .z = z.addr(),
             .dz = p.dz.dl.addr(),
@@ -366,9 +370,8 @@ pub const glu_quantize_mxfp8_bwd = struct {
 
         const dev = try device.getInfo(dh.device.device_id);
         const plan = try select.selectGluBwd(dev, .mxfp8_operands, act, rows, hidden);
-        const func = try registry.getOpsFunction(dh.device.device_id, plan.kernel_id);
 
-        try driver.launchArgs(abi.GluOperands, func, plan.launch, stream, .{
+        try registry.launch(dh.device.device_id, plan.kernel.operands, plan.launch, stream, .{
             .dh = dh.addr(),
             .z = z.addr(),
             .dz_rw = p.dz_row.dl.addr(),

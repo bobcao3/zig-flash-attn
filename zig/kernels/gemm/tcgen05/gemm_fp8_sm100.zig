@@ -56,7 +56,6 @@ const Shared = struct {
     var empty: [stages]Mbarrier addrspace(.shared) = undefined;
     var accumulator_full: [2]Mbarrier addrspace(.shared) = undefined;
     var accumulator_empty: [2]Mbarrier addrspace(.shared) = undefined;
-    var weight_scales_ready: Mbarrier addrspace(.shared) = undefined;
     var tensor_base: u32 addrspace(.shared) = undefined;
     extern var storage: [0]u8 align(16) addrspace(.shared);
 };
@@ -133,12 +132,8 @@ const Layout = struct {
         return layout.aScales(slot) + atom;
     }
 
-    fn weightScales(layout: Layout, span: u32) u32 {
-        return layout.aScales(stages) + span * configurations.weight_span_bytes;
-    }
-
-    fn output(layout: Layout, comptime recipe: Recipe) u32 {
-        return if (recipe == .fp8_block128) layout.base else layout.aScales(stages);
+    fn output(layout: Layout) u32 {
+        return layout.aScales(stages);
     }
 };
 
@@ -217,56 +212,30 @@ const Sizes = struct {
     rank_steps: u32,
 };
 
-/// The weight of `fp8_block128` has one scale byte per 128x128 tile. Each 32-bit word holds the bytes
-/// of four K blocks. Lane `l` of the producer warp holds the words of span `32 * chunk + l` for the
-/// two N blocks of the tile.
-fn loadWeightWords(
-    weight_scales: [*]addrspace(.global) const u32,
-    first_block: u32,
-    chunk: u32,
-    sizes: Sizes,
-    lane: u32,
-) [2]u32 {
-    const span = chunk * 32 + lane;
-    var words: [2]u32 = undefined;
-    inline for (&words, 0..) |*word, part| {
-        const block = first_block + part;
-        const in_range = block < sizes.b_blocks and span < sizes.scale_blocks;
-        word.* = if (in_range) weight_scales[block * sizes.scale_blocks + span] else 0;
-    }
-    return words;
-}
-
-/// The MMA copies the first 8 rows of 16 bytes to all rows with `repeated_scale_rows`, so 32 copies
-/// of a word fill the 128 rows of one N block. The producer warp writes the words of every span of
-/// the tile once, before the first stage.
-fn writeWeightScales(
+/// The weight of `fp8_block128` has one scale byte per 128x128 tile. Each 32-bit word holds the
+/// bytes of four K blocks. The MMA copies the first 8 rows of 16 bytes to all rows with
+/// `repeated_scale_rows`, so 32 copies of a word fill the 128 rows of one N block. Writing each
+/// K-block's span into the stage's unused `bScales(slot)` region keeps weight scales synchronized
+/// by `empty[slot]`/`full[slot]` across persistent tiles, removes any K-length table cap, and
+/// leaves `layout.output()` dedicated and non-aliasing for all recipes.
+fn writeStageWeightScales(
     layout: Layout,
     weight_scales: [*]addrspace(.global) const u32,
     first_block: u32,
+    span: u32,
     sizes: Sizes,
+    slot: u32,
     lane: u32,
 ) void {
-    const chunks = std.math.divCeil(u32, sizes.scale_blocks, 32) catch unreachable;
-    for (0..chunks) |chunk_index| {
-        const chunk: u32 = @intCast(chunk_index);
-        const words = loadWeightWords(weight_scales, first_block, chunk, sizes, lane);
-        const spans = @min(32, sizes.scale_blocks - chunk * 32);
-        for (0..spans) |source_index| {
-            const source: u32 = @intCast(source_index);
-            const target: [*]addrspace(.shared) u32 =
-                @ptrFromInt(layout.weightScales(chunk * 32 + source));
-            inline for (words, 0..) |word, part| {
-                target[part * 32 + lane] = hw_base.warp.shuffleIdx(word, source);
-            }
-        }
+    const target: [*]addrspace(.shared) u32 = @ptrFromInt(layout.bScales(slot));
+    inline for (0..2) |part| {
+        const block = first_block + part;
+        const in_range = block < sizes.b_blocks and span < sizes.scale_blocks;
+        const word = if (in_range) weight_scales[block * sizes.scale_blocks + span] else 0;
+        target[part * 32 + lane] = word;
     }
     nvptx.fenceProxyAsync(.shared);
     nvptx.barWarpSync(.all);
-    if (lane == 0) {
-        const ready = cluster.leaderAddress(&Shared.weight_scales_ready);
-        nvptx.mbarrier.arriveCluster(ready, cluster_release);
-    }
 }
 
 fn produce(
@@ -318,16 +287,22 @@ fn produceTile(
     else
         @intCast(tile.n * tile_size + rank * half);
     const a_block = tile.m * 2 + rank;
-    if (recipe == .fp8_block128) writeWeightScales(layout, weight_scales, b_block, sizes, lane);
     var position = position_pointer.*;
     defer position_pointer.* = position;
     for (0..sizes.k_blocks) |index| {
         const g: u32 = @intCast(index);
         const slot = position.index;
         mbarrier.waitPhaseBounded(&Shared.empty[slot], ~position.phase, null, wait_limit_ns);
+        if (comptime recipe == .fp8_block128) {
+            writeStageWeightScales(layout, weight_scales, b_block, g / 4, sizes, slot, lane);
+        }
         if (nvptx.electSync(.all)) {
             const leader_full = cluster.leaderAddress(&Shared.full[slot]);
-            if (rank == 0) _ = Shared.full[slot].arriveExpectTx(stageBytes(recipe));
+            if (rank == 0) {
+                _ = Shared.full[slot].arriveExpectTx(stageBytes(recipe));
+            } else if (comptime recipe == .fp8_block128) {
+                nvptx.mbarrier.arriveCluster(leader_full, cluster_release);
+            }
             const k: i32 = @intCast(g * k_block);
             const a_at: [2]i32 = if (operation == .gemm_tn) .{ a_row, k } else .{ k, a_row };
             const b_at: [2]i32 = if (operation == .gemm_tn) .{ b_row, k } else .{ k, b_row };
@@ -433,9 +408,6 @@ fn issue(
     sizes: Sizes,
 ) void {
     const accumulator = Accumulator(recipe, operation);
-    if (recipe == .fp8_block128) {
-        mbarrier.waitPhaseBounded(&Shared.weight_scales_ready, 0, cluster_acquire, wait_limit_ns);
-    }
     var position: StagePosition = .{};
     var local: u32 = 0;
     var tile_index = walk.first;
@@ -597,7 +569,12 @@ fn issueTile(
     } else for (0..sizes.k_blocks) |index| {
         const g: u32 = @intCast(index);
         const slot = position.index;
-        mbarrier.waitPhaseBounded(&Shared.full[slot], position.phase, null, wait_limit_ns);
+        mbarrier.waitPhaseBounded(
+            &Shared.full[slot],
+            position.phase,
+            if (comptime recipe == .fp8_block128) cluster_acquire else null,
+            wait_limit_ns,
+        );
         tcgen05.fence(.after_thread_sync);
         const a = operandDescriptor(operation, layout.aTile(slot));
         const b = operandDescriptor(operation, layout.bTile(slot));
@@ -611,7 +588,7 @@ fn issueTile(
             .fp8_rowwise => tcgen05.mmaSteps(shape, &offsets, target, a, b, accumulate),
             .mxfp8 => comptime unreachable,
             .fp8_block128 => {
-                const b_scales = layout.weightScales(g / 4);
+                const b_scales = layout.bScales(slot);
                 const repeated = tcgen05.SharedLayout.repeated_scale_rows;
                 tcgen05.copyWarpx4(.two, scale_a, a_source);
                 tcgen05.copyWarpx4(.two, scale_b, tcgen05.sharedDescriptor(b_scales, repeated));
@@ -751,11 +728,9 @@ fn drainTile(
         0;
     const chunks = tile_size / chunk_columns;
     const rotation: u32 = if (stage == 0) accumulator.first_chunk else 0;
-    const separate_chunks = recipe == .fp8_block128;
+    const output = layout.output() + warp * warp_chunk_bytes;
     inline for (0..chunks) |order| {
         const chunk = (@as(u32, order) + rotation) % chunks;
-        const chunk_offset = if (separate_chunks) chunk * chunk_bytes else 0;
-        const output = layout.output(recipe) + chunk_offset + warp * warp_chunk_bytes;
         const column_base = tile.n * tile_size + chunk * chunk_columns;
         const tensor_column = stage * accumulator.stride + chunk * chunk_columns;
         const lane_address = tcgen05.address(warp * 32, tensor_column);
@@ -770,7 +745,7 @@ fn drainTile(
             }
         }
         const values: [chunk_columns]f32 = loaded;
-        if (!separate_chunks and lane == 0) tma.waitGroup(0, true);
+        if (lane == 0) tma.waitGroup(0, true);
         nvptx.barWarpSync(.all);
         const target = output + lane * 128;
         inline for (0..chunk_columns / 8) |unit_index| {
@@ -1045,7 +1020,7 @@ fn storeZ(
 ) void {
     const warp = @workItemId(0) / 32;
     const lane = @workItemId(0) % 32;
-    const output = layout.output(.mxfp8) + warp * warp_chunk_bytes;
+    const output = layout.output() + warp * warp_chunk_bytes;
     if (lane == 0) tma.waitGroup(0, true);
     nvptx.barWarpSync(.all);
     inline for (0..chunk_columns / 8) |unit| {
@@ -1161,11 +1136,11 @@ inline fn multiply(
         }
     }
     if (thread == 0) {
-        for (&Shared.full) |*barrier| barrier.init(1);
+        const full_arrivals: u32 = if (comptime recipe == .fp8_block128) 2 else 1;
+        for (&Shared.full) |*barrier| barrier.init(full_arrivals);
         for (&Shared.empty) |*barrier| barrier.init(1);
         for (&Shared.accumulator_full) |*barrier| barrier.init(1);
         for (&Shared.accumulator_empty) |*barrier| barrier.init(2 * configurations.epilogue_warps);
-        Shared.weight_scales_ready.init(2);
         nvptx.fenceMbarrierInit();
     }
     cluster.sync();

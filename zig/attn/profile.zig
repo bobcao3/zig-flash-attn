@@ -142,7 +142,7 @@ pub fn Recorder(comptime ZoneEnum: type, comptime options: Options) type {
             const lane = thread.lane();
             var first: u32 = 0;
             if (lane == 0) first = nvptx.atom(.gpu, .monotonic, .add, &control.next_chunk, 2);
-            first = nvptx.shflSync(.idx, u32, first, 0, .fromWidth(.idx, 32), .all);
+            first = nvptx.shflSync(.idx, u32, first, 0, comptime .fromWidth(.idx, 32), .all);
             var self: Self = .{
                 .control = control,
                 .cursor = undefined,
@@ -217,7 +217,7 @@ pub fn Recorder(comptime ZoneEnum: type, comptime options: Options) type {
         }
 
         inline fn claim(self: *Self) void {
-            const claimed = nvptx.shflSync(.idx, u32, self.next, 0, .fromWidth(.idx, 32), .all);
+            const claimed = nvptx.shflSync(.idx, u32, self.next, 0, comptime .fromWidth(.idx, 32), .all);
             if (self.lane == 0) {
                 self.next = nvptx.atom(.gpu, .monotonic, .add, &self.control.next_chunk, 1);
             }

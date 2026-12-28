@@ -32,11 +32,11 @@ pub const modules: []const ops.Module = &.{.{
     .family = .elementwise,
     .arch = 80,
     .kernels = &.{
-        .{ .name = kernelName(.f32), .launch = .{ .threads = threads, .chunks_per_thread = quadsPerThread(.f32) } },
-        .{ .name = kernelName(.bf16), .launch = .{ .threads = threads, .chunks_per_thread = quadsPerThread(.bf16) } },
-        .{ .name = kernelName(.f16), .launch = .{ .threads = threads, .chunks_per_thread = quadsPerThread(.f16) } },
-        .{ .name = kernelName(.fp8_e4m3), .launch = .{ .threads = threads, .chunks_per_thread = quadsPerThread(.fp8_e4m3) } },
-        .{ .name = kernelName(.fp8_e5m2), .launch = .{ .threads = threads, .chunks_per_thread = quadsPerThread(.fp8_e5m2) } },
+        .{ .name = kernelName(.f32), .abi = .randn, .launch = .{ .threads = threads, .chunks_per_thread = quadsPerThread(.f32) } },
+        .{ .name = kernelName(.bf16), .abi = .randn, .launch = .{ .threads = threads, .chunks_per_thread = quadsPerThread(.bf16) } },
+        .{ .name = kernelName(.f16), .abi = .randn, .launch = .{ .threads = threads, .chunks_per_thread = quadsPerThread(.f16) } },
+        .{ .name = kernelName(.fp8_e4m3), .abi = .randn, .launch = .{ .threads = threads, .chunks_per_thread = quadsPerThread(.fp8_e4m3) } },
+        .{ .name = kernelName(.fp8_e5m2), .abi = .randn, .launch = .{ .threads = threads, .chunks_per_thread = quadsPerThread(.fp8_e5m2) } },
     },
 }};
 

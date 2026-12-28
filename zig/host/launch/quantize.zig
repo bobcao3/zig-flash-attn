@@ -1,7 +1,6 @@
 //! Host launchers for `quantize_fp8` and `quantize_mxfp8`.
 
 const std = @import("std");
-const abi = @import("configs").ops.abi;
 const bind = @import("../abi/bind.zig");
 const driver = @import("../cuda/driver.zig");
 const device = @import("../cuda/device.zig");
@@ -44,22 +43,21 @@ pub fn launchRowwise(
     width: u32,
     stream: bind.CUstream,
 ) !void {
-    const func = try registry.getOpsFunction(dev_id, plan.kernel_id);
-    if (plan.held) {
-        try driver.launchArgs(abi.QuantizeHeld, func, plan.launch, stream, .{
+    switch (plan.kernel) {
+        .held => |k| try registry.launch(dev_id, k, plan.launch, stream, .{
             .input = input,
             .codes = codes,
             .scales = scales,
             .width = width,
-        });
-    } else {
-        try driver.launchArgs(abi.QuantizeRow, func, plan.launch, stream, .{
+        }),
+        .row => |k| try registry.launch(dev_id, k, plan.launch, stream, .{
             .input = input,
             .codes = codes,
             .scales = scales,
             .rows = rows,
             .width = width,
-        });
+        }),
+        else => unreachable,
     }
 }
 
@@ -230,64 +228,66 @@ pub const quantize_fp8 = struct {
             p.static_scale.?.dl
         else
             (p.scale_out orelse return error.MissingScalesOut).dl;
-        if (granularity == .rowwise) return launchRowwise(dev_id, plan, input, codes, sc.addr(), m, n, stream);
-
-        const func = try registry.getOpsFunction(dev_id, plan.kernel_id);
-        if (granularity == .tensorwise) {
-            const stride = try types.toU32(x.stride(0));
-            var amax: u64 = 0;
-            if (dynamic_tw) {
-                amax = (p.amax_scratch orelse return error.MissingAmaxScratch).dl.addr();
-                try driver.memsetD32Async(amax, 0, 1, stream);
-                const reduce = try registry.getOpsFunction(dev_id, plan.amax_kernel_id.?);
-                try driver.launchArgs(abi.Amax, reduce, plan.amax_launch.?, stream, .{
+        switch (plan.kernel) {
+            .held, .row => return launchRowwise(dev_id, plan, input, codes, sc.addr(), m, n, stream),
+            .tensor => |k| {
+                const stride = try types.toU32(x.stride(0));
+                var amax: u64 = 0;
+                if (plan.amax_kernel) |amax_k| {
+                    amax = (p.amax_scratch orelse return error.MissingAmaxScratch).dl.addr();
+                    try driver.memsetD32Async(amax, 0, 1, stream);
+                    try registry.launch(dev_id, amax_k, plan.amax_launch.?, stream, .{
+                        .input = input,
+                        .input_stride = stride,
+                        .rows = m,
+                        .width = n,
+                        .amax = amax,
+                    });
+                }
+                try registry.launch(dev_id, k, plan.launch, stream, .{
                     .input = input,
                     .input_stride = stride,
+                    .codes = codes,
                     .rows = m,
                     .width = n,
+                    .scale = sc.addr(),
                     .amax = amax,
                 });
-            }
-            try driver.launchArgs(abi.QuantizeTensor, func, plan.launch, stream, .{
-                .input = input,
-                .input_stride = stride,
-                .codes = codes,
-                .rows = m,
-                .width = n,
-                .scale = sc.addr(),
-                .amax = amax,
-            });
-        } else if (scale_layout == .linear) {
-            const scale_stride = try types.toU32(sc.stride(if (granularity == .block128) 1 else 0));
-            try driver.launchArgs(abi.QuantizeLinear, func, plan.launch, stream, .{
-                .input = input,
-                .input_stride = try types.toU32(x.stride(0)),
-                .codes = codes,
-                .scales = sc.addr(),
-                .scale_stride = scale_stride,
-                .rows = m,
-                .width = n,
-            });
-        } else if (granularity == .block128) {
-            const scale_width = try types.toU32(types.alignUp(width, select.atom_blocks * select.block128_tile));
-            try driver.launchArgs(abi.QuantizeBlock, func, plan.launch, stream, .{
-                .input = input,
-                .codes = codes,
-                .scales = sc.addr(),
-                .rows = m,
-                .width = n,
-                .code_rows = m,
-                .code_width = n,
-                .scale_width = scale_width,
-            });
-        } else {
-            try driver.launchArgs(abi.QuantizeTile, func, plan.launch, stream, .{
-                .input = input,
-                .codes = codes,
-                .scales = sc.addr(),
-                .width = n,
-                .scale_width = plan.launch.grid[0],
-            });
+            },
+            .linear => |k| {
+                const scale_stride = try types.toU32(sc.stride(if (granularity == .block128) 1 else 0));
+                try registry.launch(dev_id, k, plan.launch, stream, .{
+                    .input = input,
+                    .input_stride = try types.toU32(x.stride(0)),
+                    .codes = codes,
+                    .scales = sc.addr(),
+                    .scale_stride = scale_stride,
+                    .rows = m,
+                    .width = n,
+                });
+            },
+            .block => |k| {
+                const scale_width = try types.toU32(types.alignUp(width, select.atom_blocks * select.block128_tile));
+                try registry.launch(dev_id, k, plan.launch, stream, .{
+                    .input = input,
+                    .codes = codes,
+                    .scales = sc.addr(),
+                    .rows = m,
+                    .width = n,
+                    .code_rows = m,
+                    .code_width = n,
+                    .scale_width = scale_width,
+                });
+            },
+            .tile => |k| {
+                try registry.launch(dev_id, k, plan.launch, stream, .{
+                    .input = input,
+                    .codes = codes,
+                    .scales = sc.addr(),
+                    .width = n,
+                    .scale_width = plan.launch.grid[0],
+                });
+            },
         }
     }
 };
@@ -388,39 +388,41 @@ pub const quantize_mxfp8 = struct {
 
         const dev = try device.getInfo(x.device.device_id);
         const plan = try select.selectQuantizeMxfp8(dev, axis, elem, matrices, rows, width);
-        const func = try registry.getOpsFunction(x.device.device_id, plan.kernel_id);
 
         const m = try types.toU32(rows);
         const n = try types.toU32(width);
         const code_width = try types.toU32(types.alignUp(width, select.atom_rows));
         const codes = p.q_out.dl.addr();
         const scales = p.scale_out.dl.addr();
-        if (axis == .row) {
-            const code_rows = if (ndim == 3) try types.toU32(types.alignUp(rows, select.atom_rows)) else m;
-            try driver.launchArgs(abi.QuantizeBlock, func, plan.launch, stream, .{
-                .input = x.addr(),
-                .codes = codes,
-                .scales = scales,
-                .rows = m,
-                .width = n,
-                .code_rows = code_rows,
-                .code_width = code_width,
-                .scale_width = code_width,
-            });
-        } else {
-            const dual = axis == .dual;
-            const col_codes = if (dual) (p.col_q_out orelse return error.MissingColumnValuesOut).dl.addr() else codes;
-            const col_scales = if (dual) (p.col_scale_out orelse return error.MissingColumnScalesOut).dl.addr() else scales;
-            try driver.launchArgs(abi.QuantizeColumn, func, plan.launch, stream, .{
-                .input = x.addr(),
-                .row_codes = if (dual) codes else 0,
-                .row_scales = if (dual) scales else 0,
-                .col_codes = col_codes,
-                .col_scales = col_scales,
-                .rows = m,
-                .width = n,
-                .code_width = code_width,
-            });
+        switch (plan.kernel) {
+            .block => |k| {
+                const code_rows = if (ndim == 3) try types.toU32(types.alignUp(rows, select.atom_rows)) else m;
+                try registry.launch(x.device.device_id, k, plan.launch, stream, .{
+                    .input = x.addr(),
+                    .codes = codes,
+                    .scales = scales,
+                    .rows = m,
+                    .width = n,
+                    .code_rows = code_rows,
+                    .code_width = code_width,
+                    .scale_width = code_width,
+                });
+            },
+            .column => |k| {
+                const dual = axis == .dual;
+                const col_codes = if (dual) (p.col_q_out orelse return error.MissingColumnValuesOut).dl.addr() else codes;
+                const col_scales = if (dual) (p.col_scale_out orelse return error.MissingColumnScalesOut).dl.addr() else scales;
+                try registry.launch(x.device.device_id, k, plan.launch, stream, .{
+                    .input = x.addr(),
+                    .row_codes = if (dual) codes else 0,
+                    .row_scales = if (dual) scales else 0,
+                    .col_codes = col_codes,
+                    .col_scales = col_scales,
+                    .rows = m,
+                    .width = n,
+                    .code_width = code_width,
+                });
+            },
         }
     }
 };

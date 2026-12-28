@@ -6,7 +6,6 @@ const bind = @import("../abi/bind.zig");
 const select = @import("../select/elementwise.zig");
 const rng = @import("../rng/randn.zig");
 const device = @import("../cuda/device.zig");
-const driver = @import("../cuda/driver.zig");
 const registry = @import("../cuda/registry.zig");
 
 pub const RandnParams = struct {
@@ -90,27 +89,16 @@ pub fn launchRandn(p: RandnParams, stream: bind.CUstream) !void {
     const dev_id = out_dl.device.device_id;
     const dev = try device.getInfo(dev_id);
     const plan = try select.selectRandn(dev, dtype, count);
-    const func = try registry.getOpsFunction(dev_id, plan.kernel_id);
-
-    var out_arg: u64 = out_dl.addr();
-    var count_arg: u64 = count;
-    var k0_arg: u32 = seed.k0;
-    var k1_arg: u32 = seed.k1;
-    var n0_arg: u32 = seed.n0;
-    var n1_arg: u32 = seed.n1;
-    var mean_arg: f32 = mean_f32;
-    var std_arg: f32 = std_f32;
-    var params = [_]?*anyopaque{
-        @ptrCast(&out_arg),
-        @ptrCast(&count_arg),
-        @ptrCast(&k0_arg),
-        @ptrCast(&k1_arg),
-        @ptrCast(&n0_arg),
-        @ptrCast(&n1_arg),
-        @ptrCast(&mean_arg),
-        @ptrCast(&std_arg),
-    };
-    try driver.launch(func, plan.launch, &params, stream);
+    try registry.launch(dev_id, plan.kernel, plan.launch, stream, .{
+        .out = out_dl.addr(),
+        .count = count,
+        .k0 = seed.k0,
+        .k1 = seed.k1,
+        .n0 = seed.n0,
+        .n1 = seed.n1,
+        .mean = mean_f32,
+        .std_dev = std_f32,
+    });
 }
 
 pub const AxpbyParams = struct {
@@ -239,21 +227,12 @@ pub fn launchAxpby(p: AxpbyParams, stream: bind.CUstream) !void {
         out_ptr == y_ptr,
     );
 
-    const func = try registry.getOpsFunctionWithSmem(dev_id, plan.kernel_id, plan.launch.shared_bytes);
-
-    var x_arg: u64 = x_ptr;
-    var y_arg: u64 = y_ptr;
-    var out_arg: u64 = out_ptr;
-    var count_arg: u64 = count;
-    var alpha_arg: f32 = alpha_f32;
-    var beta_arg: f32 = beta_f32;
-    var params = [_]?*anyopaque{
-        @ptrCast(&x_arg),
-        @ptrCast(&y_arg),
-        @ptrCast(&out_arg),
-        @ptrCast(&count_arg),
-        @ptrCast(&alpha_arg),
-        @ptrCast(&beta_arg),
-    };
-    try driver.launch(func, plan.launch, &params, stream);
+    try registry.launchWithSmem(dev_id, plan.kernel, plan.launch, stream, .{
+        .x = x_ptr,
+        .y = y_ptr,
+        .out = out_ptr,
+        .count = count,
+        .alpha = alpha_f32,
+        .beta = beta_f32,
+    });
 }

@@ -1,9 +1,9 @@
 //! Compile-time host<->device ABI contracts for all operator kernels.
 //!
-//! Host launchers construct one of these named structs and pass it to `driver.launchArgs`, while
-//! each device export calls `exportKernel` to verify exact argument count and types against the
-//! compiled NVPTX entry point. Global pointers cross the driver boundary as 64-bit device
-//! addresses.
+//! Host launchers construct one of these named structs and pass it through typed `registry.launch`,
+//! while each device export calls `abi.Exporter(module).exportKernel` to verify exact module
+//! membership, ABI kind, calling convention, thread count, and argument types at compile time.
+//! Global pointers cross the driver boundary as 64-bit device addresses.
 
 const std = @import("std");
 const TensorMap = @import("root.zig").TensorMap;
@@ -46,12 +46,34 @@ const Sm89GatedHead = struct { a: u64, gate: u64, up: u64, scale_a: u64, scale_g
 const Sm89Ws = struct { workspace: u64, counters: u64, a_stride: u32, b_stride: u32 };
 const Sm89Scales2 = struct { sa_rows: u32, sa_blocks: u32, sb_rows: u32, sb_blocks: u32, flags: u32 };
 const Sm89Scales3 = struct { sa_rows: u32, sa_blocks: u32, sg_rows: u32, sg_blocks: u32, su_rows: u32, su_blocks: u32, flags: u32 };
-const Sm89OutDims = struct { out_stride: u32, res_stride: u32, m: u32, n: u32, k: u32, activation: u32 };
+const Sm89OutDims = struct { out_stride: u32, res_stride: u32, m: u32, n: u32, k: u32 };
 const Sm90Dims = struct { m: u32, width: u32, k_blocks: u32, scale_blocks: u32, tiles_n: u32 };
 const Sm120OutHead = Compose(.{
     MapsAB120,
     struct { out: u64, bias: u64, residual: u64, scale_a: u64, scale_b: u64, m: u32, n: u32, padded_n: u32, k: u32 },
 });
+
+// --- Elementwise ---
+
+pub const Axpby = struct {
+    x: u64,
+    y: u64,
+    out: u64,
+    count: u64,
+    alpha: f32,
+    beta: f32,
+};
+
+pub const Randn = struct {
+    out: u64,
+    count: u64,
+    k0: u32,
+    k1: u32,
+    n0: u32,
+    n1: u32,
+    mean: f32,
+    std_dev: f32,
+};
 
 // --- Norm ---
 
@@ -134,7 +156,6 @@ pub const Reduce = struct {
 pub const Sm80Bf16 = Compose(.{
     struct { a: u64, b: u64, out: u64, bias: u64, residual: u64, partials: u64, counters: u64, a_stride: u32, b_stride: u32, out_stride: u32, res_stride: u32 },
     Sm80Dims,
-    struct { activation: u32 },
 });
 pub const Sm80F32 = Compose(.{
     struct { a: u64, b: u64, out: u64, bias: u64, partials: u64, counters: u64, a_stride: u32, b_stride: u32, out_stride: u32 },
@@ -143,7 +164,6 @@ pub const Sm80F32 = Compose(.{
 pub const Sm80Gated = Compose(.{
     struct { a: u64, b: u64, b_up: u64, out: u64, bias: u64, bias_up: u64, residual: u64, partials: u64, counters: u64, a_stride: u32, b_stride: u32, out_stride: u32, res_stride: u32 },
     Sm80Dims,
-    struct { activation: u32 },
 });
 
 // --- GEMM FP8 SM89 ---
@@ -163,7 +183,7 @@ pub const Sm89Glu = Compose(.{
     struct { z_gate: u64, z_up: u64, codes: u64, h_scales: u64 },
     Sm89Ws,
     Sm89Scales3,
-    struct { z_stride: u32, code_stride: u32, scale_span: u32, m: u32, half: u32, hidden: u32, k: u32, activation: u32, limit: f32 },
+    struct { z_stride: u32, code_stride: u32, scale_span: u32, m: u32, half: u32, hidden: u32, k: u32, limit: f32 },
     Sm89Raster,
 });
 pub const Sm89Qkv = Compose(.{
@@ -290,8 +310,143 @@ pub const Sm120Qkv = Compose(.{
     RasterTail,
 });
 
-pub fn exportKernel(comptime Args: type, comptime entry: anytype, comptime name: []const u8) void {
-    const params = @typeInfo(@TypeOf(entry.*)).@"fn".param_types;
+pub const Kind = enum(u8) {
+    axpby,
+    randn,
+    rms_norm,
+    qk_rope,
+    glu_block,
+    glu_row,
+    glu_row_quant,
+    glu_backward,
+    glu_operands,
+    quantize_linear,
+    quantize_tensor,
+    amax,
+    quantize_block,
+    quantize_tile,
+    quantize_row,
+    quantize_held,
+    quantize_column,
+    reduce,
+    sm80_bf16,
+    sm80_f32,
+    sm80_gated,
+    sm89_store,
+    sm89_low_rank,
+    sm89_gated,
+    sm89_glu,
+    sm89_qkv,
+    sm90_decode,
+    sm90_store,
+    sm90_split,
+    sm90_glu,
+    sm100_decode,
+    sm100_store,
+    sm100_low_rank,
+    sm100_glu,
+    sm100_qkv,
+    sm120_decode,
+    sm120_store,
+    sm120_split,
+    sm120_low_rank,
+    sm120_glu,
+    sm120_qkv,
+
+    pub fn Struct(comptime self: Kind) type {
+        return switch (self) {
+            .axpby => Axpby,
+            .randn => Randn,
+            .rms_norm => RmsNorm,
+            .qk_rope => QkRope,
+            .glu_block => GluBlock,
+            .glu_row => GluRow,
+            .glu_row_quant => GluRowQuant,
+            .glu_backward => GluBackward,
+            .glu_operands => GluOperands,
+            .quantize_linear => QuantizeLinear,
+            .quantize_tensor => QuantizeTensor,
+            .amax => Amax,
+            .quantize_block => QuantizeBlock,
+            .quantize_tile => QuantizeTile,
+            .quantize_row => QuantizeRow,
+            .quantize_held => QuantizeHeld,
+            .quantize_column => QuantizeColumn,
+            .reduce => Reduce,
+            .sm80_bf16 => Sm80Bf16,
+            .sm80_f32 => Sm80F32,
+            .sm80_gated => Sm80Gated,
+            .sm89_store => Sm89Store,
+            .sm89_low_rank => Sm89LowRank,
+            .sm89_gated => Sm89Gated,
+            .sm89_glu => Sm89Glu,
+            .sm89_qkv => Sm89Qkv,
+            .sm90_decode => Sm90Decode,
+            .sm90_store => Sm90Store,
+            .sm90_split => Sm90Split,
+            .sm90_glu => Sm90Glu,
+            .sm100_decode => Sm100Decode,
+            .sm100_store => Sm100Store,
+            .sm100_low_rank => Sm100LowRank,
+            .sm100_glu => Sm100Glu,
+            .sm100_qkv => Sm100Qkv,
+            .sm120_decode => Sm120Decode,
+            .sm120_store => Sm120Store,
+            .sm120_split => Sm120Split,
+            .sm120_low_rank => Sm120LowRank,
+            .sm120_glu => Sm120Glu,
+            .sm120_qkv => Sm120Qkv,
+        };
+    }
+
+    pub fn of(comptime Args: type) Kind {
+        @setEvalBranchQuota(10_000);
+        inline for (std.enums.values(Kind)) |kind| {
+            if (kind.Struct() == Args) return kind;
+        }
+        @compileError("Unregistered ops ABI struct: " ++ @typeName(Args));
+    }
+};
+
+pub fn validateArgsStruct(comptime label: []const u8, comptime Args: type) void {
+    @setEvalBranchQuota(20_000);
+    const forbidden_runtime_fields = [_][]const u8{
+        "activation",
+        "glu_activation",
+        "scale_format",
+    };
+    for (@typeInfo(Args).@"struct".field_names) |field| {
+        for (forbidden_runtime_fields) |bad| {
+            if (std.mem.eql(u8, field, bad)) {
+                @compileError(label ++ " must not pass runtime `" ++ bad ++
+                    "`; specialize epilogues/formats at comptime in zig/configs/ops/ and dispatch in zig/host/select/");
+            }
+        }
+    }
+}
+
+pub fn validateAllAbiStructs() void {
+    for (@typeInfo(@This()).@"struct".decl_names) |decl_name| {
+        const val = @field(@This(), decl_name);
+        if (@TypeOf(val) != type) continue;
+        if (@typeInfo(val) != .@"struct") continue;
+        validateArgsStruct("abi." ++ decl_name, val);
+        _ = Kind.of(val);
+    }
+}
+
+fn checkParamsAndExport(comptime Args: type, comptime entry: anytype, comptime name: []const u8) void {
+    validateArgsStruct(name, Args);
+    _ = Kind.of(Args);
+    const fn_info = switch (@typeInfo(@TypeOf(entry.*))) {
+        .@"fn" => |f| f,
+        else => @compileError(name ++ " export target must be a function"),
+    };
+    switch (fn_info.attrs.@"callconv") {
+        .nvptx_kernel => {},
+        else => @compileError(name ++ " must use callconv(.nvptx_kernel)"),
+    }
+    const params = fn_info.param_types;
     const s_info = @typeInfo(Args).@"struct";
     if (params.len != s_info.field_types.len) @compileError(name ++ " argument count mismatch");
     for (params, s_info.field_names, s_info.field_types, 0..) |param, fname, expected, i| {
@@ -304,4 +459,77 @@ pub fn exportKernel(comptime Args: type, comptime entry: anytype, comptime name:
         ));
     }
     @export(entry, .{ .name = name });
+}
+
+/// Compile-time module exporter that verifies every exported kernel belongs to `module`,
+/// matches the declared `abi.Kind`, uses `.nvptx_kernel` with compatible thread counts,
+/// and that no declared kernel is omitted or duplicated.
+pub fn Exporter(comptime module: @import("root.zig").Module) type {
+    return struct {
+        exported: [module.kernels.len]bool = @splat(false),
+
+        pub fn init() @This() {
+            return .{};
+        }
+
+        pub fn exportKernel(
+            comptime self: *@This(),
+            comptime Args: type,
+            comptime entry: anytype,
+            comptime name: []const u8,
+        ) void {
+            const idx = comptime blk: {
+                for (module.kernels, 0..) |k, i| {
+                    if (std.mem.eql(u8, k.name, name)) break :blk i;
+                }
+                @compileError("Exported kernel '" ++ name ++ "' is not declared in ops.Module '" ++ module.name ++ "'");
+            };
+            if (self.exported[idx]) {
+                @compileError("Kernel '" ++ name ++ "' exported twice in ops.Module '" ++ module.name ++ "'");
+            }
+            const spec = module.kernels[idx];
+            const actual_kind = comptime Kind.of(Args);
+            if (actual_kind != spec.abi) {
+                @compileError(std.fmt.comptimePrint(
+                    "Kernel '{s}' ABI mismatch: module declares .{s}, export uses .{s}",
+                    .{ name, @tagName(spec.abi), @tagName(actual_kind) },
+                ));
+            }
+            const fn_info = switch (@typeInfo(@TypeOf(entry.*))) {
+                .@"fn" => |f| f,
+                else => @compileError(name ++ " export target must be a function"),
+            };
+            const nv_opts = switch (fn_info.attrs.@"callconv") {
+                .nvptx_kernel => |opts| opts,
+                else => @compileError(name ++ " must use callconv(.nvptx_kernel)"),
+            };
+            if (nv_opts.required_work_group_size) |dim| {
+                const req = dim.x * dim.y * dim.z;
+                if (req != spec.launch.threads) {
+                    @compileError(std.fmt.comptimePrint(
+                        "Kernel '{s}' required_work_group_size ({d}) != ops.Launch.threads ({d})",
+                        .{ name, req, spec.launch.threads },
+                    ));
+                }
+            } else if (nv_opts.max_work_group_size) |dim| {
+                const max_t = dim.x * dim.y * dim.z;
+                if (spec.launch.threads > max_t) {
+                    @compileError(std.fmt.comptimePrint(
+                        "Kernel '{s}' ops.Launch.threads ({d}) > max_work_group_size ({d})",
+                        .{ name, spec.launch.threads, max_t },
+                    ));
+                }
+            }
+            checkParamsAndExport(Args, entry, name);
+            self.exported[idx] = true;
+        }
+
+        pub fn finish(comptime self: *const @This()) void {
+            for (module.kernels, self.exported) |k, did_export| {
+                if (!did_export) {
+                    @compileError("ops.Module '" ++ module.name ++ "' declares kernel '" ++ k.name ++ "' which was never exported");
+                }
+            }
+        }
+    };
 }

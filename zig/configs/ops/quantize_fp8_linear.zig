@@ -40,6 +40,11 @@ fn quantizerKernels() []const ops.Kernel {
             for (formats) |format| {
                 kernels = kernels ++ .{ops.Kernel{
                     .name = kernelName(quantizer, element, format),
+                    .abi = switch (quantizer) {
+                        .block128, .tile128 => .quantize_linear,
+                        .tensorwise => .quantize_tensor,
+                        .amax => .amax,
+                    },
                     .launch = .{
                         .threads = threads,
                         .tile_m = if (quantizer == .tile128) scale_group else 0,

@@ -68,6 +68,7 @@ pub fn QuantizeRows(comptime element: Element, comptime format: ScaleFormat) typ
             rows: u32,
             width: u32,
         ) callconv(kernel_convention) void {
+            if (rows == 0) return;
             const chunks = width / 8;
             const i = @workGroupId(0) * threads + @workItemId(0);
             const valid = i < rows * chunks;

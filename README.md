@@ -123,15 +123,9 @@ python -m build --wheel
 | `ZIG` | Path to the `zig` executable. Defaults to `zig` on `PATH`. |
 | `PTXAS` | Path to `ptxas`. Passes `-Dptxas=<value>` to `zig build`. |
 | `ZIGFA_SM` | Comma-separated GPU targets passed as `-Dsm=<value>`. |
-| `ZIGFA_SOURCE` | Comma-separated kernel sources passed as `-Dsource=<value>`. |
-| `ZIGFA_MODULE` | Comma-separated op modules passed as `-Dmodule=<value>`. |
-| `ZIGFA_HEAD_DIM` | Comma-separated attention head dimensions passed as `-Dhead-dim=<value>`. |
-| `ZIGFA_VARIANT` | Comma-separated attention variants passed as `-Dvariant=<value>`. |
 | `ZIGFA_TARGET` | Host target triple passed as `-Dtarget=<value>`. |
 | `ZIGFA_CPU` | Host CPU model passed as `-Dcpu=<value>`. |
 | `ZIGFA_VERBOSE` | Set to `1` to pass `--verbose` to `zig build`. |
-| `ZIGFA_PROFILE` | Set to `1` to pass `-Dprofile` to `zig build`. |
-| `ZIGFA_ALLOW_PARTIAL` | Set to `1` to package a filtered kernel build. Partial builds fail when this variable is unset. |
 | `ZIGFA_RELEASE_VERSION` | Release tag that must match [`VERSION`](VERSION) for a release package. |
 
 ## Build and test with Zig

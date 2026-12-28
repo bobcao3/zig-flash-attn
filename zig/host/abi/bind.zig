@@ -86,6 +86,10 @@ pub fn lastError() [*:0]const u8 {
     return last_err_msg;
 }
 
+pub fn setLastError(msg: [*:0]const u8) void {
+    last_err_msg = msg;
+}
+
 const FnTvmEnvGetStream = *const fn (i32, i32) callconv(.c) ?*anyopaque;
 const FnTvmErrorSet = *const fn ([*:0]const u8, [*:0]const u8) callconv(.c) void;
 var tvm_syms_checked: std.atomic.Value(u32) = .init(0);

@@ -25,6 +25,7 @@ extern "c" fn dlclose(handle: ?*anyopaque) c_int;
 extern "c" fn flock(fd: c_int, operation: c_int) c_int;
 
 extern "c" fn zig_set_cubin_dir(path: [*:0]const u8) c_int;
+extern "c" fn zig_set_workspace(device_id: i32, ptr: u64, bytes: u64) c_int;
 extern "c" fn zig_randn_cpu(
     out_data: ?*anyopaque,
     dtype_code: u8,
@@ -1324,6 +1325,173 @@ fn matchesFilter(filter: ?[]const u8, op_name: []const u8, family: []const u8, c
 // Subcommand 1: `verify`
 // ============================================================================
 
+fn opMayRequireWorkspaceAtZero(comptime op_name: []const u8, dev: tl.DeviceInfo) bool {
+    if (comptime std.mem.eql(u8, op_name, "gemm_glu_quantize")) return true;
+    if (comptime std.mem.eql(u8, op_name, "gemm_mxfp8_qk_rms_norm_rope")) return true;
+    if (comptime std.mem.eql(u8, op_name, "glu_quantize")) return true;
+    if (comptime std.mem.eql(u8, op_name, "attn_fwd")) return dev.isSm90a();
+    return false;
+}
+
+const OutputCheckSummary = struct {
+    all_passed: bool = true,
+    tol_summary: []const u8 = "-",
+    max_diff_summary: []const u8 = "0",
+    err_detail: ?[]const u8 = null,
+    fail_heatmap: ?ref_compare.Heatmap2D = null,
+};
+
+fn compareOutputsAgainstRef(
+    comptime Op: type,
+    case: kc.KernelCase(Op.Params),
+    out_tensors: anytype,
+    cuda: *const CudaRuntime,
+    case_ref_dir: []const u8,
+    is_split_k: bool,
+    label_prefix: []const u8,
+    io: std.Io,
+    gpa: std.mem.Allocator,
+    report_arena: std.mem.Allocator,
+) !OutputCheckSummary {
+    const Params = Op.Params;
+    const s_info = @typeInfo(Params).@"struct";
+
+    var out: OutputCheckSummary = .{};
+    var worst_abs: f64 = -1.0;
+    var worst_ulp: u64 = 0;
+
+    inline for (s_info.field_names, s_info.field_types, 0..) |fname, ft, idx| {
+        const k = comptime tl.ParamKind.fromZigType(ft);
+        if (k == .mut_tensor or k == .opt_mut_tensor) {
+            if (@field(case.tolerances, fname)) |out_tol| {
+                const eff_tol = if (is_split_k) (out_tol.on_split_k orelse out_tol.default) else out_tol.default;
+                if (std.mem.eql(u8, out.tol_summary, "-")) {
+                    out.tol_summary = try formatToleranceShort(report_arena, eff_tol);
+                }
+
+                if (out_tensors[idx]) |ot| check_field: {
+                    const raw_len = ot.alloc_bytes;
+                    const raw_host = try gpa.alloc(u8, raw_len);
+                    defer gpa.free(raw_host);
+
+                    if (raw_len > 0) {
+                        if (ot.dl.isCpu()) {
+                            @memcpy(raw_host, ot.host_buf.?[0..raw_len]);
+                        } else {
+                            if (cuda.cuMemcpyDtoH(raw_host.ptr, ot.dev_ptr, raw_len) != CUDA_SUCCESS) {
+                                out.all_passed = false;
+                                if (out.err_detail == null) {
+                                    out.err_detail = try std.fmt.allocPrint(report_arena, "{s}output '{s}': cuMemcpyDtoH failed", .{ label_prefix, fname });
+                                }
+                                out.max_diff_summary = "dtoh_err";
+                                break :check_field;
+                            }
+                        }
+                    }
+
+                    const dims_arr = ot.dimsU64();
+                    const dims_slice = dims_arr[0..@intCast(ot.dl.ndim)];
+                    const got_contig = try compactStridedToRowMajor(
+                        gpa,
+                        ot.element_type,
+                        dims_slice,
+                        ot.strides[0..dims_slice.len],
+                        ot.has_custom_strides,
+                        raw_host,
+                    );
+                    defer gpa.free(got_contig);
+
+                    var cmp = ref_compare.compareAgainstCache(
+                        gpa,
+                        io,
+                        case_ref_dir,
+                        fname,
+                        ot.element_type,
+                        dims_slice,
+                        got_contig,
+                        out_tol,
+                        is_split_k,
+                    ) catch |err| {
+                        out.all_passed = false;
+                        if (out.err_detail == null) {
+                            out.err_detail = try std.fmt.allocPrint(
+                                report_arena,
+                                "{s}output '{s}' ref compare error at {s}: {s}",
+                                .{ label_prefix, fname, case_ref_dir, @errorName(err) },
+                            );
+                        }
+                        out.max_diff_summary = "ref_err";
+                        break :check_field;
+                    };
+                    defer cmp.deinit(gpa);
+
+                    if (cmp.max_ulp_diff >= worst_ulp and (eff_tol == .ulp or eff_tol == .ulp_split or eff_tol == .bitwise)) {
+                        worst_ulp = cmp.max_ulp_diff;
+                        out.max_diff_summary = if (eff_tol == .bitwise and cmp.passed)
+                            "0"
+                        else
+                            try std.fmt.allocPrint(report_arena, "{d} ulp", .{cmp.max_ulp_diff});
+                    } else if (cmp.max_abs_diff > worst_abs) {
+                        worst_abs = cmp.max_abs_diff;
+                        out.max_diff_summary = try std.fmt.allocPrint(report_arena, "{e:.2}", .{cmp.max_abs_diff});
+                    }
+
+                    if (!cmp.passed) {
+                        out.all_passed = false;
+                        if (out.err_detail == null) {
+                            const coords_str = try formatCoords(report_arena, cmp.first_bad_coords, cmp.ndim);
+                            if (cmp.hash_only_mismatch) {
+                                out.err_detail = try std.fmt.allocPrint(
+                                    report_arena,
+                                    "{s}output '{s}' ({s}): bitwise SHA-256 mismatch (no .bin cached)",
+                                    .{ label_prefix, fname, cmp.tolerance_label },
+                                );
+                            } else {
+                                out.err_detail = try std.fmt.allocPrint(
+                                    report_arena,
+                                    "{s}output '{s}' ({s}): {d}/{d} mismatches (non_finite={d}), max_abs={e:.3}, max_ulp={d}, first@{s}: got={d:.6} (0x{x}) ref={d:.6} (0x{x})",
+                                    .{
+                                        label_prefix,
+                                        fname,
+                                        cmp.tolerance_label,
+                                        cmp.mismatch_count,
+                                        cmp.total_elements,
+                                        cmp.non_finite_count,
+                                        cmp.max_abs_diff,
+                                        cmp.max_ulp_diff,
+                                        coords_str,
+                                        cmp.first_got_f64,
+                                        cmp.first_got_bits,
+                                        cmp.first_ref_f64,
+                                        cmp.first_ref_bits,
+                                    },
+                                );
+                            }
+                        }
+                        if (out.fail_heatmap == null) {
+                            if (cmp.heatmap) |hm| {
+                                out.fail_heatmap = .{
+                                    .width = hm.width,
+                                    .height = hm.height,
+                                    .max_val = hm.max_val,
+                                    .values = try report_arena.dupe(f32, hm.values),
+                                };
+                            }
+                        }
+                    }
+                } else {
+                    out.all_passed = false;
+                    if (out.err_detail == null) {
+                        out.err_detail = try std.fmt.allocPrint(report_arena, "{s}output '{s}' has tolerance but resolved layout was null", .{ label_prefix, fname });
+                    }
+                    out.max_diff_summary = "missing_out";
+                }
+            }
+        }
+    }
+    return out;
+}
+
 fn verifyOneCase(
     comptime Op: type,
     comptime op_name: [:0]const u8,
@@ -1394,6 +1562,42 @@ fn verifyOneCase(
         };
     };
 
+    const opt_ws_idx: ?usize = comptime blk: {
+        const s_info = @typeInfo(Op.Params).@"struct";
+        for (s_info.field_names, s_info.field_types, 0..) |fname, ft, idx| {
+            if (std.mem.eql(u8, fname, "workspace") and tl.ParamKind.fromZigType(ft) == .opt_mut_tensor) {
+                break :blk idx;
+            }
+        }
+        break :blk null;
+    };
+
+    defer _ = zig_set_workspace(0, 0, 0);
+
+    var explicit_ws_bytes: u64 = std.math.maxInt(u64);
+    if (opt_ws_idx) |widx| {
+        const exact_bytes: u64 = if (prepared.out_tensors[widx]) |wt| wt.alloc_bytes else 0;
+        explicit_ws_bytes = @max(exact_bytes, 32 * 1024 * 1024);
+        const ws_ptr = try mem.allocGpu(@intCast(explicit_ws_bytes));
+        if (zig_set_workspace(0, ws_ptr, explicit_ws_bytes) != 0) {
+            return .{
+                .op_name = op_name,
+                .family = family_name,
+                .case_id = case.id,
+                .shape_str = shape_str,
+                .tolerance = "-",
+                .max_diff_str = "ws_err",
+                .passed = false,
+                .skipped = false,
+                .cached = false,
+                .error_detail = "zig_set_workspace failed",
+                .rerun_cmd = rerun_cmd,
+            };
+        }
+        // Pass None for the optional workspace tensor so the host-configured cuBLAS-style workspace is exercised.
+        prepared.ffi_args[widx] = .{ .type_index = bind.kTVMFFINone, .zero_padding = 0, .payload = .{ .v_uint64 = 0 } };
+    }
+
     var res = bind.TVMFFIAny{ .type_index = bind.kTVMFFINone, .zero_padding = 0, .payload = .{ .v_uint64 = 0 } };
     const rc = fn_op(null, &prepared.ffi_args, @intCast(prepared.ffi_args.len), &res);
     if (rc != 0) {
@@ -1429,144 +1633,83 @@ fn verifyOneCase(
         };
     };
 
-    const is_split_k = if (comptime @hasDecl(Op, "isSplitK")) Op.isSplitK(dev, prepared.params) else false;
+    const is_split_k = if (comptime @hasDecl(Op, "isSplitK")) Op.isSplitK(dev, prepared.params, explicit_ws_bytes) else false;
+    var summary = try compareOutputsAgainstRef(
+        Op,
+        case,
+        prepared.out_tensors,
+        cuda,
+        case_ref_dir,
+        is_split_k,
+        "",
+        io,
+        gpa,
+        report_arena,
+    );
 
-    const Params = Op.Params;
-    const s_info = @typeInfo(Params).@"struct";
-
-    var all_passed = true;
-    var tol_summary: []const u8 = "-";
-    var max_diff_summary: []const u8 = "0";
-    var err_detail: ?[]const u8 = null;
-    var fail_heatmap: ?ref_compare.Heatmap2D = null;
-    var worst_abs: f64 = -1.0;
-    var worst_ulp: u64 = 0;
-
-    inline for (s_info.field_names, s_info.field_types, 0..) |fname, ft, idx| {
-        const k = comptime tl.ParamKind.fromZigType(ft);
-        if (k == .mut_tensor or k == .opt_mut_tensor) {
-            if (@field(case.tolerances, fname)) |out_tol| {
-                const eff_tol = if (is_split_k) (out_tol.on_split_k orelse out_tol.default) else out_tol.default;
-                if (std.mem.eql(u8, tol_summary, "-")) {
-                    tol_summary = try formatToleranceShort(report_arena, eff_tol);
+    // Second pass for optional-workspace ops: verify strict 0-byte workspace behavior on GPU.
+    if (summary.all_passed and opt_ws_idx != null) {
+        _ = zig_set_workspace(0, 0, 0);
+        const s_info = @typeInfo(Op.Params).@"struct";
+        inline for (s_info.field_names, s_info.field_types, 0..) |fname, ft, idx| {
+            const k = comptime tl.ParamKind.fromZigType(ft);
+            if ((k == .mut_tensor or k == .opt_mut_tensor) and @field(case.tolerances, fname) != null) {
+                if (prepared.out_tensors[idx]) |ot| {
+                    if (!ot.dl.isCpu() and ot.alloc_bytes > 0) {
+                        _ = cuda.cuMemsetD8(ot.dev_ptr, 0, ot.alloc_bytes);
+                    }
                 }
-
-                if (prepared.out_tensors[idx]) |ot| check_field: {
-                    const raw_len = ot.alloc_bytes;
-                    const raw_host = try gpa.alloc(u8, raw_len);
-                    defer gpa.free(raw_host);
-
-                    if (raw_len > 0) {
-                        if (ot.dl.isCpu()) {
-                            @memcpy(raw_host, ot.host_buf.?[0..raw_len]);
-                        } else {
-                            if (cuda.cuMemcpyDtoH(raw_host.ptr, ot.dev_ptr, raw_len) != CUDA_SUCCESS) {
-                                all_passed = false;
-                                if (err_detail == null) {
-                                    err_detail = try std.fmt.allocPrint(report_arena, "output '{s}': cuMemcpyDtoH failed", .{fname});
-                                }
-                                max_diff_summary = "dtoh_err";
-                                break :check_field;
-                            }
-                        }
-                    }
-
-                    const dims_arr = ot.dimsU64();
-                    const dims_slice = dims_arr[0..@intCast(ot.dl.ndim)];
-                    const got_contig = try compactStridedToRowMajor(
-                        gpa,
-                        ot.element_type,
-                        dims_slice,
-                        ot.strides[0..dims_slice.len],
-                        ot.has_custom_strides,
-                        raw_host,
-                    );
-                    defer gpa.free(got_contig);
-
-                    var cmp = ref_compare.compareAgainstCache(
-                        gpa,
-                        io,
-                        case_ref_dir,
-                        fname,
-                        ot.element_type,
-                        dims_slice,
-                        got_contig,
-                        out_tol,
-                        is_split_k,
-                    ) catch |err| {
-                        all_passed = false;
-                        if (err_detail == null) {
-                            err_detail = try std.fmt.allocPrint(
-                                report_arena,
-                                "output '{s}' ref compare error at {s}: {s}",
-                                .{ fname, case_ref_dir, @errorName(err) },
-                            );
-                        }
-                        max_diff_summary = "ref_err";
-                        break :check_field;
-                    };
-                    defer cmp.deinit(gpa);
-
-                    if (cmp.max_ulp_diff >= worst_ulp and (eff_tol == .ulp or eff_tol == .ulp_split or eff_tol == .bitwise)) {
-                        worst_ulp = cmp.max_ulp_diff;
-                        max_diff_summary = if (eff_tol == .bitwise and cmp.passed)
-                            "0"
-                        else
-                            try std.fmt.allocPrint(report_arena, "{d} ulp", .{cmp.max_ulp_diff});
-                    } else if (cmp.max_abs_diff > worst_abs) {
-                        worst_abs = cmp.max_abs_diff;
-                        max_diff_summary = try std.fmt.allocPrint(report_arena, "{e:.2}", .{cmp.max_abs_diff});
-                    }
-
-                    if (!cmp.passed) {
-                        all_passed = false;
-                        if (err_detail == null) {
-                            const coords_str = try formatCoords(report_arena, cmp.first_bad_coords, cmp.ndim);
-                            if (cmp.hash_only_mismatch) {
-                                err_detail = try std.fmt.allocPrint(
-                                    report_arena,
-                                    "output '{s}' ({s}): bitwise SHA-256 mismatch (no .bin cached)",
-                                    .{ fname, cmp.tolerance_label },
-                                );
-                            } else {
-                                err_detail = try std.fmt.allocPrint(
-                                    report_arena,
-                                    "output '{s}' ({s}): {d}/{d} mismatches (non_finite={d}), max_abs={e:.3}, max_ulp={d}, first@{s}: got={d:.6} (0x{x}) ref={d:.6} (0x{x})",
-                                    .{
-                                        fname,
-                                        cmp.tolerance_label,
-                                        cmp.mismatch_count,
-                                        cmp.total_elements,
-                                        cmp.non_finite_count,
-                                        cmp.max_abs_diff,
-                                        cmp.max_ulp_diff,
-                                        coords_str,
-                                        cmp.first_got_f64,
-                                        cmp.first_got_bits,
-                                        cmp.first_ref_f64,
-                                        cmp.first_ref_bits,
-                                    },
-                                );
-                            }
-                        }
-                        if (fail_heatmap == null) {
-                            if (cmp.heatmap) |hm| {
-                                fail_heatmap = .{
-                                    .width = hm.width,
-                                    .height = hm.height,
-                                    .max_val = hm.max_val,
-                                    .values = try report_arena.dupe(f32, hm.values),
-                                };
-                            }
-                        }
-                    }
-                } else {
-                    all_passed = false;
-                    if (err_detail == null) {
-                        err_detail = try std.fmt.allocPrint(report_arena, "output '{s}' has tolerance but resolved layout was null", .{fname});
-                    }
-                    max_diff_summary = "missing_out";
-                }
+            }
+        }
+        var res0 = bind.TVMFFIAny{ .type_index = bind.kTVMFFINone, .zero_padding = 0, .payload = .{ .v_uint64 = 0 } };
+        const rc0 = fn_op(null, &prepared.ffi_args, @intCast(prepared.ffi_args.len), &res0);
+        if (rc0 != 0) {
+            const err_msg = std.mem.span(zig_last_error());
+            const allowed = opMayRequireWorkspaceAtZero(op_name, dev) and std.mem.eql(u8, err_msg, "WorkspaceRequired");
+            if (!allowed) {
+                summary.all_passed = false;
+                summary.max_diff_summary = "ws0_err";
+                summary.err_detail = try std.fmt.allocPrint(
+                    report_arena,
+                    "[ws=0] __tvm_ffi_{s} returned {d}: {s}",
+                    .{ op_name, rc0, err_msg },
+                );
+            }
+        } else {
+            cuda.sync() catch |err| {
+                return .{
+                    .op_name = op_name,
+                    .family = family_name,
+                    .case_id = case.id,
+                    .shape_str = shape_str,
+                    .tolerance = summary.tol_summary,
+                    .max_diff_str = "sync_err",
+                    .passed = false,
+                    .skipped = false,
+                    .cached = false,
+                    .error_detail = try std.fmt.allocPrint(report_arena, "[ws=0] cuCtxSynchronize failed: {s}", .{@errorName(err)}),
+                    .rerun_cmd = rerun_cmd,
+                };
+            };
+            const is_split_k0 = if (comptime @hasDecl(Op, "isSplitK")) Op.isSplitK(dev, prepared.params, 0) else false;
+            if (is_split_k0) {
+                summary.all_passed = false;
+                summary.max_diff_summary = "ws0_sk";
+                summary.err_detail = "[ws=0] isSplitK returned true at 0-byte workspace";
+            } else {
+                const s0 = try compareOutputsAgainstRef(
+                    Op,
+                    case,
+                    prepared.out_tensors,
+                    cuda,
+                    case_ref_dir,
+                    false,
+                    "[ws=0] ",
+                    io,
+                    gpa,
+                    report_arena,
+                );
+                if (!s0.all_passed) summary = s0;
             }
         }
     }
@@ -1576,14 +1719,14 @@ fn verifyOneCase(
         .family = family_name,
         .case_id = case.id,
         .shape_str = shape_str,
-        .tolerance = tol_summary,
-        .max_diff_str = max_diff_summary,
-        .passed = all_passed,
+        .tolerance = summary.tol_summary,
+        .max_diff_str = summary.max_diff_summary,
+        .passed = summary.all_passed,
         .skipped = false,
         .cached = false,
-        .error_detail = err_detail,
+        .error_detail = summary.err_detail,
         .rerun_cmd = rerun_cmd,
-        .heatmap = fail_heatmap,
+        .heatmap = summary.fail_heatmap,
     };
 }
 

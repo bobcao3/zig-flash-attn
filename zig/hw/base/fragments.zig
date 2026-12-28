@@ -549,7 +549,7 @@ pub fn storeLseRow(
     }
     const lane = thread.lane();
     const warp_first = row - lane;
-    const clamp = nvptx.ShuffleClamp.fromWidth(.idx, 32);
+    const clamp = comptime nvptx.ShuffleClamp.fromWidth(.idx, 32);
     var quad: @Vector(4, f32) = undefined;
     inline for (0..4) |element_index| {
         const element: u32 = element_index;

@@ -16,8 +16,8 @@ pub const modules: []const ops.Module = &.{.{
     .family = .elementwise,
     .arch = 80,
     .kernels = &.{
-        .{ .name = kernelName(.bf16), .launch = launch },
-        .{ .name = kernelName(.f32), .launch = launch },
+        .{ .name = kernelName(.bf16), .abi = .axpby, .launch = launch },
+        .{ .name = kernelName(.f32), .abi = .axpby, .launch = launch },
     },
 }};
 

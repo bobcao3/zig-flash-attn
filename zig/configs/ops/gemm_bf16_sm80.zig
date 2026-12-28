@@ -2,6 +2,28 @@ const std = @import("std");
 const ops = @import("root.zig");
 
 pub const Kind = enum { store_bf16, store_f32, gated };
+pub const Activation = ops.Activation;
+
+pub const ModuleSpec = struct {
+    kind: Kind,
+    activation: Activation = .none,
+};
+
+pub const module_specs = [_]ModuleSpec{
+    .{ .kind = .store_bf16, .activation = .none },
+    .{ .kind = .store_bf16, .activation = .silu },
+    .{ .kind = .store_bf16, .activation = .gelu_tanh },
+    .{ .kind = .store_bf16, .activation = .gelu },
+    .{ .kind = .store_f32, .activation = .none },
+    .{ .kind = .gated, .activation = .none },
+    .{ .kind = .gated, .activation = .silu },
+    .{ .kind = .gated, .activation = .gelu_tanh },
+    .{ .kind = .gated, .activation = .gelu },
+};
+
+fn activationSuffix(comptime activation: Activation) []const u8 {
+    return if (activation == .none) "" else "_" ++ @tagName(activation);
+}
 
 pub const Tiling = struct {
     tile_m: u32,
@@ -115,8 +137,12 @@ pub const few_rows: []const FewRows = &.{
     .{ .max_m = 32, .warps = 8, .warp_k = 64 },
 };
 
-pub fn fewRowsName(comptime kind: Kind, comptime shape: FewRows) []const u8 {
-    return std.fmt.comptimePrint("gemm_bf16_{s}_m{d}", .{ @tagName(kind), shape.max_m });
+pub fn fewRowsName(comptime kind: Kind, comptime activation: Activation, comptime shape: FewRows) []const u8 {
+    return std.fmt.comptimePrint("gemm_bf16_{s}{s}_m{d}", .{
+        @tagName(kind),
+        activationSuffix(activation),
+        shape.max_m,
+    });
 }
 
 pub fn tilingsOf(comptime kind: Kind) []const Tiling {
@@ -139,12 +165,20 @@ pub fn tilingsOf(comptime kind: Kind) []const Tiling {
     };
 }
 
-pub fn kernelName(comptime kind: Kind, comptime tiling: Tiling) []const u8 {
-    return std.fmt.comptimePrint("gemm_bf16_{s}_{d}x{d}x{d}", .{
+pub fn kernelName(comptime kind: Kind, comptime activation: Activation, comptime tiling: Tiling) []const u8 {
+    return std.fmt.comptimePrint("gemm_bf16_{s}{s}_{d}x{d}x{d}", .{
         @tagName(kind),
+        activationSuffix(activation),
         tiling.tile_m,
         tiling.tile_n,
         tiling.tile_k,
+    });
+}
+
+pub fn moduleName(comptime spec: ModuleSpec) []const u8 {
+    return std.fmt.comptimePrint("gemm_bf16_{s}{s}_sm80", .{
+        @tagName(spec.kind),
+        activationSuffix(spec.activation),
     });
 }
 
@@ -162,35 +196,56 @@ fn launch(comptime tiling: Tiling) ops.Launch {
     };
 }
 
-pub const modules: []const ops.Module = &.{.{
-    .name = "gemm_bf16_sm80",
-    .source = "gemm_bf16_sm80",
-    .export_path = "zig/kernels/exports/sm80/gemm_bf16.zig",
-    .family = .gemm_mma_sync,
-    .arch = 80,
-    .kernels = kernels: {
-        var list: []const ops.Kernel = &.{};
-        for (std.enums.values(Kind)) |kind| {
-            for (tilingsOf(kind)) |tiling| {
-                list = list ++ .{ops.Kernel{
-                    .name = kernelName(kind, tiling),
-                    .launch = launch(tiling),
-                }};
-            }
-            for (few_rows) |shape| {
-                list = list ++ .{ops.Kernel{
-                    .name = fewRowsName(kind, shape),
-                    .launch = .{
-                        .threads = shape.threads(),
-                        .shared_bytes = shape.sharedBytes(),
-                        .tile_m = shape.max_m,
-                        .tile_n = few_rows_b_rows,
-                        .tile_k = shape.warp_k,
-                        .max_splits = 1,
-                    },
-                }};
-            }
-        }
-        break :kernels list;
-    },
-}};
+fn specKernels(comptime spec: ModuleSpec) []const ops.Kernel {
+    const ts = tilingsOf(spec.kind);
+    const kind_abi: ops.abi.Kind = switch (spec.kind) {
+        .store_bf16 => .sm80_bf16,
+        .store_f32 => .sm80_f32,
+        .gated => .sm80_gated,
+    };
+    var list: [ts.len + few_rows.len]ops.Kernel = undefined;
+    var i: usize = 0;
+    for (ts) |tiling| {
+        list[i] = .{
+            .name = kernelName(spec.kind, spec.activation, tiling),
+            .abi = kind_abi,
+            .launch = launch(tiling),
+        };
+        i += 1;
+    }
+    for (few_rows) |shape| {
+        list[i] = .{
+            .name = fewRowsName(spec.kind, spec.activation, shape),
+            .abi = kind_abi,
+            .launch = .{
+                .threads = shape.threads(),
+                .shared_bytes = shape.sharedBytes(),
+                .tile_m = shape.max_m,
+                .tile_n = few_rows_b_rows,
+                .tile_k = shape.warp_k,
+                .max_splits = 1,
+            },
+        };
+        i += 1;
+    }
+    const final = list;
+    return &final;
+}
+
+pub const modules: []const ops.Module = modules: {
+    @setEvalBranchQuota(200_000);
+    var list: [module_specs.len]ops.Module = undefined;
+    for (module_specs, 0..) |spec, index| {
+        list[index] = .{
+            .name = moduleName(spec),
+            .source = "gemm_bf16_sm80",
+            .export_path = "zig/kernels/exports/sm80/gemm_bf16.zig",
+            .family = .gemm_mma_sync,
+            .variant = index,
+            .arch = 80,
+            .kernels = specKernels(spec),
+        };
+    }
+    const final = list;
+    break :modules &final;
+};

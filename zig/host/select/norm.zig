@@ -3,6 +3,7 @@
 
 const std = @import("std");
 const configs = @import("configs");
+const abi = configs.ops.abi;
 const types = @import("types.zig");
 
 const rms_norm = configs.ops.rms_norm;
@@ -26,7 +27,7 @@ pub const Fp8Scaling = enum(i64) {
 };
 
 pub const RmsNormPlan = struct {
-    kernel_id: u16,
+    kernel: types.Kernel(abi.RmsNorm),
     instance_idx: u16,
     chunks_per_thread: u32,
     launch: types.LaunchConfig,
@@ -40,22 +41,20 @@ const max_sizes: usize = blk: {
     break :blk m;
 };
 
-const invalid_kernel_id: u16 = std.math.maxInt(u16);
-
 /// Comptime lookup table verifying every `rms_norm` kernel exists in `ops_kernels`.
-const kernel_id_table: [instances.len][max_sizes]u16 = blk: {
+const kernel_table: [instances.len][max_sizes]?types.Kernel(abi.RmsNorm) = blk: {
     @setEvalBranchQuota(2_000_000);
-    var table: [instances.len][max_sizes]u16 = @splat(@splat(invalid_kernel_id));
+    var table: [instances.len][max_sizes]?types.Kernel(abi.RmsNorm) = @splat(@splat(null));
     for (instances, 0..) |opts, i_idx| {
         const opts_sizes = sizesOf(opts);
         for (opts_sizes, 0..) |size, s_idx| {
-            table[i_idx][s_idx] = types.opsKernelId(kernelName(opts, size));
+            table[i_idx][s_idx] = types.kernel(.rms_norm, kernelName(opts, size));
         }
     }
     break :blk table;
 };
 
-/// Returns the total number of `rms_norm` kernels verified in `kernel_id_table`.
+/// Returns the total number of `rms_norm` kernels verified in `kernel_table`.
 pub const verified_kernel_count: usize = blk: {
     var total: usize = 0;
     for (instances) |opts| {
@@ -64,8 +63,8 @@ pub const verified_kernel_count: usize = blk: {
     break :blk total;
 };
 
-pub fn lookupKernelId(instance_idx: u16, size_idx: usize) u16 {
-    return kernel_id_table[instance_idx][size_idx];
+pub fn lookupKernel(instance_idx: u16, size_idx: usize) types.Kernel(abi.RmsNorm) {
+    return kernel_table[instance_idx][size_idx].?;
 }
 
 pub fn findInstance(opts: Options) ?u16 {
@@ -220,7 +219,7 @@ pub fn selectRmsNorm(
             0,
     };
     return .{
-        .kernel_id = lookupKernelId(instance_idx, chosen.size_idx),
+        .kernel = lookupKernel(instance_idx, chosen.size_idx),
         .instance_idx = instance_idx,
         .chunks_per_thread = chosen.size.chunks_per_thread,
         .launch = .{
@@ -243,17 +242,16 @@ pub fn ropeWidth(rope_numel: u64, rows: u64, head_dim: u64) !u32 {
 }
 
 pub const QkRmsNormRopePlan = struct {
-    kernel_id: u16,
+    kernel: types.Kernel(abi.QkRope),
     launch: types.LaunchConfig,
 };
 
-fn qkRmsNormRopeKernelId(head_dim: i64) !u16 {
-    return switch (head_dim) {
-        64 => types.opsKernelId("qk_rms_norm_rope_d64"),
-        128 => types.opsKernelId("qk_rms_norm_rope_d128"),
-        256 => types.opsKernelId("qk_rms_norm_rope_d256"),
-        else => error.UnsupportedHeadDim,
-    };
+fn qkRmsNormRopeKernel(head_dim: i64) !types.Kernel(abi.QkRope) {
+    const cfg = configs.ops.qk_rms_norm_rope;
+    inline for (cfg.head_dims) |d| {
+        if (head_dim == d) return types.kernel(.qk_rms_norm_rope, cfg.kernelName(d));
+    }
+    return error.UnsupportedHeadDim;
 }
 
 pub fn selectQkRmsNormRope(
@@ -264,13 +262,13 @@ pub fn selectQkRmsNormRope(
 ) !QkRmsNormRopePlan {
     const gen = dev.smGen() orelse return error.UnsupportedArch;
     if (!gen.resources().has_fp8) return error.UnsupportedArch;
-    const kernel_id = try qkRmsNormRopeKernelId(head_dim);
+    const kernel = try qkRmsNormRopeKernel(head_dim);
     _ = try types.toU32(rows);
     _ = try types.toU32(attn_dim);
     if (attn_dim % @as(u64, @intCast(head_dim)) != 0) return error.InvalidAttnDimAlignment;
     const gx = try types.chunkGrid(rows * 3 * (attn_dim / 8), qk_rope_threads);
     return .{
-        .kernel_id = kernel_id,
+        .kernel = kernel,
         .launch = .{
             .grid = .{ gx, 1, 1 },
             .block = .{ qk_rope_threads, 1, 1 },

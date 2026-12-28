@@ -63,6 +63,7 @@ comptime {
 
 const FnCuInit = *const fn (u32) callconv(.c) CUresult;
 const FnCuDeviceGetAttribute = *const fn (*i32, i32, CUdevice) callconv(.c) CUresult;
+const FnCuDeviceGetName = *const fn ([*]u8, i32, CUdevice) callconv(.c) CUresult;
 const FnCuDevicePrimaryCtxRetain = *const fn (*CUcontext, CUdevice) callconv(.c) CUresult;
 const FnCuCtxPushCurrent = *const fn (CUcontext) callconv(.c) CUresult;
 const FnCuCtxPopCurrent = *const fn (*CUcontext) callconv(.c) CUresult;
@@ -93,6 +94,7 @@ const FnCuTensorMapEncodeTiled = *const fn (
 pub const Driver = struct {
     cuInit: FnCuInit,
     cuDeviceGetAttribute: FnCuDeviceGetAttribute,
+    cuDeviceGetName: ?FnCuDeviceGetName,
     cuDevicePrimaryCtxRetain: FnCuDevicePrimaryCtxRetain,
     cuCtxPushCurrent: FnCuCtxPushCurrent,
     cuCtxPopCurrent: FnCuCtxPopCurrent,
@@ -142,6 +144,7 @@ pub fn get() !*const Driver {
             init_state.store(3, .release);
             return error.CudaDriverSymbolMissing;
         },
+        .cuDeviceGetName = sym(FnCuDeviceGetName, lib, "cuDeviceGetName"),
         .cuDevicePrimaryCtxRetain = sym(FnCuDevicePrimaryCtxRetain, lib, "cuDevicePrimaryCtxRetain") orelse {
             init_state.store(3, .release);
             return error.CudaDriverSymbolMissing;
@@ -196,13 +199,24 @@ pub fn get() !*const Driver {
     return &g_driver;
 }
 
-pub fn launchArgs(comptime Args: type, func: CUfunction, cfg: types.LaunchConfig, stream: CUstream, args: Args) !void {
-    const field_names = @typeInfo(Args).@"struct".field_names;
-    var params: [field_names.len]?*anyopaque = undefined;
-    inline for (field_names, 0..) |fname, i| {
-        params[i] = @ptrCast(@constCast(&@field(args, fname)));
-    }
-    try launch(func, cfg, &params, stream);
+/// Zero-cost typed CUDA function handle bound to its host-device ABI struct `Args`.
+pub fn Function(comptime Args: type) type {
+    return struct {
+        raw: CUfunction,
+
+        pub const Abi = Args;
+
+        pub fn launch(self: @This(), cfg: types.LaunchConfig, stream: CUstream, args: Args) !void {
+            const field_names = @typeInfo(Args).@"struct".field_names;
+            var params: [field_names.len]?*anyopaque = undefined;
+            inline for (field_names, 0..) |fname, i| {
+                params[i] = @ptrCast(@constCast(&@field(args, fname)));
+            }
+            try @This().launchRaw(self.raw, cfg, &params, stream);
+        }
+
+        const launchRaw = @import("driver.zig").launch;
+    };
 }
 
 pub fn launch(

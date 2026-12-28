@@ -48,7 +48,7 @@ pub const SmGen = enum(u8) {
     }
 
     pub fn resources(self: SmGen) ArchResources {
-        return arch_resources[@intFromEnum(self)];
+        return arch_resources[@backingInt(self)];
     }
 };
 
@@ -233,6 +233,9 @@ pub const DeviceInfo = struct {
     max_shared_mem_per_sm: u32,
     l2_cache_bytes: u32,
     has_tma: bool,
+    /// True when FP8 `QMMA.16832.F32` executes at full Tensor Core rate (workstation/datacenter `sm_89` and `sm_90+`).
+    /// False on consumer GeForce `sm_89` where `QMMA.F32` is half-rate relative to `QMMA.F16`.
+    fp8_f32_full_rate: bool = true,
 
     pub fn smGen(self: DeviceInfo) ?SmGen {
         return SmGen.fromSmArch(self.sm_arch);
@@ -249,6 +252,10 @@ pub const DeviceInfo = struct {
     }
 
     pub fn synthetic(sm_arch: u32, sm_count: u32) DeviceInfo {
+        return syntheticWithRate(sm_arch, sm_count, true);
+    }
+
+    pub fn syntheticWithRate(sm_arch: u32, sm_count: u32, fp8_f32_full_rate: bool) DeviceInfo {
         const major = sm_arch / 10;
         const minor = sm_arch % 10;
         const res_opt = SmGen.fromSmArch(sm_arch);
@@ -266,6 +273,7 @@ pub const DeviceInfo = struct {
             .max_shared_mem_per_sm = smem_per_sm,
             .l2_cache_bytes = l2,
             .has_tma = has_tma,
+            .fp8_f32_full_rate = fp8_f32_full_rate,
         };
     }
 };
@@ -387,6 +395,7 @@ pub const OpsModuleEntry = struct {
 pub const OpsKernelEntry = struct {
     module_idx: u16,
     name: [:0]const u8,
+    abi: configs.ops.abi.Kind,
     arch: u32,
     family: OpsFamily,
     launch: OpsLaunch,
@@ -395,14 +404,14 @@ pub const OpsKernelEntry = struct {
 pub const ops_module_count: usize = configs.ops.modules.len;
 
 pub const ops_kernel_count: usize = blk: {
-    @setEvalBranchQuota(400_000);
+    @setEvalBranchQuota(4_000_000);
     var total: usize = 0;
     for (configs.ops.modules) |m| total += m.kernels.len;
     break :blk total;
 };
 
 pub const ops_modules: [ops_module_count]OpsModuleEntry = blk: {
-    @setEvalBranchQuota(400_000);
+    @setEvalBranchQuota(4_000_000);
     var mods: [ops_module_count]OpsModuleEntry = undefined;
     var k_cursor: usize = 0;
     for (configs.ops.modules, 0..) |m, mi| {
@@ -419,7 +428,7 @@ pub const ops_modules: [ops_module_count]OpsModuleEntry = blk: {
 };
 
 pub const ops_kernels: [ops_kernel_count]OpsKernelEntry = blk: {
-    @setEvalBranchQuota(400_000);
+    @setEvalBranchQuota(4_000_000);
     var ks: [ops_kernel_count]OpsKernelEntry = undefined;
     var k_cursor: usize = 0;
     for (configs.ops.modules, 0..) |m, mi| {
@@ -427,6 +436,7 @@ pub const ops_kernels: [ops_kernel_count]OpsKernelEntry = blk: {
             ks[k_cursor] = .{
                 .module_idx = @intCast(mi),
                 .name = std.fmt.comptimePrint("{s}", .{k.name}),
+                .abi = k.abi,
                 .arch = m.arch,
                 .family = m.family,
                 .launch = k.launch,
@@ -437,15 +447,39 @@ pub const ops_kernels: [ops_kernel_count]OpsKernelEntry = blk: {
     break :blk ks;
 };
 
-/// Comptime kernel lookup by exact symbol name; fails compilation if the symbol does not exist.
-pub fn opsKernelId(comptime symbol_name: []const u8) u16 {
-    return comptime blk: {
-        @setEvalBranchQuota(400_000);
-        for (ops_kernels, 0..) |k, i| {
-            if (std.mem.eql(u8, k.name, symbol_name)) break :blk @intCast(i);
+/// Branded handle to an operator kernel whose host-to-device argument contract is `Args`.
+/// Can only be minted from `configs.ops` via `kernel(source, name)` so host launchers cannot
+/// pass a mismatched ABI struct or an unrelated kernel.
+pub fn Kernel(comptime Args: type) type {
+    const expected = comptime configs.ops.abi.Kind.of(Args);
+    return struct {
+        id: u16,
+
+        pub const Abi = Args;
+        pub const abi_kind = expected;
+
+        pub inline fn entry(self: @This()) OpsKernelEntry {
+            return ops_kernels[self.id];
         }
-        @compileError("Unknown ops kernel symbol: " ++ symbol_name);
+
+        pub inline fn launch(self: @This()) OpsLaunch {
+            return ops_kernels[self.id].launch;
+        }
+
+        pub inline fn name(self: @This()) [:0]const u8 {
+            return ops_kernels[self.id].name;
+        }
     };
+}
+
+/// Resolves a kernel within one `configs.ops.Source` and returns a handle branded with the
+/// kernel's authoritative ABI struct from `configs.ops`.
+pub fn kernel(
+    comptime source: configs.ops.Source,
+    comptime symbol_name: []const u8,
+) Kernel(configs.ops.findInSource(source, symbol_name).abi.Struct()) {
+    const found = comptime configs.ops.findInSource(source, symbol_name);
+    return .{ .id = found.index };
 }
 
 pub fn ceilDiv(a: anytype, b: anytype) @TypeOf(a) {
@@ -455,13 +489,6 @@ pub fn ceilDiv(a: anytype, b: anytype) @TypeOf(a) {
 
 pub fn alignUp(a: anytype, alignment: anytype) @TypeOf(a) {
     return ceilDiv(a, alignment) * alignment;
-}
-
-pub fn findOpsKernelByName(symbol_name: []const u8) ?u16 {
-    for (ops_kernels, 0..) |k, i| {
-        if (std.mem.eql(u8, k.name, symbol_name)) return @intCast(i);
-    }
-    return null;
 }
 
 pub fn toU32(v: u64) !u32 {

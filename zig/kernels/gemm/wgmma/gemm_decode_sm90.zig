@@ -44,6 +44,7 @@ const Problem = struct {
 pub fn Kernel(comptime variant: Variant) type {
     return struct {
         const tokens = variant.tokens;
+        const block_scaled = variant.blockScaled();
         const Ring = pipeline.Pipeline(variant.stages(), .cta);
         const weight_bytes = weight_rows * k_block;
         const stage_bytes = variant.stageBytes();
@@ -226,7 +227,7 @@ pub fn Kernel(comptime variant: Variant) type {
                 const column = row + 8 * @as(u32, half);
                 if (column < problem.n) {
                     var weight: f32 = 1;
-                    if (!variant.blockScaled()) {
+                    if (!block_scaled) {
                         const s_w: [*]addrspace(.global) const f32 = @ptrFromInt(problem.s_w);
                         weight = nvptx.cache.loadNonCoherent(.cache_all_levels, &s_w[column]);
                     }
@@ -236,7 +237,7 @@ pub fn Kernel(comptime variant: Variant) type {
                             const t = token + 8 * @as(u32, step) + @as(u32, e);
                             if (t < problem.m) {
                                 var x = sums[4 * step + 2 * half + e];
-                                if (!variant.blockScaled()) {
+                                if (!block_scaled) {
                                     const s_a: [*]addrspace(.global) const f32 = @ptrFromInt(problem.s_a);
                                     x = x * nvptx.cache.loadNonCoherent(.cache_all_levels, &s_a[t]) * weight;
                                 }

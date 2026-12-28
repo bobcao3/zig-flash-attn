@@ -11,6 +11,7 @@ const ops_table = @import("ops_table.zig");
 const rng = @import("../rng/randn.zig");
 const device = @import("../cuda/device.zig");
 const registry = @import("../cuda/registry.zig");
+const workspace = @import("../cuda/workspace.zig");
 
 const bound_ops = blk: {
     @setEvalBranchQuota(50_000);
@@ -32,6 +33,34 @@ comptime {
 
 export fn zig_set_cubin_dir(path: [*:0]const u8) callconv(.c) c_int {
     return registry.setCubinDir(path);
+}
+
+export fn zig_set_workspace(device_id: i32, ptr: u64, bytes: u64) callconv(.c) c_int {
+    workspace.set(device_id, ptr, bytes) catch |err| {
+        bind.setLastError(@errorName(err).ptr);
+        return -1;
+    };
+    return 0;
+}
+
+export fn zig_set_stream_workspace(device_id: i32, stream: ?*anyopaque, ptr: u64, bytes: u64) callconv(.c) c_int {
+    workspace.setForStream(device_id, stream, ptr, bytes) catch |err| {
+        bind.setLastError(@errorName(err).ptr);
+        return -1;
+    };
+    return 0;
+}
+
+export fn zig_clear_stream_workspace(device_id: i32, stream: ?*anyopaque) callconv(.c) c_int {
+    workspace.clearForStream(device_id, stream) catch |err| {
+        bind.setLastError(@errorName(err).ptr);
+        return -1;
+    };
+    return 0;
+}
+
+export fn zig_get_workspace_bytes(device_id: i32, stream: ?*anyopaque) callconv(.c) u64 {
+    return workspace.get(device_id, stream).bytes;
 }
 
 export fn zig_randn_cpu(

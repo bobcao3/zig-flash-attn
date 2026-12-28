@@ -6,6 +6,7 @@ const driver = @import("../cuda/driver.zig");
 const device = @import("../cuda/device.zig");
 const registry = @import("../cuda/registry.zig");
 const tma = @import("../cuda/tma.zig");
+const workspace = @import("../cuda/workspace.zig");
 const types = @import("../select/types.zig");
 const sel = @import("../select/attn.zig");
 
@@ -474,19 +475,30 @@ pub fn launchAttnFwd(p: AttnFwdParams, stream: bind.CUstream) !void {
     const window: sel.Window = .{ .left = wl, .right = wr };
     const facts = sel.ShapeFacts.init(varlen, batch, row_q, row_k, num_head_q, num_head_kv, head_dim, p.max_seqlen_q, p.max_seqlen_k);
 
-    const mod_idx = try sel.selectAttnFwd(dev, facts, window, null);
-    const entry = types.attn_modules[mod_idx];
-    const info = entry.launch;
-    const func = try registry.getAttnFunction(dev_id, mod_idx, .fwd);
+    const raw_ws = try workspace.resolve(dev_id, stream, p.workspace);
+    const ws_aligned = if (raw_ws.bytes > 0) types.alignUp(raw_ws.ptr, sel.workspace_align) else 0;
+    const ws_pad = if (raw_ws.bytes > 0) ws_aligned - raw_ws.ptr else 0;
+    const ws_budget = if (raw_ws.bytes > ws_pad) raw_ws.bytes - ws_pad else 0;
+    const ws_base = if (ws_budget > 0) ws_aligned else 0;
+
+    var mod_idx = try sel.selectAttnFwd(dev, facts, window, null, ws_budget);
+    var entry = types.attn_modules[mod_idx];
+    var info = entry.launch;
+    var func = try registry.getAttnFunction(dev_id, mod_idx, .fwd);
     const bps: u32 = if (info.split_kv != 0)
         driver.occupancyMaxActiveBlocks(func, info.threads, info.shared_bytes)
     else
         1;
-    const ws_layout = sel.computeFwdWorkspace(dev, info, facts, window, bps);
-    const ws_base: u64 = if (p.workspace) |w| w.dl.addr() else 0;
-    if (ws_layout.total_bytes > 0 and p.workspace == null) return error.WorkspaceRequired;
-    if (p.workspace) |w| {
-        if (w.dl.nbytes() < ws_layout.total_bytes) return error.WorkspaceTooSmall;
+    var ws_layout = sel.computeFwdWorkspace(dev, info, facts, window, bps, ws_budget);
+    if (info.split_kv != 0 and !ws_layout.has_split_kv) {
+        mod_idx = try sel.selectAttnFwd(dev, facts, window, bps, ws_budget);
+        entry = types.attn_modules[mod_idx];
+        info = entry.launch;
+        func = try registry.getAttnFunction(dev_id, mod_idx, .fwd);
+        ws_layout = sel.computeFwdWorkspace(dev, info, facts, window, 1, ws_budget);
+    }
+    if (ws_layout.total_bytes > ws_budget) {
+        return if (ws_budget == 0) error.WorkspaceRequired else error.WorkspaceTooSmall;
     }
 
     const cu_q: u64 = if (p.cu_seqlens_q) |t| t.dl.addr() else 0;
@@ -729,11 +741,12 @@ pub fn launchAttnBwd(p: AttnBwdParams, stream: bind.CUstream) !void {
     const window: sel.Window = .{ .left = wl, .right = wr };
     const facts = sel.ShapeFacts.init(varlen, batch, row_q, row_k, num_head_q, num_head_kv, head_dim, p.max_seqlen_q, p.max_seqlen_k);
 
-    const mod_idx = try sel.selectAttnBwd(dev, facts, window);
+    const ws_bytes = p.workspace.dl.nbytes();
+    const mod_idx = try sel.selectAttnBwd(dev, facts, window, ws_bytes);
     const entry = types.attn_modules[mod_idx];
     const info = entry.launch;
-    const ws = sel.computeBwdWorkspace(dev, info, facts, window);
-    if (p.workspace.dl.nbytes() < ws.total_bytes) return error.WorkspaceTooSmall;
+    const ws = sel.computeBwdWorkspace(dev, info, facts, window, ws_bytes);
+    if (ws_bytes < ws.total_bytes) return error.WorkspaceTooSmall;
 
     const ws_base = p.workspace.dl.addr();
     const lse_log2_ptr = ws_base + ws.lse_log2_off;
@@ -1263,8 +1276,9 @@ pub fn launchInterSeqAttnFwd(p: InterSeqAttnFwdParams, stream: bind.CUstream) !v
     const bps = driver.occupancyMaxActiveBlocks(func, info.threads, info.shared_bytes);
     const resident_ctas: u32 = dev.sm_count * @max(bps, 1);
 
-    const ws = sel.computeInterSeqFwdWorkspace(dev, info, choice.persistent, choice.packing, num_seq, total_q, head_dim, resident_ctas);
-    if (p.workspace.dl.nbytes() < ws.total_bytes) return error.WorkspaceTooSmall;
+    const ws_bytes = p.workspace.dl.nbytes();
+    const ws = sel.computeInterSeqFwdWorkspace(dev, info, choice.persistent, choice.packing, num_seq, total_q, head_dim, resident_ctas, ws_bytes);
+    if (ws_bytes < ws.total_bytes) return error.WorkspaceTooSmall;
     const ws_base = p.workspace.dl.addr();
 
     const win_sizes_ptr: u64 = if (p.window_sizes) |t| t.dl.addr() else 0;
