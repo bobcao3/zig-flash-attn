@@ -1,4 +1,6 @@
 .pixi/
+.pytest_cache/
+.venv/
 .zig-cache/
 .zigfa-ref-cache/
 reports/runs/

@@ -1,0 +1,45 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "zfa-diffusion"
+version = "0.1.0"
+description = "Qwen-Image-2.1 and Qwen-Image-2.1-Turbo DiT, ViT, and VLM encoders powered by zigfa"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "zigfa",
+    "torch>=2.16",
+    "torchvision",
+    "diffusers",
+    "transformers>=5.17",
+    "safetensors>=0.4",
+    "huggingface-hub>=0.25",
+    "accelerate>=1.0",
+    "pillow>=10.0",
+]
+
+[project.scripts]
+zfa-qwen-image-21 = "zfa_diffusion.cli:main_qwen_image_21"
+
+[dependency-groups]
+dev = [
+    "pytest>=8.0",
+]
+
+[tool.uv.sources]
+zigfa = { path = "../.." }
+diffusers = { git = "https://github.com/huggingface/diffusers.git" }
+
+[tool.setuptools]
+include-package-data = false
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+zfa_diffusion = ["py.typed"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
