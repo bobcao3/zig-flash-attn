@@ -8,8 +8,11 @@ pub const TensorMap = extern struct {
 
 pub const abi = @import("abi.zig");
 pub const raster = @import("raster.zig");
+pub const router = @import("router.zig");
+pub const moe = @import("moe.zig");
 pub const axpby = @import("axpby.zig");
 pub const randn = @import("randn.zig");
+pub const rms_norm_varlen = @import("rms_norm_varlen.zig");
 pub const rms_norm = @import("rms_norm.zig");
 pub const qk_rms_norm_rope = @import("qk_rms_norm_rope.zig");
 pub const quantize_fp8_linear = @import("quantize_fp8_linear.zig");
@@ -43,6 +46,7 @@ pub const GluActivation = enum(u32) {
 };
 
 pub const Family = enum {
+    moe,
     elementwise,
     norm,
     quantize,
@@ -88,9 +92,12 @@ pub const Module = struct {
 };
 
 pub const Source = enum {
+    router,
+    moe,
     axpby,
     randn,
     rms_norm,
+    rms_norm_varlen,
     qk_rms_norm_rope,
     quantize_fp8_linear,
     quantize_fp8_swizzled,
@@ -108,9 +115,12 @@ pub const Source = enum {
 
     pub fn modulesOf(comptime self: Source) []const Module {
         return switch (self) {
+            .router => &router.modules,
+            .moe => moe.modules,
             .axpby => axpby.modules,
             .randn => randn.modules,
             .rms_norm => rms_norm.modules,
+            .rms_norm_varlen => rms_norm_varlen.modules,
             .qk_rms_norm_rope => qk_rms_norm_rope.modules,
             .quantize_fp8_linear => quantize_fp8_linear.modules,
             .quantize_fp8_swizzled => quantize_fp8_swizzled.modules,

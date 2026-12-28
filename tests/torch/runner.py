@@ -109,7 +109,6 @@ _INT_TO_GEMM_ACT = {v: k for k, v in _ENUM_NAME_TO_INT["gemm_activation"].items(
 _INT_TO_FP8_SCALING = {v: k for k, v in _ENUM_NAME_TO_INT["fp8_scaling"].items()}
 
 _GLU_OPS = {"glu_quantize", "glu_bwd", "glu_quantize_mxfp8_bwd", "gemm_glu_quantize"}
-_ATTN_OPS = {"attn_fwd", "attn_bwd", "inter_seq_attn_fwd", "inter_seq_attn_bwd"}
 
 _DISPATCH_FORBIDDEN_RE = re.compile(
     r"(?:at::_ops::[^\n]*zfa|c10::Dispatcher[^\n]*zfa|aoti_torch_proxy_executor_call_function)"
@@ -515,6 +514,39 @@ def _unwrap_scalar(op_name: str, field_name: str, raw: Any) -> Any:
     return raw
 
 
+def _routing(recipe, device):
+    t, e, k = (recipe[key] for key in ("tokens", "experts", "top_k"))
+    m = t * k
+    align = recipe["alignment"]
+    slots = torch.arange(m)
+    ids = slots % (k if recipe["pattern"] == "concentrated" else e)
+    if recipe["pattern"] == "tagged":
+        ids = torch.tensor([2, 0, 0, 2])
+    weights = (2 ** (slots % 4)).float() if recipe["weights"] == "powers" else (1 + slots % 13).float() / 17
+    perm = ids.argsort(stable=True)
+    counts = ids.bincount(minlength=e)
+    padded = ((counts + align - 1) // align) * align
+    offsets = torch.cat((torch.zeros(1, dtype=torch.long), padded.cumsum(0)))
+    rows = slots + (offsets[:-1] - counts.cumsum(0) + counts)[ids[perm]]
+    order = torch.full((m + align * e,), -1, dtype=torch.long)
+    src = order.clone()
+    order[rows], src[rows] = perm, slots
+    inverse = torch.empty_like(slots)
+    inverse[perm] = rows
+    return {key: value.int().to(device) for key, value in dict(
+        padded_offsets=offsets, padded_order=order, gather_index=inverse, padded_to_src=src
+    ).items()} | {"combine_sorted": weights[perm].to(device)}
+
+
+def _view(tensor, spec):
+    if "view" not in spec:
+        return _apply_stride_override(tensor, spec.get("stride_override"))
+    view = spec["view"]
+    if tuple(tensor.shape) != tuple(view["shape"]):
+        raise ValueError("Parent shape mismatch")
+    return tensor.as_strided(_spec_shape(spec), view["strides"], view["offset"])
+
+
 def build_case_inputs(
     op_name: str,
     case: dict[str, Any],
@@ -552,7 +584,7 @@ def build_case_inputs(
         if "data" not in roles:
             raise ValueError(f"Case {case_id}: fp8_quantized group {pid!r} missing data field")
         data_fname, data_spec, data_init = roles["data"]
-        data_shape = _spec_shape(data_spec)
+        data_shape = tuple(data_spec.get("view", {}).get("shape", _spec_shape(data_spec)))
         parent_et = str(data_init.get("parent_element", "bf16"))
         parent_dt = _ELEMENT_TYPE_TO_TORCH[parent_et]
         std_dev = float(data_init.get("std_dev", 1.0))
@@ -603,7 +635,7 @@ def build_case_inputs(
         if "data" not in roles:
             raise ValueError(f"Case {case_id}: mxfp8_quantized group {pid!r} missing data field")
         data_fname, data_spec, data_init = roles["data"]
-        data_shape = _spec_shape(data_spec)
+        data_shape = tuple(data_spec.get("view", {}).get("shape", _spec_shape(data_spec)))
         parent_et = str(data_init.get("parent_element", "bf16"))
         parent_dt = _ELEMENT_TYPE_TO_TORCH[parent_et]
         std_dev = float(data_init.get("std_dev", 1.0))
@@ -637,11 +669,13 @@ def build_case_inputs(
             q_t = res["q_out"].to(target_dev)
             s_t = res["scale_out"].to(target_dev)
 
-        quantized_results[data_fname] = _apply_stride_override(q_t, data_spec.get("stride_override"))
-        if "scale" in roles:
-            scale_fname, scale_spec, _ = roles["scale"]
-            quantized_results[scale_fname] = _apply_stride_override(s_t, scale_spec.get("stride_override"))
+        for name, spec in raw_inputs.items():
+            if _is_tensor_spec(spec) and spec["init"].get("parent_id") == pid:
+                parent = q_t if spec["init"]["kind"].endswith("_data") else s_t
+                quantized_results[name] = _view(parent, spec)
 
+    parents = {}
+    maps = {}
     built: dict[str, Any] = {}
     for fname, raw in raw_inputs.items():
         if fname in quantized_results:
@@ -663,10 +697,25 @@ def build_case_inputs(
             else _derive_randn_key(op_name, case_id, fname, field_epoch)
         )
 
-        if init_kind == "gaussian":
+        if init_kind == "offsets":
+            tensor = torch.tensor(init_params["values"], dtype=dt, device=dev)
+        elif init_kind == "routing":
+            cfg = init_params["routing"]
+            if not maps:
+                maps = _routing(cfg["recipe"], dev)
+            tensor = maps[cfg["field"]]
+        elif init_kind == "gaussian":
             mean = float(init_params.get("mean", 0.0))
             std_dev = float(init_params.get("std_dev", 1.0))
-            tensor = zigfa.randn(shape, key=key, mean=mean, std=std_dev, dtype=dt, device=dev)
+            if "view" in raw:
+                view = raw["view"]
+                pid = view["id"]
+                if pid not in parents:
+                    key = _derive_randn_key(op_name, case_id, pid, field_epoch)
+                    parents[pid] = zigfa.randn(tuple(view["shape"]), key=key, mean=mean, std=std_dev, dtype=dt, device=dev)
+                tensor = _view(parents[pid], raw)
+            else:
+                tensor = zigfa.randn(shape, key=key, mean=mean, std=std_dev, dtype=dt, device=dev)
         elif init_kind == "positive_scale":
             tensor = _build_positive_scale(shape, dt, dev, key, init_params)
         elif init_kind == "e8m0_exponents":
@@ -674,6 +723,8 @@ def build_case_inputs(
         elif init_kind == "constant_f32":
             val = _parse_float(init_params.get("value", 0.0))
             tensor = torch.full(shape, val, dtype=torch.float32, device=dev).to(dt)
+        elif init_kind == "cyclic_i32":
+            tensor = (torch.arange(math.prod(shape), dtype=dt, device=dev) % init_params["modulus"]).reshape(shape)
         elif init_kind == "constant_i32":
             val = int(init_params.get("value", 0))
             tensor = torch.full(shape, val, dtype=torch.int32, device=dev)
@@ -765,31 +816,6 @@ def _element_type_for_output(t: Tensor, out_spec: dict[str, Any] | None) -> str:
     raise ValueError(f"Unsupported output tensor dtype: {t.dtype}")
 
 
-def _cast_ref_output_if_needed(
-    op_name: str,
-    field_name: str,
-    tensor: Tensor,
-    inputs: dict[str, Any],
-    out_spec: dict[str, Any] | None,
-) -> Tensor:
-    spec_et = out_spec.get("element_type") if isinstance(out_spec, dict) else None
-    if isinstance(spec_et, str) and spec_et in _ELEMENT_TYPE_TO_TORCH:
-        target_dt = _ELEMENT_TYPE_TO_TORCH[spec_et]
-        if spec_et in ("e8m0", "u8"):
-            if tensor.dtype != torch.uint8 and (_E8M0_DTYPE is None or tensor.dtype != _E8M0_DTYPE):
-                return tensor.to(torch.uint8)
-            return tensor
-        if tensor.dtype != target_dt:
-            return tensor.to(target_dt)
-        return tensor
-    # Pure-PyTorch attention references compute in float32; match GPU output dtype (`q.dtype`).
-    if op_name in _ATTN_OPS and field_name in ("out", "dq", "dk", "dv"):
-        q = inputs.get("q")
-        if isinstance(q, Tensor) and tensor.dtype != q.dtype:
-            return tensor.to(q.dtype)
-    return tensor
-
-
 def _normalize_out_specs(raw_outputs: dict[str, Any] | None) -> dict[str, dict[str, Any]]:
     if not raw_outputs:
         return {}
@@ -808,17 +834,34 @@ def _call_ref_fn(
     ref_fn: Callable[..., dict[str, Tensor]],
     inputs: dict[str, Any],
     out_specs: dict[str, dict[str, Any]],
+    schema: dict[str, Any],
 ) -> dict[str, Tensor]:
     sig = inspect.signature(ref_fn)
     kwargs: dict[str, Any] = {}
     for pname, param in sig.parameters.items():
         if pname == "out_specs":
-            kwargs["out_specs"] = out_specs
+            kwargs["out_specs"] = {k: out_specs[k] for k in schema}
         elif pname in inputs:
             kwargs[pname] = inputs[pname]
         elif param.default is inspect.Parameter.empty:
             raise KeyError(f"Reference function {ref_fn.__name__} missing required input {pname!r}")
-    return ref_fn(**kwargs)
+    results = ref_fn(**kwargs)
+    if results.keys() != schema.keys():
+        raise ValueError(f"{ref_fn.__name__} returned {list(results)}, expected {list(schema)}")
+    for name, spec in schema.items():
+        value = results[name]
+        shape = list(spec["shape"])
+        rows = out_specs[name].get("compare_rows")
+        if rows is not None:
+            if not 0 <= rows <= shape[0]:
+                raise ValueError(f"Invalid comparison extent for {name}")
+            shape[0] = rows
+        if not isinstance(value, Tensor) or list(value.shape) != shape:
+            raise ValueError(f"{ref_fn.__name__}.{name} expected {shape}, got {getattr(value, 'shape', None)}")
+        dtype = _ELEMENT_TYPE_TO_TORCH[spec["element_type"]]
+        if value.dtype != dtype and not (dtype == torch.uint8 and value.dtype == _E8M0_DTYPE):
+            raise TypeError(f"{ref_fn.__name__}.{name} expected {dtype}, got {value.dtype}")
+    return results
 
 
 def run_generate_refs(
@@ -858,17 +901,14 @@ def run_generate_refs(
                 # `randn` runs on CPU (0-bit identical to GPU); other ops run on CUDA if available else CPU.
                 exec_dev = "cpu" if (op_name == "randn" or not torch.cuda.is_available()) else "cuda"
                 inputs = build_case_inputs(op_name, case, device=exec_dev)
-                ref_outputs = _call_ref_fn(ref_fn, inputs, out_specs)
+                ref_outputs = _call_ref_fn(ref_fn, inputs, out_specs, case["schema"])
 
                 case_dir = out_root / cache_key
                 case_dir.mkdir(parents=True, exist_ok=True)
 
                 meta_outputs: dict[str, dict[str, Any]] = {}
-                for field_name, raw_tensor in ref_outputs.items():
-                    if raw_tensor is None:
-                        continue
-                    out_spec = out_specs.get(field_name)
-                    tensor = _cast_ref_output_if_needed(op_name, field_name, raw_tensor, inputs, out_spec)
+                for field_name, tensor in ref_outputs.items():
+                    out_spec = case["schema"][field_name]
                     raw_bytes = _tensor_to_contiguous_bytes(tensor)
                     sha_hex = hashlib.sha256(raw_bytes).hexdigest()
                     skip_bin = bitwise_hashes_only and _is_strictly_bitwise_tolerance(tolerances.get(field_name))
@@ -876,6 +916,7 @@ def run_generate_refs(
                         _atomic_write_bytes(case_dir / f"{field_name}.bin", raw_bytes)
                     meta_outputs[field_name] = {
                         "sha256": sha_hex,
+                        "allocation_shape": case["schema"][field_name]["shape"],
                         "nbytes": len(raw_bytes),
                         "element_type": _element_type_for_output(tensor, out_spec),
                         "shape": [int(d) for d in tensor.shape],
@@ -896,11 +937,6 @@ def run_generate_refs(
 
     print(f"generate-refs: wrote {generated} case(s) to {out_dir}")
     return 0
-
-
-# ============================================================================
-# Subcommand 2: test-bindings (all 20 ops: eager, torch.compile, grouped AOTI)
-# ============================================================================
 
 
 def _is_requested_output(out_specs: dict[str, dict[str, Any]], field_name: str) -> bool:
@@ -926,7 +962,6 @@ def _invoke_public_op(
     *,
     for_aoti: bool = False,
 ) -> tuple[Tensor, ...]:
-    """Dispatch any of the 20 registered ops through its public `src/zigfa/` API."""
     if op_name == "axpby":
         return (zigfa.axpby(inputs["x"], inputs["y"], alpha=float(inputs["alpha"]), beta=float(inputs["beta"])),)
 
@@ -946,11 +981,53 @@ def _invoke_public_op(
             ),
         )
 
+    if op_name == "grouped_gemm_bf16":
+        return (zigfa.grouped_gemm_bf16(**inputs),)
+    if op_name == "grouped_gemm_bf16_gated":
+        args = dict(inputs)
+        args["activation"] = ("silu", "gelu_tanh")[inputs["activation"]]
+        return (zigfa.grouped_gemm_bf16_gated(**args),)
+    if op_name == "grouped_gemm_mxfp8":
+        return (zigfa.grouped_gemm_mxfp8(**inputs, n=out_specs["out"]["last_extent"]),)
+    if op_name == "grouped_gemm_mxfp8_glu_quantize":
+        args = dict(inputs)
+        args["activation"] = _INT_TO_GLU_ACT[inputs["activation"]]
+        return zigfa.grouped_gemm_mxfp8_glu_quantize(**args)
+    if op_name == "select_experts":
+        args = dict(inputs)
+        modes = ("softmax", "softmax_renorm", "sigmoid_renorm", "sqrtsoftplus_renorm")
+        args["score_mode"] = modes[args["score_mode"]]
+        return zigfa.select_experts(**args)
+    if op_name == "sort_routing":
+        if inputs["bias_rows"] is not None:
+            return zigfa.sort_routing_with_row_counts(**inputs)
+        args = dict(inputs)
+        del args["bias_rows"], args["num_bias_rows"]
+        return zigfa.sort_routing(**args)
+    if op_name == "dispatch_tokens_bf16":
+        return (zigfa.dispatch_tokens_bf16(**inputs),)
+    if op_name == "dispatch_tokens_mxfp8":
+        return zigfa.dispatch_tokens_mxfp8(**inputs)
+    if op_name == "combine_tokens_bf16":
+        return (zigfa.combine_tokens_bf16(**inputs),)
+    if op_name == "rms_norm_varlen":
+        args = dict(inputs)
+        code = args.pop("fp8_scaling")
+        if code == 0:
+            return (zigfa.rms_norm_varlen(**args),)
+        if code == 5:
+            return zigfa.rms_norm_varlen_quantize_mxfp8(**args)
+        return zigfa.rms_norm_varlen_quantize_fp8(**args,
+            granularity="rowwise" if code in (2, 6) else "block128",
+            scale_dtype=torch.uint8 if code in (4, 6) else torch.float32)
+
     if op_name == "rms_norm":
         scaling = int(inputs["fp8_scaling"])
         if scaling == 0:
             return (zigfa.rms_norm(inputs["x"], inputs["weight"], a=float(inputs["a"]), eps=float(inputs["eps"])),)
-        gran_map = {1: ("tensorwise", torch.float32), 2: ("rowwise", torch.float32), 3: ("block128", torch.float32), 4: ("block128", torch.uint8)}
+        if scaling == 5:
+            return zigfa.rms_norm_quantize_mxfp8(inputs["x"], inputs["weight"], a=inputs["a"], eps=inputs["eps"])
+        gran_map = {6: ("rowwise", torch.uint8), 1: ("tensorwise", torch.float32), 2: ("rowwise", torch.float32), 3: ("block128", torch.float32), 4: ("block128", torch.uint8)}
         gran, sdtype = gran_map[scaling]
         out, scale = zigfa.rms_norm_quantize_fp8(
             inputs["x"],
@@ -1374,6 +1451,21 @@ def _invoke_public_op(
     raise ValueError(f"Unsupported op for test-bindings: {op_name!r}")
 
 
+def _defined(outputs, case):
+    if case.get("family") not in ("moe", "norm"):
+        return outputs
+    schema = case["schema"]
+    if len(outputs) != len(schema):
+        raise AssertionError(f"{case['id']} returned {len(outputs)} outputs, expected {len(schema)}")
+    result = []
+    for value, (name, spec) in zip(outputs, schema.items()):
+        if list(value.shape) != spec["shape"] or value.dtype != _ELEMENT_TYPE_TO_TORCH[spec["element_type"]]:
+            raise AssertionError(f"{case['id']}.{name} allocation differs from {spec}")
+        rows = case["outputs"][name].get("compare_rows")
+        result.append(value if rows is None else value[:rows])
+    return tuple(result)
+
+
 def _outputs_match(got: tuple[Tensor, ...], expected: tuple[Tensor, ...], label: str) -> None:
     if len(got) != len(expected):
         raise AssertionError(f"{label}: output count mismatch ({len(got)} != {len(expected)})")
@@ -1596,13 +1688,13 @@ def _run_compile_check(
         raise AssertionError(
             f"compile({op_name}/{case['id']}): forbidden dispatcher/proxy call found: {bad_match.group(0)!r}"
         )
-    _outputs_match(compiled_outputs, eager_outputs, f"compile({op_name}/{case['id']})")
+    _outputs_match(_defined(compiled_outputs, case), eager_outputs, f"compile({op_name}/{case['id']})")
 
 
 def _collect_group_dynamic_dims(group_cases: list[dict[str, Any]], tensor_names: list[str]) -> dict[str, dict[int, Any]]:
     """Build shared `torch.export.Dim` constraints across all cases in a dynamic_group."""
     dim_stats: dict[str, dict[str, Any]] = {}
-    tensor_axis_map: dict[str, dict[int, str]] = {}
+    tensor_axis_map: dict[str, dict[int, tuple[str, int, int]]] = {}
 
     for case in group_cases:
         raw_inputs = case.get("inputs", {})
@@ -1620,7 +1712,8 @@ def _collect_group_dynamic_dims(group_cases: list[dict[str, Any]], tensor_names:
                 if not dname:
                     continue
                 dname = str(dname)
-                extent = int(ax["extent"])
+                factor, offset = ax.get("factor", 1), ax.get("offset", 0)
+                extent = (int(ax["extent"]) - offset) // factor
                 bounds = ax.get("bounds") if isinstance(ax.get("bounds"), dict) else ax
                 b_min = int(bounds.get("min", 1))
                 b_max = int(bounds.get("max", 0))
@@ -1628,7 +1721,7 @@ def _collect_group_dynamic_dims(group_cases: list[dict[str, Any]], tensor_names:
                 st["vals"].append(extent)
                 st["b_min"] = min(st["b_min"], b_min)
                 st["b_max"] = max(st["b_max"], b_max)
-                tensor_axis_map.setdefault(tname, {})[ax_idx] = dname
+                tensor_axis_map.setdefault(tname, {})[ax_idx] = (dname, factor, offset)
 
     dim_objects: dict[str, Any] = {}
     for dname, st in dim_stats.items():
@@ -1641,8 +1734,11 @@ def _collect_group_dynamic_dims(group_cases: list[dict[str, Any]], tensor_names:
     dynamic_shapes: dict[str, dict[int, Any]] = {}
     for tname in tensor_names:
         ax_spec: dict[int, Any] = {}
-        for ax_idx, dname in tensor_axis_map.get(tname, {}).items():
-            ax_spec[ax_idx] = dim_objects[dname]
+        for ax_idx, (dname, factor, offset) in tensor_axis_map.get(tname, {}).items():
+            dim = dim_objects[dname]
+            if factor != 1:
+                dim = dim * factor
+            ax_spec[ax_idx] = dim + offset if offset else dim
         dynamic_shapes[tname] = ax_spec
     return dynamic_shapes
 
@@ -1746,7 +1842,7 @@ def _run_grouped_aoti_check(
             pkg_out = compiled_pkg(*export_t_vals)
             pkg_tuple = pkg_out if isinstance(pkg_out, tuple) else (pkg_out,)
             eager_tuple = mod(*export_t_vals)
-            _outputs_match(pkg_tuple, eager_tuple, f"aoti({op_name}/{group_name}/{export_case['id']})")
+            _outputs_match(_defined(pkg_tuple, export_case), _defined(eager_tuple, export_case), f"aoti({op_name}/{group_name}/{export_case['id']})")
             tested_ids.append(str(export_case["id"]))
             del export_inputs, export_t_vals, pkg_out, pkg_tuple, eager_tuple
 
@@ -1756,7 +1852,7 @@ def _run_grouped_aoti_check(
                 pkg_out = compiled_pkg(*u_t_vals)
                 pkg_tuple = pkg_out if isinstance(pkg_out, tuple) else (pkg_out,)
                 eager_tuple = mod(*u_t_vals)
-                _outputs_match(pkg_tuple, eager_tuple, f"aoti({op_name}/{group_name}/{unseen['id']})")
+                _outputs_match(_defined(pkg_tuple, unseen), _defined(eager_tuple, unseen), f"aoti({op_name}/{group_name}/{unseen['id']})")
                 tested_ids.append(str(unseen["id"]))
                 del unseen_inputs, u_t_vals, pkg_out, pkg_tuple, eager_tuple
 
@@ -1796,6 +1892,8 @@ def run_test_bindings(
         if not case_filter or case_filter in str(c["id"]) or case_filter in op_name
     ]
 
+    for c in all_cases:
+        c["family"] = family
     summary: dict[str, Any] = {
         "op": op_name,
         "family": family,
@@ -1859,7 +1957,7 @@ def run_test_bindings(
                     # First verify strict 0-byte workspace behavior.
                     ws0_outputs: tuple[Tensor, ...] | None = None
                     try:
-                        ws0_outputs = _invoke_public_op(zigfa, op_name, inputs, out_specs)
+                        ws0_outputs = _defined(_invoke_public_op(zigfa, op_name, inputs, out_specs), case)
                         _check_outputs_finite(op_name, ws0_outputs, case)
                     except RuntimeError as ws0_exc:
                         if not (_may_require_ws_at_zero(op_name, inputs, out_specs) and "WorkspaceRequired" in str(ws0_exc)):
@@ -1868,21 +1966,16 @@ def run_test_bindings(
                     # Next verify with explicit 32 MiB cuBLAS-style workspace.
                     if not is_cpu_case:
                         zigfa.allocate_workspace(32 * 1024 * 1024)
-                    eager_outputs = _invoke_public_op(zigfa, op_name, inputs, out_specs)
+                    eager_outputs = _defined(_invoke_public_op(zigfa, op_name, inputs, out_specs), case)
                     _check_outputs_finite(op_name, eager_outputs, case)
                     if ws0_outputs is not None:
                         _ws_outputs_match(ws0_outputs, eager_outputs, case, f"ws0_vs_ws32m({op_name}/{case_id})")
 
                     if check_accuracy and ref_fn is not None and op_name not in ("attn_bwd", "inter_seq_attn_bwd"):
                         with torch.no_grad():
-                            ref_dict = _call_ref_fn(ref_fn, inputs, out_specs)
-                            ref_tensors = tuple(
-                                _cast_ref_output_if_needed(op_name, k, v, inputs, out_specs.get(k))
-                                for k, v in ref_dict.items()
-                                if v is not None
-                            )
-                        if len(ref_tensors) == len(eager_outputs):
-                            _outputs_match(eager_outputs, ref_tensors, f"accuracy({op_name}/{case_id})")
+                            ref_dict = _call_ref_fn(ref_fn, inputs, out_specs, case["schema"])
+                            ref_tensors = tuple(ref_dict[k] for k in case["schema"])
+                        _outputs_match(eager_outputs, ref_tensors, f"accuracy({op_name}/{case_id})")
 
                     summary["eager"].append(
                         {
@@ -1895,6 +1988,18 @@ def run_test_bindings(
 
                     if case_id in compile_ids and not is_cpu_case:
                         try:
+                            if family in ("moe", "norm"):
+                                stream = torch.cuda.Stream()
+                                stream.wait_stream(torch.cuda.current_stream())
+                                with torch.cuda.stream(stream):
+                                    warm = _invoke_public_op(zigfa, op_name, inputs, out_specs)
+                                    graph = torch.cuda.CUDAGraph()
+                                    with torch.cuda.graph(graph, stream=stream):
+                                        captured = _invoke_public_op(zigfa, op_name, inputs, out_specs)
+                                    graph.replay()
+                                torch.cuda.current_stream().wait_stream(stream)
+                                _outputs_match(_defined(warm, case), eager_outputs, f"stream({case_id})")
+                                _outputs_match(_defined(captured, case), eager_outputs, f"graph({case_id})")
                             _run_compile_check(zigfa, op_name, case, inputs, out_specs, eager_outputs)
                             if ws0_outputs is not None:
                                 zigfa.set_workspace(None)
@@ -1918,8 +2023,17 @@ def run_test_bindings(
                     if torch.cuda.is_available():
                         torch.cuda.synchronize()
 
-            # 2. Grouped AOTInductor (`torch.export` + `aoti_compile_and_package` + `aoti_load_package`).
             zigfa.allocate_workspace(32 * 1024 * 1024)
+            if op_name == "combine_tokens_bf16":
+                from .compositions import check_moe
+
+                check_moe(zigfa, _routing, _cuda_sm_arch() >= 89)
+            if op_name == "rms_norm_varlen" and _cuda_sm_arch() >= 89:
+                from .compositions import check_norm
+
+                check_norm(zigfa)
+
+            # 2. Grouped AOTInductor (`torch.export` + `aoti_compile_and_package` + `aoti_load_package`).
             groups: dict[str, list[dict[str, Any]]] = {}
             for case in eligible:
                 grp = case.get("dynamic_group")
@@ -2158,8 +2272,9 @@ def run_bench_baselines(
                     median_us, p95_us = _time_cuda_cold_l2(fn, l2_flush, warmup, iters)
                 except Exception as exc:
                     print(f"  skip baseline {op_name}/{case_id} ({impl_name}): {exc}", file=sys.stderr)
-                    del inputs
                     continue
+                finally:
+                    del inputs
 
                 tflops = (flops / (median_us * 1e6)) if (flops > 0.0 and median_us > 0.0) else 0.0
                 gbps = (total_bytes / (median_us * 1e3)) if (total_bytes > 0.0 and median_us > 0.0) else 0.0
@@ -2174,7 +2289,6 @@ def run_bench_baselines(
                     "achieved_gbps": gbps,
                 }
                 records.append(json.dumps(rec))
-                del inputs
 
     out_file = Path(out_path)
     payload = ("\n".join(records) + ("\n" if records else "")).encode("utf-8")

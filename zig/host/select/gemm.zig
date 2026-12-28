@@ -1841,24 +1841,41 @@ pub fn selectGemmGluQuantize(
     fast_accum: bool,
     max_workspace_bytes: u64,
 ) !ProjectionPlan {
+    return selectGemmGluQuantizeEx(dev, recipe, act, m, half, hidden, k, has_z_out, fast_accum, false, max_workspace_bytes);
+}
+
+pub fn selectGemmGluQuantizeEx(
+    dev: types.DeviceInfo,
+    recipe: Recipe,
+    act: GluAct,
+    m: u32,
+    half: u32,
+    hidden: u32,
+    k: u32,
+    has_z_out: bool,
+    fast_accum: bool,
+    two_view: bool,
+    max_workspace_bytes: u64,
+) !ProjectionPlan {
     const gen = dev.smGen() orelse return error.UnsupportedOnArch;
     if (!gen.resources().has_fp8) return error.UnsupportedOnArch;
     if (half > std.math.maxInt(u32) / 2) return error.InvalidShape;
     if (hidden == 0) return error.InvalidHidden;
+    if (two_view and has_z_out) return error.UnsupportedOptions;
     // Fused stores own a complete 128-column block. For a logical tail,
     // project the full padded Z and let the standalone GLU mask the tail.
     const full = m > 0 and hidden == half and half % 128 == 0;
 
     const h_scratch: u64 = if (full and recipe == .fp8_rowwise) @as(u64, m) * hidden * 2 else 0;
 
-    // SM89 fused GLU check
     if (gen == .sm89 and !has_z_out and full and h_scratch <= max_workspace_bytes) {
         const scaling = recipeToSm89Scaling(recipe);
         const accum = resolveSm89Accumulation(dev, scaling, fast_accum);
         const rem_ws = max_workspace_bytes - h_scratch;
         const z_fallback_bytes = types.alignUp(@as(u64, m) * 2 * half * 2, 16);
-        const store_plan = try selectGemmFp8Sm89(dev, scaling, .store, .none, fast_accum, true, m, 2 * half, k, max_workspace_bytes);
-        const glu_kern = sm89GluKernel(dev, recipe, act, accum, m, 2 * half, k);
+        const proj_n: u32 = if (two_view) half else 2 * half;
+        const store_plan = try selectGemmFp8Sm89(dev, scaling, .store, .none, fast_accum, true, m, proj_n, k, max_workspace_bytes);
+        const glu_kern = sm89GluKernel(dev, recipe, act, accum, m, proj_n, k);
         const glu_l = glu_kern.launch();
         const no_sk = store_plan.data_parallel_tiles == store_plan.tiles_m * store_plan.tiles_n;
         const force_fused_for_budget = (z_fallback_bytes > max_workspace_bytes);
@@ -1879,7 +1896,7 @@ pub fn selectGemmGluQuantize(
         }
     }
 
-    if (full) {
+    if (full and !two_view) {
         const kern: ?ProjectionKernel = switch (gen) {
             .sm90 => if (dev.isSm90a() and (recipe == .fp8_block128_e8m0 or recipe == .fp8_block128_f32))
                 .{ .sm90_glu = gemmFp8Sm90GluKernel(recipe, act) }
@@ -1900,7 +1917,6 @@ pub fn selectGemmGluQuantize(
         }
     }
 
-    // Composed fallback: gemm_fp8 + glu_quantize (+ optional quantize_fp8_rowwise_bf16)
     const gq = try activations.selectGluQuantize(dev, recipe, act, m, half, hidden, std.math.maxInt(u64));
     const z_bytes: u64 = if (has_z_out) 0 else types.alignUp(@as(u64, m) * 2 * half * 2, 16);
     const h_bytes: u64 = types.alignUp(gq.workspace_bytes, 16);
@@ -1908,7 +1924,8 @@ pub fn selectGemmGluQuantize(
     if (fixed_bytes > max_workspace_bytes) {
         return if (max_workspace_bytes == 0) error.WorkspaceRequired else error.WorkspaceTooSmall;
     }
-    const mm_plan = try selectGemmFp8(dev, recipe, m, 2 * half, 2 * half, k, false, false, false, false, fast_accum, max_workspace_bytes - fixed_bytes);
+    const mm_n: u32 = if (two_view) half else 2 * half;
+    const mm_plan = try selectGemmFp8(dev, recipe, m, mm_n, mm_n, k, false, false, false, false, fast_accum, max_workspace_bytes - fixed_bytes);
     return ProjectionPlan.composed(mm_plan, z_bytes, h_bytes);
 }
 

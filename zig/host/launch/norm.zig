@@ -26,12 +26,13 @@ pub const RmsNormResidualParams = struct {
     fp8_scale_in: ?bind.Tensor, // static scalar f32 for fp8_tensorwise
     a: f64, // fp32 scalar in (a + W)
     eps: f64,
-    fp8_scaling: sel.Fp8Scaling,
+    fp8_scaling: sel.ResidualFp8Scaling,
     out: bind.MutTensor,
     scales_out: ?bind.MutTensor,
 };
 
 const RmsNormArgs = struct {
+    cu_seqlens: ?bind.Tensor = null,
     x: bind.Tensor,
     weight: ?bind.Tensor,
     residual: ?bind.Tensor,
@@ -66,6 +67,7 @@ fn rmsNormOutputLayouts(
         try eval.requireNotF32WithBf16Weight(x, r);
     }
 
+    if (fp8_scaling != .none) try eval.requireElement(x, .bf16, error.InvalidDtype);
     switch (fp8_scaling) {
         .none => return .{
             .out = eval.matchingShape(x, eval.elementOf(x), .row_major_strided),
@@ -77,6 +79,18 @@ fn rmsNormOutputLayouts(
                 .out = eval.matchingShape(x, eval.elementLit(.fp8_e4m3), .row_major_strided),
                 .scales_out = null,
             };
+        },
+        .mxfp8 => {
+            const width = eval.lastAxis(x);
+            try eval.requireDivisible(width, 128, error.InvalidWidth);
+            return .{
+                .out = eval.matchingShape(x, eval.elementLit(.fp8_e4m3), .row_major_strided),
+                .scales_out = eval.mxfp8Scales2D(eval.leadingAxisProduct(x), width, eval.deviceOf(x)),
+            };
+        },
+        .rowwise_e8m0 => return .{
+            .out = eval.matchingShape(x, eval.elementLit(.fp8_e4m3), .row_major_strided),
+            .scales_out = try eval.leadingAxesWithLast(x, eval.constant(1), eval.elementLit(.e8m0), .trailing_singleton_or_1d),
         },
         .rowwise => return .{
             .out = eval.matchingShape(x, eval.elementLit(.fp8_e4m3), .row_major_strided),
@@ -101,6 +115,27 @@ fn rmsNormOutputLayouts(
             };
         },
     }
+}
+
+fn residualToNormScaling(scaling: sel.ResidualFp8Scaling) sel.NormScaling {
+    return switch (scaling) {
+        .none => .none,
+        .tensorwise => .tensorwise,
+        .rowwise => .rowwise,
+        .block128_f32 => .block128_f32,
+        .block128_e8m0 => .block128_e8m0,
+    };
+}
+
+fn varlenToNormScaling(scaling: sel.VarlenNormScaling) sel.NormScaling {
+    return switch (scaling) {
+        .none => .none,
+        .rowwise => .rowwise,
+        .block128_f32 => .block128_f32,
+        .block128_e8m0 => .block128_e8m0,
+        .mxfp8 => .mxfp8,
+        .rowwise_e8m0 => .rowwise_e8m0,
+    };
 }
 
 pub const rms_norm = struct {
@@ -142,6 +177,51 @@ pub const rms_norm = struct {
     }
 };
 
+pub const rms_norm_varlen = struct {
+    pub const Params = struct { x: bind.Tensor, weight: bind.Tensor, cu_seqlens: bind.Tensor, a: f64, eps: f64, fp8_scaling: sel.VarlenNormScaling, out: bind.MutTensor, scales_out: ?bind.MutTensor };
+    pub const layout_branches = .{ .fp8_scaling = bind.LayoutBranch.enum_values };
+    pub fn outputLayouts(eval: anytype, args: bind.OutputLayoutArgs(@TypeOf(eval.*), Params)) !bind.OutputLayouts(@TypeOf(eval.*), Params) {
+        try eval.requireRank(args.x, 2);
+        try eval.requireRank(args.weight, 2);
+        try eval.requireRank(args.cu_seqlens, 1);
+        try eval.requireSameCudaDevice(args.x, args.cu_seqlens);
+        try eval.requireElement(args.cu_seqlens, .i32, error.InvalidDtype);
+        const b = eval.axis(args.weight, 0);
+        try eval.requirePositive(b, error.InvalidBatch);
+        _ = try eval.requireU32(b);
+        try eval.requireExtentEq(eval.axis(args.cu_seqlens, 0), eval.add(b, eval.constant(1)));
+        try eval.requireExtentEq(eval.lastAxis(args.x), eval.lastAxis(args.weight));
+        try eval.requireDivisible(eval.lastAxis(args.x), 8, error.InvalidWidth);
+        const outputs = try rmsNormOutputLayouts(eval, args.x, args.weight, null, null, varlenToNormScaling(args.fp8_scaling));
+        return .{ .out = outputs.out, .scales_out = outputs.scales_out };
+    }
+    pub fn workCounts(p: Params) bind.WorkCounts {
+        return .{
+            .flop_count = 4 * p.x.dl.numel(),
+            .read_bytes = p.x.dl.nbytes() + p.weight.dl.nbytes() + p.cu_seqlens.dl.nbytes(),
+            .write_bytes = p.out.dl.nbytes() + bind.optionalMutBytesDL(p.scales_out),
+            .compute_unit = .none,
+        };
+    }
+    pub fn launch(p: Params, stream: bind.CUstream) !void {
+        if (!p.x.dl.isCuda()) return error.ExpectedCudaTensor;
+        try bind.validateOutputBuffers(@This(), try device.getInfo(p.x.dl.device.device_id), p);
+        if (!p.cu_seqlens.dl.isContiguous() or p.cu_seqlens.dl.addr() % 4 != 0) return error.InvalidStride;
+        return launchRmsNormImpl(.{
+            .x = p.x,
+            .weight = p.weight,
+            .cu_seqlens = p.cu_seqlens,
+            .a = p.a,
+            .eps = p.eps,
+            .out = p.out,
+            .scales_out = p.scales_out,
+            .fp8_scale_in = null,
+            .residual = null,
+            .fp8_scaling = varlenToNormScaling(p.fp8_scaling),
+        }, stream);
+    }
+};
+
 pub const rms_norm_residual = struct {
     pub const Params = RmsNormResidualParams;
     pub const layout_branches = .{
@@ -158,7 +238,7 @@ pub const rms_norm_residual = struct {
             args.weight,
             args.residual,
             args.fp8_scale_in,
-            args.fp8_scaling,
+            residualToNormScaling(args.fp8_scaling),
         );
     }
 
@@ -333,6 +413,8 @@ fn resolveBroadcast(
 }
 
 pub fn launchRmsNorm(p: RmsNormParams, stream: bind.CUstream) !void {
+    if (!p.x.dl.isCuda()) return error.ExpectedCudaTensor;
+    try bind.validateOutputBuffers(rms_norm, try device.getInfo(p.x.dl.device.device_id), p);
     return launchRmsNormImpl(.{
         .x = p.x,
         .weight = p.weight,
@@ -347,6 +429,7 @@ pub fn launchRmsNorm(p: RmsNormParams, stream: bind.CUstream) !void {
 }
 
 pub fn launchRmsNormResidual(p: RmsNormResidualParams, stream: bind.CUstream) !void {
+    if (!p.x.dl.isCuda()) return error.ExpectedCudaTensor;
     return launchRmsNormImpl(.{
         .x = p.x,
         .weight = p.weight,
@@ -354,7 +437,7 @@ pub fn launchRmsNormResidual(p: RmsNormResidualParams, stream: bind.CUstream) !v
         .fp8_scale_in = p.fp8_scale_in,
         .a = p.a,
         .eps = p.eps,
-        .fp8_scaling = p.fp8_scaling,
+        .fp8_scaling = residualToNormScaling(p.fp8_scaling),
         .out = p.out,
         .scales_out = p.scales_out,
     }, stream);
@@ -403,6 +486,8 @@ fn launchRmsNormImpl(p: RmsNormArgs, stream: bind.CUstream) !void {
             .bf16 => if (out_dl.isBf16()) .bf16 else return error.InvalidDtype,
             .f32 => if (out_dl.isF32()) .f32 else return error.InvalidDtype,
         },
+        .mxfp8 => if (out_dl.isFp8E4m3()) .mxfp8 else return error.InvalidDtype,
+        .rowwise_e8m0 => if (out_dl.isFp8E4m3()) .fp8_rowwise_e8m0 else return error.InvalidDtype,
         .tensorwise => blk: {
             if (!out_dl.isFp8E4m3()) return error.InvalidDtype;
             break :blk .fp8_tensorwise;
@@ -434,21 +519,21 @@ fn launchRmsNormImpl(p: RmsNormArgs, stream: bind.CUstream) !void {
 
     if (sel.findInstance(opts) == null) return error.UnsupportedOptions;
 
-    if (rows == 0) return;
-
     const x_bytes = elementBytes(x_elem);
-    try checkAligned16(x_dl, x_view, x_bytes);
+    if (rows > 0) try checkAligned16(x_dl, x_view, x_bytes);
 
     const is_fp8 = output != .bf16 and output != .f32;
     const is_blockwise = output == .fp8_blockwise or output == .fp8_blockwise_e8m0;
     const out_view = try asMatrix(out_dl);
     if (out_view.rows != rows or out_view.width != width) return error.ShapeMismatch;
-    if (is_fp8) {
-        if (out_dl.addr() % 8 != 0) return error.AlignmentRequired;
-        if (out_view.rows > 1 and out_view.row_stride % 8 != 0) return error.AlignmentRequired;
-    } else {
-        const out_bytes: u64 = if (output == .f32) 4 else 2;
-        try checkAligned16(out_dl, out_view, out_bytes);
+    if (rows > 0) {
+        if (is_fp8) {
+            if (out_dl.addr() % 8 != 0) return error.AlignmentRequired;
+            if (out_view.rows > 1 and out_view.row_stride % 8 != 0) return error.AlignmentRequired;
+        } else {
+            const out_bytes: u64 = if (output == .f32) 4 else 2;
+            try checkAligned16(out_dl, out_view, out_bytes);
+        }
     }
 
     var w_ptr: u64 = 0;
@@ -456,9 +541,13 @@ fn launchRmsNormImpl(p: RmsNormArgs, stream: bind.CUstream) !void {
     var w_group_rows: u32 = 1;
     if (p.weight) |w| {
         const w_bytes: u64 = if (weight == .f32) 4 else 2;
-        const wv = try resolveBroadcast(x_dl, rows, width, w.dl, w_bytes);
+        const wv: BroadcastView = if (p.cu_seqlens != null) blk: {
+            const mat = try asMatrix(w.dl);
+            try checkAligned16(w.dl, mat, w_bytes);
+            break :blk .{ .ptr = w.dl.addr(), .stride = mat.row_stride, .group_rows = 1 };
+        } else try resolveBroadcast(x_dl, rows, width, w.dl, w_bytes);
         // Only vector (stride == 0) arguments may differ from X dtype (up to f32).
-        if (wv.stride != 0 and ((x_elem == .bf16 and weight != .bf16) or (x_elem == .f32 and weight != .f32))) {
+        if (residual != .none and wv.stride != 0 and ((x_elem == .bf16 and weight != .bf16) or (x_elem == .f32 and weight != .f32))) {
             return error.InvalidDtype;
         }
         w_ptr = wv.ptr;
@@ -492,15 +581,25 @@ fn launchRmsNormImpl(p: RmsNormArgs, stream: bind.CUstream) !void {
             if (sc.dl.addr() % 4 != 0) return error.AlignmentRequired;
             y_scales_ptr = sc.dl.addr();
         },
-        .fp8_rowwise => {
+        .mxfp8 => {
+            const sc = (p.scales_out orelse return error.MissingScalesOut).dl;
+            if (!sc.isE8m0() or !sc.isContiguous() or (rows > 0 and sc.addr() % 4 != 0)) return error.InvalidScaleShape;
+            y_scales_ptr = sc.addr();
+        },
+        .fp8_rowwise, .fp8_rowwise_e8m0 => {
             const sc_out = p.scales_out orelse return error.MissingScalesOut;
             try checkSameCudaDevice(dev_id, sc_out.dl);
-            if (!sc_out.dl.isF32()) return error.InvalidDtype;
-            if (sc_out.dl.addr() % 4 != 0) return error.AlignmentRequired;
+            if (output == .fp8_rowwise_e8m0) {
+                if (!sc_out.dl.isE8m0()) return error.InvalidDtype;
+            } else {
+                if (!sc_out.dl.isF32()) return error.InvalidDtype;
+                if (rows > 0 and sc_out.dl.addr() % 4 != 0) return error.AlignmentRequired;
+            }
             if (sc_out.dl.ndim == 1) {
                 if (sc_out.dl.dim(0) != rows) return error.ShapeMismatch;
                 const st = sc_out.dl.stride(0);
                 if (st > std.math.maxInt(u32)) return error.InvalidStride;
+                if (rows > 1 and st == 0) return error.InvalidStride;
                 y_scale_stride = @intCast(st);
             } else {
                 const nd: usize = @intCast(sc_out.dl.ndim);
@@ -509,6 +608,7 @@ fn launchRmsNormImpl(p: RmsNormArgs, stream: bind.CUstream) !void {
                     if (sc_out.dl.dim(0) != rows) return error.ShapeMismatch;
                     const st = sc_out.dl.stride(0);
                     if (st > std.math.maxInt(u32)) return error.InvalidStride;
+                    if (rows > 1 and st == 0) return error.InvalidStride;
                     y_scale_stride = @intCast(st);
                 } else {
                     if (!sc_out.dl.isContiguous() or sc_out.dl.numel() != rows) return error.ShapeMismatch;
@@ -540,7 +640,28 @@ fn launchRmsNormImpl(p: RmsNormArgs, stream: bind.CUstream) !void {
     }
 
     const dev = try device.getInfo(dev_id);
+    if (p.cu_seqlens) |cu| {
+        const plan = try sel.selectRmsNormVarlen(dev, opts, rows, width);
+        if (rows == 0) return;
+        return registry.launchWithSmem(dev_id, plan.kernel, plan.launch, stream, .{
+            .x = x_dl.addr(),
+            .x_stride = x_view.row_stride,
+            .w = w_ptr,
+            .w_stride = w_stride,
+            .cu_seqlens = cu.dl.addr(),
+            .batch = @intCast(p.weight.?.dl.dim(0)),
+            .y = out_dl.addr(),
+            .y_stride = out_view.row_stride,
+            .y_scales = y_scales_ptr,
+            .y_scale_stride = y_scale_stride,
+            .rows = rows,
+            .width = width,
+            .a = @floatCast(p.a),
+            .eps = @floatCast(p.eps),
+        });
+    }
     const plan = try sel.selectRmsNorm(dev, opts, rows, width);
+    if (rows == 0) return;
     try registry.launchWithSmem(dev_id, plan.kernel, plan.launch, stream, .{
         .x = x_dl.addr(),
         .x_stride = x_view.row_stride,

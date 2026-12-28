@@ -1,10 +1,3 @@
-//! Root ABI compilation unit for `libzigfa.so`.
-//! Exports all 20 ops via Apache TVM FFI (`__tvm_ffi_<op>`), PyTorch Stable C ABI
-//! (`boxed_zfa_<op>`), AOTInductor direct C shims (`aoti_torch_cuda_zfa_<op>`),
-//! ONE generic `zig_op_workspace_bytes` (backed by `Op.outputLayouts`),
-//! ONE generic `zig_op_work_counts` (backed by `Op.workCounts`), `zig_last_error`,
-//! and device/RNG helpers.
-
 const std = @import("std");
 const bind = @import("bind.zig");
 const ops_table = @import("ops_table.zig");
@@ -14,14 +7,14 @@ const registry = @import("../cuda/registry.zig");
 const workspace = @import("../cuda/workspace.zig");
 
 const bound_ops = blk: {
-    @setEvalBranchQuota(50_000);
-    var tuple_types: [ops_table.all_ops.len]type = undefined;
-    for (ops_table.all_ops, 0..) |entry, i| {
+    @setEvalBranchQuota(100_000);
+    var tuple_types: [ops_table.bindings.len]type = undefined;
+    for (ops_table.bindings, 0..) |entry, i| {
         tuple_types[i] = type;
         _ = entry;
     }
     var result: @Tuple(&tuple_types) = undefined;
-    for (ops_table.all_ops, 0..) |entry, i| {
+    for (ops_table.bindings, 0..) |entry, i| {
         result[i] = bind.BindOp("zfa", entry.name, entry.Op);
     }
     break :blk result;

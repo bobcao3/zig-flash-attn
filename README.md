@@ -2,7 +2,7 @@
 
 `zigfa` is a library of pure-Zig NVIDIA GPU kernels compiled to cubins with the self-hosted Zig NVPTX backend. One pure-Zig shared library, `libzigfa.so`, drives all kernels. It links only against `libc` and loads `libcuda.so.1` and `libtorch.so` dynamically at runtime.
 
-All 20 C ABI operators share one Zig host runtime across three entry points:
+The 30 operators share one Zig host runtime with three entry points.
 
 - Apache TVM FFI through `__tvm_ffi_<op>` for framework-agnostic callers.
 - PyTorch Stable C ABI through `torch.ops.zfa.zfa_<op>` for eager execution and `torch.compile`.
@@ -25,7 +25,7 @@ Source builds require the following tools:
 
 ## Operators
 
-`zigfa` exports 20 C ABI operators across six families in [`zig/host/abi/ops_table.zig`](zig/host/abi/ops_table.zig). All public Python wrappers live in [`src/zigfa/__init__.py`](src/zigfa/__init__.py) and pass plain `torch.Tensor` values.
+`zigfa` exports 30 operators across seven families in [`zig/host/abi/ops_table.zig`](zig/host/abi/ops_table.zig). All public Python wrappers live in [`src/zigfa/__init__.py`](src/zigfa/__init__.py) and pass plain `torch.Tensor` values.
 
 ### FlashAttention
 
@@ -51,15 +51,75 @@ The GEMM family implements BF16, FP8, and MXFP8 matrix multiplication with optio
 - `gemm_mxfp8_glu_quantize` and `gemm_mxfp8_glu_quantize_fast_accum`
 - `gemm_mxfp8_qk_rms_norm_rope` and `gemm_mxfp8_qk_rms_norm_rope_fast_accum`
 
+The dense GLU quantizers accept independent gate and up weights as
+`(a, w_gate, w_up, a_scale, gate_scale, up_scale)`. Packed weights and
+`gate_first` remain available through the original binding.
+
+### Grouped GEMM and mixture of experts
+
+[`src/zigfa/moe.py`](src/zigfa/moe.py) provides forward-only operators. Each
+grouped projection uses one grid for all experts. Inputs and routing maps
+stay on the same CUDA device.
+
+- `select_experts` accepts contiguous FP32 logits of shape `[T, E]` and returns
+  int32 expert IDs and FP32 weights of shape `[T, K]`. It supports 1–1024
+  experts and `1 <= K <= min(E, 32)`. Choose `softmax`, `softmax_renorm`,
+  `sigmoid_renorm` (default), or `sqrtsoftplus_renorm`. Lower IDs win ties.
+  An optional bias changes selection only. Use int32 `bias_rows[T]` to
+  index a bias matrix. The optional `expert_scale[E]` scales weights only.
+  Grouped sigmoid routing ranks equal-width groups by the sum of their
+  best two biased scores and keeps `topk_group` of `n_group` groups.
+- `sort_routing` stably sorts pairs into expert-major order. It returns
+  `padded_order, padded_offsets, gather_index, padded_to_src, combine_sorted, counts`.
+  Set `pad_align=1` for ragged rows or use the default 128. A nonnegative
+  `expert_start` restricts sorting to the following `num_experts` global IDs.
+  Excluded slots have gather index -1 and contribute zero. Padding maps use
+  -1 and unused sorted weights use zero.
+- `route_tokens` composes selection and sorting. The `_with_row_counts`
+  versions of both routing helpers append counts by bias row (up to eight).
+  For example, `maps = zigfa.route_tokens(logits, top_k=8)` feeds
+  `zigfa.routed_mlp_bf16(x, gate, up, down, *maps[:5], top_k=8)`.
+- `dispatch_tokens_bf16` and `dispatch_tokens_mxfp8` expand token rows using
+  `padded_order`. Each entry is a flattened token and slot index or `-1` for padding.
+- `grouped_gemm_bf16` and `grouped_gemm_mxfp8` multiply rows in each segment
+  by the corresponding transposed expert weight. The gated forms are
+  `grouped_gemm_bf16_gated` and `grouped_gemm_mxfp8_glu_quantize`. Gate and
+  up weights may be views of a packed allocation in either order.
+- `combine_tokens_bf16` uses `gather_index` to find each slot, indexes
+  `combine_sorted` through `padded_to_src`, and accumulates in FP32.
+- `grouped_mlp_bf16` and `grouped_mlp_mxfp8` compose the two projections.
+  `routed_mlp_bf16` and `routed_mlp_mxfp8` add dispatch, weighted combination
+  after the down projection, and an optional unweighted shared expert.
+
+For `E` experts, pass contiguous int32 offsets of length `E + 1`. They must
+start at zero, never decrease, and end within row capacity. Equal offsets
+represent empty experts. Only rows before the final offset are defined.
+BF16 accepts ragged segments and multiples of eight features. MXFP8 requires
+128-row boundaries and complete 128-column atoms. Use `hidden` and `n` to
+specify logical widths inside padded weights. Each scale atom has shape
+`[32, 16]`. Quantize tokens once before dispatch.
+
 ### Normalization and RoPE
 
-The normalization family runs RMSNorm with the register engine only and implements standalone QK RMSNorm with interleaved RoPE. It exposes five functions in [`src/zigfa/norm.py`](src/zigfa/norm.py):
+The normalization family runs RMSNorm with the register engine only and implements standalone QK RMSNorm with interleaved RoPE. It exposes nine functions in [`src/zigfa/norm.py`](src/zigfa/norm.py):
 
 - `rms_norm`
 - `rms_norm_residual`
 - `rms_norm_quantize_fp8`
 - `rms_norm_residual_quantize_fp8`
+- `rms_norm_quantize_mxfp8`
+- `rms_norm_varlen`
+- `rms_norm_varlen_quantize_fp8`
+- `rms_norm_varlen_quantize_mxfp8`
 - `qk_rms_norm_rope`
+
+Packed RMSNorm takes `x[T, D]`, `weight[B, D]` and contiguous int32
+`cu_seqlens[B + 1]` from zero through `T`. Repeated boundaries skip empty
+sequences. Dense and packed BF16 inputs accept BF16 or FP32 gain matrices.
+Both variants can emit rowwise or block128 scales in FP32 or E8M0, or
+swizzled MXFP8 scales. Block128 and MXFP8 require `D` divisible by 128.
+Residual RMSNorm retains its original formats. Rowwise FP8 GEMM requires
+FP32 scales.
 
 ### Quantization
 
@@ -137,7 +197,7 @@ You can invoke [`build.zig`](build.zig) directly without Python packaging. The b
 | `all` | Build all kernels, `libzigfa.so`, and generated Python output allocators. |
 | `host` | Build `libzigfa.so` and generate `src/zigfa/_output_allocators.py`. |
 | `attn` | Build only the FlashAttention kernels and manifests. |
-| `ops` | Build only the GEMM, normalization, quantization, GLU, and elementwise kernels. |
+| `ops` | Build only the GEMM, MoE, normalization, quantization, GLU, and elementwise kernels. |
 | `test-host` | Run CPU layout, multi-architecture workspace bound, and TUI unit tests without a GPU. |
 | `test` | Run per-op cached GPU accuracy verification. |
 | `test-torch` | Run per-op cached PyTorch eager, `cpp_wrapper`, and AOTInductor checks. |
@@ -163,8 +223,8 @@ When you omit `-Dsm`, [`build.zig`](build.zig) and [`zig/configs/ops/root.zig`](
 
 | Module group | Modules | Default targets |
 | --- | --- | --- |
-| Architecture 80 | Attention SM80, BF16 GEMM, BF16 and FP32 RMSNorm, `axpby`, `randn`, and `sol_bw` | `sm_80`, `sm_89`, `sm_90`, `sm_100f`, `sm_120f`, `ptx_80` |
-| Architecture 89 | FP8 GEMM, quantizers, GLU, `qk_rms_norm_rope`, `gemm_decode_reduce`, and FP8 RMSNorm | `sm_89`, `sm_90`, `sm_100f`, `sm_120f` |
+| Architecture 80 | Attention SM80, BF16 GEMM and MoE, BF16 and FP32 RMSNorm, `axpby`, `randn`, and `sol_bw` | `sm_80`, `sm_89`, `sm_90`, `sm_100f`, `sm_120f`, `ptx_80` |
+| Architecture 89 | FP8 GEMM, MXFP8 MoE, quantizers, GLU, `qk_rms_norm_rope`, `gemm_decode_reduce`, and FP8 RMSNorm | `sm_89`, `sm_90`, `sm_100f`, `sm_120f` |
 | Hopper WGMMA | Hopper attention and WGMMA GEMM modules | `sm_90a` |
 | Blackwell 10.x | Blackwell 10.x attention and `tcgen05` GEMM modules | `sm_100f` |
 | Blackwell 12.x | Blackwell 12.x attention and GEMM modules | `sm_120f` |

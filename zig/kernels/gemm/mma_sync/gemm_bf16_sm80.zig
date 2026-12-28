@@ -11,6 +11,7 @@ const bf16 = hw_base.bf16;
 const epilogue = @import("activations").pointwise;
 const configurations = configs.ops.gemm_bf16_sm80;
 
+const segments = @import("segments.zig");
 const Chunk = bf16.Chunk;
 const Activation = epilogue.Activation;
 const Kind = configurations.Kind;
@@ -63,6 +64,7 @@ const Problem = struct {
 };
 
 const Output = struct {
+    limit: f32 = 0,
     out: u64,
     bias_up: u64,
     bias_gate: u64,
@@ -240,6 +242,7 @@ inline fn biasedChunk(sums: [8]f32, bias: u64, column: u32) Chunk {
 
 /// `values` holds the biased sums of `store_bf16`, or the biased up sums of `gated`.
 inline fn storeChunk(
+    comptime grouped: bool,
     comptime kind: Kind,
     comptime activation: Activation,
     output: Output,
@@ -248,7 +251,16 @@ inline fn storeChunk(
     row: u32,
     column: u32,
 ) void {
-    var chunk = if (kind == .gated)
+    var chunk = if (comptime grouped and kind == .gated) blk: {
+        const glu = @import("activations").glu;
+        var v: Chunk = undefined;
+        inline for (0..4) |i| {
+            const u = bf16.unpack(values[i]);
+            const g = bf16.unpack(gates[i]);
+            v[i] = if (comptime activation == .silu) glu.swiglu2(u, g, output.limit) else glu.gegluTanh2(u, g);
+        }
+        break :blk v;
+    } else if (kind == .gated)
         epilogue.gateChunk(activation, gates, values)
     else
         epilogue.activateChunk(activation, values);
@@ -262,6 +274,9 @@ inline fn storeChunk(
 }
 
 pub fn Tiled(comptime kind: Kind, comptime activation: Activation, comptime tiling: Tiling) type {
+    return TileBody(kind, activation, tiling, false);
+}
+pub fn TileBody(comptime kind: Kind, comptime activation: Activation, comptime tiling: Tiling, comptime grouped: bool) type {
     const row_chunks = tiling.tile_k / 8;
     const copy_rows = tiling.threads() / row_chunks;
     const half = tiling.tile_n / 2;
@@ -295,9 +310,24 @@ pub fn Tiled(comptime kind: Kind, comptime activation: Activation, comptime tili
 
         const tiles: *addrspace(.shared) Tiles = @ptrCast(&shared_storage);
 
+        pub fn groupedKernel(a: Global, gate: Global, up: Global, offsets: segments.Offsets, out: u64, gate_stride: u64, up_stride: u64, a_stride: u32, b_stride: u32, out_stride: u32, experts: u32, n: u32, k: u32, limit: f32) callconv(.{ .nvptx_kernel = .{ .required_work_group_size = .{ .x = threads } } }) void {
+            const cols = (n + block_columns - 1) / block_columns;
+            const t = @workGroupId(0) / cols;
+            if (comptime hw_base.arch.has_pdl) nvptx.griddepcontrol(.wait);
+            if (t >= segments.firstTileOrdinal(offsets, experts)) return;
+            const e = segments.ownerForRaggedTile(offsets, experts, t);
+            const start = offsets[e];
+            const seg_end = offsets[e + 1];
+            const m_offset = start + (t - segments.firstTileOrdinal(offsets, e)) * 128;
+            if (m_offset >= seg_end) return;
+            tileLoop(.{ .a = a, .b_gate = gate + e * gate_stride, .b_up = up + e * up_stride, .a_stride = a_stride, .b_stride = b_stride }, .{ .m = seg_end, .columns = n, .k = k, .panel = 1, .by_columns = 0, .splits = 1, .dp_tiles = 0, .partials = 0, .counters = 0 }, .{ .out = out, .out_stride = out_stride, .bias_up = 0, .bias_gate = 0, .limit = limit }, m_offset);
+        }
         pub inline fn run(operands: Operands, problem: Problem, output: Output) void {
+            tileLoop(operands, problem, output, 0);
+        }
+        inline fn tileLoop(operands: Operands, problem: Problem, output: Output, first_row: u32) void {
             @setEvalBranchQuota(100_000);
-            var cursor: u32 = blk: {
+            var cursor: u32 = if (comptime grouped) 0 else blk: {
                 const wg0 = @workGroupId(0);
                 const tm = (problem.m + tiling.tile_m - 1) / tiling.tile_m;
                 const tn = (problem.columns + block_columns - 1) / block_columns;
@@ -312,7 +342,7 @@ pub fn Tiled(comptime kind: Kind, comptime activation: Activation, comptime tili
                 const u_start: u32 = @intCast((@as(u64, wg0) * tu) / nctaid);
                 break :blk 0x8000_0000 | u_start;
             };
-            if (comptime hw_base.arch.has_pdl) nvptx.griddepcontrol(.wait);
+            if (comptime !grouped and hw_base.arch.has_pdl) nvptx.griddepcontrol(.wait);
 
             while (true) {
                 var accumulators: Accumulators = @splat(@splat(@splat(0)));
@@ -347,7 +377,7 @@ pub fn Tiled(comptime kind: Kind, comptime activation: Activation, comptime tili
                     const local_tile = if (in_sk) u / all_k_tiles else 0;
                     const tile_idx = if (in_sk) problem.dp_tiles + local_tile else cursor;
                     const split = if (in_sk or problem.splits == 1) 0 else wg % problem.splits;
-                    const position = rasterPosition(
+                    const position: Position = if (comptime grouped) .{ .row_tile = 0, .column_tile = wg % tiles_n } else rasterPosition(
                         problem.panel,
                         problem.by_columns != 0,
                         tile_idx,
@@ -355,7 +385,7 @@ pub fn Tiled(comptime kind: Kind, comptime activation: Activation, comptime tili
                         tiles_n,
                     );
                     const column_tile = position.column_tile;
-                    const m_offset = position.row_tile * tiling.tile_m;
+                    const m_offset = if (comptime grouped) first_row else position.row_tile * tiling.tile_m;
                     const k_begin = if (in_sk) u % all_k_tiles else split;
                     const next_u = if (in_sk) @min(u_end, (local_tile + 1) * all_k_tiles) else u_end;
                     const k_tiles = if (in_sk)
@@ -451,14 +481,14 @@ pub fn Tiled(comptime kind: Kind, comptime activation: Activation, comptime tili
                 const next_u = if (in_sk) @min(u_end, (local_tile + 1) * all_k_tiles) else u_end;
                 const tile_idx = if (in_sk) problem.dp_tiles + local_tile else cursor;
                 const split = if (in_sk or problem.splits == 1) 0 else wg % problem.splits;
-                const position = rasterPosition(
+                const position: Position = if (comptime grouped) .{ .row_tile = 0, .column_tile = wg % tiles_n } else rasterPosition(
                     problem.panel,
                     problem.by_columns != 0,
                     tile_idx,
                     tiles_m,
                     tiles_n,
                 );
-                const m_offset = position.row_tile * tiling.tile_m;
+                const m_offset = if (comptime grouped) first_row else position.row_tile * tiling.tile_m;
                 const live = liveFragments(m - m_offset, warp_row);
                 const sums = if (kind == .store_f32) &totals else &accumulators;
 
@@ -480,24 +510,26 @@ pub fn Tiled(comptime kind: Kind, comptime activation: Activation, comptime tili
 
                 var has_next = false;
                 var next_cursor: u32 = 0;
-                if (is_persistent) {
-                    if (!in_sk) {
-                        const next_dp = cursor + nctaid;
-                        if (next_dp < problem.dp_tiles) {
-                            has_next = true;
-                            next_cursor = next_dp;
-                        } else if (problem.dp_tiles < total_tiles) {
-                            const sk_units = (total_tiles - problem.dp_tiles) * all_k_tiles;
-                            const u_start: u32 = @intCast((@as(u64, wg) * sk_units) / nctaid);
-                            const ue: u32 = @intCast((@as(u64, wg + 1) * sk_units) / nctaid);
-                            if (u_start < ue) {
+                if (comptime !grouped) {
+                    if (is_persistent) {
+                        if (!in_sk) {
+                            const next_dp = cursor + nctaid;
+                            if (next_dp < problem.dp_tiles) {
                                 has_next = true;
-                                next_cursor = 0x8000_0000 | u_start;
+                                next_cursor = next_dp;
+                            } else if (problem.dp_tiles < total_tiles) {
+                                const sk_units = (total_tiles - problem.dp_tiles) * all_k_tiles;
+                                const u_start: u32 = @intCast((@as(u64, wg) * sk_units) / nctaid);
+                                const ue: u32 = @intCast((@as(u64, wg + 1) * sk_units) / nctaid);
+                                if (u_start < ue) {
+                                    has_next = true;
+                                    next_cursor = 0x8000_0000 | u_start;
+                                }
                             }
+                        } else if (next_u < u_end) {
+                            has_next = true;
+                            next_cursor = 0x8000_0000 | next_u;
                         }
-                    } else if (next_u < u_end) {
-                        has_next = true;
-                        next_cursor = 0x8000_0000 | next_u;
                     }
                 }
                 if (!has_next) {
@@ -992,7 +1024,7 @@ pub fn Tiled(comptime kind: Kind, comptime activation: Activation, comptime tili
             if (row < m and column < columns) {
                 const values = chunkAt(staged, local_row, local_column);
                 const gates = if (kind == .gated) chunkAt(staged, local_row, half + local_column) else undefined;
-                storeChunk(kind, activation, output, values, gates, row, column);
+                storeChunk(grouped, kind, activation, output, values, gates, row, column);
             }
         }
 
@@ -1221,7 +1253,7 @@ pub fn FewRowsGemm(comptime kind: Kind, comptime activation: Activation, comptim
                 biasedChunk(warpSum(8, partials, row, 8), output.bias_gate, column)
             else
                 undefined;
-            storeChunk(kind, activation, output, values, gates, row, column);
+            storeChunk(false, kind, activation, output, values, gates, row, column);
         }
 
         inline fn storeF32(

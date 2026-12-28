@@ -28,7 +28,8 @@ zig/
     │   ├── types.zig        # DeviceInfo, KernelId, ModuleId, and LaunchPlan
     │   ├── attn.zig         # FlashAttention forward, backward, and inter-sequence selectors
     │   ├── gemm.zig         # SM80, SM89, SM90, SM100, and SM120 GEMM and decode selectors
-    │   ├── norm.zig         # RMSNorm and QK-RMSNorm-RoPE selectors
+    │   ├── moe.zig          # Grouped GEMM, dispatch and combine selectors
+    │   ├── norm.zig         # Dense and packed RMSNorm and QK-RMSNorm-RoPE selectors
     │   ├── quantize.zig     # FP8 and MXFP8 quantization selectors
     │   ├── activations.zig  # Standalone activation / GLU quantization and backward selectors
     │   └── elementwise.zig  # Elementwise selectors
@@ -40,6 +41,7 @@ zig/
     ├── launch/              # Cohesive BindOp structs (Params, outputLayouts, workCounts, launch)
     │   ├── attn.zig
     │   ├── gemm.zig
+    │   ├── moe.zig
     │   ├── norm.zig
     │   ├── quantize.zig
     │   ├── activations.zig
@@ -47,7 +49,7 @@ zig/
     ├── abi/                 # External C ABI exports and layout evaluation
     │   ├── tensor_layout.zig # Pure CPU HostLayoutEvaluator, WorkCounts, deviceWorkspace, enum(i64)
     │   ├── bind.zig         # Tensor, MutTensor, CUstream, BindOp, validateOutputBuffers, ExportRegistry
-    │   ├── ops_table.zig    # Non-exporting 20-op table shared by libzigfa, codegen, and test runners
+    │   ├── ops_table.zig    # Non-exporting 30-op table shared by libzigfa, codegen, and test runners
     │   └── ops.zig          # libzigfa.so exports (all_ops, zig_op_workspace_bytes, zig_op_work_counts)
     └── tools/
         └── emit_python_allocators.zig # Build-time PythonLayoutEmitter -> src/zigfa/_output_allocators.py

@@ -68,11 +68,12 @@ inline fn activate8(
     return h;
 }
 
-/// Row `r` of `z` holds the `padded` columns of `lo` and then the `padded` columns of `hi`.
 const Glu = struct {
     z: [*]addrspace(.global) const Words,
     padded: u32,
     hidden: u32,
+    z_row_stride: u32,
+    z_hi_offset: u64,
     gate_first: bool,
     limit: f32,
 
@@ -83,9 +84,9 @@ const Glu = struct {
         column: u32,
         aligned32: bool,
     ) vec256.Pair {
-        const row_first = @as(u64, row) * 2 * glu.padded;
+        const row_first = @as(u64, row) * glu.z_row_stride;
         const lo = loadStreamingPair(glu.z, row_first + column, aligned32);
-        const hi = loadStreamingPair(glu.z, row_first + glu.padded + column, aligned32);
+        const hi = loadStreamingPair(glu.z, row_first + glu.z_hi_offset + column, aligned32);
         return .{
             activate8(activation, lo[0], hi[0], glu.gate_first, glu.limit),
             activate8(activation, lo[1], hi[1], glu.gate_first, glu.limit),
@@ -113,6 +114,8 @@ pub fn BlockGlu(
             hidden: u32,
             zero_pad: u32,
             scale_width: u32,
+            z_row_stride: u32,
+            z_hi_offset: u64,
             gate_first: u32,
             limit: f32,
         ) callconv(kernel_convention) void {
@@ -131,7 +134,7 @@ pub fn BlockGlu(
                     const warp_i = i & ~@as(u32, 31);
                     const row = warp_i / chunks_per_row;
                     const warp_col = (warp_i % chunks_per_row) * chunk_values;
-                    const row_first = @as(u64, row) * 2 * padded;
+                    const row_first = @as(u64, row) * z_row_stride;
                     const pass_lanes = block / 8;
                     const is_gate_first = gate_first != 0;
                     var pass_codes: [2]Codes8 = undefined;
@@ -145,7 +148,7 @@ pub fn BlockGlu(
                         var h_chunk: Words = @splat(0);
                         if (inside) {
                             const lo_w = nvptx.cache.loadWithPolicy(.{ .l1_eviction_priority = .no_allocate }, &z[(row_first + col) / 8], evict_first);
-                            const hi_w = nvptx.cache.loadWithPolicy(.{ .l1_eviction_priority = .no_allocate }, &z[(row_first + padded + col) / 8], evict_first);
+                            const hi_w = nvptx.cache.loadWithPolicy(.{ .l1_eviction_priority = .no_allocate }, &z[(row_first + z_hi_offset + col) / 8], evict_first);
                             h_chunk = activate8(activation, lo_w, hi_w, is_gate_first, limit);
                         }
                         const amax = fp8.maxNanOverLanes(fp8.amaxOfBf16(h_chunk), pass_lanes);
@@ -199,6 +202,8 @@ pub fn BlockGlu(
                 .z = z,
                 .padded = padded,
                 .hidden = hidden,
+                .z_row_stride = z_row_stride,
+                .z_hi_offset = z_hi_offset,
                 .gate_first = gate_first != 0,
                 .limit = limit,
             };
@@ -228,6 +233,8 @@ pub fn RowGlu(comptime activation: Activation) type {
             rows: u32,
             padded: u32,
             hidden: u32,
+            z_row_stride: u32,
+            z_hi_offset: u64,
             gate_first: u32,
             limit: f32,
         ) callconv(kernel_convention) void {
@@ -242,6 +249,8 @@ pub fn RowGlu(comptime activation: Activation) type {
                 .z = z,
                 .padded = padded,
                 .hidden = hidden,
+                .z_row_stride = z_row_stride,
+                .z_hi_offset = z_hi_offset,
                 .gate_first = gate_first != 0,
                 .limit = limit,
             };
@@ -280,6 +289,8 @@ pub fn RowGluQuant(
             scales: [*]addrspace(.global) f32,
             padded: u32,
             hidden: u32,
+            z_row_stride: u32,
+            z_hi_offset: u64,
             gate_first: u32,
             limit: f32,
         ) callconv(row_convention) void {
@@ -292,6 +303,8 @@ pub fn RowGluQuant(
                 .z = z,
                 .padded = padded,
                 .hidden = hidden,
+                .z_row_stride = z_row_stride,
+                .z_hi_offset = z_hi_offset,
                 .gate_first = gate_first != 0,
                 .limit = limit,
             };

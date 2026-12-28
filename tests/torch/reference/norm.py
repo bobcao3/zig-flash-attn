@@ -57,6 +57,8 @@ def _rms_norm_core(
     inv_rms = torch.rsqrt(torch.mean(x_f32 * x_f32, dim=-1, keepdim=True) + float(eps))
     normed = x_f32 * inv_rms
     if weight is not None:
+        if 1 < weight.ndim < x.ndim:
+            weight = weight.reshape(*weight.shape[:-1], *((1,) * (x.ndim - weight.ndim)), weight.shape[-1])
         scale = float(a) + weight.to(torch.float32)
         y_f32 = normed * scale
     else:
@@ -78,6 +80,14 @@ def _rms_norm_core(
         sc = fp8_scale_in.to(torch.float32).reshape(1)
         out_fp8 = _to_e4m3(y_bf16_f32 / sc)
         return {"out": out_fp8}
+
+    if fp8_scaling == 5:
+        from .quantize import _quantize_mxfp8_row
+        codes, scales = _quantize_mxfp8_row(y_bf16_f32.reshape(-1, width))
+        return {"out": codes.reshape(orig_shape), "scales_out": scales}
+    if fp8_scaling == 6:
+        scales = _e8m0_of_amax(y_bf16_f32.abs().amax(dim=-1, keepdim=True))
+        return {"out": _to_e4m3(y_bf16_f32 * _e8m0_inv_factor_f32(scales)), "scales_out": scales}
 
     if fp8_scaling == 2:
         amax = y_bf16_f32.abs().amax(dim=-1, keepdim=True)
@@ -121,6 +131,11 @@ def ref_rms_norm(
 ) -> dict[str, Tensor]:
     """Reference for `rms_norm`: `Y = rms_norm(X) * (a + W)` with optional FP8 quantization."""
     return _rms_norm_core(x, None, weight, fp8_scale_in, a, eps, fp8_scaling)
+
+
+def ref_rms_norm_varlen(x, weight, cu_seqlens, a, eps, fp8_scaling):
+    ids = torch.searchsorted(cu_seqlens[1:], torch.arange(x.shape[0], device=x.device), right=True)
+    return _rms_norm_core(x, None, weight[ids], None, a, eps, fp8_scaling)
 
 
 def ref_rms_norm_residual(

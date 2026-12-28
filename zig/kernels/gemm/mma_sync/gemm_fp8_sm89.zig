@@ -77,6 +77,7 @@ inline fn pick(comptime T: type, pair: [2]T, index: u32) T {
 pub const Epilogue = struct {
     activation: epilogue.Activation = .none,
     glu_activation: GluActivation = .swiglu,
+    grouped: bool = false,
     glu_scale_format: ScaleFormat = .e8m0,
 };
 
@@ -483,6 +484,35 @@ pub fn Gemm(
         /// tiles need `2 * tile_m * tile_n` FP32 values of workspace per work group and a zero
         /// `u32` counter per tile from `data_parallel_tiles` on. A zero `bias` or `residual`
         /// address adds nothing. Bits 0 and 1 of `e8m0` mark E8M0 scales of A and B.
+        pub fn groupedKernel(a: [*]addrspace(.global) const u8, gate: [*]addrspace(.global) const u8, up: [*]addrspace(.global) const u8, offsets: @import("segments.zig").Offsets, out: u64, sa: u64, sg: u64, su: u64, scales: u64, gate_stride: u64, up_stride: u64, sg_stride: u64, su_stride: u64, a_stride: u32, b_stride: u32, out_stride: u32, experts: u32, m: u32, n: u32, k: u32, hidden: u32, limit: f32) callconv(kernel_convention) void {
+            var p = problemOf(a, .{ up, gate }, a_stride, b_stride, .{
+                .a = sa,
+                .b = .{ su, sg },
+                .a_rows = 0,
+                .a_blocks = 0,
+                .b_rows = .{ 0, 0 },
+                .b_blocks = .{ 0, 0 },
+                .a_e8m0 = true,
+                .a_atoms = true,
+                .b_e8m0 = .{ true, true },
+                .a_vectors = undefined,
+            }, m, n, k, 1, 0);
+            const row = p.tileAt(@workGroupId(0)).m_offset;
+            if (comptime hw_base.arch.has_pdl) nvptx.griddepcontrol(.wait);
+            if (row >= offsets[experts]) return;
+            const e = @import("segments.zig").ownerForRow(offsets, experts, row);
+            p.b = .{ up + up_stride * e, gate + gate_stride * e };
+            p.scales.b = .{ su + su_stride * e, sg + sg_stride * e };
+            run(p, .init(p, p.tileCount(), 0, 0), .{
+                .out = @ptrFromInt(out),
+                .out_stride = out_stride,
+                .bias = @splat(0),
+                .residual = 0,
+                .residual_stride = 0,
+                .glu = .{ .z_up = 0, .z_gate = 0, .z_stride = 0, .codes = out, .code_stride = out_stride, .scales = scales, .scale_spans = out_stride / 128, .hidden = hidden, .limit = limit },
+            }, false);
+        }
+
         pub fn storeKernel(
             a: [*]addrspace(.global) const u8,
             b: [*]addrspace(.global) const u8,
@@ -825,7 +855,7 @@ pub fn Gemm(
             @setEvalBranchQuota(40_000);
             const steps = schedule.steps();
             if (steps == 0) return;
-            if (comptime hw_base.arch.has_pdl) nvptx.griddepcontrol(.wait);
+            if (comptime !epilogue_spec.grouped and hw_base.arch.has_pdl) nvptx.griddepcontrol(.wait);
             var copier: Copier = .init(schedule);
             inline for (0..prefetch) |s| {
                 if (s < steps) copier.copy(problem, schedule, s);
@@ -2185,7 +2215,13 @@ pub fn Gemm(
                     if (variant.scaling == .rowwise) continue;
                     var chunk = gluChunk(activation, up, gate, glu.limit);
                     if (atom_scales) {
-                        if (row >= problem.m) chunk = @splat(0);
+                        if (row >= problem.m or column >= glu.hidden) chunk = @splat(0) else if (column + 8 > glu.hidden) {
+                            var words: @Vector(8, u16) = @bitCast(chunk);
+                            inline for (0..8) |j| if (column + j >= glu.hidden) {
+                                words[j] = 0;
+                            };
+                            chunk = @bitCast(words);
+                        }
                         const amax = fp8.maxNanOverLanes(fp8.amaxOfBf16(chunk), 4);
                         const scaling: fp8_swizzled.Scaling(.e8m0) = .init(amax);
                         if (row < problem.m) {
@@ -2350,7 +2386,13 @@ pub fn Gemm(
                                         );
                                     }
                                 }
-                                nvptx.cache.store(
+                                if (epilogue_spec.grouped and (output.out_stride % 8 != 0 or column + 8 > problem.columns)) {
+                                    const dest: [*]addrspace(.global) u16 = @ptrCast(output.out);
+                                    const tail_words: @Vector(8, u16) = @bitCast(chunk);
+                                    inline for (0..8) |j| {
+                                        if (column + j < problem.columns) dest[@as(u64, row) * output.out_stride + column + j] = tail_words[j];
+                                    }
+                                } else nvptx.cache.store(
                                     .{ .operator = .cache_streaming },
                                     &output.out[(@as(u64, row) * output.out_stride + column) / 8],
                                     chunk,

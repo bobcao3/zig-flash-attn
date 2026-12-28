@@ -269,12 +269,35 @@ pub fn fp8Tensorwise(
     };
 }
 
-/// Builds a 2D MXFP8 (1x32 E8M0 swizzled) quantized pair (`axis_mode = .row` or `.col`).
+pub fn expertOffsets(comptime values: []const u32) TensorInput {
+    return .{ .axes = &.{Axis.fixed(values.len)}, .element_type = .i32, .init = .{ .offsets = values } };
+}
+pub fn routing(comptime recipe: kc.Routing, comptime field: kc.Routing.Field, comptime tokens: Axis) TensorInput {
+    const axis = switch (field) {
+        .padded_offsets => Axis.fixed(recipe.experts + 1),
+        .gather_index, .combine_sorted => tokens.derived(recipe.top_k, 0),
+        .padded_order, .padded_to_src => tokens.derived(recipe.top_k, recipe.experts * recipe.alignment),
+    };
+    return .{ .axes = &.{axis}, .element_type = if (field == .combine_sorted) .f32 else .i32, .init = .{ .routing = .{ .recipe = recipe, .field = field } } };
+}
+pub fn view(comptime input: TensorInput, comptime descriptor: kc.ParentView) TensorInput {
+    var t = input;
+    t.view = descriptor;
+    return t;
+}
+
 pub fn mxfp8Block32(
     comptime parent_id: []const u8,
-    comptime axes: [2]Axis,
+    comptime axes: anytype,
     comptime std_dev: f32,
 ) QuantizedPair {
+    if (axes.len == 3) {
+        const rows = Axis.fixed(alignUp(axes[1].extent, 128));
+        var pair = mxfp8Block32Axis(parent_id, .{ rows, axes[2] }, .row, std_dev);
+        pair.data.axes = &.{ axes[0], rows, pair.data.axes[1] };
+        pair.scale.axes = &.{ axes[0], pair.scale.axes[0], pair.scale.axes[1], Axis.fixed(32), Axis.fixed(16) };
+        return pair;
+    }
     return mxfp8Block32Axis(parent_id, axes, .row, std_dev);
 }
 

@@ -5,39 +5,20 @@ const Source = configurations.Source;
 const ops = configurations.ops;
 const Sha256 = std.crypto.hash.sha2.Sha256;
 
-const OpBuildInfo = struct {
-    name: []const u8,
-    family: []const u8,
-};
+const catalog = @import("tests/cases/catalog.zig");
+const OpBuildInfo = catalog.OpBuildInfo;
+const registered_ops = catalog.registered_ops;
 
-const registered_ops = [_]OpBuildInfo{
-    // Elementwise
-    .{ .name = "axpby", .family = "elementwise" },
-    .{ .name = "randn", .family = "elementwise" },
-    // Normalization & RoPE
-    .{ .name = "rms_norm", .family = "norm" },
-    .{ .name = "rms_norm_residual", .family = "norm" },
-    .{ .name = "qk_rms_norm_rope", .family = "norm" },
-    // Quantization
-    .{ .name = "quantize_fp8", .family = "quantize" },
-    .{ .name = "quantize_mxfp8", .family = "quantize" },
-    // Activations
-    .{ .name = "glu_quantize", .family = "activations" },
-    .{ .name = "glu_bwd", .family = "activations" },
-    .{ .name = "glu_quantize_mxfp8_bwd", .family = "activations" },
-    // GEMM & fused epilogues
-    .{ .name = "gemm_bf16", .family = "gemm" },
-    .{ .name = "gemm_fp8", .family = "gemm" },
-    .{ .name = "gemm_mxfp8", .family = "gemm" },
-    .{ .name = "gemm_glu_quantize", .family = "gemm" },
-    .{ .name = "gemm_mxfp8_qk_rms_norm_rope", .family = "gemm" },
-    // FlashAttention
-    .{ .name = "attn_fwd", .family = "attn" },
-    .{ .name = "attn_bwd", .family = "attn" },
-    .{ .name = "prepare_inter_seq_meta", .family = "attn" },
-    .{ .name = "inter_seq_attn_fwd", .family = "attn" },
-    .{ .name = "inter_seq_attn_bwd", .family = "attn" },
-};
+fn referenceInputs(b: *std.Build, run: *std.Build.Step.Run, op: OpBuildInfo, allocators: std.Build.LazyPath) void {
+    run.addFileInput(allocators);
+    for ([_][]const u8{ "tests/torch/runner.py", "tests/torch/__main__.py", "tests/torch/reference/_common.py", "src/zigfa/_ops.py", "src/zigfa/quantize.py", "src/zigfa/elementwise.py" }) |path| run.addFileInput(b.path(path));
+    run.addFileInput(b.path(b.fmt("tests/torch/reference/{s}.py", .{op.family})));
+    const gemm = std.mem.eql(u8, op.family, "gemm");
+    const moe = std.mem.eql(u8, op.family, "moe");
+    if (gemm or moe or std.mem.eql(u8, op.family, "norm") or std.mem.eql(u8, op.family, "activations")) run.addFileInput(b.path("tests/torch/reference/quantize.py"));
+    if (gemm or moe) run.addFileInput(b.path("tests/torch/reference/activations.py"));
+    if (gemm) run.addFileInput(b.path("tests/torch/reference/norm.py"));
+}
 
 const CubinEntry = struct {
     name: []const u8,
@@ -207,6 +188,10 @@ pub fn build(b: *std.Build) void {
     report_cmd.stdio = .inherit;
     report_cmd.has_side_effects = true;
     var matched_ops: usize = 0;
+    const case_owner = if (filter) |f| blk: {
+        for (registered_ops) |op| if (matchesFilter(f, op.name, op.family)) break :blk null;
+        break :blk catalog.owner(f);
+    } else null;
 
     // Bundle staging
     const bundle_bin = b.addInstallFile(gpu_runner_exe.getEmittedBin(), "test-bundle/bin/gpu_runner");
@@ -214,14 +199,20 @@ pub fn build(b: *std.Build) void {
     bundle_step.dependOn(&bundle_bin.step);
     bundle_step.dependOn(&bundle_lib.step);
     for (cubins.items) |entry| {
+        if (filter != null) {
+            const needed = for (registered_ops) |op| {
+                if ((matchesFilter(filter, op.name, op.family) or std.mem.eql(u8, case_owner orelse "", op.name)) and opNeedsCubin(op, entry)) break true;
+            } else false;
+            if (!needed) continue;
+        }
         bundle_step.dependOn(&b.addInstallFile(entry.cubin, b.fmt("test-bundle/cubin/{s}.cubin", .{entry.name})).step);
     }
-    if (sol_cubin) |sc| {
+    if (if (filter == null) sol_cubin else null) |sc| {
         bundle_step.dependOn(&b.addInstallFile(sc, "test-bundle/cubin/sol_bw.cubin").step);
     }
 
     for (registered_ops) |op| {
-        const op_matches_filter = matchesFilter(filter, op.name, op.family);
+        const op_matches_filter = matchesFilter(filter, op.name, op.family) or std.mem.eql(u8, case_owner orelse "", op.name);
 
         // Step 1: dump_json --op=X -> X.cases.json (cached)
         const dump_run = b.addRunArtifact(dump_json_exe);
@@ -235,18 +226,7 @@ pub fn build(b: *std.Build) void {
         ref_run.addFileArg2(host_artifacts.lib.getEmittedBin(), .{ .prefix = "--lib=" });
         ref_run.addDirectoryArg2(refgen_cubins_wf.getDirectory(), .{ .prefix = "--cubins=" });
         ref_run.addArg("--lock-file=.zig-cache/gpu.lock");
-        ref_run.addFileInput(host_artifacts.allocators_py);
-        ref_run.addFileInput(b.path("tests/torch/runner.py"));
-        ref_run.addFileInput(b.path("tests/torch/__main__.py"));
-        ref_run.addFileInput(b.path("tests/torch/reference/_common.py"));
-        ref_run.addFileInput(b.path(b.fmt("tests/torch/reference/{s}.py", .{op.family})));
-        if (std.mem.eql(u8, op.family, "gemm")) {
-            ref_run.addFileInput(b.path("tests/torch/reference/quantize.py"));
-            ref_run.addFileInput(b.path("tests/torch/reference/activations.py"));
-            ref_run.addFileInput(b.path("tests/torch/reference/norm.py"));
-        } else if (std.mem.eql(u8, op.family, "activations")) {
-            ref_run.addFileInput(b.path("tests/torch/reference/quantize.py"));
-        }
+        referenceInputs(b, ref_run, op, host_artifacts.allocators_py);
 
         // Bundle reference generation (honors -Dbundle-bitwise-hashes-only)
         if (op_matches_filter) {
@@ -257,17 +237,7 @@ pub fn build(b: *std.Build) void {
                 bref.addFileArg2(host_artifacts.lib.getEmittedBin(), .{ .prefix = "--lib=" });
                 bref.addDirectoryArg2(refgen_cubins_wf.getDirectory(), .{ .prefix = "--cubins=" });
                 bref.addArg("--lock-file=.zig-cache/gpu.lock");
-                bref.addFileInput(host_artifacts.allocators_py);
-                bref.addFileInput(b.path("tests/torch/runner.py"));
-                bref.addFileInput(b.path("tests/torch/reference/_common.py"));
-                bref.addFileInput(b.path(b.fmt("tests/torch/reference/{s}.py", .{op.family})));
-                if (std.mem.eql(u8, op.family, "gemm")) {
-                    bref.addFileInput(b.path("tests/torch/reference/quantize.py"));
-                    bref.addFileInput(b.path("tests/torch/reference/activations.py"));
-                    bref.addFileInput(b.path("tests/torch/reference/norm.py"));
-                } else if (std.mem.eql(u8, op.family, "activations")) {
-                    bref.addFileInput(b.path("tests/torch/reference/quantize.py"));
-                }
+                referenceInputs(b, bref, op, host_artifacts.allocators_py);
                 break :blk bdir;
             } else refs_dir;
             bundle_step.dependOn(&b.addInstallDirectory(.{
@@ -294,6 +264,7 @@ pub fn build(b: *std.Build) void {
         gpu_run.addDirectoryArg2(op_cubins_wf.getDirectory(), .{ .prefix = "--cubins=" });
         gpu_run.addDirectoryArg2(refs_dir, .{ .prefix = "--refs=" });
         gpu_run.addFileInput(cases_json);
+        if (!matchesFilter(filter, op.name, op.family)) gpu_run.addArg(b.fmt("--filter={s}", .{filter.?}));
         const result_json = gpu_run.addOutputFileArg2(b.fmt("{s}.result.json", .{op.name}), .{ .prefix = "--out-result=" });
         if (force) gpu_run.has_side_effects = true;
 
@@ -302,11 +273,25 @@ pub fn build(b: *std.Build) void {
         // Per-op cached PyTorch binding test (eager + dynamic cpp_wrapper + grouped AOTInductor)
         const torch_run = b.addSystemCommand(&.{ python, "-m", "tests.torch", "test-bindings" });
         torch_run.addArg(b.fmt("--op={s}", .{op.name}));
+        if (!matchesFilter(filter, op.name, op.family)) torch_run.addArg(b.fmt("--filter={s}", .{filter.?}));
         torch_run.addArg(b.fmt("--gpu-stamp={s}", .{gpu_stamp}));
         torch_run.addArg("--lock-file=.zig-cache/gpu.lock");
         torch_run.addFileArg2(cases_json, .{ .prefix = "--cases=" });
         torch_run.addFileArg2(host_artifacts.lib.getEmittedBin(), .{ .prefix = "--lib=" });
-        torch_run.addDirectoryArg2(op_cubins_wf.getDirectory(), .{ .prefix = "--cubins=" });
+        const compositions = std.mem.eql(u8, op.name, "combine_tokens_bf16") or std.mem.eql(u8, op.name, "rms_norm_varlen");
+        const torch_cubins = if (compositions) blk: {
+            const wf = b.addWriteFiles();
+            for (cubins.items) |entry| {
+                if (entry.is_attn) continue;
+                _ = wf.addCopyFile(entry.cubin, b.fmt("{s}.cubin", .{entry.name}));
+            }
+            for ([_][]const u8{ "moe", "gemm", "quantize", "activations" }) |family| torch_run.addFileInput(b.path(b.fmt("src/zigfa/{s}.py", .{family})));
+            torch_run.addFileInput(b.path("tests/torch/compositions.py"));
+            torch_run.addFileInput(b.path("tests/torch/reference/quantize.py"));
+            torch_run.addFileInput(b.path("tests/torch/reference/moe.py"));
+            break :blk wf;
+        } else op_cubins_wf;
+        torch_run.addDirectoryArg2(torch_cubins.getDirectory(), .{ .prefix = "--cubins=" });
         const torch_out = torch_run.addOutputFileArg2(b.fmt("{s}.torch.json", .{op.name}), .{ .prefix = "--out=" });
         _ = torch_out;
         torch_run.addFileInput(host_artifacts.allocators_py);
@@ -321,11 +306,39 @@ pub fn build(b: *std.Build) void {
 
     if (matched_ops > 0) {
         test_step.dependOn(&report_cmd.step);
-    } else if (filter != null) {
-        // Case-level filter: run standalone verify with --filter across all ops
+    } else if (filter) |f| {
+        var f_hash_bytes: [Sha256.digest_length]u8 = undefined;
+        Sha256.hash(f, &f_hash_bytes, .{});
+        const f_hash = std.fmt.bytesToHex(f_hash_bytes[0..8], .lower);
+
+        const all_dump = b.addRunArtifact(dump_json_exe);
+        all_dump.addArg("--all");
+        const all_cases_json = all_dump.addOutputFileArg2(b.fmt("filter-{s}.cases.json", .{&f_hash}), .{ .prefix = "--out=" });
+
+        const filtered_ref_run = b.addSystemCommand(&.{ python, "-m", "tests.torch", "generate-refs" });
+        filtered_ref_run.addFileArg2(all_cases_json, .{ .prefix = "--cases=" });
+        const filtered_refs_dir = filtered_ref_run.addOutputDirectoryArg2(b.fmt("filter-{s}.refs", .{&f_hash}), .{ .prefix = "--out-dir=" });
+        filtered_ref_run.addFileArg2(host_artifacts.lib.getEmittedBin(), .{ .prefix = "--lib=" });
+        filtered_ref_run.addDirectoryArg2(refgen_cubins_wf.getDirectory(), .{ .prefix = "--cubins=" });
+        filtered_ref_run.addArg(b.fmt("--filter={s}", .{f}));
+        filtered_ref_run.addArg("--lock-file=.zig-cache/gpu.lock");
+        filtered_ref_run.addFileInput(host_artifacts.allocators_py);
+        filtered_ref_run.addFileInput(b.path("tests/torch/runner.py"));
+        filtered_ref_run.addFileInput(b.path("tests/torch/__main__.py"));
+        filtered_ref_run.addFileInput(b.path("tests/torch/reference/_common.py"));
+        for ([_][]const u8{ "elementwise", "norm", "quantize", "activations", "gemm", "moe", "attn" }) |fam| {
+            filtered_ref_run.addFileInput(b.path(b.fmt("tests/torch/reference/{s}.py", .{fam})));
+        }
+
         const fallback_run = b.addRunArtifact(gpu_runner_exe);
-        fallback_run.addArgs(&.{ "verify", b.fmt("--filter={s}", .{filter.?}), "--lock-file=.zig-cache/gpu.lock" });
+        fallback_run.addArgs(&.{
+            "verify",
+            b.fmt("--filter={s}", .{f}),
+            b.fmt("--gpu-stamp={s}", .{gpu_stamp}),
+            "--lock-file=.zig-cache/gpu.lock",
+        });
         fallback_run.addDirectoryArg2(all_cubins_wf.getDirectory(), .{ .prefix = "--cubins=" });
+        fallback_run.addDirectoryArg2(filtered_refs_dir, .{ .prefix = "--refs=" });
         fallback_run.stdio = .inherit;
         fallback_run.has_side_effects = true;
         test_step.dependOn(&fallback_run.step);
@@ -373,7 +386,11 @@ fn opNeedsCubin(op: OpBuildInfo, entry: CubinEntry) bool {
         return false;
     }
     if (std.mem.eql(u8, op.family, "norm")) {
-        return entry.ops_family == .norm;
+        return if (std.mem.eql(u8, op.name, "rms_norm_varlen")) std.mem.startsWith(u8, entry.name, "rms_norm_varlen_") else if (std.mem.eql(u8, op.name, "qk_rms_norm_rope")) std.mem.startsWith(u8, entry.name, "qk_rms_norm_rope") else entry.ops_family == .norm and !std.mem.startsWith(u8, entry.name, "rms_norm_varlen_");
+    }
+    if (std.mem.eql(u8, op.family, "moe")) {
+        const name = if (std.mem.eql(u8, op.name, "grouped_gemm_mxfp8_glu_quantize")) "grouped_gemm_mxfp8_glu_" else if (std.mem.eql(u8, op.name, "grouped_gemm_mxfp8")) "grouped_gemm_mxfp8_sm" else if (std.mem.eql(u8, op.name, "grouped_gemm_bf16")) "grouped_gemm_bf16_sm" else op.name;
+        return std.mem.startsWith(u8, entry.name, name) or (std.mem.indexOf(u8, op.name, "mxfp8") != null and entry.ops_family == .quantize);
     }
     if (std.mem.eql(u8, op.family, "quantize")) {
         return entry.ops_family == .quantize;
@@ -383,9 +400,11 @@ fn opNeedsCubin(op: OpBuildInfo, entry: CubinEntry) bool {
     }
     if (std.mem.eql(u8, op.family, "gemm")) {
         const fam = entry.ops_family orelse return false;
+        if (std.mem.startsWith(u8, entry.name, "grouped_gemm_")) return false;
+        if (fam == .norm) return std.mem.eql(u8, op.name, "gemm_mxfp8_qk_rms_norm_rope") and std.mem.startsWith(u8, entry.name, "qk_rms_norm_rope");
         return fam == .gemm_mma_sync or fam == .gemm_wgmma or fam == .gemm_tcgen05 or
             fam == .gemm_sm120 or fam == .gemm_decode_reduce or fam == .quantize or
-            fam == .activations or fam == .norm;
+            fam == .activations;
     }
     if (std.mem.eql(u8, op.family, "attn")) {
         return entry.is_attn;
@@ -599,6 +618,7 @@ fn buildTestHost(
             .imports = &.{
                 .{ .name = "configs", .module = configs_mod },
                 .{ .name = "hw_base", .module = hw_base },
+                .{ .name = "segments", .module = b.createModule(.{ .root_source_file = b.path("zig/kernels/gemm/mma_sync/segments.zig"), .target = host_target, .optimize = host_optimize }) },
                 .{ .name = "mbarrier", .module = b.createModule(.{
                     .root_source_file = b.path("zig/hw/async/mbarrier.zig"),
                     .target = host_target,
@@ -1096,6 +1116,15 @@ fn opsModulePtx(
         },
     });
     switch (module.family) {
+        .moe => root_mod.addImport("moe", b.createModule(.{
+            .root_source_file = b.path("zig/kernels/moe/root.zig"),
+            .target = device_target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "configs", .module = device_configs },
+                .{ .name = "hw_base", .module = device_hw_base },
+            },
+        })),
         .elementwise => root_mod.addImport("elementwise", b.createModule(.{
             .root_source_file = b.path("zig/kernels/elementwise/root.zig"),
             .target = device_target,

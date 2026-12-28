@@ -27,6 +27,12 @@ Every non-attention operator name is strictly verb-first and suffix-composed. Do
 | --- | --- | --- |
 | `axpby` | Linear combination `alpha * x + beta * y` | `axpby` |
 | `randn` | Deterministic keyed Gaussian tensor generation (`Philox4x32-10` + Box-Muller) | `randn` |
+| `select_experts` | Score FP32 logits and select experts and weights per token | — |
+| `sort_routing` | Build stable expert-major maps from selected pairs | — |
+| `dispatch_tokens` | Expand token slots into padded expert order | `permute` |
+| `grouped_gemm` | Multiply contiguous segments by expert weights | `gemm_grouped` |
+| `combine_tokens` | Sum weighted slots in token order | `unpermute` |
+| `rms_norm_varlen` | Normalize packed rows with per-sequence gains | `varlen_rms_norm` |
 | `gemm` | Matrix multiplication (`A @ B^T` by default) | `mm`, `bf16_gemm`, `fp8_mm` |
 | `rms_norm` | Root mean square normalization | `rmsnorm` |
 | `quantize` | Convert floating-point values to quantized codes and scales | `pack`, `quant` |
@@ -127,13 +133,41 @@ Every non-attention operator name is strictly verb-first and suffix-composed. Do
 | `gemm_mxfp8_qk_rms_norm_rope(a, b, a_scale, b_scale, qk_scales, rope, *, head_dim, eps=1e-6, out_z=None)` | `(q, kv)` | `gemm_mxfp8_qk_rms_norm_rope` | Fused MXFP8 QKV projection + Q/K RMSNorm + RoPE + V split |
 | `gemm_mxfp8_qk_rms_norm_rope_fast_accum(a, b, a_scale, b_scale, qk_scales, rope, *, head_dim, eps=1e-6, out_z=None)` | `(q, kv)` | `gemm_mxfp8_qk_rms_norm_rope` | Canonical `_fast_accum` fused MXFP8 QKV projection + Q/K RMSNorm + RoPE + V split (`fast_accum=True`) |
 
+Dense GLU quantizers also accept `(a, w_gate, w_up, a_scale, gate_scale, up_scale)`.
+The `gemm_glu_quantize_views` binding accepts independent weight and scale pointers.
+The packed signature keeps its original argument order and ABI.
+
+### Expert routing and grouped GEMM
+
+| Python API | Return | Zig C ABI op | Notes |
+| --- | --- | --- | --- |
+| `select_experts(logits, *, top_k, ...)` | `(expert_ids, combine_weights)` | `select_experts` | Lower IDs win ties |
+| `sort_routing(expert_ids, combine_weights, *, num_experts, ...)` | `(padded_order, padded_offsets, gather_index, padded_to_src, combine_sorted, counts)` | `sort_routing` | Stable within each expert |
+| `sort_routing_with_row_counts(expert_ids, combine_weights, bias_rows, *, num_experts, num_bias_rows, ...)` | Six maps plus `row_counts` | `sort_routing` | One histogram per bias row |
+| `dispatch_tokens_bf16(x, padded_order, padded_offsets, *, top_k, out=None)` | `a` | `dispatch_tokens_bf16` | Zero internal padding |
+| `dispatch_tokens_mxfp8(x, x_scale, padded_order, padded_offsets, *, top_k)` | `(a, a_scale)` | `dispatch_tokens_mxfp8` | Gather codes and swizzled scale atoms |
+| `grouped_gemm_bf16(a, b, offsets, *, out=None)` | `y` | `grouped_gemm_bf16` | Segmented product with ragged rows |
+| `grouped_gemm_bf16_gated(a, w_gate, w_up, offsets, *, activation="silu", clamp_limit=inf, out=None)` | `h` | `grouped_gemm_bf16_gated` | SiLU or tanh GELU gate |
+| `grouped_gemm_mxfp8(a, b, a_scale, b_scale, offsets, *, n=None, out=None)` | `y` | `grouped_gemm_mxfp8` | Optional logical output width |
+| `grouped_gemm_mxfp8_glu_quantize(a, w_gate, w_up, a_scale, gate_scale, up_scale, offsets, *, activation="swiglu", clamp_limit=inf, hidden=None)` | `(h, h_scale)` | `grouped_gemm_mxfp8_glu_quantize` | Mask hidden padding before quantization |
+| `combine_tokens_bf16(y, gather_index, padded_to_src, combine_sorted, *, top_k, out=None)` | `out` | `combine_tokens_bf16` | FP32 weighted reduction |
+
+Use `route_tokens` and `route_tokens_with_row_counts` to compose selection and sorting.
+Use `grouped_mlp_*` and `routed_mlp_*` for Python compositions. Only
+SiLU gates accept a finite positive clamp. Reserve `grouped_gemm_` for
+segmented projections and `gemm_` for dense projections.
+
 ### Normalization and RoPE
 
 | Python API | Return | Zig C ABI op | Notes |
 | --- | --- | --- | --- |
-| `rms_norm(x, weight=None, *, a=None, eps=1e-6, out=None)` | `y` | `rms_norm` | `Y = rms_norm(X) * (a + W)` (`a` defaults to `1.0` if `weight is None` else `0.0`); matrix arguments match `x.dtype`, 1D vector `weight` accepts `x.dtype` or `f32` |
+| `rms_norm(x, weight=None, *, a=None, eps=1e-6, out=None)` | `y` | `rms_norm` | Normalize and multiply by the broadcast gain. BF16 inputs accept BF16 or FP32 weights |
 | `rms_norm_residual(x, residual, weight=None, *, a=None, eps=1e-6, out=None)` | `y` | `rms_norm_residual` | `Y = rms_norm(X) * (a + W) + R`; matrix arguments match `x.dtype`, 1D vector `weight`/`residual` accept `x.dtype` or `f32` |
-| `rms_norm_quantize_fp8(x, weight=None, *, a=None, granularity="rowwise", scale_dtype=float32, static_scale=None, eps=1e-6, out=None, scale_out=None)` | `(y_fp8, scale)` | `rms_norm` | `Y = rms_norm(X) * (a + W)` fused with FP8 quantization (`x` and multi-row `weight` in `bf16`, 1D vector `weight` in `bf16` or `f32`) |
+| `rms_norm_quantize_fp8(x, weight=None, *, a=None, granularity="rowwise", scale_dtype=float32, static_scale=None, eps=1e-6, out=None, scale_out=None)` | `(y_fp8, scale)` | `rms_norm` | Tensorwise static scale or rowwise and block128 scales in FP32 or E8M0 |
+| `rms_norm_quantize_mxfp8(x, weight=None, *, a=None, eps=1e-6)` | `(y, scale)` | `rms_norm` | Swizzled 1x32 E8M0 |
+| `rms_norm_varlen(x, weight, cu_seqlens, *, a=None, eps=1e-6, out=None)` | `y` | `rms_norm_varlen` | BF16 or FP32 |
+| `rms_norm_varlen_quantize_fp8(x, weight, cu_seqlens, *, a=None, granularity="rowwise", scale_dtype=float32, eps=1e-6, out=None, scale_out=None)` | `(y, scale)` | `rms_norm_varlen` | Rowwise or block128 |
+| `rms_norm_varlen_quantize_mxfp8(x, weight, cu_seqlens, *, a=None, eps=1e-6)` | `(y, scale)` | `rms_norm_varlen` | Swizzled 1x32 E8M0 |
 | `rms_norm_residual_quantize_fp8(x, residual, weight=None, *, a=None, granularity="rowwise", scale_dtype=float32, static_scale=None, eps=1e-6, out=None, scale_out=None)` | `(y_fp8, scale)` | `rms_norm_residual` | `Y = rms_norm(X) * (a + W) + R` fused with FP8 quantization (`x` and multi-row `weight`/`residual` in `bf16`, 1D vector `weight`/`residual` in `bf16` or `f32`) |
 | `qk_rms_norm_rope(z, qk_scales, rope, *, head_dim, eps=1e-6)` | `(q, kv)` | `qk_rms_norm_rope` | Standalone Q/K RMSNorm + interleaved RoPE + V passthrough |
 

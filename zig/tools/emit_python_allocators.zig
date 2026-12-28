@@ -1,13 +1,3 @@
-//! Build-time Python output-allocator codegen (`emit_python_allocators`).
-//!
-//! Instantiates `Op.outputLayouts(&emitter, args)` with `PythonLayoutEmitter`
-//! across every op in `host.ops_table.all_ops` and lowers each op's declarative
-//! `layout_branches` into clean, straight-line, CSE'd Python functions
-//! `allocate_<op_name>_outputs(...)`.
-//!
-//! `PythonLayoutEmitter` lives ONLY in this build-time generator executable and
-//! is NEVER linked into `libzigfa.so`.
-
 const std = @import("std");
 const host = @import("host");
 const tl = host.tensor_layout;
@@ -464,6 +454,9 @@ pub const PythonLayoutEmitter = struct {
     pub fn requireExtentEqIfPos(_: *const PythonLayoutEmitter, _: Extent, _: Extent) !void {}
     pub fn requireExtentLe(_: *const PythonLayoutEmitter, _: Extent, _: Extent, comptime _: anyerror) !void {}
     pub fn requirePositive(_: *const PythonLayoutEmitter, _: Extent, comptime _: anyerror) !void {}
+    pub fn requireDivisibleBy(self: *const PythonLayoutEmitter, a: Extent, b: Extent, comptime _: anyerror) !Extent {
+        return self.fmt("_checked_div({s}, {s})", .{ a, b });
+    }
     pub fn requireDivisible(_: *const PythonLayoutEmitter, _: Extent, comptime _: u64, comptime _: anyerror) !void {}
 
     pub fn requireU32(_: *const PythonLayoutEmitter, _: Extent) !u32 {
@@ -675,10 +668,6 @@ pub const PythonLayoutEmitter = struct {
         return self.symbolicWorkspace(Policy.boundBytes(self, policy_args), dev);
     }
 };
-
-// ============================================================================
-// Generic decision-tree lowering & Python emission across `ops_table.all_ops`
-// ============================================================================
 
 fn fieldBranch(comptime Op: type, comptime fname: []const u8) ?tl.LayoutBranch {
     if (!@hasDecl(Op, "layout_branches")) return null;
@@ -1497,8 +1486,8 @@ fn emitLeaf(
         }
     }
 
-    // 4. Emit workspace sizing and allocation ONLY for mandatory (`MutTensor`) workspaces.
-    // Optional (`?MutTensor`) scratch workspaces are configured explicitly via cuBLAS-style
+    // 4. Allocate mandatory workspaces and shape-dependent optional buffers.
+    // Other optional scratch workspaces are configured explicitly via cuBLAS-style
     // `zigfa.set_workspace` / `zigfa.allocate_workspace` (default 0 bytes; zero per-op alloc).
     if (leaf.ws_out_idx) |ws_i| {
         if (leaf.ws_buf) |ws_buf| {
@@ -1506,7 +1495,7 @@ fn emitLeaf(
             inline for (s_info.field_names, s_info.field_types) |fname, ft| {
                 const k = comptime tl.ParamKind.fromZigType(ft);
                 if (k == .mut_tensor or k == .opt_mut_tensor) {
-                    if (wi == ws_i and k == .mut_tensor) {
+                    if (wi == ws_i and (k == .mut_tensor or (@hasDecl(Op, "allocate_workspace") and Op.allocate_workspace))) {
                         const bytes_expr = ws_buf.workspace_bytes_expr orelse "0";
                         if (std.mem.eql(u8, bytes_expr, "0")) {
                             try w.indent(depth);
@@ -1542,7 +1531,11 @@ fn emitLeaf(
                             }
                             try w.indent(depth + 2);
                             try w.print("_ws_bytes = {s}\n", .{cse_b.exprs[0]});
-                            try w.indent(depth + 1);
+                            if (k == .opt_mut_tensor) {
+                                try w.indent(depth + 1);
+                                try w.write("if _is_compiling() or _ws_bytes > 0:\n");
+                                try w.indent(depth + 2);
+                            } else try w.indent(depth + 1);
                             try w.print(
                                 "{s} = torch.empty((_ws_bytes,), dtype=torch.uint8, device={s})\n",
                                 .{ fname, ws_buf.device_expr },
@@ -1659,6 +1652,11 @@ pub fn main(init: std.process.Init) !void {
         \\
         \\from . import _ops
         \\
+        \\def _checked_div(n, d):
+        \\    if d <= 0 or n % d:
+        \\        raise ValueError("Expected a positive divisor and exact division")
+        \\    return n // d
+        \\
         \\_E8M0 = getattr(torch, "float8_e8m0fnu", torch.uint8)
         \\
         \\
@@ -1671,7 +1669,7 @@ pub fn main(init: std.process.Init) !void {
         \\
     );
 
-    inline for (ops_table.all_ops, 0..) |entry, op_idx| {
+    inline for (ops_table.bindings, 0..) |entry, op_idx| {
         if (op_idx > 0) try w.write("\n\n");
         try emitOp(op_idx, entry, arena, &w);
     }

@@ -16,6 +16,8 @@ pub const Output = enum {
     fp8_rowwise,
     fp8_blockwise,
     fp8_blockwise_e8m0,
+    fp8_rowwise_e8m0,
+    mxfp8,
 };
 
 pub const Options = struct {
@@ -74,7 +76,7 @@ pub const instances = blk: {
         .fp8_blockwise,
         .fp8_blockwise_e8m0,
     };
-    var list: [49]Options = undefined;
+    var list: [55]Options = undefined;
     var n: usize = 0;
 
     // x = bf16, output = bf16 (9): matrices are bf16; vector W and R may be bf16 or f32.
@@ -98,6 +100,12 @@ pub const instances = blk: {
                 list[n] = .{ .x = .bf16, .weight = w, .residual = r, .output = out };
                 n += 1;
             }
+        }
+    }
+    for ([_]Output{ .mxfp8, .fp8_rowwise_e8m0 }) |out| {
+        for (bf16_vec_weights) |w| {
+            list[n] = .{ .weight = w, .output = out };
+            n += 1;
         }
     }
     break :blk list;
@@ -133,7 +141,7 @@ pub fn arch(comptime options: Options) u32 {
 pub fn isFp8(output: Output) bool {
     return switch (output) {
         .bf16, .f32 => false,
-        .fp8_tensorwise, .fp8_rowwise, .fp8_blockwise, .fp8_blockwise_e8m0 => true,
+        .fp8_tensorwise, .fp8_rowwise, .fp8_blockwise, .fp8_blockwise_e8m0, .fp8_rowwise_e8m0, .mxfp8 => true,
     };
 }
 

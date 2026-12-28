@@ -55,13 +55,13 @@ fn rmsNormBenchCase(
             .scales_out = switch (fp8_scaling) {
                 .none, .tensorwise => null,
                 .rowwise, .block128_f32 => scale_f32_tol,
-                .block128_e8m0 => scale_e8m0_tol,
+                .block128_e8m0, .rowwise_e8m0, .mxfp8 => scale_e8m0_tol,
             },
         },
     };
 }
 
-pub const rms_norm_cases: []const kc.KernelCase(launch.RmsNormParams) = &.{
+pub const original_rms_norm_cases: []const kc.KernelCase(launch.RmsNormParams) = &.{
     .{
         .id = "rms_norm_bf16_weight_bf16_a1_32x256",
         .min_sm_arch = 80,
@@ -435,4 +435,89 @@ pub const qk_rms_norm_rope_cases: []const kc.KernelCase(launch.QkRmsNormRopePara
         },
         .tolerances = .{ .q_out = tol_qk_rope, .kv_out = tol_qk_rope },
     },
+};
+
+const std = @import("std");
+const scaling_modes = [_]host.select.norm.VarlenNormScaling{ .none, .rowwise, .block128_f32, .block128_e8m0, .mxfp8, .rowwise_e8m0 };
+fn scalesTol(comptime s: host.select.norm.VarlenNormScaling) ?kc.OutputTolerance {
+    return switch (s) {
+        .none => null,
+        .rowwise, .block128_f32 => scale_f32_tol,
+        else => scale_e8m0_tol,
+    };
+}
+fn modeName(comptime s: host.select.norm.VarlenNormScaling) []const u8 {
+    return switch (s) {
+        .none => "bf16",
+        .mxfp8 => "quantize_mxfp8",
+        else => "quantize_fp8_" ++ @tagName(s),
+    };
+}
+pub const rms_norm_cases = original_rms_norm_cases ++ blk: {
+    var list: [scaling_modes.len * 2]kc.KernelCase(launch.RmsNormParams) = undefined;
+    for (scaling_modes, 0..) |s, i| {
+        for (0..2) |j| {
+            const count = if (j == 0) 47 else 73;
+            const d = if (s == .rowwise or s == .rowwise_e8m0) 136 else 256;
+            const t = Axis.dynamic("seq", count, .{ .min = 43, .max = 85 });
+            const group = "rms_norm_" ++ modeName(s) ++ "_adaptive";
+            const two = i % 2 == 0;
+            list[i * 2 + j] = .{
+                .id = std.fmt.comptimePrint("{s}_3x{d}x{d}", .{ group, count, d }),
+                .dynamic_group = group,
+                .min_sm_arch = if (s == .none) 80 else 89,
+                .inputs = .{
+                    .x = ib.gaussian(.{ Axis.fixed(3), t, Axis.fixed(d) }, .bf16, 0.5),
+                    .weight = if (two) ib.gaussian(.{ Axis.fixed(3), Axis.fixed(d) }, .f32, 0.25) else ib.gaussian(.{ Axis.fixed(3), Axis.fixed(1), Axis.fixed(d) }, .bf16, 0.25),
+                    .a = if (two) 1 else 0,
+                    .eps = 1e-6,
+                    .fp8_scaling = @fromBackingInt(@intCast(@backingInt(s))),
+                },
+                .tolerances = .{ .out = if (s == .none) bf16_tol else fp8_tol, .scales_out = scalesTol(s) },
+            };
+        }
+    }
+    const final = list;
+    break :blk &final;
+};
+fn packedCase(comptime s: host.select.norm.VarlenNormScaling, comptime offsets: []const u32, comptime d: usize, comptime fp32: bool, comptime dyn: bool) kc.KernelCase(launch.rms_norm_varlen.Params) {
+    const b = offsets.len - 1;
+    const t = offsets[b];
+    const tokens = if (dyn) Axis.dynamic("tokens", t, .{ .min = 129, .max = 256 }) else Axis.fixed(t);
+    const batch = if (dyn) Axis.dynamic("batch", b, .{ .min = 2, .max = 12 }) else Axis.fixed(b);
+    const group = "rms_norm_varlen_" ++ (if (fp32) "f32" else modeName(s));
+    const weight = ib.gaussian(.{ batch, Axis.fixed(d) }, if (fp32 or dyn) .f32 else .bf16, 0.25);
+    var cu = ib.expertOffsets(offsets);
+    cu.axes = &.{batch.derived(1, 1)};
+    return .{
+        .id = std.fmt.comptimePrint("{s}_{d}x{d}", .{ group, t, d }),
+        .dynamic_group = if (dyn) group else null,
+        .benchmark = t == 31 or t == 2052 or t == 18384,
+        .min_sm_arch = if (s == .none) 80 else 89,
+        .inputs = .{
+            .x = ib.gaussian(.{ tokens, Axis.fixed(d) }, if (fp32) .f32 else .bf16, 0.5),
+            .weight = if (dyn) ib.view(weight, .{ .id = "modulation", .shape = &.{ b, d * 4 }, .offset = d, .strides = &.{ d * 4, 1 } }) else weight,
+            .cu_seqlens = cu,
+            .a = if (dyn) 1 else 0,
+            .eps = 1e-6,
+            .fp8_scaling = s,
+        },
+        .tolerances = .{ .out = if (fp32) f32_tol else if (s == .none) bf16_tol else fp8_tol, .scales_out = scalesTol(s) },
+    };
+}
+pub const rms_norm_varlen_cases: []const kc.KernelCase(launch.rms_norm_varlen.Params) = blk: {
+    var list: [scaling_modes.len * 3 + 5]kc.KernelCase(launch.rms_norm_varlen.Params) = undefined;
+    for (scaling_modes, 0..) |s, i| {
+        const d = if (s == .rowwise or s == .rowwise_e8m0) 136 else 256;
+        list[3 * i] = packedCase(s, &.{ 0, 0, 4, 155 }, d, false, true);
+        list[3 * i + 1] = packedCase(s, &.{ 0, 1, 1, 24, 129, 129 }, d, false, true);
+        list[3 * i + 2] = packedCase(s, &.{ 0, 2, 5, 31 }, d, false, false);
+    }
+    list[18] = packedCase(.none, &.{ 0, 2, 4, 155 }, 128, true, true);
+    list[19] = packedCase(.none, &.{ 0, 0, 7, 8, 129 }, 128, true, true);
+    list[20] = packedCase(.mxfp8, &.{ 0, 0, 0 }, 128, false, false);
+    list[21] = packedCase(.mxfp8, &.{ 0, 1026, 2052 }, 2560, false, false);
+    list[22] = packedCase(.mxfp8, &.{ 0, 2048, 4096, 6144, 8192, 10240, 12288, 14336, 18384 }, 3584, false, false);
+    const final = list;
+    break :blk &final;
 };

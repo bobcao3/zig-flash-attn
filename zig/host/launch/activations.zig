@@ -21,6 +21,18 @@ pub const GluQuantizeParams = struct {
     workspace: ?bind.MutTensor,
 };
 
+pub const SplitGluQuantizeParams = struct {
+    z_gate: bind.Tensor,
+    z_up: bind.Tensor,
+    format: select.GluFormat,
+    activation: select.GluAct,
+    clamp_limit: f64,
+    hidden: i64,
+    h_out: bind.MutTensor,
+    h_scale_out: bind.MutTensor,
+    workspace: ?bind.MutTensor,
+};
+
 pub const GluQuantizeMxfp8BwdParams = struct {
     dh: bind.Tensor,
     z: bind.Tensor,
@@ -138,44 +150,81 @@ pub const glu_quantize = struct {
     }
 
     pub fn launch(p: Params, stream: bind.CUstream) !void {
-        try run(p, stream, false);
-    }
-
-    pub fn launchComposed(p: Params, stream: bind.CUstream) !void {
-        try run(p, stream, true);
-    }
-
-    fn run(p: Params, stream: bind.CUstream, zero_pad: bool) !void {
         const z = p.z.dl;
         if (!z.isCuda()) return error.ExpectedCudaTensor;
         if (!z.isContiguous()) return error.ExpectedContiguous;
         if (!z.isBf16()) return error.ExpectedBf16;
         if (z.ndim != 2) return error.InvalidRank;
-
-        const format = p.format;
-        const act = p.activation;
-        if (act == .geglu_tanh) try validateGegluParams(p.gate_first, p.clamp_limit);
-
-        const rows = z.dim(0);
         const z_cols = z.dim(1);
         if (z_cols % 2 != 0) return error.InvalidZWidth;
-        const padded = z_cols / 2;
-        if (p.hidden <= 0) return error.InvalidHidden;
-        const hidden: u64 = @intCast(p.hidden);
+        const half = z_cols / 2;
+        try run(z, z.dim(0), half, 2 * half, half, p.format, p.activation, p.gate_first, p.clamp_limit, p.hidden, p.h_out, p.h_scale_out, p.workspace, stream, false);
+    }
+
+    pub fn launchComposed(p: Params, stream: bind.CUstream) !void {
+        const z = p.z.dl;
+        if (!z.isCuda()) return error.ExpectedCudaTensor;
+        if (!z.isContiguous()) return error.ExpectedContiguous;
+        if (!z.isBf16()) return error.ExpectedBf16;
+        if (z.ndim != 2) return error.InvalidRank;
+        const z_cols = z.dim(1);
+        if (z_cols % 2 != 0) return error.InvalidZWidth;
+        const half = z_cols / 2;
+        try run(z, z.dim(0), half, 2 * half, half, p.format, p.activation, p.gate_first, p.clamp_limit, p.hidden, p.h_out, p.h_scale_out, p.workspace, stream, true);
+    }
+
+    pub fn launchSplitComposed(p: SplitGluQuantizeParams, stream: bind.CUstream) !void {
+        const z_gate = p.z_gate.dl;
+        const z_up = p.z_up.dl;
+        if (!z_gate.isCuda() or !z_up.isCuda()) return error.ExpectedCudaTensor;
+        if (z_gate.device.device_id != z_up.device.device_id) return error.DeviceMismatch;
+        if (!z_gate.isContiguous() or !z_up.isContiguous()) return error.ExpectedContiguous;
+        if (!z_gate.isBf16() or !z_up.isBf16()) return error.ExpectedBf16;
+        if (z_gate.ndim != 2 or z_up.ndim != 2) return error.InvalidRank;
+        const rows = z_gate.dim(0);
+        const half = z_gate.dim(1);
+        if (z_up.dim(0) != rows or z_up.dim(1) != half) return error.ShapeMismatch;
+        const hi_bytes = std.math.sub(u64, z_up.addr(), z_gate.addr()) catch return error.InvalidStride;
+        if (hi_bytes % 2 != 0) return error.UnalignedInput;
+        try run(z_gate, rows, half, half, hi_bytes / 2, p.format, p.activation, true, p.clamp_limit, p.hidden, p.h_out, p.h_scale_out, p.workspace, stream, true);
+    }
+
+    fn run(
+        z: *const bind.DLTensor,
+        rows: u64,
+        padded: u64,
+        row_stride_elems: u64,
+        hi_offset_elems: u64,
+        format: select.GluFormat,
+        act: select.GluAct,
+        gate_first: bool,
+        clamp_limit: f64,
+        hidden_i64: i64,
+        h_out: bind.MutTensor,
+        h_scale_out: bind.MutTensor,
+        ws_opt: ?bind.MutTensor,
+        stream: bind.CUstream,
+        zero_pad: bool,
+    ) !void {
+        if (act == .geglu_tanh) try validateGegluParams(gate_first, clamp_limit);
+        if (hidden_i64 <= 0) return error.InvalidHidden;
+        const hidden: u64 = @intCast(hidden_i64);
         if (rows == 0) return;
         if (!types.isAligned(z.addr(), 16)) return error.UnalignedInput;
 
         const dev_id = z.device.device_id;
         const dev = try device.getInfo(dev_id);
-        const ws_slice = try workspace.resolve(dev_id, stream, p.workspace);
+        const ws_slice = try workspace.resolve(dev_id, stream, ws_opt);
         const plan = try select.selectGluQuantize(dev, format, act, rows, padded, hidden, ws_slice.bytes);
-        const codes = p.h_out.dl.addr();
-        const scales = p.h_scale_out.dl.addr();
+        const codes = h_out.dl.addr();
+        const scales = h_scale_out.dl.addr();
         const m = try types.toU32(rows);
         const half = try types.toU32(padded);
         const n = try types.toU32(hidden);
-        const gate: u32 = @intFromBool(p.gate_first);
-        const limit = clampLimitF32(p.clamp_limit);
+        const z_row_stride = try types.toU32(row_stride_elems);
+        const z_hi_offset = hi_offset_elems;
+        const gate: u32 = @intFromBool(gate_first);
+        const limit = clampLimitF32(clamp_limit);
 
         switch (plan.kernel) {
             .block => |k| {
@@ -190,6 +239,8 @@ pub const glu_quantize = struct {
                     .hidden = n,
                     .zero_pad = @intFromBool(zero_pad),
                     .scale_width = scale_width,
+                    .z_row_stride = z_row_stride,
+                    .z_hi_offset = z_hi_offset,
                     .gate_first = gate,
                     .limit = limit,
                 });
@@ -205,6 +256,8 @@ pub const glu_quantize = struct {
                     .rows = m,
                     .padded = half,
                     .hidden = n,
+                    .z_row_stride = z_row_stride,
+                    .z_hi_offset = z_hi_offset,
                     .gate_first = gate,
                     .limit = limit,
                 });
@@ -217,6 +270,8 @@ pub const glu_quantize = struct {
                     .scales = scales,
                     .padded = half,
                     .hidden = n,
+                    .z_row_stride = z_row_stride,
+                    .z_hi_offset = z_hi_offset,
                     .gate_first = gate,
                     .limit = limit,
                 });

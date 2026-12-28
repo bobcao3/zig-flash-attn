@@ -30,6 +30,10 @@ fn bytesOf(comptime element: Element) u32 {
 }
 
 pub fn RmsNorm(comptime options: Options, comptime size: Size) type {
+    return Mapped(options, size, .broadcast);
+}
+pub fn Mapped(comptime options: Options, comptime size: Size, comptime row_map: enum { broadcast, varlen }) type {
+    if (row_map == .varlen and options.residual != .none) @compileError("varlen has no residual");
     return struct {
         /// Each slot of a work item holds 16 bytes of `x`, so that the work items of a row load and
         /// store consecutive chunks of `x`.
@@ -41,7 +45,7 @@ pub fn RmsNorm(comptime options: Options, comptime size: Size) type {
         const SlotPairs = [pairs_per_slot]Pair;
         const quantized = configurations.isFp8(options.output);
         const scale_format: fp8.ScaleFormat =
-            if (options.output == .fp8_blockwise_e8m0) .e8m0 else .f32;
+            if (options.output == .fp8_blockwise_e8m0 or options.output == .fp8_rowwise_e8m0 or options.output == .mxfp8) .e8m0 else .f32;
         const ScaleOutput = [*]allowzero addrspace(.global) fp8.Scale(scale_format);
         const weight_element: Element = if (options.weight == .f32) .f32 else .bf16;
         const residual_element: Element = if (options.residual == .f32) .f32 else .bf16;
@@ -175,6 +179,7 @@ pub fn RmsNorm(comptime options: Options, comptime size: Size) type {
             x_stride: u32,
             w: OptionalInput,
             w_stride: u32,
+            cu_seqlens: [*]allowzero addrspace(.global) const u32 = @ptrFromInt(0),
             w_group_rows: u32,
             r: OptionalInput,
             r_stride: u32,
@@ -231,7 +236,13 @@ pub fn RmsNorm(comptime options: Options, comptime size: Size) type {
             .max_work_group_size = .{ .x = size.threads },
             .max_registers_per_work_item = if (arch.sm >= 100) size.max_registers else null,
         } }) void {
-            @setEvalBranchQuota(20_000);
+            execute(x, x_stride, w, w_stride, w_group_rows, r, r_stride, r_group_rows, y, y_stride, y_scales, y_scale_stride, rows, width, a, epsilon, @ptrFromInt(0));
+        }
+        pub fn varlenKernel(x: Input, x_stride: u32, w: OptionalInput, w_stride: u32, cu_seqlens: [*]addrspace(.global) const u32, batch: u32, y: Output, y_stride: u32, y_scales: ScaleOutput, y_scale_stride: u32, rows: u32, width: u32, a: f32, epsilon: f32) callconv(.{ .nvptx_kernel = .{ .max_work_group_size = .{ .x = size.threads }, .max_registers_per_work_item = if (arch.sm >= 100) size.max_registers else null } }) void {
+            execute(x, x_stride, w, w_stride, batch, @ptrFromInt(0), 0, 0, y, y_stride, y_scales, y_scale_stride, rows, width, a, epsilon, cu_seqlens);
+        }
+        inline fn execute(x: Input, x_stride: u32, w: OptionalInput, w_stride: u32, w_group_rows: u32, r: OptionalInput, r_stride: u32, r_group_rows: u32, y: Output, y_stride: u32, y_scales: ScaleOutput, y_scale_stride: u32, rows: u32, width: u32, a: f32, epsilon: f32, cu_seqlens: [*]allowzero addrspace(.global) const u32) void {
+            @setEvalBranchQuota(60_000);
             const row = @workGroupId(0) * @workGroupSize(1) + @workItemId(1);
             const position = positionOf(row, rows, width);
             const inputs: Inputs = .{
@@ -239,6 +250,7 @@ pub fn RmsNorm(comptime options: Options, comptime size: Size) type {
                 .x_stride = x_stride,
                 .w = w,
                 .w_stride = w_stride,
+                .cu_seqlens = cu_seqlens,
                 .w_group_rows = w_group_rows,
                 .r = r,
                 .r_stride = r_stride,
@@ -268,8 +280,17 @@ pub fn RmsNorm(comptime options: Options, comptime size: Size) type {
         inline fn processRow(position: anytype, inputs: Inputs, operands: Operands) void {
             const row = position.row;
             const loaded_x = loadRow(options.x, true, position, rowOf(options.x, inputs.x, row, inputs.x_stride));
+            var seq: u32 = 0;
+            if (comptime row_map == .varlen) {
+                var end = inputs.w_group_rows;
+                while (seq + 1 < end) {
+                    const mid = seq + (end - seq) / 2;
+                    const boundary = nvptx.cache.loadNonCoherent(.cache_all_levels, &inputs.cu_seqlens[mid]);
+                    if (boundary <= row) seq = mid else end = mid;
+                }
+            }
             var factors: Factors = .{
-                .w = if (options.weight != .none)
+                .w = if (comptime row_map == .varlen) rowOf(weight_element, inputs.w, seq, inputs.w_stride) else if (comptime options.weight != .none)
                     broadcastRow(weight_element, inputs.w, row, inputs.w_stride, inputs.w_group_rows)
                 else
                     inputs.w,
@@ -298,14 +319,46 @@ pub fn RmsNorm(comptime options: Options, comptime size: Size) type {
             const y_stride = operands.y_stride;
             const y_scales = operands.y_scales;
             const y_scale_stride = operands.y_scale_stride;
-            const need_post_barrier = options.output == .fp8_rowwise;
+            const need_post_barrier = comptime (options.output == .fp8_rowwise or options.output == .fp8_rowwise_e8m0);
             const inv_rms = reciprocalRoot(options.x, need_post_barrier, position, loaded_x, width, epsilon);
-            if (options.output == .fp8_rowwise) {
+            if (comptime need_post_barrier) {
                 const row_scale = y_scales + @as(u64, row) * y_scale_stride;
                 const codes = fp8Row(y, row, y_stride);
                 return quantizeRow(position, loaded_x, inv_rms, a, factors, codes, row_scale, row < rows);
             }
             const codes = fp8Row(y, row, y_stride);
+            if (comptime options.output == .mxfp8) {
+                const atoms = width / 128;
+                var buffered: [slots]u8 = undefined;
+                if (comptime arch.has_pdl) nvptx.griddepcontrol(.launch_dependents);
+                inline for (loaded_x, 0..) |bits, slot| {
+                    const live = position.holds(slot);
+                    const values: Chunk = if (live) outputBf16(bits, inv_rms, a, factors, position, slot) else @splat(0);
+                    const max = fp8.maxNanOverLanes(fp8.amaxOfBf16(values), 4);
+                    const scaling: fp8.swizzled.Scaling(.e8m0) = .init(max);
+                    buffered[slot] = scaling.scale;
+                    if (live) nvptx.cache.store(.{ .operator = .cache_streaming }, &codes[position.chunk(slot)], fp8.swizzled.quantizeBf16Chunk(.e8m0, values, scaling));
+                }
+                if (position.lane % 4 == 0) {
+                    inline for (buffered, 0..) |byte, slot| {
+                        if (position.holds(slot)) {
+                            nvptx.cache.store(
+                                .{ .operator = .cache_streaming },
+                                &y_scales[fp8.swizzled.atomIndex(row, position.chunk(slot) / 4, atoms)],
+                                byte,
+                            );
+                        }
+                    }
+                }
+                const tail = (128 - rows % 128) % 128;
+                var i = @as(u64, row) * position.threads_per_row + position.lane;
+                const step = @as(u64, nvptx.nctaid(0)) * @workGroupSize(1) * position.threads_per_row;
+                while (i < tail * atoms) : (i += step) {
+                    const idx: u32 = @intCast(i);
+                    fp8.swizzled.storeE8m0PadQuad(y_scales, rows + idx / atoms, idx % atoms, atoms);
+                }
+                return;
+            }
             if ((options.output == .fp8_blockwise or options.output == .fp8_blockwise_e8m0) and slots >= 2) {
                 return quantizeGroups(position, loaded_x, inv_rms, a, factors, codes, y_scales, y_scale_stride);
             }
@@ -328,7 +381,7 @@ pub fn RmsNorm(comptime options: Options, comptime size: Size) type {
                         const y_row = rowOf(.f32, y, row, y_stride);
                         store(.f32, y_row, chunk, pack(.f32, outputF32(x_bits, inv_rms, a, factors, position, slot)));
                     },
-                    .fp8_tensorwise, .fp8_rowwise => unreachable,
+                    .fp8_tensorwise, .fp8_rowwise, .fp8_rowwise_e8m0, .mxfp8 => unreachable,
                     .fp8_blockwise, .fp8_blockwise_e8m0 => {
                         comptime std.debug.assert(slots == 1);
                         var words: Packed(.bf16) = @splat(0);
@@ -476,12 +529,13 @@ pub fn RmsNorm(comptime options: Options, comptime size: Size) type {
                 if (position.holds(slot)) result.* = outputBf16(x_bits, inv_rms, a, factors, position, slot);
                 amax = fp8.maxNan(amax, fp8.amaxOfBf16(result.*));
             }
-            const scale = fp8.scaleOf(.f32, overRow(fp8.maxNan, false, position, amax));
+            const maximum = overRow(fp8.maxNan, false, position, amax);
+            const scale = if (comptime scale_format == .e8m0) fp8.e8m0OfBf16Amax(maximum) else fp8.scaleOf(.f32, maximum);
             if (comptime arch.has_pdl) nvptx.griddepcontrol(.launch_dependents);
             if (in_rows and position.lane == 0) {
                 nvptx.cache.store(.{ .operator = .cache_streaming }, &row_scale[0], scale);
             }
-            const Quantizer = fp8.Quantizer(.f32);
+            const Quantizer = fp8.Quantizer(scale_format);
             storeCodes(Quantizer, position, codes, @splat(.init(scale)), results);
         }
 

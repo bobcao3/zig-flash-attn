@@ -126,11 +126,16 @@ def ref_glu_bwd(
     dz, h = _glu_backward_f32(dh, z, activation, gate_first, clamp_limit)
     out: dict[str, Tensor] = {"dz": dz}
     if out_specs:
-        if "out_dz_fp8" in out_specs or "out_dz_scale" in out_specs:
+        req_fp8 = (out_specs.get("out_dz_fp8") or {}).get("presence") == "requested"
+        req_scale = (out_specs.get("out_dz_scale") or {}).get("presence") == "requested"
+        req_h = (out_specs.get("out_h") or {}).get("presence") == "requested"
+        if req_fp8 or req_scale:
             dz_q, dz_s = _quantize_mxfp8_row(dz)
-            out["out_dz_fp8"] = dz_q
-            out["out_dz_scale"] = dz_s
-        if "out_h" in out_specs:
+            if req_fp8:
+                out["out_dz_fp8"] = dz_q
+            if req_scale:
+                out["out_dz_scale"] = dz_s
+        if req_h:
             out["out_h"] = h
     return out
 

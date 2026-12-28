@@ -22,6 +22,15 @@ pub const Axis = struct {
     extent: u64,
     dynamic_name: ?[]const u8 = null,
     bounds: DynamicBounds = .{},
+    factor: u64 = 1,
+    offset: u64 = 0,
+    pub fn derived(self: Axis, factor: u64, offset: u64) Axis {
+        var axis = self;
+        axis.extent = self.extent * factor + offset;
+        axis.factor = factor;
+        axis.offset = offset;
+        return axis;
+    }
 
     pub fn fixed(n: u64) Axis {
         return .{ .extent = n };
@@ -47,6 +56,62 @@ pub const AdversarialPattern = enum {
     alternating_sign,
 };
 
+pub const ParentView = struct {
+    id: []const u8,
+    shape: []const u64,
+    offset: u64,
+    strides: []const u64,
+};
+
+pub const Routing = struct {
+    tokens: u32,
+    experts: u32,
+    top_k: u32,
+    alignment: u32 = 128,
+    pattern: enum { balanced, concentrated, tagged } = .balanced,
+    weights: enum { fractional, powers } = .fractional,
+
+    pub const Field = enum { padded_order, padded_offsets, gather_index, padded_to_src, combine_sorted };
+    pub fn expert(r: Routing, slot: u32) u32 {
+        return switch (r.pattern) {
+            .balanced => slot % r.experts,
+            .concentrated => slot % r.top_k,
+            .tagged => if (slot == 0 or slot == 3) 2 else 0,
+        };
+    }
+    pub fn fill(r: Routing, field: Field, buf: []u8) u32 {
+        @memset(buf, 0xff);
+        const dest = std.mem.bytesAsSlice(u32, buf);
+        var row: u32 = 0;
+        var src: u32 = 0;
+        if (field == .padded_offsets and buf.len != 0) dest[0] = 0;
+        for (0..r.experts) |e| {
+            var slot: u32 = 0;
+            while (slot < r.tokens * r.top_k) : (slot += 1) {
+                if (r.expert(slot) != e) continue;
+                if (buf.len != 0) switch (field) {
+                    .padded_order => dest[row] = slot,
+                    .padded_to_src => dest[row] = src,
+                    .gather_index => dest[slot] = row,
+                    .combine_sorted => {
+                        const weight: f32 = switch (r.weights) {
+                            .powers => @floatFromInt(@as(u32, 1) << @intCast(slot % 4)),
+                            .fractional => @as(f32, @floatFromInt(1 + slot % 13)) / 17,
+                        };
+                        dest[src] = @bitCast(weight);
+                    },
+                    .padded_offsets => {},
+                };
+                src += 1;
+                row += 1;
+            }
+            row = std.mem.alignForward(u32, row, r.alignment);
+            if (field == .padded_offsets and buf.len != 0) dest[e + 1] = row;
+        }
+        return row;
+    }
+};
+
 pub const InitRule = union(enum) {
     gaussian: struct {
         mean: f32 = 0.0,
@@ -62,6 +127,9 @@ pub const InitRule = union(enum) {
     },
     constant_f32: f32,
     constant_i32: i32,
+    cyclic_i32: u32,
+    offsets: []const u32,
+    routing: struct { recipe: Routing, field: Routing.Field },
     fp8_quantized_data: struct {
         parent_id: []const u8,
         granularity: Fp8Granularity,
@@ -111,12 +179,14 @@ pub const TensorInput = struct {
     axes: []const Axis,
     element_type: ElementType,
     init: InitRule = .{ .gaussian = .{} },
+    view: ?ParentView = null,
     stride_override: ?[]const u64 = null,
     seed_epoch: u64 = 0,
     is_cpu: bool = false,
 };
 
 pub const CallerOutputSpec = struct {
+    compare_rows: ?u64 = null,
     presence: OutputPresence = .default,
     element_type: ?ElementType = null,
     axes: ?[]const Axis = null,

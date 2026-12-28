@@ -421,8 +421,20 @@ pub const swizzled = struct {
     pub const atom_rows = 128;
     pub const atom_blocks = 4;
     pub const atom_bytes = 512;
+    pub const e8m0_pad_word: u32 = @bitCast([4]u8{ e8m0_one, e8m0_one, e8m0_one, e8m0_one });
 
     const inv_448: f32 = @bitCast(@as(u32, 0x3b12_4925));
+
+    pub inline fn storeE8m0PadQuad(
+        scales: [*]allowzero addrspace(.global) u8,
+        row: u32,
+        atom_col: u32,
+        atoms_per_row: u32,
+    ) void {
+        const dst: [*]allowzero addrspace(.global) u32 = @ptrCast(@alignCast(scales));
+        const word_index = atomIndex(row, atom_col * atom_blocks, atoms_per_row) / atom_blocks;
+        nvptx.cache.store(.{ .operator = .cache_streaming }, &dst[word_index], e8m0_pad_word);
+    }
 
     /// A standalone quantizer treats padded blocks as all-zero input.
     pub inline fn paddingScale(comptime format: ScaleFormat) Scale(format) {

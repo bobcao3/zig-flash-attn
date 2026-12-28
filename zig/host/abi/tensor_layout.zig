@@ -884,6 +884,10 @@ pub const HostLayoutEvaluator = struct {
         if (a == 0) return err;
     }
 
+    pub inline fn requireDivisibleBy(_: *const HostLayoutEvaluator, a: u64, b: u64, comptime err: anyerror) !u64 {
+        if (b == 0 or a % b != 0) return err;
+        return a / b;
+    }
     pub inline fn requireDivisible(_: *const HostLayoutEvaluator, a: u64, comptime d: u64, comptime err: anyerror) !void {
         if (a > 0 and (a % d) != 0) return err;
     }

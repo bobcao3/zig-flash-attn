@@ -11,7 +11,7 @@ const KernelCase = kc.KernelCase;
 const OutputTolerance = kc.OutputTolerance;
 const gemm_launch = host.launch.gemm;
 
-const tol_gemm_bf16: OutputTolerance = .{
+pub const tol_gemm_bf16: OutputTolerance = .{
     .default = .{ .atol_rtol = .{ .atol = 5e-2, .rtol = 2e-2 } },
     .on_split_k = .{ .atol_rtol = .{ .atol = 1e-1, .rtol = 3e-2 } },
 };
@@ -21,17 +21,17 @@ const tol_gemm_f32: OutputTolerance = .{
     .on_split_k = .{ .atol_rtol = .{ .atol = 5e-2, .rtol = 2e-2 } },
 };
 
-const tol_gemm_fp8: OutputTolerance = .{
+pub const tol_gemm_fp8: OutputTolerance = .{
     .default = .{ .atol_rtol = .{ .atol = 5e-2, .rtol = 2e-2 } },
     .on_split_k = .{ .atol_rtol = .{ .atol = 1e-1, .rtol = 3e-2 } },
 };
 
-const tol_glu_codes: OutputTolerance = .{
+pub const tol_glu_codes: OutputTolerance = .{
     .default = .{ .atol_rtol = .{ .atol = 4.0, .rtol = 0.20, .max_outlier_fraction = 0.05 } },
     .on_split_k = .{ .atol_rtol = .{ .atol = 8.0, .rtol = 0.25, .max_outlier_fraction = 0.08 } },
 };
 
-const tol_glu_scale_e8m0: OutputTolerance = .{
+pub const tol_glu_scale_e8m0: OutputTolerance = .{
     .default = .{ .ulp = .{ .max_ulp = 1 } },
     .on_split_k = .{ .ulp = .{ .max_ulp = 1 } },
 };

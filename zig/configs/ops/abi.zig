@@ -96,6 +96,23 @@ pub const RmsNorm = struct {
     eps: f32,
 };
 
+pub const RmsNormVarlen = struct {
+    x: u64,
+    x_stride: u32,
+    w: u64,
+    w_stride: u32,
+    cu_seqlens: u64,
+    batch: u32,
+    y: u64,
+    y_stride: u32,
+    y_scales: u64,
+    y_scale_stride: u32,
+    rows: u32,
+    width: u32,
+    a: f32,
+    eps: f32,
+};
+
 pub const QkRope = struct {
     z: u64,
     q: u64,
@@ -112,11 +129,11 @@ pub const QkRope = struct {
 // --- Activations ---
 
 pub const GluBlock = Compose(.{
-    struct { z: u64, codes: u64, scales: u64, rows: u32, padded: u32, hidden: u32, zero_pad: u32, scale_width: u32 },
+    struct { z: u64, codes: u64, scales: u64, rows: u32, padded: u32, hidden: u32, zero_pad: u32, scale_width: u32, z_row_stride: u32, z_hi_offset: u64 },
     GluTail,
 });
-pub const GluRow = Compose(.{ struct { z: u64, out: u64, rows: u32, padded: u32, hidden: u32 }, GluTail });
-pub const GluRowQuant = Compose(.{ struct { z: u64, codes: u64, scales: u64, padded: u32, hidden: u32 }, GluTail });
+pub const GluRow = Compose(.{ struct { z: u64, out: u64, rows: u32, padded: u32, hidden: u32, z_row_stride: u32, z_hi_offset: u64 }, GluTail });
+pub const GluRowQuant = Compose(.{ struct { z: u64, codes: u64, scales: u64, padded: u32, hidden: u32, z_row_stride: u32, z_hi_offset: u64 }, GluTail });
 pub const GluBackward = Compose(.{ struct { dh: u64, z: u64, dz: u64, dz_q: u64, s_dz: u64, h: u64, rows: u32, hidden: u32 }, GluTail });
 pub const GluOperands = Compose(.{
     struct { dh: u64, z: u64, dz_rw: u64, s_dz_rw: u64, dz_cw: u64, s_dz_cw: u64, h_cw: u64, s_h_cw: u64, rows: u32, hidden: u32, padded: u32 },
@@ -310,11 +327,141 @@ pub const Sm120Qkv = Compose(.{
     RasterTail,
 });
 
+pub const GroupedBf16 = struct {
+    a: u64,
+    gate: u64,
+    up: u64,
+    offsets: u64,
+    out: u64,
+    gate_stride: u64,
+    up_stride: u64,
+    a_stride: u32,
+    b_stride: u32,
+    out_stride: u32,
+    experts: u32,
+    n: u32,
+    k: u32,
+    limit: f32,
+};
+
+pub const GroupedMx = struct {
+    a: u64,
+    gate: u64,
+    up: u64,
+    offsets: u64,
+    out: u64,
+    sa: u64,
+    sg: u64,
+    su: u64,
+    scales: u64,
+    gate_stride: u64,
+    up_stride: u64,
+    sg_stride: u64,
+    su_stride: u64,
+    a_stride: u32,
+    b_stride: u32,
+    out_stride: u32,
+    experts: u32,
+    m: u32,
+    n: u32,
+    k: u32,
+    hidden: u32,
+    limit: f32,
+};
+
+pub const DispatchTokensBf16 = struct {
+    x: u64,
+    padded_order: u64,
+    padded_offsets: u64,
+    out: u64,
+    x_stride: u32,
+    out_stride: u32,
+    num_experts: u32,
+    capacity: u32,
+    cols: u32,
+    top_k: u32,
+};
+
+pub const CombineTokensBf16 = struct {
+    y: u64,
+    gather_index: u64,
+    padded_to_src: u64,
+    combine_sorted: u64,
+    out: u64,
+    y_stride: u32,
+    out_stride: u32,
+    tokens: u32,
+    cols: u32,
+    top_k: u32,
+};
+
+pub const DispatchTokensMxfp8 = struct {
+    x: u64,
+    x_scale: u64,
+    padded_order: u64,
+    padded_offsets: u64,
+    out: u64,
+    out_scale: u64,
+    x_stride: u32,
+    out_stride: u32,
+    num_experts: u32,
+    capacity: u32,
+    cols: u32,
+    top_k: u32,
+};
+
+pub const SelectExperts = struct {
+    logits: u64,
+    bias: u64,
+    bias_rows: u64,
+    expert_scale: u64,
+    expert_ids: u64,
+    combine_weights: u64,
+    tokens: u32,
+    experts: u32,
+    k: u32,
+    groups: u32,
+    keep: u32,
+    rows: u32,
+    route_scale: f32,
+    eps: f32,
+};
+
+pub const SortRouting = struct {
+    expert_ids: u64,
+    combine_weights: u64,
+    bias_rows: u64,
+    padded_order: u64,
+    padded_offsets: u64,
+    gather_index: u64,
+    padded_to_src: u64,
+    combine_sorted: u64,
+    counts: u64,
+    row_counts: u64,
+    workspace: u64,
+    pairs: u32,
+    experts: u32,
+    k: u32,
+    rows: u32,
+    alignment: u32,
+    start: i32,
+    capacity: u32,
+    tiles: u32,
+};
+
 pub const Kind = enum(u8) {
+    select_experts,
+    sort_routing,
     axpby,
     randn,
     rms_norm,
+    rms_norm_varlen,
     qk_rope,
+    grouped_bf16,
+    grouped_mx,
+    dispatch_tokens_bf16,
+    combine_tokens_bf16,
+    dispatch_tokens_mxfp8,
     glu_block,
     glu_row,
     glu_row_quant,
@@ -358,7 +505,15 @@ pub const Kind = enum(u8) {
             .axpby => Axpby,
             .randn => Randn,
             .rms_norm => RmsNorm,
+            .rms_norm_varlen => RmsNormVarlen,
             .qk_rope => QkRope,
+            .grouped_bf16 => GroupedBf16,
+            .grouped_mx => GroupedMx,
+            .select_experts => SelectExperts,
+            .sort_routing => SortRouting,
+            .dispatch_tokens_bf16 => DispatchTokensBf16,
+            .combine_tokens_bf16 => CombineTokensBf16,
+            .dispatch_tokens_mxfp8 => DispatchTokensMxfp8,
             .glu_block => GluBlock,
             .glu_row => GluRow,
             .glu_row_quant => GluRowQuant,
@@ -414,6 +569,7 @@ pub fn validateArgsStruct(comptime label: []const u8, comptime Args: type) void 
         "activation",
         "glu_activation",
         "scale_format",
+        "score_mode",
     };
     for (@typeInfo(Args).@"struct".field_names) |field| {
         for (forbidden_runtime_fields) |bad| {
@@ -460,7 +616,6 @@ fn checkParamsAndExport(comptime Args: type, comptime entry: anytype, comptime n
     }
     @export(entry, .{ .name = name });
 }
-
 /// Compile-time module exporter that verifies every exported kernel belongs to `module`,
 /// matches the declared `abi.Kind`, uses `.nvptx_kernel` with compatible thread counts,
 /// and that no declared kernel is omitted or duplicated.

@@ -69,6 +69,7 @@ fn writeAxes(w: *std.Io.Writer, axes: []const kc.Axis) !void {
         } else {
             try w.writeAll("null");
         }
+        if (ax.factor != 1 or ax.offset != 0) try w.print(",\"factor\":{d},\"offset\":{d}", .{ ax.factor, ax.offset });
         try w.print(",\"min\":{d},\"max\":{d},\"multiple_of\":{d}}}", .{
             ax.bounds.min,
             ax.bounds.max,
@@ -104,6 +105,14 @@ fn writeInitRule(w: *std.Io.Writer, init: kc.InitRule) !void {
     try w.writeAll(",\"kind\":");
     try writeJsonString(w, tag);
     switch (init) {
+        .offsets => |v| {
+            try w.writeAll(",\"values\":");
+            try std.json.Stringify.value(v, .{}, w);
+        },
+        .routing => |v| {
+            try w.writeAll(",\"routing\":");
+            try std.json.Stringify.value(v, .{}, w);
+        },
         .gaussian => |g| {
             try w.writeAll(",\"mean\":");
             try writeJsonFloat(w, @floatCast(g.mean));
@@ -122,6 +131,9 @@ fn writeInitRule(w: *std.Io.Writer, init: kc.InitRule) !void {
         .constant_f32 => |v| {
             try w.writeAll(",\"value\":");
             try writeJsonFloat(w, @floatCast(v));
+        },
+        .cyclic_i32 => |modulus| {
+            try w.print(",\"modulus\":{d}", .{modulus});
         },
         .constant_i32 => |v| {
             try w.print(",\"value\":{d}", .{v});
@@ -231,6 +243,10 @@ fn writeTensorInput(
     } else {
         try w.writeAll("null");
     }
+    if (input.view) |v| {
+        try w.writeAll(",\"view\":");
+        try std.json.Stringify.value(v, .{}, w);
+    }
     try w.writeAll(",\"init\":");
     try writeInitRule(w, input.init);
     try w.writeByte('}');
@@ -263,6 +279,7 @@ fn writeCallerOutputSpec(w: *std.Io.Writer, spec: kc.CallerOutputSpec) !void {
     } else {
         try w.writeAll("null");
     }
+    if (spec.compare_rows) |rows| try w.print(",\"compare_rows\":{d}", .{rows});
     try w.print(",\"is_cpu\":{}}}", .{spec.is_cpu});
 }
 
@@ -402,31 +419,77 @@ pub fn computeCaseRefCacheKey(
     return hash_keys.refCacheKey(op_name, case.id, aw.written(), ref_cache_version_tag);
 }
 
-pub fn opCases(comptime op_name: []const u8) []const kc.KernelCase(ops_table.all_ops[ops_table.findIndex(op_name)].Op.Params) {
-    if (comptime std.mem.eql(u8, op_name, "axpby")) return cases.elementwise.axpby_cases;
-    if (comptime std.mem.eql(u8, op_name, "randn")) return cases.elementwise.randn_cases;
-    if (comptime std.mem.eql(u8, op_name, "rms_norm")) return cases.norm.rms_norm_cases;
-    if (comptime std.mem.eql(u8, op_name, "rms_norm_residual")) return cases.norm.rms_norm_residual_cases;
-    if (comptime std.mem.eql(u8, op_name, "qk_rms_norm_rope")) return cases.norm.qk_rms_norm_rope_cases;
-    if (comptime std.mem.eql(u8, op_name, "quantize_fp8")) return cases.quantize.quantize_fp8_cases;
-    if (comptime std.mem.eql(u8, op_name, "quantize_mxfp8")) return cases.quantize.quantize_mxfp8_cases;
-    if (comptime std.mem.eql(u8, op_name, "glu_quantize")) return cases.activations.glu_quantize_cases;
-    if (comptime std.mem.eql(u8, op_name, "glu_bwd")) return cases.activations.glu_bwd_cases;
-    if (comptime std.mem.eql(u8, op_name, "glu_quantize_mxfp8_bwd")) return cases.activations.glu_quantize_mxfp8_bwd_cases;
-    if (comptime std.mem.eql(u8, op_name, "gemm_bf16")) return cases.gemm.gemm_bf16_cases;
-    if (comptime std.mem.eql(u8, op_name, "gemm_fp8")) return cases.gemm.gemm_fp8_cases;
-    if (comptime std.mem.eql(u8, op_name, "gemm_mxfp8")) return cases.gemm.gemm_mxfp8_cases;
-    if (comptime std.mem.eql(u8, op_name, "gemm_glu_quantize")) return cases.gemm.gemm_glu_quantize_cases;
-    if (comptime std.mem.eql(u8, op_name, "gemm_mxfp8_qk_rms_norm_rope")) return cases.gemm.gemm_mxfp8_qk_rms_norm_rope_cases;
-    if (comptime std.mem.eql(u8, op_name, "attn_fwd")) return &cases.attn.attn_fwd_cases;
-    if (comptime std.mem.eql(u8, op_name, "attn_bwd")) return &cases.attn.attn_bwd_cases;
-    if (comptime std.mem.eql(u8, op_name, "prepare_inter_seq_meta")) return &cases.attn.prepare_inter_seq_meta_cases;
-    if (comptime std.mem.eql(u8, op_name, "inter_seq_attn_fwd")) return &cases.attn.inter_seq_attn_fwd_cases;
-    if (comptime std.mem.eql(u8, op_name, "inter_seq_attn_bwd")) return &cases.attn.inter_seq_attn_bwd_cases;
-    @compileError("Unknown op in opCases: " ++ op_name);
+pub fn callerOutputFromSpec(spec: kc.CallerOutputSpec) tl.HostLayoutEvaluator.CallerOutput {
+    var co: tl.HostLayoutEvaluator.CallerOutput = .{
+        .presence = spec.presence,
+        .element_type = spec.element_type,
+        .last_extent = spec.last_extent,
+        .device = .{ .device_type = if (spec.is_cpu) tl.kDLCPU else tl.kDLCUDA, .device_id = 0 },
+    };
+    if (spec.axes) |axes| {
+        co.ndim = @intCast(axes.len);
+        for (axes, 0..) |ax, i| co.shape[i] = ax.extent;
+        if (co.last_extent == null and axes.len > 0) {
+            co.last_extent = axes[axes.len - 1].extent;
+        }
+    }
+    return co;
 }
 
-pub fn writeOpJson(
+fn descriptor(input: kc.TensorInput) tl.HostLayoutEvaluator.TensorDescriptor {
+    var dims: [tl.max_ndim]u64 = undefined;
+    for (input.axes, 0..) |a, i| dims[i] = a.extent;
+    return .init(dims[0..input.axes.len], input.element_type);
+}
+
+pub fn resolveCaseLayouts(comptime Op: type, case: kc.KernelCase(Op.Params)) !tl.OutputLayouts(tl.HostLayoutEvaluator, Op.Params) {
+    var args: tl.OpOutputLayoutArgs(tl.HostLayoutEvaluator, Op) = undefined;
+    const info = @typeInfo(Op.Params).@"struct";
+    inline for (info.field_names, info.field_types) |name, T| {
+        @field(args, name) = switch (comptime tl.ParamKind.fromZigType(T)) {
+            .tensor => descriptor(@field(case.inputs, name)),
+            .opt_tensor => if (@field(case.inputs, name)) |input| descriptor(input) else null,
+            .mut_tensor, .opt_mut_tensor => callerOutputFromSpec(@field(case.outputs, name)),
+            .int => @intCast(@field(case.inputs, name)),
+            else => @field(case.inputs, name),
+        };
+    }
+    return host.bind.resolveHostOutputLayouts(Op, .synthetic(case.min_sm_arch, 128), args);
+}
+
+pub fn isReferenceOutput(name: []const u8, buffer: tl.HostLayoutEvaluator.OutputBuffer) bool {
+    return buffer.role == .output and !std.mem.endsWith(u8, name, "_scratch");
+}
+
+fn writeSchema(comptime Op: type, case: kc.KernelCase(Op.Params), w: *std.Io.Writer) !void {
+    const outputs = try resolveCaseLayouts(Op, case);
+    const info = @typeInfo(Op.Params).@"struct";
+    try w.writeAll(",\"schema\":{");
+    var first = true;
+    inline for (info.field_names, info.field_types) |name, T| {
+        const k = comptime tl.ParamKind.fromZigType(T);
+        if (k == .mut_tensor or k == .opt_mut_tensor) {
+            const ob: ?tl.HostLayoutEvaluator.OutputBuffer = @field(outputs, name);
+            if (ob) |b| {
+                if (isReferenceOutput(name, b)) {
+                    if (!first) try w.writeByte(',');
+                    first = false;
+                    try writeJsonString(w, name);
+                    try w.writeAll(":{\"shape\":");
+                    try std.json.Stringify.value(b.dims(), .{}, w);
+                    try w.writeAll(",\"element_type\":");
+                    try writeJsonString(w, b.element_type.jsonName());
+                    try w.writeByte('}');
+                }
+            }
+        }
+    }
+    try w.writeByte('}');
+}
+
+pub const opCases = cases.casesForOp;
+
+fn writeOpJson(
     comptime op_idx: usize,
     comptime entry: ops_table.Entry,
     gpa: std.mem.Allocator,
@@ -472,6 +535,7 @@ pub fn writeOpJson(
         const canon_bytes = canon.written();
         try w.writeAll(canon_bytes[1 .. canon_bytes.len - 1]);
 
+        try writeSchema(Op, case, w);
         try w.writeAll(",\"tolerances\":{");
         var first_tol = true;
         inline for (s_info.field_names, s_info.field_types) |fname, ft| {

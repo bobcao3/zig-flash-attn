@@ -80,24 +80,8 @@ test "preshiftE4m3x4 exhaustive bit-exactness across all 256 byte values, 4 lane
     }
 }
 
-fn canonicalCasePrefixes(comptime op_name: []const u8) []const []const u8 {
-    if (std.mem.eql(u8, op_name, "gemm_glu_quantize")) {
-        return &.{ "gemm_fp8_glu_quantize_", "gemm_mxfp8_glu_quantize_" };
-    }
-    if (std.mem.eql(u8, op_name, "glu_quantize")) {
-        return &.{ "glu_quantize_fp8_", "glu_quantize_mxfp8_" };
-    }
-    return &.{op_name ++ "_"};
-}
-
-fn hasAllowedPrefix(id: []const u8, prefixes: []const []const u8) bool {
-    for (prefixes) |prefix| {
-        if (std.mem.startsWith(u8, id, prefix)) return true;
-    }
-    return false;
-}
-
-test "all 20 ops have cases and valid BindOp contracts" {
+test "all registered ops have cases and valid BindOp contracts" {
+    @setEvalBranchQuota(100_000);
     const alloc = std.testing.allocator;
     var seen_ids: std.StringHashMapUnmanaged(void) = .empty;
     defer seen_ids.deinit(alloc);
@@ -117,16 +101,25 @@ test "all 20 ops have cases and valid BindOp contracts" {
         const op_cases = cases.casesForOp(entry.name);
         try std.testing.expect(op_cases.len > 0);
         var bench_count: usize = 0;
-        const prefixes = comptime canonicalCasePrefixes(entry.name);
+        try std.testing.expect(!std.mem.endsWith(u8, entry.name, "_grouped"));
         for (op_cases) |c| {
             if (c.benchmark) bench_count += 1;
-            // Globally unique across all 20 ops (prevents JSONL / table key collisions).
+            const outputs = try @import("dump_json.zig").resolveCaseLayouts(entry.Op, c);
+            inline for (@typeInfo(@TypeOf(c.tolerances)).@"struct".field_names) |name| {
+                const buf: ?HostEval.OutputBuffer = @field(outputs, name);
+                if (buf) |ob| {
+                    if (@import("dump_json.zig").isReferenceOutput(name, ob) and @field(c.tolerances, name) == null) {
+                        std.debug.print("Missing tolerance in {s} for {s}\n", .{ c.id, name });
+                        return error.MissingTolerance;
+                    }
+                }
+            }
             const gop = try seen_ids.getOrPut(alloc, c.id);
             try std.testing.expect(!gop.found_existing);
             // Canonical <canonical_op>[_<variant>...][_<shape>] prefix.
-            try std.testing.expect(hasAllowedPrefix(c.id, prefixes));
+            try std.testing.expectEqualStrings(entry.name, cases.catalog.owner(c.id) orelse "");
             if (c.dynamic_group) |dg| {
-                try std.testing.expect(hasAllowedPrefix(dg, prefixes));
+                try std.testing.expectEqualStrings(entry.name, cases.catalog.owner(dg) orelse "");
             }
             for (forbidden_substrings) |bad| {
                 try std.testing.expect(std.mem.indexOf(u8, c.id, bad) == null);
@@ -308,6 +301,7 @@ test "multi-arch workspace exact <= bound for gemm_fp8 and gemm_mxfp8" {
 test "multi-arch workspace exact <= bound for glu_quantize, gemm_glu_quantize, gemm_mxfp8_qk_rms_norm_rope" {
     const GluOp = host.launch.activations.glu_quantize;
     const GemmGluOp = host.launch.gemm.gemm_glu_quantize;
+    const GemmGluViewsOp = host.launch.gemm.gemm_glu_quantize_views;
     const QkvOp = host.launch.gemm.gemm_mxfp8_qk_rms_norm_rope;
     const ms = [_]u64{ 16, 128, 1124, 4196 };
 
@@ -367,6 +361,35 @@ test "multi-arch workspace exact <= bound for glu_quantize, gemm_glu_quantize, g
                                 .fast_accum = fast,
                             });
                             try std.testing.expect(exact <= bound);
+                            if (!has_z) {
+                                const vl = try bind.resolveHostOutputLayouts(GemmGluViewsOp, dev, .{
+                                    .a = HostEval.TensorDescriptor.init(&.{ m, 1024 }, .fp8_e4m3),
+                                    .w1 = HostEval.TensorDescriptor.init(&.{ 1024, 1024 }, .fp8_e4m3),
+                                    .w_up = HostEval.TensorDescriptor.init(&.{ 1024, 1024 }, .fp8_e4m3),
+                                    .a_scale = HostEval.TensorDescriptor.init(&.{ (m + 127) / 128, 8, 32, 16 }, .e8m0),
+                                    .w1_scale = HostEval.TensorDescriptor.init(&.{ 8, 8, 32, 16 }, .e8m0),
+                                    .up_scale = HostEval.TensorDescriptor.init(&.{ 8, 8, 32, 16 }, .e8m0),
+                                    .format = rec,
+                                    .activation = .swiglu,
+                                    .gate_first = true,
+                                    .clamp_limit = std.math.inf(f64),
+                                    .hidden = 1024,
+                                    .fast_accum = fast,
+                                    .z_out = .default,
+                                });
+                                const v_exact = if (vl.workspace) |w| try w.nbytes() else 0;
+                                const v_bound = GemmGluViewsOp.Workspace.boundBytes(&eval, .{
+                                    .format = rec,
+                                    .activation = host.select.gemm.GluAct.swiglu,
+                                    .m = m,
+                                    .half = 1024,
+                                    .hidden = 1024,
+                                    .k = 1024,
+                                    .has_z = false,
+                                    .fast_accum = fast,
+                                });
+                                try std.testing.expect(v_exact <= v_bound);
+                            }
                         }
                     }
                 }
@@ -2500,7 +2523,6 @@ test "SM89 analytical K-tile cost model and strict workspace budget across K=64,
         }
     }
 }
-
 test "typed ops kernel handles enforce ABI parity and Source completeness" {
     const ops = configs.ops;
     const abi = ops.abi;
@@ -2695,4 +2717,298 @@ test "ops registration AST lint: no raw @export, no raw driver.launch in ops lau
     }
 
     try std.testing.expectEqual(@as(usize, 0), violations);
+}
+
+test "dense reference keys remain stable" {
+    const dump_json = @import("dump_json.zig");
+    const glu_first = try dump_json.computeCaseRefCacheKey(
+        host.launch.gemm.gemm_glu_quantize,
+        "gemm_glu_quantize",
+        cases.gemm.gemm_glu_quantize_cases[0],
+        std.testing.allocator,
+    );
+    try std.testing.expect(std.mem.startsWith(u8, &glu_first, "e020f8427dde"));
+    var hash = std.crypto.hash.sha2.Sha256.init(.{});
+    inline for (host.ops_table.all_ops[0..20]) |entry| {
+        for (if (comptime std.mem.eql(u8, entry.name, "rms_norm")) cases.norm.original_rms_norm_cases else cases.casesForOp(entry.name)) |c| {
+            hash.update(&try dump_json.computeCaseRefCacheKey(entry.Op, entry.name, c, std.testing.allocator));
+        }
+    }
+    const digest = std.fmt.bytesToHex(hash.finalResult(), .lower);
+    try std.testing.expectEqualStrings("194cd8a7dcebb9be8a9298c597be3479b36a7e2f62fc727c1e2ec118353a0d35", &digest);
+}
+
+test "routing inverse, padding, repeated offsets and sorted weights" {
+    const r: @import("kernel_case.zig").Routing = .{ .tokens = 2, .experts = 3, .top_k = 2, .pattern = .tagged, .weights = .powers };
+    var order: [388]u32 = undefined;
+    var gather: [4]u32 = undefined;
+    var src: [388]u32 = undefined;
+    var weights: [4]f32 = undefined;
+    var boundaries: [4]u32 = undefined;
+    inline for (.{ .padded_order, .gather_index, .padded_to_src, .combine_sorted, .padded_offsets }, .{ &order, &gather, &src, &weights, &boundaries }) |field, buf|
+        try std.testing.expectEqual(256, r.fill(field, std.mem.asBytes(buf)));
+    try std.testing.expectEqualSlices(u32, &.{ 0, 128, 128, 256 }, &boundaries);
+    try std.testing.expectEqualSlices(u32, &.{ 128, 0, 1, 129 }, &gather);
+    for (gather, 0..) |row, slot| {
+        try std.testing.expectEqual(slot, order[row]);
+        try std.testing.expectEqual(@as(f32, @floatFromInt(@as(u32, 1) << @intCast(slot))), weights[src[row]]);
+    }
+    try std.testing.expectEqual(std.math.maxInt(u32), order[2]);
+}
+
+test "expert tile ownership covers each live row once" {
+    const segments = @import("segments");
+    inline for (.{ false, true }) |ragged| {
+        const offsets = if (ragged) [_]u32{ 0, 1, 130, 130, 257, 388 } else [_]u32{ 0, 0, 128, 128, 256, 384 };
+        const used = offsets[5];
+        var seen: [512]u8 = @splat(0);
+        for (0..used / 128 + (if (ragged) @as(u32, 5) else 0)) |ordinal| {
+            const t: u32 = @intCast(ordinal);
+            const e = if (ragged)
+                segments.ownerForRaggedTile(&offsets, 5, t)
+            else
+                segments.ownerForRow(&offsets, 5, t * 128);
+            const start = if (ragged) offsets[e] + 128 * (t - segments.firstTileOrdinal(&offsets, e)) else t * 128;
+            try std.testing.expect(start >= offsets[e]);
+            if (start >= offsets[e + 1]) continue;
+            for (seen[start..@min(start + 128, offsets[e + 1])]) |*count| count.* += 1;
+        }
+        for (seen, 0..) |v, i| try std.testing.expectEqual(@intFromBool(i < used), v);
+    }
+}
+
+test "expert contracts and dynamic comparison extents" {
+    const moe = host.launch.moe;
+    const sel = host.select.moe;
+    const dev = DeviceInfo.synthetic(89, 128);
+    const tensor = HostEval.TensorDescriptor.init;
+    const Op = moe.combine_tokens_bf16;
+    var args: tl.OpOutputLayoutArgs(HostEval, Op) = .{
+        .y = tensor(&.{ 384, 128 }, .bf16),
+        .gather_index = tensor(&.{6}, .i32),
+        .padded_to_src = tensor(&.{384}, .i32),
+        .combine_sorted = tensor(&.{6}, .f32),
+        .top_k = 2,
+    };
+    const layouts = try bind.resolveHostOutputLayouts(Op, dev, args);
+    try std.testing.expectEqualSlices(u64, &.{ 3, 128 }, layouts.out.dims());
+    for ([_]u64{ 0, 4 }) |k| {
+        args.top_k = k;
+        try std.testing.expectError(error.InvalidTopK, bind.resolveHostOutputLayouts(Op, dev, args));
+    }
+    try std.testing.expectError(error.InvalidClamp, sel.validateClamp(true, 1.0));
+    try std.testing.expectError(error.InvalidClamp, sel.validateClamp(false, std.math.nan(f64)));
+    try std.testing.expectError(error.UnsupportedArch, sel.select(.synthetic(80, 128), .grouped_gemm_mxfp8, .swiglu, 128, 128, 1));
+    try std.testing.expectError(error.UnsupportedArch, sel.select(.synthetic(80, 128), .dispatch_tokens_mxfp8, .swiglu, 0, 0, 1));
+    _ = try sel.select(dev, .dispatch_tokens_mxfp8, .swiglu, 128, 0, 1);
+    const empty_d_layouts = try bind.resolveHostOutputLayouts(moe.dispatch_tokens_mxfp8, dev, .{
+        .x = tensor(&.{ 4, 0 }, .fp8_e4m3),
+        .x_scale = tensor(&.{ 1, 0, 32, 16 }, .e8m0),
+        .padded_order = tensor(&.{128}, .i32),
+        .padded_offsets = tensor(&.{2}, .i32),
+        .top_k = 2,
+    });
+    try std.testing.expectEqual(@as(u64, 0), try empty_d_layouts.out.nbytes());
+    const pad_half = try bind.resolveHostOutputLayouts(moe.grouped_gemm_mxfp8_glu_quantize, dev, .{
+        .a = tensor(&.{ 256, 128 }, .fp8_e4m3),
+        .w_gate = tensor(&.{ 2, 256, 128 }, .fp8_e4m3),
+        .w_up = tensor(&.{ 2, 256, 128 }, .fp8_e4m3),
+        .a_scale = tensor(&.{ 2, 1, 32, 16 }, .e8m0),
+        .gate_scale = tensor(&.{ 2, 2, 1, 32, 16 }, .e8m0),
+        .up_scale = tensor(&.{ 2, 2, 1, 32, 16 }, .e8m0),
+        .offsets = tensor(&.{3}, .i32),
+        .activation = .swiglu,
+        .clamp_limit = 16.0,
+        .hidden = 128,
+    });
+    try std.testing.expectEqualSlices(u64, &.{ 256, 128 }, pad_half.out.dims());
+    try std.testing.expectError(error.ShapeOverflow, sel.select(dev, .grouped_gemm_bf16, .swiglu, 1 << 32, 128, 3));
+    try std.testing.expectError(error.ShapeMismatch, bind.resolveHostOutputLayouts(moe.dispatch_tokens_mxfp8, dev, .{
+        .x = tensor(&.{ 31, 128 }, .fp8_e4m3),
+        .x_scale = tensor(&.{ 1, 2, 32, 16 }, .e8m0),
+        .padded_order = tensor(&.{4344}, .i32),
+        .padded_offsets = tensor(&.{33}, .i32),
+        .top_k = 8,
+    }));
+    const case = cases.moe.grouped_gemm_bf16_gated_cases[4];
+    try std.testing.expectEqual(3 * 136 * 128, case.inputs.w_gate.view.?.strides[0]);
+    const key = @import("dump_json.zig").computeCaseRefCacheKey;
+    var change = case;
+    change.outputs.out.compare_rows = 1;
+    const name = "grouped_gemm_bf16_gated";
+    const prior = try key(moe.grouped_gemm_bf16_gated, name, case, std.testing.allocator);
+    const after = try key(moe.grouped_gemm_bf16_gated, name, change, std.testing.allocator);
+    try std.testing.expect(!std.mem.eql(u8, &prior, &after));
+}
+
+test "packed normalization validation and residual format domain" {
+    const Op = host.launch.norm.rms_norm_varlen;
+    const dev = DeviceInfo.synthetic(89, 128);
+    const tensor = HostEval.TensorDescriptor.init;
+    var args: tl.OpOutputLayoutArgs(HostEval, Op) = .{
+        .x = tensor(&.{ 0, 128 }, .bf16),
+        .weight = tensor(&.{ 3, 128 }, .f32),
+        .cu_seqlens = tensor(&.{4}, .i32),
+        .fp8_scaling = .mxfp8,
+        .a = 1,
+        .eps = 1e-6,
+    };
+    const layouts = try bind.resolveHostOutputLayouts(Op, dev, args);
+    try std.testing.expectEqual(0, try layouts.out.nbytes());
+    args.weight = tensor(&.{ 0, 128 }, .bf16);
+    try std.testing.expectError(error.InvalidBatch, bind.resolveHostOutputLayouts(Op, dev, args));
+    args.weight = tensor(&.{ 4, 128 }, .bf16);
+    try std.testing.expectError(error.ShapeMismatch, bind.resolveHostOutputLayouts(Op, dev, args));
+    args.x = tensor(&.{ 31, 136 }, .bf16);
+    args.weight = tensor(&.{ 3, 136 }, .bf16);
+    try std.testing.expectError(error.InvalidWidth, bind.resolveHostOutputLayouts(Op, dev, args));
+    args.fp8_scaling = .block128_f32;
+    try std.testing.expectError(error.InvalidWidth, bind.resolveHostOutputLayouts(Op, dev, args));
+    args.fp8_scaling = .rowwise_e8m0;
+    const row = try bind.resolveHostOutputLayouts(Op, dev, args);
+    try std.testing.expectEqual(31, try row.scales_out.?.nbytes());
+    try std.testing.expect(!@hasField(host.select.norm.ResidualFp8Scaling, "mxfp8"));
+    try std.testing.expect(!@hasField(host.select.norm.ResidualFp8Scaling, "rowwise_e8m0"));
+}
+
+test "K=128 scale disambiguation, rowwise E8M0 rejection, and two-view GLU fallback" {
+    const Op = host.launch.gemm.gemm_fp8;
+    const gemm = host.select.gemm;
+    const launch_gemm = host.launch.gemm;
+    const dev89 = DeviceInfo.synthetic(89, 128);
+    const tensor = HostEval.TensorDescriptor.init;
+
+    try std.testing.expectEqual(
+        gemm.GemmFp8Scaling.rowwise,
+        try launch_gemm.inferScaling(tensor(&.{ 16, 1 }, .f32), tensor(&.{ 256, 1 }, .f32), 256, 128),
+    );
+    try std.testing.expectEqual(
+        gemm.GemmFp8Scaling.block128,
+        try launch_gemm.inferScaling(tensor(&.{ 16, 1 }, .f32), tensor(&.{ 2, 1 }, .f32), 256, 128),
+    );
+    try std.testing.expectEqual(
+        gemm.GemmFp8Scaling.block128,
+        try launch_gemm.inferScaling(tensor(&.{ 16, 1 }, .e8m0), tensor(&.{ 1, 1 }, .e8m0), 1, 128),
+    );
+    try std.testing.expectError(
+        error.InvalidScaleShape,
+        launch_gemm.inferScaling(tensor(&.{ 16, 1 }, .f32), tensor(&.{ 2, 2 }, .f32), 256, 128),
+    );
+
+    var args: tl.OpOutputLayoutArgs(HostEval, Op) = .{
+        .a = tensor(&.{ 16, 128 }, .fp8_e4m3),
+        .b = tensor(&.{ 256, 128 }, .fp8_e4m3),
+        .a_scale = tensor(&.{ 16, 1 }, .f32),
+        .b_scale = tensor(&.{ 256, 1 }, .f32),
+        .activation = .none,
+        .fast_accum = false,
+    };
+    _ = try bind.resolveHostOutputLayouts(Op, dev89, args);
+    args.a_scale = tensor(&.{ 16, 1 }, .e8m0);
+    try std.testing.expectError(error.InvalidScaleDtype, bind.resolveHostOutputLayouts(Op, dev89, args));
+    args.b_scale = tensor(&.{ 2, 1 }, .e8m0);
+    _ = try bind.resolveHostOutputLayouts(Op, dev89, args);
+    args.a_scale = tensor(&.{1}, .e8m0);
+    args.b_scale = tensor(&.{1}, .e8m0);
+    try std.testing.expectError(error.InvalidScaleDtype, bind.resolveHostOutputLayouts(Op, dev89, args));
+
+    const p89 = try gemm.selectGemmGluQuantizeEx(dev89, .mxfp8, .swiglu, 256, 512, 512, 512, false, false, true, unlimited_ws);
+    try std.testing.expect(p89.fused and p89.sm89_plan != null);
+    const p89_tail = try gemm.selectGemmGluQuantizeEx(dev89, .mxfp8, .swiglu, 256, 512, 384, 512, false, false, true, unlimited_ws);
+    try std.testing.expect(!p89_tail.fused and p89_tail.z_bytes == 256 * 1024 * 2);
+    for ([_]u32{ 90, 100, 120 }) |arch| {
+        const dev = DeviceInfo.synthetic(arch, 132);
+        const rec: gemm.Recipe = if (arch == 90) .fp8_block128_e8m0 else .mxfp8;
+        const p_tv = try gemm.selectGemmGluQuantizeEx(dev, rec, .swiglu, 256, 512, 512, 512, false, false, true, unlimited_ws);
+        try std.testing.expect(!p_tv.fused);
+        try std.testing.expectEqual(@as(u64, 256 * 1024 * 2), p_tv.z_bytes);
+        try std.testing.expectError(error.UnsupportedOptions, gemm.selectGemmGluQuantizeEx(dev, rec, .swiglu, 256, 512, 512, 512, true, false, true, 0));
+    }
+}
+
+test "router dynamic expert bounds, workspace and PDL" {
+    @setEvalBranchQuota(100_000);
+    const moe = host.launch.moe;
+    const sel = host.select.moe;
+    const tensor = HostEval.TensorDescriptor.init;
+    const S = moe.select_experts;
+    const R = moe.sort_routing;
+    const dev = DeviceInfo.synthetic(89, 128);
+    var args: tl.OpOutputLayoutArgs(HostEval, S) = .{
+        .logits = tensor(&.{ 5, 384 }, .f32),
+        .bias = tensor(&.{ 2, 384 }, .f32),
+        .bias_rows = tensor(&.{5}, .i32),
+        .expert_scale = tensor(&.{384}, .f32),
+        .score_mode = .sigmoid_renorm,
+        .top_k = 6,
+        .n_group = 8,
+        .topk_group = 4,
+        .route_scale = 1,
+        .eps = 1e-20,
+    };
+    const outputs = try bind.resolveHostOutputLayouts(S, dev, args);
+    try std.testing.expectEqualSlices(u64, &.{ 5, 6 }, outputs.expert_ids.dims());
+    args.top_k = 33;
+    try std.testing.expectError(error.InvalidTopK, bind.resolveHostOutputLayouts(S, dev, args));
+    args.top_k = 6;
+    args.n_group = 7;
+    try std.testing.expectError(error.InvalidGroups, bind.resolveHostOutputLayouts(S, dev, args));
+    args.n_group = 8;
+    args.score_mode = .softmax;
+    try std.testing.expectError(error.InvalidScoreMode, bind.resolveHostOutputLayouts(S, dev, args));
+    args.logits = tensor(&.{ 5, 1025 }, .f32);
+    try std.testing.expectError(error.InvalidExperts, bind.resolveHostOutputLayouts(S, dev, args));
+    try std.testing.expectEqual(@as(u32, 28), host.ops_table.findIndex("select_experts"));
+    try std.testing.expectEqual(@as(u32, 29), host.ops_table.findIndex("sort_routing"));
+    const wide_sort = try bind.resolveHostOutputLayouts(R, dev, .{
+        .expert_ids = tensor(&.{ 16, 40 }, .i32),
+        .combine_weights = tensor(&.{ 16, 40 }, .f32),
+        .num_experts = 64,
+        .pad_align = .align128,
+        .expert_start = -1,
+        .num_bias_rows = 0,
+    });
+    try std.testing.expectEqual(@as(u64, 16 * 40 + 128 * 64), try wide_sort.padded_order.numel());
+    try std.testing.expectError(error.InvalidExpertStart, bind.resolveHostOutputLayouts(R, dev, .{
+        .expert_ids = tensor(&.{ 4, 4 }, .i32),
+        .combine_weights = tensor(&.{ 4, 4 }, .f32),
+        .num_experts = 8,
+        .pad_align = .align128,
+        .expert_start = @as(i64, std.math.maxInt(i32)) + 1,
+        .num_bias_rows = 0,
+    }));
+    for (test_arches) |sm| {
+        const device = DeviceInfo.synthetic(sm, 128);
+        inline for (configs.ops.router.policies) |policy| {
+            const plan = try sel.selectExperts(device, 31, 32, policy.mode, policy.grouped);
+            try std.testing.expectEqualStrings(policy.name(), plan.kernel.name());
+            try std.testing.expectEqual(sm >= 90, plan.launch.pdl);
+            try std.testing.expectEqual(@as(u32, if (policy.grouped) 31 else 8), plan.launch.grid[0]);
+        }
+        for ([_]u64{ 0, 1, 64, 65, 2052, 4096 }) |t| {
+            for ([_]u64{ 1, 32, 384, 512, 896, 1024 }) |e| {
+                for ([_]u64{ 0, 2, 8 }) |r| {
+                    const m = t * 8;
+                    const a: tl.OpOutputLayoutArgs(HostEval, R) = .{
+                        .expert_ids = tensor(&.{ t, 8 }, .i32),
+                        .combine_weights = tensor(&.{ t, 8 }, .f32),
+                        .num_experts = e,
+                        .pad_align = .align128,
+                        .expert_start = -1,
+                        .num_bias_rows = r,
+                        .bias_rows = if (r != 0) tensor(&.{t}, .i32) else null,
+                    };
+                    const maps = try bind.resolveHostOutputLayouts(R, device, a);
+                    try std.testing.expectEqual(m + 128 * e, try maps.padded_order.numel());
+                    try std.testing.expectEqual(m, try maps.gather_index.numel());
+                    try std.testing.expectEqual(r != 0, maps.row_counts != null);
+                    try std.testing.expectEqual(m > 512, maps.workspace != null);
+                    if (maps.workspace) |w| try std.testing.expectEqual(((2 + r) * e * ((m + 255) / 256) + e + 1) * 4, try w.nbytes());
+                    const plan = try sel.sortRouting(device, m, e, m + 128 * e, 128);
+                    try std.testing.expectEqual(@as(usize, if (m <= 512) 1 else 3), plan.len);
+                    for (plan.steps[0..plan.len]) |step| try std.testing.expectEqual(sm >= 90, step.launch.pdl);
+                }
+            }
+        }
+    }
 }

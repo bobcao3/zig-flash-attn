@@ -251,7 +251,7 @@ def ref_gemm_glu_quantize(
         raise ValueError(f"Unsupported GLU format: {format}")
 
     res: dict[str, Tensor] = {"h_out": h_out, "h_scale_out": h_scale_out}
-    if out_specs and "z_out" in out_specs:
+    if out_specs and (out_specs.get("z_out") or {}).get("presence") == "requested":
         res["z_out"] = z
     return res
 
@@ -275,6 +275,6 @@ def ref_gemm_mxfp8_qk_rms_norm_rope(
     b_deq = dequant_fp8_weight(b, b_scale)
     z = F.linear(a_deq, b_deq).to(torch.bfloat16)
     res = ref_qk_rms_norm_rope(z, qk_scales, rope, float(eps), int(head_dim))
-    if out_specs and "z_out" in out_specs:
+    if out_specs and (out_specs.get("z_out") or {}).get("presence") == "requested":
         res["z_out"] = z
     return res

@@ -18,7 +18,10 @@ pub const instances = rms_norm.instances;
 pub const sizesOf = rms_norm.sizesOf;
 pub const kernelName = rms_norm.kernelName;
 
-pub const Fp8Scaling = enum(i64) {
+pub const Fp8Scaling = NormScaling;
+pub const NormScaling = enum(i64) { none = 0, tensorwise = 1, rowwise = 2, block128_f32 = 3, block128_e8m0 = 4, mxfp8 = 5, rowwise_e8m0 = 6 };
+pub const VarlenNormScaling = enum(i64) { none = 0, rowwise = 2, block128_f32 = 3, block128_e8m0 = 4, mxfp8 = 5, rowwise_e8m0 = 6 };
+pub const ResidualFp8Scaling = enum(i64) {
     none = 0,
     tensorwise = 1,
     rowwise = 2,
@@ -126,6 +129,7 @@ pub fn preferredChunks(gen: types.SmGen, opts: Options, width: u32) ?u32 {
         const layout = rowLayout(width, c);
         if (c >= 8 and layout.threads_per_row < 16) continue;
         if (is_blockwise and layout.threads_per_row % 16 != 0) continue;
+        if (opts.output == .mxfp8 and layout.threads_per_row % 4 != 0) continue;
         return c;
     }
     return 4;
@@ -141,6 +145,7 @@ fn pickSize(sizes: []const Size, gen: types.SmGen, opts: Options, width: u32) !u
             if (sz.chunks_per_thread != target_c or sz.maxWidth() < width) continue;
             const layout = rowLayout(width, sz.chunks_per_thread);
             if (is_blockwise and layout.threads_per_row % 16 != 0) continue;
+            if (opts.output == .mxfp8 and layout.threads_per_row % 4 != 0) continue;
             return idx;
         }
     }
@@ -149,6 +154,7 @@ fn pickSize(sizes: []const Size, gen: types.SmGen, opts: Options, width: u32) !u
         if (sz.chunks_per_thread < min_chunks or sz.maxWidth() < width) continue;
         const layout = rowLayout(width, sz.chunks_per_thread);
         if (is_blockwise and layout.threads_per_row % 16 != 0) continue;
+        if (opts.output == .mxfp8 and layout.threads_per_row % 4 != 0) continue;
         return idx;
     }
 
@@ -156,6 +162,7 @@ fn pickSize(sizes: []const Size, gen: types.SmGen, opts: Options, width: u32) !u
         if (sz.maxWidth() < width) continue;
         const layout = rowLayout(width, sz.chunks_per_thread);
         if (is_blockwise and layout.threads_per_row % 16 != 0) continue;
+        if (opts.output == .mxfp8 and layout.threads_per_row % 4 != 0) continue;
         return idx;
     }
 
@@ -185,7 +192,7 @@ pub fn selectRmsNorm(
 
     const is_blockwise = opts.output == .fp8_blockwise or opts.output == .fp8_blockwise_e8m0;
     if (width == 0 or width % rms_norm.values_per_chunk != 0) return error.InvalidWidth;
-    if (is_blockwise and width % rms_norm.scale_group != 0) return error.InvalidWidth;
+    if ((is_blockwise or opts.output == .mxfp8) and width % rms_norm.scale_group != 0) return error.InvalidWidth;
 
     const chosen = try pickSizeForInstance(instance_idx, gen, opts, width);
     const layout = rowLayout(width, chosen.size.chunks_per_thread);
@@ -202,7 +209,7 @@ pub fn selectRmsNorm(
     const y_bytes: u64 = switch (opts.output) {
         .bf16 => 2,
         .f32 => 4,
-        .fp8_tensorwise, .fp8_rowwise, .fp8_blockwise, .fp8_blockwise_e8m0 => 1,
+        .fp8_tensorwise, .fp8_rowwise, .fp8_blockwise, .fp8_blockwise_e8m0, .fp8_rowwise_e8m0, .mxfp8 => 1,
     };
     const total_io: u64 = @as(u64, rows) * @as(u64, width) * (x_bytes + r_bytes + y_bytes);
 
@@ -230,6 +237,34 @@ pub fn selectRmsNorm(
             .pdl = gen.resources().has_pdl,
         },
     };
+}
+
+pub const RmsNormVarlenPlan = struct {
+    kernel: types.Kernel(abi.RmsNormVarlen),
+    instance_idx: u16,
+    chunks_per_thread: u32,
+    launch: types.LaunchConfig,
+};
+
+pub fn selectRmsNormVarlen(dev: types.DeviceInfo, opts: Options, rows: u32, width: u32) !RmsNormVarlenPlan {
+    @setEvalBranchQuota(2_000_000);
+    const packed_norm = configs.ops.rms_norm_varlen;
+    const plan = try selectRmsNorm(dev, opts, rows, width);
+    inline for (packed_norm.instances, 0..) |instance, i| {
+        if (std.meta.eql(instance, opts)) {
+            inline for (comptime sizesOf(instance)) |size| {
+                if (plan.chunks_per_thread == size.chunks_per_thread) {
+                    return .{
+                        .kernel = types.kernel(.rms_norm_varlen, packed_norm.kernelName(instance, size)),
+                        .instance_idx = i,
+                        .chunks_per_thread = plan.chunks_per_thread,
+                        .launch = plan.launch,
+                    };
+                }
+            }
+        }
+    }
+    return error.UnsupportedOptions;
 }
 
 pub const qk_rope_threads: u32 = configs.ops.qk_rms_norm_rope.threads;

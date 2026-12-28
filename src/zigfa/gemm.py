@@ -10,6 +10,7 @@ from ._output_allocators import (
     allocate_gemm_bf16_outputs,
     allocate_gemm_fp8_outputs,
     allocate_gemm_glu_quantize_outputs,
+    allocate_gemm_glu_quantize_views_outputs,
     allocate_gemm_mxfp8_outputs,
     allocate_gemm_mxfp8_qk_rms_norm_rope_outputs,
 )
@@ -259,30 +260,109 @@ def gemm_mxfp8_tn(
     return out
 
 
-def _gemm_fp8_glu_quantize(
-    a: Tensor,
-    w1: Tensor,
-    a_scale: Tensor,
-    w1_scale: Tensor,
+def _unpack_glu_operands(
+    operands: tuple[Tensor, ...],
     *,
-    activation: str = "swiglu",
-    gate_first: bool = True,
-    clamp_limit: float = float("inf"),
-    hidden: int | None = None,
-    fast_accum: bool = False,
-    out_z: Tensor | None = None,
-) -> tuple[Tensor, Tensor]:
-    act = _GLU_ACT[activation]
-    hid = w1.shape[0] // 2 if hidden is None else hidden
-    if a_scale.ndim == 4:
-        fmt = 1 if _is_e8m0(a_scale.dtype) else 2
+    w1: Tensor | None,
+    w1_scale: Tensor | None,
+    w_gate: Tensor | None,
+    w_up: Tensor | None,
+    a_scale: Tensor | None,
+    gate_scale: Tensor | None,
+    up_scale: Tensor | None,
+):
+    if len(operands) == 3:
+        if any(
+            x is not None
+            for x in (w1, w1_scale, w_gate, w_up, a_scale, gate_scale, up_scale)
+        ):
+            raise TypeError("Duplicate packed GLU operands")
+        pos_w1, pos_a_scale, pos_w1_scale = operands
+        return True, (pos_w1, pos_a_scale, pos_w1_scale)
+    if len(operands) == 5:
+        if any(
+            x is not None
+            for x in (w1, w1_scale, w_gate, w_up, a_scale, gate_scale, up_scale)
+        ):
+            raise TypeError("Duplicate two-view GLU operands")
+        return False, operands
+    if len(operands) != 0:
+        raise TypeError("Expected 3 packed or 5 two-view positional tensor operands")
+
+    has_packed = w1 is not None or w1_scale is not None
+    has_views = any(x is not None for x in (w_gate, w_up, gate_scale, up_scale))
+    if has_packed and has_views:
+        raise ValueError("Cannot mix packed w1/w1_scale with w_gate/w_up")
+    if has_packed:
+        if w1 is None or a_scale is None or w1_scale is None:
+            raise ValueError("Expected packed w1, a_scale, and w1_scale")
+        return True, (w1, a_scale, w1_scale)
+    if any(x is None for x in (w_gate, w_up, a_scale, gate_scale, up_scale)):
+        raise ValueError("Expected w_gate, w_up, a_scale, gate_scale, and up_scale")
+    return False, (w_gate, w_up, a_scale, gate_scale, up_scale)
+
+
+def _glu_projection(
+    mx: bool,
+    fast_accum: bool,
+    a: Tensor,
+    operands: tuple[Tensor, ...],
+    *,
+    activation: str,
+    clamp_limit: float,
+    hidden: int | None,
+    out_z: Tensor | None,
+    gate_first: bool,
+    w1: Tensor | None,
+    w1_scale: Tensor | None,
+    w_gate: Tensor | None,
+    w_up: Tensor | None,
+    a_scale: Tensor | None,
+    gate_scale: Tensor | None,
+    up_scale: Tensor | None,
+):
+    packed, parsed = _unpack_glu_operands(
+        operands,
+        w1=w1,
+        w1_scale=w1_scale,
+        w_gate=w_gate,
+        w_up=w_up,
+        a_scale=a_scale,
+        gate_scale=gate_scale,
+        up_scale=up_scale,
+    )
+    if packed:
+        weight_packed, x_scale, weight_scale = parsed
+        scales = (x_scale, weight_scale)
+        width = weight_packed.shape[0] // 2
+        args = (a, weight_packed, x_scale, weight_scale)
+        allocate = allocate_gemm_glu_quantize_outputs
+        op = torch.ops.zfa.zfa_gemm_glu_quantize.default
     else:
-        fmt = 3
-    h_out, s_out, out_z, ws = allocate_gemm_glu_quantize_outputs(
-        a,
-        w1,
-        a_scale,
-        w1_scale,
+        if not gate_first:
+            raise ValueError("Two-view GLU quantize requires gate_first=True")
+        if out_z is not None:
+            raise ValueError("Two-view GLU quantize does not support caller out_z")
+        wg, wu, x_scale, gs, us = parsed
+        scales = (x_scale, gs, us)
+        width = wg.shape[0]
+        args = (a, wg, wu, x_scale, gs, us)
+        allocate = allocate_gemm_glu_quantize_views_outputs
+        op = torch.ops.zfa.zfa_gemm_glu_quantize_views.default
+
+    act = _GLU_ACT[activation]
+    fmt = (
+        0
+        if mx
+        else (1 if _is_e8m0(x_scale.dtype) else 2)
+        if x_scale.ndim == 4
+        else 3
+    )
+    if fmt == 3 and any(s.dtype != torch.float32 for s in scales):
+        raise ValueError("Rowwise FP8 GLU requires float32 scales")
+    hid = width if hidden is None else hidden
+    buffers = allocate(
+        *args,
         format=fmt,
         activation=act,
         gate_first=gate_first,
@@ -290,146 +370,151 @@ def _gemm_fp8_glu_quantize(
         fast_accum=fast_accum,
         z_out=out_z,
     )
-    torch.ops.zfa.zfa_gemm_glu_quantize.default(
-        a, w1, a_scale, w1_scale, fmt, act, gate_first, float(clamp_limit), hid, fast_accum, h_out, s_out, out_z, ws,
-    )
-    return h_out, s_out
+    op(*args, fmt, act, gate_first, float(clamp_limit), hid, fast_accum, *buffers)
+    return buffers[0], buffers[1]
 
 
 def gemm_fp8_glu_quantize(
     a: Tensor,
-    w1: Tensor,
-    a_scale: Tensor,
-    w1_scale: Tensor,
-    *,
+    *operands: Tensor,
     activation: str = "swiglu",
-    gate_first: bool = True,
     clamp_limit: float = float("inf"),
     hidden: int | None = None,
     out_z: Tensor | None = None,
+    gate_first: bool = True,
+    w1: Tensor | None = None,
+    w1_scale: Tensor | None = None,
+    w_gate: Tensor | None = None,
+    w_up: Tensor | None = None,
+    a_scale: Tensor | None = None,
+    gate_scale: Tensor | None = None,
+    up_scale: Tensor | None = None,
 ) -> tuple[Tensor, Tensor]:
-    return _gemm_fp8_glu_quantize(
+    return _glu_projection(
+        False,
+        False,
         a,
-        w1,
-        a_scale,
-        w1_scale,
+        operands,
         activation=activation,
-        gate_first=gate_first,
         clamp_limit=clamp_limit,
         hidden=hidden,
-        fast_accum=False,
         out_z=out_z,
+        gate_first=gate_first,
+        w1=w1,
+        w1_scale=w1_scale,
+        w_gate=w_gate,
+        w_up=w_up,
+        a_scale=a_scale,
+        gate_scale=gate_scale,
+        up_scale=up_scale,
     )
 
 
 def gemm_fp8_glu_quantize_fast_accum(
     a: Tensor,
-    w1: Tensor,
-    a_scale: Tensor,
-    w1_scale: Tensor,
-    *,
+    *operands: Tensor,
     activation: str = "swiglu",
-    gate_first: bool = True,
     clamp_limit: float = float("inf"),
     hidden: int | None = None,
     out_z: Tensor | None = None,
+    gate_first: bool = True,
+    w1: Tensor | None = None,
+    w1_scale: Tensor | None = None,
+    w_gate: Tensor | None = None,
+    w_up: Tensor | None = None,
+    a_scale: Tensor | None = None,
+    gate_scale: Tensor | None = None,
+    up_scale: Tensor | None = None,
 ) -> tuple[Tensor, Tensor]:
-    return _gemm_fp8_glu_quantize(
+    return _glu_projection(
+        False,
+        True,
         a,
-        w1,
-        a_scale,
-        w1_scale,
+        operands,
         activation=activation,
-        gate_first=gate_first,
         clamp_limit=clamp_limit,
         hidden=hidden,
-        fast_accum=True,
         out_z=out_z,
-    )
-
-
-def _gemm_mxfp8_glu_quantize(
-    a: Tensor,
-    w1: Tensor,
-    a_scale: Tensor,
-    w1_scale: Tensor,
-    *,
-    activation: str = "swiglu",
-    gate_first: bool = True,
-    clamp_limit: float = float("inf"),
-    hidden: int | None = None,
-    fast_accum: bool = False,
-    out_z: Tensor | None = None,
-) -> tuple[Tensor, Tensor]:
-    act = _GLU_ACT[activation]
-    hid = w1.shape[0] // 2 if hidden is None else hidden
-    h_out, s_out, out_z, ws = allocate_gemm_glu_quantize_outputs(
-        a,
-        w1,
-        a_scale,
-        w1_scale,
-        format=0,
-        activation=act,
         gate_first=gate_first,
-        hidden=hid,
-        fast_accum=fast_accum,
-        z_out=out_z,
+        w1=w1,
+        w1_scale=w1_scale,
+        w_gate=w_gate,
+        w_up=w_up,
+        a_scale=a_scale,
+        gate_scale=gate_scale,
+        up_scale=up_scale,
     )
-    torch.ops.zfa.zfa_gemm_glu_quantize.default(
-        a, w1, a_scale, w1_scale, 0, act, gate_first, float(clamp_limit), hid, fast_accum, h_out, s_out, out_z, ws,
-    )
-    return h_out, s_out
 
 
 def gemm_mxfp8_glu_quantize(
     a: Tensor,
-    w1: Tensor,
-    a_scale: Tensor,
-    w1_scale: Tensor,
-    *,
+    *operands: Tensor,
     activation: str = "swiglu",
-    gate_first: bool = True,
     clamp_limit: float = float("inf"),
     hidden: int | None = None,
     out_z: Tensor | None = None,
+    gate_first: bool = True,
+    w1: Tensor | None = None,
+    w1_scale: Tensor | None = None,
+    w_gate: Tensor | None = None,
+    w_up: Tensor | None = None,
+    a_scale: Tensor | None = None,
+    gate_scale: Tensor | None = None,
+    up_scale: Tensor | None = None,
 ) -> tuple[Tensor, Tensor]:
-    return _gemm_mxfp8_glu_quantize(
+    return _glu_projection(
+        True,
+        False,
         a,
-        w1,
-        a_scale,
-        w1_scale,
+        operands,
         activation=activation,
-        gate_first=gate_first,
         clamp_limit=clamp_limit,
         hidden=hidden,
-        fast_accum=False,
         out_z=out_z,
+        gate_first=gate_first,
+        w1=w1,
+        w1_scale=w1_scale,
+        w_gate=w_gate,
+        w_up=w_up,
+        a_scale=a_scale,
+        gate_scale=gate_scale,
+        up_scale=up_scale,
     )
 
 
 def gemm_mxfp8_glu_quantize_fast_accum(
     a: Tensor,
-    w1: Tensor,
-    a_scale: Tensor,
-    w1_scale: Tensor,
-    *,
+    *operands: Tensor,
     activation: str = "swiglu",
-    gate_first: bool = True,
     clamp_limit: float = float("inf"),
     hidden: int | None = None,
     out_z: Tensor | None = None,
+    gate_first: bool = True,
+    w1: Tensor | None = None,
+    w1_scale: Tensor | None = None,
+    w_gate: Tensor | None = None,
+    w_up: Tensor | None = None,
+    a_scale: Tensor | None = None,
+    gate_scale: Tensor | None = None,
+    up_scale: Tensor | None = None,
 ) -> tuple[Tensor, Tensor]:
-    return _gemm_mxfp8_glu_quantize(
+    return _glu_projection(
+        True,
+        True,
         a,
-        w1,
-        a_scale,
-        w1_scale,
+        operands,
         activation=activation,
-        gate_first=gate_first,
         clamp_limit=clamp_limit,
         hidden=hidden,
-        fast_accum=True,
         out_z=out_z,
+        gate_first=gate_first,
+        w1=w1,
+        w1_scale=w1_scale,
+        w_gate=w_gate,
+        w_up=w_up,
+        a_scale=a_scale,
+        gate_scale=gate_scale,
+        up_scale=up_scale,
     )
 
 

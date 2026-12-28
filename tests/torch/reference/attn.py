@@ -204,7 +204,7 @@ def ref_attn_fwd(
             out_list.append(o_b.transpose(0, 1))
             lse_list.append(l_b)
         return {
-            "out": torch.stack(out_list, dim=0),
+            "out": torch.stack(out_list, dim=0).to(q.dtype),
             "lse": torch.stack(lse_list, dim=0),
         }
 
@@ -226,7 +226,7 @@ def ref_attn_fwd(
         )
         out[qs:qe] = o_i.transpose(0, 1)
         lse[:, qs:qe] = l_i
-    return {"out": out, "lse": lse}
+    return {"out": out.to(q.dtype), "lse": lse}
 
 
 def ref_attn_bwd(
@@ -273,9 +273,9 @@ def ref_attn_bwd(
             dk_list.append(dk_b.transpose(0, 1))
             dv_list.append(dv_b.transpose(0, 1))
         return {
-            "dq": torch.stack(dq_list, dim=0),
-            "dk": torch.stack(dk_list, dim=0),
-            "dv": torch.stack(dv_list, dim=0),
+            "dq": torch.stack(dq_list, dim=0).to(q.dtype),
+            "dk": torch.stack(dk_list, dim=0).to(k.dtype),
+            "dv": torch.stack(dv_list, dim=0).to(v.dtype),
         }
 
     dq = torch.zeros_like(q_f)
@@ -300,7 +300,7 @@ def ref_attn_bwd(
         dq[qs:qe] = dq_i.transpose(0, 1)
         dk[ks:ke] = dk_i.transpose(0, 1)
         dv[ks:ke] = dv_i.transpose(0, 1)
-    return {"dq": dq, "dk": dk, "dv": dv}
+    return {"dq": dq.to(q.dtype), "dk": dk.to(k.dtype), "dv": dv.to(v.dtype)}
 
 
 def ref_prepare_inter_seq_meta(
@@ -400,7 +400,7 @@ def ref_inter_seq_attn_fwd(
         )
         out[qs:qe] = o_i.transpose(0, 1)
         lse[:, qs:qe] = l_i
-    return {"out": out, "lse": lse}
+    return {"out": out.to(q.dtype), "lse": lse}
 
 
 def ref_inter_seq_attn_bwd(
@@ -472,4 +472,4 @@ def ref_inter_seq_attn_bwd(
             dk[ks:ke] += dk_t[offset : offset + length]
             dv[ks:ke] += dv_t[offset : offset + length]
             offset += length
-    return {"dq": dq, "dk": dk, "dv": dv}
+    return {"dq": dq.to(q.dtype), "dk": dk.to(k.dtype), "dv": dv.to(v.dtype)}

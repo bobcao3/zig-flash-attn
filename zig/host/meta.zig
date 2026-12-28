@@ -17,6 +17,7 @@ pub const launch = struct {
     pub const norm = @import("launch/norm.zig");
     pub const quantize = @import("launch/quantize.zig");
     pub const activations = @import("launch/activations.zig");
+    pub const moe = @import("launch/moe.zig");
     pub const gemm = @import("launch/gemm.zig");
     pub const attn = @import("launch/attn.zig");
 };

@@ -186,10 +186,13 @@ fn familyRank(fam: []const u8) u8 {
     if (std.mem.eql(u8, fam, "quantize")) return 3;
     if (std.mem.eql(u8, fam, "activations")) return 4;
     if (std.mem.eql(u8, fam, "elementwise")) return 5;
-    return 6;
+    if (std.mem.eql(u8, fam, "moe")) return 6;
+    return 7;
 }
 
 fn inferComputeUnit(op_name: []const u8, case_id: []const u8) tl.ComputeUnit {
+    if (std.mem.startsWith(u8, op_name, "grouped_gemm_mxfp8")) return .mxfp8_tensor_core;
+    if (std.mem.startsWith(u8, op_name, "grouped_gemm_bf16")) return .bf16_tensor_core;
     if (std.mem.eql(u8, op_name, "gemm_bf16")) return .bf16_tensor_core;
     if (std.mem.eql(u8, op_name, "gemm_fp8")) return .fp8_tensor_core;
     if (std.mem.eql(u8, op_name, "gemm_mxfp8") or std.mem.eql(u8, op_name, "gemm_mxfp8_qk_rms_norm_rope")) {
@@ -264,6 +267,12 @@ pub fn canonicalDeviceId(arena: Allocator, sm_arch: u32, device_name: []const u8
 }
 
 fn extractVariant(arena: Allocator, op_name: []const u8, case_id: []const u8, shape: []const u8) ![]const u8 {
+    if (std.mem.eql(u8, op_name, "rms_norm_varlen") or std.mem.startsWith(u8, op_name, "grouped_gemm_") or std.mem.startsWith(u8, op_name, "dispatch_tokens_") or std.mem.eql(u8, op_name, "combine_tokens_bf16") or std.mem.eql(u8, op_name, "select_experts") or std.mem.eql(u8, op_name, "sort_routing")) {
+        const start = op_name.len + 1;
+        if (std.mem.lastIndexOfScalar(u8, case_id, '_')) |i| {
+            if (i > start and i + 1 < case_id.len and std.ascii.isDigit(case_id[i + 1])) return case_id[start..i];
+        }
+    }
     var rest = case_id;
     if (std.mem.startsWith(u8, rest, op_name) and rest.len > op_name.len and rest[op_name.len] == '_') {
         rest = rest[op_name.len + 1 ..];
@@ -430,10 +439,15 @@ fn cubinHasSpecificArch(cubin_stem: []const u8) bool {
 }
 
 fn cubinMatchesOpForArch(op_name: []const u8, sm_arch: u32, cubin_stem: []const u8) bool {
+    if (std.mem.eql(u8, op_name, "rms_norm_varlen")) return std.mem.startsWith(u8, cubin_stem, "rms_norm_varlen_");
+    if (std.mem.eql(u8, op_name, "grouped_gemm_mxfp8_glu_quantize")) return std.mem.startsWith(u8, cubin_stem, "grouped_gemm_mxfp8_glu_");
+    if (std.mem.eql(u8, op_name, "grouped_gemm_mxfp8")) return std.mem.eql(u8, cubin_stem, "grouped_gemm_mxfp8_sm89");
+    if (std.mem.eql(u8, op_name, "grouped_gemm_bf16")) return std.mem.eql(u8, cubin_stem, "grouped_gemm_bf16_sm80");
+    if (std.mem.startsWith(u8, op_name, "dispatch_tokens_") or std.mem.eql(u8, op_name, "grouped_gemm_bf16_gated") or std.mem.eql(u8, op_name, "combine_tokens_bf16") or std.mem.eql(u8, op_name, "select_experts") or std.mem.eql(u8, op_name, "sort_routing")) return std.mem.startsWith(u8, cubin_stem, op_name);
     if (std.mem.eql(u8, op_name, "axpby")) return std.mem.eql(u8, cubin_stem, "axpby_sm80");
     if (std.mem.eql(u8, op_name, "randn")) return std.mem.eql(u8, cubin_stem, "randn_sm80");
     if (std.mem.eql(u8, op_name, "rms_norm") or std.mem.eql(u8, op_name, "rms_norm_residual")) {
-        return std.mem.startsWith(u8, cubin_stem, "rms_norm_");
+        return std.mem.startsWith(u8, cubin_stem, "rms_norm_") and !std.mem.startsWith(u8, cubin_stem, "rms_norm_varlen_");
     }
     if (std.mem.eql(u8, op_name, "qk_rms_norm_rope")) return std.mem.startsWith(u8, cubin_stem, "qk_rms_norm_rope");
     if (std.mem.eql(u8, op_name, "quantize_fp8") or std.mem.eql(u8, op_name, "quantize_mxfp8")) {
@@ -876,7 +890,6 @@ fn writeReportJson(w: *std.Io.Writer, report: AggregatedReport) !void {
         try w.writeAll("}}");
     }
 
-    // Live compile-time 20-op registration coverage directly from ops_table + tests/cases/
     try w.writeAll("],\"coverage\":[");
     inline for (ops_table.all_ops, 0..) |entry, oi| {
         if (oi > 0) try w.writeByte(',');

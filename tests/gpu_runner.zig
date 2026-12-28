@@ -471,6 +471,7 @@ const CaseMem = struct {
     arena: std.heap.ArenaAllocator,
     gpa: std.mem.Allocator,
     cuda: *const CudaRuntime,
+    parents: std.StringHashMapUnmanaged(*ManagedTensor) = .empty,
     gpu_ptrs: std.ArrayList(CUdeviceptr) = .empty,
 
     fn init(gpa: std.mem.Allocator, cuda: *const CudaRuntime) CaseMem {
@@ -678,6 +679,10 @@ fn fillHostRule(
     if (n == 0) return;
 
     switch (init) {
+        .offsets => |v| @memcpy(buf, std.mem.sliceAsBytes(v)),
+        .routing => |v| {
+            _ = v.recipe.fill(v.field, buf);
+        },
         .gaussian => |g| {
             var shape_i64: [tl.max_ndim]i64 = @splat(0);
             for (dims, 0..) |d, i| shape_i64[i] = @intCast(d);
@@ -716,6 +721,9 @@ fn fillHostRule(
         },
         .constant_f32 => |v| {
             for (0..n) |i| writeFloatElem(et, buf, i, v);
+        },
+        .cyclic_i32 => |modulus| {
+            for (std.mem.bytesAsSlice(u32, buf), 0..) |*v, i| v.* = @intCast(i % modulus);
         },
         .constant_i32 => |v| {
             for (0..n) |i| writeIntElem(et, buf, i, v);
@@ -834,7 +842,7 @@ fn buildFp8QuantizedPair(
 
     var dims: [tl.max_ndim]u64 = @splat(0);
     for (data_input.axes, 0..) |ax, i| dims[i] = ax.extent;
-    const shape_slice = dims[0..data_input.axes.len];
+    const shape_slice = if (data_input.view) |v| v.shape else dims[0..data_input.axes.len];
 
     const x_parent = try mem.createTensor(shape_slice, null, q.parent_element, false);
     try callTvmRandn(&x_parent.dl, parent_key, 0.0, q.std_dev);
@@ -892,7 +900,7 @@ fn buildMxfp8QuantizedPair(
 
     var dims: [tl.max_ndim]u64 = @splat(0);
     for (data_input.axes, 0..) |ax, i| dims[i] = ax.extent;
-    const shape_slice = dims[0..data_input.axes.len];
+    const shape_slice = if (data_input.view) |v| v.shape else dims[0..data_input.axes.len];
 
     const x_parent = try mem.createTensor(shape_slice, null, q.parent_element, false);
     try callTvmRandn(&x_parent.dl, parent_key, 0.0, q.std_dev);
@@ -987,23 +995,6 @@ fn buildDirectInputTensor(
     return t;
 }
 
-fn callerOutputFromSpec(spec: kc.CallerOutputSpec) tl.HostLayoutEvaluator.CallerOutput {
-    var co: tl.HostLayoutEvaluator.CallerOutput = .{
-        .presence = spec.presence,
-        .element_type = spec.element_type,
-        .last_extent = spec.last_extent,
-        .device = .{ .device_type = if (spec.is_cpu) tl.kDLCPU else tl.kDLCUDA, .device_id = 0 },
-    };
-    if (spec.axes) |axes| {
-        co.ndim = @intCast(axes.len);
-        for (axes, 0..) |ax, i| co.shape[i] = ax.extent;
-        if (co.last_extent == null and axes.len > 0) {
-            co.last_extent = axes[axes.len - 1].extent;
-        }
-    }
-    return co;
-}
-
 fn PreparedCall(comptime Op: type) type {
     const N = @typeInfo(Op.Params).@"struct".field_names.len;
     return struct {
@@ -1040,7 +1031,8 @@ fn prepareOpCase(
                         quant_pairs[num_pairs] = try buildFp8QuantizedPair(mem, dev, op_name, case.id, case.seed_epoch, ti);
                         num_pairs += 1;
                     },
-                    .mxfp8_quantized_data => {
+                    .mxfp8_quantized_data => |q| make: {
+                        for (quant_pairs[0..num_pairs]) |pair| if (std.mem.eql(u8, pair.parent_id, q.parent_id)) break :make;
                         quant_pairs[num_pairs] = try buildMxfp8QuantizedPair(mem, dev, op_name, case.id, case.seed_epoch, ti);
                         num_pairs += 1;
                     },
@@ -1073,7 +1065,7 @@ fn prepareOpCase(
                 }
             },
             .mut_tensor, .opt_mut_tensor => {
-                @field(layout_args, fname) = callerOutputFromSpec(@field(case.outputs, fname));
+                @field(layout_args, fname) = dump_json.callerOutputFromSpec(@field(case.outputs, fname));
             },
             .int => {
                 const v = @field(case.inputs, fname);
@@ -1165,6 +1157,29 @@ fn prepareOpCase(
     };
 }
 
+fn inputView(mem: *CaseMem, parent: *ManagedTensor, input: kc.TensorInput) !*ManagedTensor {
+    const v = input.view orelse return parent;
+    if (v.strides.len != input.axes.len or v.shape.len != parent.dl.ndim) return error.InvalidParent;
+    for (v.shape, 0..) |d, i| if (d != parent.dl.dim(i)) return error.InvalidParent;
+    const t = try mem.arena.allocator().create(ManagedTensor);
+    t.* = parent.*;
+    var end = v.offset;
+    for (input.axes, v.strides, 0..) |axis, stride, i| {
+        t.shape[i] = @intCast(axis.extent);
+        t.strides[i] = @intCast(stride);
+        end += (axis.extent -| 1) * stride;
+    }
+    if (end >= parent.numel()) return error.InvalidView;
+    t.dl.ndim = @intCast(input.axes.len);
+    t.dl.shape = &t.shape;
+    t.dl.strides = &t.strides;
+    t.has_custom_strides = true;
+    t.dev_ptr += v.offset * t.element_type.byteSize();
+    t.dl.data = @ptrFromInt(t.dev_ptr);
+    t.alloc_bytes = (end - v.offset + 1) * t.element_type.byteSize();
+    return t;
+}
+
 fn resolveOrBuildInput(
     mem: *CaseMem,
     op_name: []const u8,
@@ -1177,29 +1192,43 @@ fn resolveOrBuildInput(
     switch (input.init) {
         .fp8_quantized_data => |q| {
             for (pairs) |p| {
-                if (std.mem.eql(u8, p.parent_id, q.parent_id)) return p.data;
+                if (std.mem.eql(u8, p.parent_id, q.parent_id)) return inputView(mem, p.data, input);
             }
             return error.MissingQuantizedPair;
         },
         .fp8_quantized_scale => |q| {
             for (pairs) |p| {
-                if (std.mem.eql(u8, p.parent_id, q.parent_id)) return p.scale;
+                if (std.mem.eql(u8, p.parent_id, q.parent_id)) return inputView(mem, p.scale, input);
             }
             return error.MissingQuantizedPair;
         },
         .mxfp8_quantized_data => |q| {
             for (pairs) |p| {
-                if (std.mem.eql(u8, p.parent_id, q.parent_id)) return p.data;
+                if (std.mem.eql(u8, p.parent_id, q.parent_id)) return inputView(mem, p.data, input);
             }
             return error.MissingQuantizedPair;
         },
         .mxfp8_quantized_scale => |q| {
             for (pairs) |p| {
-                if (std.mem.eql(u8, p.parent_id, q.parent_id)) return p.scale;
+                if (std.mem.eql(u8, p.parent_id, q.parent_id)) return inputView(mem, p.scale, input);
             }
             return error.MissingQuantizedPair;
         },
-        else => return buildDirectInputTensor(mem, op_name, case_id, field_name, case_epoch, input),
+        else => {
+            if (input.view) |v| {
+                const slot = try mem.parents.getOrPut(mem.arena.allocator(), v.id);
+                if (!slot.found_existing) {
+                    var axes: [tl.max_ndim]kc.Axis = undefined;
+                    for (v.shape, 0..) |d, i| axes[i] = kc.Axis.fixed(d);
+                    var spec = input;
+                    spec.view = null;
+                    spec.axes = axes[0..v.shape.len];
+                    slot.value_ptr.* = try buildDirectInputTensor(mem, op_name, case_id, v.id, case_epoch, spec);
+                }
+                return inputView(mem, slot.value_ptr.*, input);
+            }
+            return buildDirectInputTensor(mem, op_name, case_id, field_name, case_epoch, input);
+        },
     }
 }
 
@@ -1370,7 +1399,43 @@ fn compareOutputsAgainstRef(
                 }
 
                 if (out_tensors[idx]) |ot| check_field: {
-                    const raw_len = ot.alloc_bytes;
+                    var dims_arr = ot.dimsU64();
+                    const dims_slice = dims_arr[0..@intCast(ot.dl.ndim)];
+                    var raw_len = ot.alloc_bytes;
+                    if (@field(case.outputs, fname).compare_rows) |rows| {
+                        if (dims_slice.len == 0 or rows > dims_slice[0]) return error.InvalidComparisonExtent;
+                        dims_slice[0] = rows;
+                        if (rows == 0) {
+                            const meta = ref_compare.readRefFieldMeta(gpa, io, case_ref_dir, fname) catch |err| {
+                                out.all_passed = false;
+                                if (out.err_detail == null) {
+                                    out.err_detail = try std.fmt.allocPrint(
+                                        report_arena,
+                                        "{s}output '{s}' empty-extent meta error at {s}: {s}",
+                                        .{ label_prefix, fname, case_ref_dir, @errorName(err) },
+                                    );
+                                }
+                                out.max_diff_summary = "ref_err";
+                                break :check_field;
+                            };
+                            const et_ok = meta.element_type == ot.element_type or
+                                (meta.element_type.isE8m0Compatible() and ot.element_type.isE8m0Compatible());
+                            if (meta.nbytes != 0 or !et_ok) {
+                                out.all_passed = false;
+                                if (out.err_detail == null) {
+                                    out.err_detail = try std.fmt.allocPrint(
+                                        report_arena,
+                                        "{s}output '{s}' empty-extent schema mismatch (meta.nbytes={d}, et={s})",
+                                        .{ label_prefix, fname, meta.nbytes, meta.element_type.jsonName() },
+                                    );
+                                }
+                                out.max_diff_summary = "schema_err";
+                            }
+                            break :check_field;
+                        }
+                        const row_stride: usize = @intCast(ot.strides[0]);
+                        raw_len = raw_len - (ot.dimsU64()[0] - rows) * row_stride * ot.element_type.byteSize();
+                    }
                     const raw_host = try gpa.alloc(u8, raw_len);
                     defer gpa.free(raw_host);
 
@@ -1389,8 +1454,6 @@ fn compareOutputsAgainstRef(
                         }
                     }
 
-                    const dims_arr = ot.dimsU64();
-                    const dims_slice = dims_arr[0..@intCast(ot.dl.ndim)];
                     const got_contig = try compactStridedToRowMajor(
                         gpa,
                         ot.element_type,
@@ -1563,6 +1626,7 @@ fn verifyOneCase(
     };
 
     const opt_ws_idx: ?usize = comptime blk: {
+        if (@hasDecl(Op, "allocate_workspace") and Op.allocate_workspace) break :blk null;
         const s_info = @typeInfo(Op.Params).@"struct";
         for (s_info.field_names, s_info.field_types, 0..) |fname, ft, idx| {
             if (std.mem.eql(u8, fname, "workspace") and tl.ParamKind.fromZigType(ft) == .opt_mut_tensor) {

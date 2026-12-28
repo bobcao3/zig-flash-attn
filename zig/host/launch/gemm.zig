@@ -101,7 +101,7 @@ fn gemmFp8PlanIsSplitK(plan: sel.GemmFp8Plan) bool {
 
 const ScaleDescriptor = bind.HostLayoutEvaluator.TensorDescriptor;
 
-fn inferScaling(scale_a: ScaleDescriptor, scale_b: ScaleDescriptor, k: u32) sel.GemmFp8Scaling {
+pub fn inferScaling(scale_a: ScaleDescriptor, scale_b: ScaleDescriptor, padded_n: u32, k: u32) !sel.GemmFp8Scaling {
     if (scale_a.numel() == 1 and scale_b.numel() == 1) return .tensorwise;
     if (scale_a.is4DScaleAtom()) {
         if (scale_a.element_type.isE8m0Compatible()) {
@@ -110,7 +110,25 @@ fn inferScaling(scale_a: ScaleDescriptor, scale_b: ScaleDescriptor, k: u32) sel.
         }
         return .block128;
     }
-    if (scale_a.ndim == 2 and scale_a.shape[1] == types.ceilDiv(k, 128) and k >= 128) return .block128;
+    if (k >= 128) {
+        const k_blocks = types.ceilDiv(k, 128);
+        if (scale_a.ndim == 2 and scale_a.shape[1] == k_blocks) {
+            if (k_blocks > 1) return .block128;
+            const n_blocks = types.ceilDiv(padded_n, 128);
+            const b_is_block = scale_b.ndim == 2 and scale_b.shape[0] == n_blocks and scale_b.shape[1] == 1;
+            const b_is_rowwise = scale_b.shape[0] == padded_n and
+                (scale_b.ndim == 1 or (scale_b.ndim == 2 and scale_b.shape[1] == 1));
+            if (b_is_block and !b_is_rowwise) return .block128;
+            if (b_is_rowwise and !b_is_block) return .rowwise;
+            if (b_is_block and b_is_rowwise) {
+                return if (scale_a.element_type.isE8m0Compatible() or scale_b.element_type.isE8m0Compatible())
+                    .block128
+                else
+                    .rowwise;
+            }
+            return error.InvalidScaleShape;
+        }
+    }
     return .rowwise;
 }
 
@@ -244,7 +262,17 @@ pub const gemm_fp8 = struct {
         const runtime = @TypeOf(args) == Params;
         const sa = if (runtime) try ScaleDescriptor.fromDL(args.a_scale.dl) else args.a_scale;
         const sb = if (runtime) try ScaleDescriptor.fromDL(args.b_scale.dl) else args.b_scale;
-        const scaling = inferScaling(sa, sb, k);
+        const scaling = try inferScaling(sa, sb, padded_n, k);
+        if ((scaling == .rowwise or scaling == .tensorwise) and (sa.element_type != .f32 or sb.element_type != .f32)) {
+            return error.InvalidScaleDtype;
+        }
+        if (runtime) {
+            if (args.up_scale) |us| {
+                if ((scaling == .rowwise or scaling == .tensorwise) and !us.dl.isF32()) {
+                    return error.InvalidScaleDtype;
+                }
+            }
+        }
         const recipe: sel.Recipe = switch (scaling) {
             .rowwise, .tensorwise => .fp8_rowwise,
             .block128 => if (sa.element_type.isE8m0Compatible()) .fp8_block128_e8m0 else .fp8_block128_f32,
@@ -486,136 +514,224 @@ pub const gemm_mxfp8 = struct {
     pub const launch = launchGemmMxfp8;
 };
 
-pub const gemm_glu_quantize = struct {
-    pub const Params = GemmGluQuantizeParams;
-    pub const extent_scalar_fields: []const []const u8 = &.{"hidden"};
-    pub const layout_branches = .{
-        .format = bind.LayoutBranch.enum_values,
-        .z_out = bind.LayoutBranch.presence,
-    };
+pub const gemm_glu_quantize = GluProjection(false);
+pub const gemm_glu_quantize_views = GluProjection(true);
 
-    pub const Workspace = struct {
-        pub fn exactBytes(dev: bind.DeviceInfo, w: anytype) !u64 {
-            if (w.m == 0 or w.half == 0 or w.hidden == 0 or w.k == 0) return 0;
-            const res = dev.resources() orelse return error.UnsupportedOnArch;
-            if (!res.has_fp8) return error.UnsupportedOnArch;
-            return workspaceBytes(sel.selectGemmGluQuantize(
-                dev,
-                w.format,
-                w.activation,
-                try types.toU32(w.m),
-                try types.toU32(w.half),
-                try types.toU32(w.hidden),
-                try types.toU32(w.k),
-                w.has_z,
-                w.fast_accum,
-                std.math.maxInt(u64),
-            ));
+fn GluProjection(comptime views: bool) type {
+    return struct {
+        pub const Params = if (views) struct {
+            a: bind.Tensor,
+            w1: bind.Tensor,
+            w_up: bind.Tensor,
+            a_scale: bind.Tensor,
+            w1_scale: bind.Tensor,
+            up_scale: bind.Tensor,
+            format: sel.Recipe,
+            activation: sel.GluAct,
+            gate_first: bool,
+            clamp_limit: f64,
+            hidden: i64,
+            fast_accum: bool,
+            h_out: bind.MutTensor,
+            h_scale_out: bind.MutTensor,
+            z_out: ?bind.MutTensor,
+            workspace: ?bind.MutTensor,
+        } else GemmGluQuantizeParams;
+        pub const extent_scalar_fields: []const []const u8 = &.{"hidden"};
+        pub const layout_branches = .{
+            .format = bind.LayoutBranch.enum_values,
+            .z_out = bind.LayoutBranch.presence,
+        };
+
+        pub const Workspace = struct {
+            pub fn exactBytes(dev: bind.DeviceInfo, w: anytype) !u64 {
+                if (w.m == 0 or w.half == 0 or w.hidden == 0 or w.k == 0) return 0;
+                const res = dev.resources() orelse return error.UnsupportedOnArch;
+                if (!res.has_fp8) return error.UnsupportedOnArch;
+                return workspaceBytes(sel.selectGemmGluQuantizeEx(
+                    dev,
+                    w.format,
+                    w.activation,
+                    try types.toU32(w.m),
+                    try types.toU32(w.half),
+                    try types.toU32(w.hidden),
+                    try types.toU32(w.k),
+                    w.has_z,
+                    w.fast_accum,
+                    views,
+                    std.math.maxInt(u64),
+                ));
+            }
+
+            pub fn boundBytes(eval: anytype, w: anytype) @TypeOf(eval.*).Extent {
+                const two_half = eval.mul(eval.constant(2), w.half);
+                const z_bytes = if (w.has_z)
+                    eval.constant(0)
+                else
+                    eval.alignUp(eval.mul(w.m, eval.mul(eval.constant(4), w.half)), 16);
+                const h_bytes = if (w.format == .fp8_rowwise)
+                    eval.alignUp(eval.mul(w.m, eval.mul(eval.constant(2), w.hidden)), 16)
+                else
+                    eval.constant(0);
+                const mm_bytes = bind.gemmFp8WorkspaceBoundBytes(eval, w.m, if (views) w.half else two_half);
+                return eval.add(eval.add(z_bytes, h_bytes), mm_bytes);
+            }
+        };
+
+        pub fn outputLayouts(
+            eval: anytype,
+            args: bind.OpOutputLayoutArgs(@TypeOf(eval.*), @This()),
+        ) !bind.OutputLayouts(@TypeOf(eval.*), Params) {
+            try eval.requireCuda(args.a);
+            try eval.requireSameCudaDevice(args.a, args.w1);
+            try eval.requireSameCudaDevice(args.a, args.a_scale);
+            try eval.requireSameCudaDevice(args.a, args.w1_scale);
+            try eval.requireRank(args.a, 2);
+            try eval.requireRank(args.w1, 2);
+            try eval.requireElement(args.a, .fp8_e4m3, error.InvalidDtype);
+            try eval.requireElement(args.w1, .fp8_e4m3, error.InvalidDtype);
+
+            const m = eval.axis(args.a, 0);
+            const k = eval.axis(args.a, 1);
+            const w1_rows = if (views) eval.mul(eval.axis(args.w1, 0), eval.constant(2)) else eval.axis(args.w1, 0);
+            if (views) {
+                try eval.requireSameCudaDevice(args.a, args.w_up);
+                try eval.requireSameCudaDevice(args.a, args.up_scale);
+                try eval.requireElement(args.w_up, .fp8_e4m3, error.InvalidDtype);
+                try eval.requireRank(args.w_up, 2);
+                try eval.requireExtentEq(eval.axis(args.w_up, 0), eval.axis(args.w1, 0));
+                try eval.requireExtentEq(eval.axis(args.w_up, 1), k);
+            }
+            try eval.requireDivisible(w1_rows, 2, error.InvalidShape);
+            try eval.requireExtentEq(k, eval.axis(args.w1, 1));
+            const half = eval.divExact(w1_rows, eval.constant(2));
+            const hidden = args.hidden;
+            try eval.requirePositive(hidden, error.InvalidHidden);
+            try eval.requireExtentLe(hidden, half, error.HiddenExceedsPadded);
+            try eval.requireDivisible(half, 16, error.InvalidPaddedAlignment);
+            try eval.requireDivisible(hidden, 16, error.InvalidHiddenAlignment);
+
+            const dev = eval.deviceOf(args.a);
+            const has_z = args.z_out.presence == .requested;
+            if (views and has_z) return error.UnsupportedOptions;
+            const h_out = switch (args.format) {
+                .mxfp8 => eval.buffer(&.{ m, eval.alignUp(hidden, 128) }, eval.elementLit(.fp8_e4m3), dev, .contiguous),
+                .fp8_block128_e8m0, .fp8_block128_f32, .fp8_rowwise => eval.buffer(&.{ m, hidden }, eval.elementLit(.fp8_e4m3), dev, .contiguous),
+            };
+            const h_scale_out = switch (args.format) {
+                .mxfp8 => eval.mxfp8Scales2D(m, eval.alignUp(hidden, 128), dev),
+                .fp8_block128_e8m0 => eval.fp8SwizzledScales2D(m, hidden, eval.elementLit(.e8m0), dev),
+                .fp8_block128_f32 => eval.fp8SwizzledScales2D(m, hidden, eval.elementLit(.f32), dev),
+                .fp8_rowwise => eval.buffer(&.{ m, eval.constant(1) }, eval.elementLit(.f32), dev, .trailing_singleton_or_1d),
+            };
+            const z_out = if (has_z)
+                eval.buffer(&.{ m, w1_rows }, eval.elementLit(.bf16), dev, .contiguous)
+            else
+                null;
+
+            return .{
+                .h_out = h_out,
+                .h_scale_out = h_scale_out,
+                .z_out = z_out,
+                .workspace = try eval.deviceWorkspace(Workspace, .{
+                    .format = args.format,
+                    .activation = args.activation,
+                    .has_z = has_z,
+                    .fast_accum = args.fast_accum,
+                    .m = m,
+                    .half = half,
+                    .hidden = hidden,
+                    .k = k,
+                }, dev),
+            };
         }
 
-        pub fn boundBytes(eval: anytype, w: anytype) @TypeOf(eval.*).Extent {
-            const two_half = eval.mul(eval.constant(2), w.half);
-            const z_bytes = if (w.has_z)
-                eval.constant(0)
-            else
-                eval.alignUp(eval.mul(w.m, eval.mul(eval.constant(4), w.half)), 16);
-            const h_bytes = if (w.format == .fp8_rowwise)
-                eval.alignUp(eval.mul(w.m, eval.mul(eval.constant(2), w.hidden)), 16)
-            else
-                eval.constant(0);
-            const mm_bytes = bind.gemmFp8WorkspaceBoundBytes(eval, w.m, two_half);
-            return eval.add(eval.add(z_bytes, h_bytes), mm_bytes);
+        pub fn workCounts(p: Params) bind.WorkCounts {
+            const m = bind.leadingAxisProductDL(p.a.dl);
+            const k = bind.lastAxisDL(p.a.dl);
+            const half = bind.leadingAxisProductDL(p.w1.dl) / (if (views) @as(u32, 1) else 2);
+            const read_bytes = p.a.dl.nbytes() + p.w1.dl.nbytes() +
+                p.a_scale.dl.nbytes() + p.w1_scale.dl.nbytes() + (if (views) p.w_up.dl.nbytes() + p.up_scale.dl.nbytes() else 0);
+            const write_bytes = p.h_out.dl.nbytes() + p.h_scale_out.dl.nbytes() +
+                bind.optionalMutBytesDL(p.z_out);
+            return .{
+                .flop_count = 2 * m * (2 * half) * k,
+                .read_bytes = read_bytes,
+                .write_bytes = write_bytes,
+                .compute_unit = if (p.format == .mxfp8) .mxfp8_tensor_core else .fp8_tensor_core,
+            };
+        }
+
+        pub fn isSplitK(dev: bind.DeviceInfo, p: Params, max_workspace_bytes: u64) bool {
+            const m = prodLeadingDims(p.a.dl);
+            const k = lastDim(p.a.dl);
+            const half = prodLeadingDims(p.w1.dl) / (if (views) @as(u32, 1) else 2);
+            if (m == 0 or half == 0 or k == 0 or p.hidden <= 0) return false;
+            const hidden: u32 = @intCast(p.hidden);
+            const plan = sel.selectGemmGluQuantizeEx(dev, p.format, p.activation, m, half, hidden, k, p.z_out != null, p.fast_accum, views, max_workspace_bytes) catch return false;
+            if (plan.sm89_plan) |sp| return sp.data_parallel_tiles < sp.tiles_m * sp.tiles_n;
+            return if (plan.mm_plan) |mp| gemmFp8PlanIsSplitK(mp) else false;
+        }
+
+        pub fn launch(p: Params, stream: bind.CUstream) !void {
+            if (!p.a.dl.isCuda() or !p.w1.dl.isCuda() or !p.h_out.dl.isCuda()) return error.ExpectedCudaTensor;
+            const dev = try device.getInfo(p.a.dl.device.device_id);
+            const k = bind.lastAxisDL(p.a.dl);
+            try validateGluScale(p.a_scale, p.format, p.a.dl.dim(0), k, true);
+            try validateGluScale(p.w1_scale, p.format, p.w1.dl.dim(0), k, false);
+            if (views) {
+                const layouts = try bind.resolveHostOutputLayouts(@This(), dev, try bind.layoutArgsFromParams(@This(), p));
+                try layouts.h_out.validateDL(p.h_out.dl);
+                try layouts.h_scale_out.validateDL(p.h_scale_out.dl);
+                if (p.z_out != null or !p.gate_first) return error.UnsupportedOptions;
+                inline for (.{ p.a, p.w1, p.w_up }) |t| {
+                    if (t.dl.numel() != 0) {
+                        if (t.dl.stride(1) != 1 or (t.dl.dim(0) > 1 and t.dl.stride(0) < k) or (t.dl.dim(0) > 1 and t.dl.stride(0) % 16 != 0) or t.dl.addr() % 16 != 0) return error.InvalidStride;
+                        _ = try types.toU32(t.dl.stride(0));
+                    }
+                }
+                if (p.w1.dl.dim(0) > 1 and p.w1.dl.stride(0) != p.w_up.dl.stride(0)) return error.InvalidStride;
+                if (p.w1_scale.dl.numel() != p.up_scale.dl.numel()) return error.InvalidScaleShape;
+                try validateGluScale(p.up_scale, p.format, p.w_up.dl.dim(0), k, false);
+            }
+            try launchGemmGluQuantize(views, p, stream);
         }
     };
+}
 
-    pub fn outputLayouts(
-        eval: anytype,
-        args: bind.OpOutputLayoutArgs(@TypeOf(eval.*), @This()),
-    ) !bind.OutputLayouts(@TypeOf(eval.*), Params) {
-        try eval.requireCuda(args.a);
-        try eval.requireSameCudaDevice(args.a, args.w1);
-        try eval.requireSameCudaDevice(args.a, args.a_scale);
-        try eval.requireSameCudaDevice(args.a, args.w1_scale);
-        try eval.requireRank(args.a, 2);
-        try eval.requireRank(args.w1, 2);
-        try eval.requireElement(args.a, .fp8_e4m3, error.InvalidDtype);
-        try eval.requireElement(args.w1, .fp8_e4m3, error.InvalidDtype);
-
-        const m = eval.axis(args.a, 0);
-        const k = eval.axis(args.a, 1);
-        const w1_rows = eval.axis(args.w1, 0);
-        try eval.requireDivisible(w1_rows, 2, error.InvalidShape);
-        try eval.requireExtentEq(k, eval.axis(args.w1, 1));
-        const half = eval.divExact(w1_rows, eval.constant(2));
-        const hidden = args.hidden;
-        try eval.requirePositive(hidden, error.InvalidHidden);
-        try eval.requireExtentLe(hidden, half, error.HiddenExceedsPadded);
-        try eval.requireDivisible(half, 16, error.InvalidPaddedAlignment);
-        try eval.requireDivisible(hidden, 16, error.InvalidHiddenAlignment);
-
-        const dev = eval.deviceOf(args.a);
-        const has_z = args.z_out.presence == .requested;
-        const h_out = switch (args.format) {
-            .mxfp8 => eval.buffer(&.{ m, eval.alignUp(hidden, 128) }, eval.elementLit(.fp8_e4m3), dev, .contiguous),
-            .fp8_block128_e8m0, .fp8_block128_f32, .fp8_rowwise => eval.buffer(&.{ m, hidden }, eval.elementLit(.fp8_e4m3), dev, .contiguous),
-        };
-        const h_scale_out = switch (args.format) {
-            .mxfp8 => eval.mxfp8Scales2D(m, eval.alignUp(hidden, 128), dev),
-            .fp8_block128_e8m0 => eval.fp8SwizzledScales2D(m, hidden, eval.elementLit(.e8m0), dev),
-            .fp8_block128_f32 => eval.fp8SwizzledScales2D(m, hidden, eval.elementLit(.f32), dev),
-            .fp8_rowwise => eval.buffer(&.{ m, eval.constant(1) }, eval.elementLit(.f32), dev, .trailing_singleton_or_1d),
-        };
-        const z_out = if (has_z)
-            eval.buffer(&.{ m, w1_rows }, eval.elementLit(.bf16), dev, .contiguous)
-        else
-            null;
-
-        return .{
-            .h_out = h_out,
-            .h_scale_out = h_scale_out,
-            .z_out = z_out,
-            .workspace = try eval.deviceWorkspace(Workspace, .{
-                .format = args.format,
-                .activation = args.activation,
-                .has_z = has_z,
-                .fast_accum = args.fast_accum,
-                .m = m,
-                .half = half,
-                .hidden = hidden,
-                .k = k,
-            }, dev),
-        };
+fn validateGluScale(s: bind.Tensor, format: sel.Recipe, rows: u64, k: u64, input: bool) !void {
+    const dl = s.dl;
+    if (!dl.isCuda()) return error.ExpectedCudaTensor;
+    if (format == .mxfp8 or format == .fp8_block128_e8m0) {
+        if (!dl.isE8m0()) return error.InvalidScaleDtype;
+    } else if (!dl.isF32()) {
+        return error.InvalidScaleDtype;
     }
-
-    pub fn workCounts(p: Params) bind.WorkCounts {
-        const m = bind.leadingAxisProductDL(p.a.dl);
-        const k = bind.lastAxisDL(p.a.dl);
-        const half = bind.leadingAxisProductDL(p.w1.dl) / 2;
-        const read_bytes = p.a.dl.nbytes() + p.w1.dl.nbytes() +
-            p.a_scale.dl.nbytes() + p.w1_scale.dl.nbytes();
-        const write_bytes = p.h_out.dl.nbytes() + p.h_scale_out.dl.nbytes() +
-            bind.optionalMutBytesDL(p.z_out);
-        return .{
-            .flop_count = 2 * m * (2 * half) * k,
-            .read_bytes = read_bytes,
-            .write_bytes = write_bytes,
-            .compute_unit = if (p.format == .mxfp8) .mxfp8_tensor_core else .fp8_tensor_core,
-        };
+    if (rows == 0 or k == 0) return;
+    if (format == .fp8_rowwise) {
+        if (!dl.isContiguous()) return error.InvalidStride;
+        if (dl.numel() == 1) return;
+        if ((dl.ndim != 1 and dl.ndim != 2) or dl.dim(0) != rows or dl.numel() != rows) return error.InvalidScaleShape;
+    } else if (format == .mxfp8) {
+        if (!dl.isContiguous()) return error.InvalidStride;
+        const cols = types.ceilDiv(k, 128);
+        if (!isScale4DAtom(s) or dl.dim(0) != types.ceilDiv(rows, 128) or dl.dim(1) != cols) return error.InvalidScaleShape;
+    } else if (input) {
+        if (isScale4DAtom(s)) {
+            if (!dl.isContiguous()) return error.InvalidStride;
+            if (dl.dim(0) != types.ceilDiv(rows, 128) or dl.dim(1) != types.ceilDiv(k, 512)) return error.InvalidScaleShape;
+        } else if (dl.ndim != 2 or dl.dim(0) != rows or dl.dim(1) != types.ceilDiv(k, 128)) {
+            return error.InvalidScaleShape;
+        }
+    } else {
+        if (!dl.isContiguous()) return error.InvalidStride;
+        const k_swz = 4 * types.ceilDiv(k, 512);
+        const k_lin = types.ceilDiv(k, 128);
+        if (dl.ndim != 2 or dl.dim(0) != types.ceilDiv(rows, 128) or (dl.dim(1) != k_swz and dl.dim(1) != k_lin)) {
+            return error.InvalidScaleShape;
+        }
     }
-
-    pub fn isSplitK(dev: bind.DeviceInfo, p: Params, max_workspace_bytes: u64) bool {
-        const m = prodLeadingDims(p.a.dl);
-        const k = lastDim(p.a.dl);
-        const half = prodLeadingDims(p.w1.dl) / 2;
-        if (m == 0 or half == 0 or k == 0 or p.hidden <= 0) return false;
-        const hidden: u32 = @intCast(p.hidden);
-        const plan = sel.selectGemmGluQuantize(dev, p.format, p.activation, m, half, hidden, k, p.z_out != null, p.fast_accum, max_workspace_bytes) catch return false;
-        if (plan.sm89_plan) |sp| return sp.data_parallel_tiles < sp.tiles_m * sp.tiles_n;
-        return if (plan.mm_plan) |mp| gemmFp8PlanIsSplitK(mp) else false;
-    }
-
-    pub const launch = launchGemmGluQuantize;
-};
+}
 
 pub const gemm_mxfp8_qk_rms_norm_rope = struct {
     pub const Params = GemmMxfp8QkRmsNormRopeParams;
@@ -931,6 +1047,9 @@ fn launchSm89(dev_id: i32, plan: sel.GemmFp8Sm89Plan, p: Product, epilogue: ?Gem
     const k = lastDim(p.a.dl);
     const n = lastDim(p.out.dl);
     const ws = try Sm89Workspace.prepare(plan, ws_ptr, stream);
+    if ((plan.scaling == .rowwise or plan.scaling == .tensorwise) and (!p.a_scale.dl.isF32() or !p.b_scale.dl.isF32())) {
+        return error.InvalidScaleDtype;
+    }
     const block = plan.scaling == .block128;
     const atom = block and isScale4DAtom(p.a_scale);
     const sa = scaleRowsCols(p.a_scale, k, block, atom);
@@ -988,6 +1107,9 @@ fn launchSm89(dev_id: i32, plan: sel.GemmFp8Sm89Plan, p: Product, epilogue: ?Gem
         .gated => |kern| {
             const e = epilogue.?;
             const up_scale = e.up_scale orelse return error.MissingScaleUp;
+            if ((plan.scaling == .rowwise or plan.scaling == .tensorwise) and !up_scale.dl.isF32()) {
+                return error.InvalidScaleDtype;
+            }
             const su = scaleRowsCols(up_scale, k, block, false);
             if (up_scale.dl.isE8m0()) flags |= 4;
             return registry.launch(dev_id, kern, plan.launch, stream, .{
@@ -1484,20 +1606,80 @@ fn project(dev: types.DeviceInfo, plan: sel.ProjectionPlan, p: anytype, b: bind.
     return z;
 }
 
-pub fn launchGemmGluQuantize(p: GemmGluQuantizeParams, stream: bind.CUstream) !void {
+fn launchGemmGluQuantize(comptime views: bool, p: anytype, stream: bind.CUstream) !void {
     if (!p.a.dl.isCuda() or !p.w1.dl.isCuda() or !p.h_out.dl.isCuda()) return error.ExpectedCudaTensor;
     const dev = try device.getInfo(p.a.dl.device.device_id);
     const m = try types.toU32(bind.leadingAxisProductDL(p.a.dl));
     const k = try types.toU32(bind.lastAxisDL(p.a.dl));
-    const half = try types.toU32(bind.leadingAxisProductDL(p.w1.dl) / 2);
+    const half = try types.toU32(bind.leadingAxisProductDL(p.w1.dl) / (if (views) @as(u32, 1) else 2));
     if (p.hidden <= 0) return error.InvalidHidden;
     const hidden = try types.toU32(@intCast(p.hidden));
     if (m == 0 or half == 0 or k == 0) return;
 
     const ws_slice = try workspace.resolve(dev.device_id, stream, p.workspace);
-    const plan = try sel.selectGemmGluQuantize(dev, p.format, p.activation, m, half, hidden, k, p.z_out != null, p.fast_accum, ws_slice.bytes);
+    const plan = try sel.selectGemmGluQuantizeEx(dev, p.format, p.activation, m, half, hidden, k, p.z_out != null, p.fast_accum, views, ws_slice.bytes);
     const ws = try requireWorkspaceSlice(ws_slice, plan.total_workspace_bytes);
     if (!plan.fused) {
+        if (views) {
+            var half_shape = [_]i64{ m, half };
+            const z_half_bytes: u64 = @as(u64, m) * half * 2;
+            const z_gate: bind.DLTensor = .{
+                .data = @ptrFromInt(ws),
+                .device = p.a.dl.device,
+                .ndim = 2,
+                .dtype = .{ .code = bind.kDLBfloat, .bits = 16, .lanes = 1 },
+                .shape = &half_shape,
+                .strides = null,
+                .byte_offset = 0,
+            };
+            const z_up: bind.DLTensor = .{
+                .data = @ptrFromInt(ws + z_half_bytes),
+                .device = p.a.dl.device,
+                .ndim = 2,
+                .dtype = .{ .code = bind.kDLBfloat, .bits = 16, .lanes = 1 },
+                .shape = &half_shape,
+                .strides = null,
+                .byte_offset = 0,
+            };
+            const scratch = ws + plan.scratchOffset();
+            try launchProduct(dev, plan.mm_plan.?, .{
+                .a = p.a,
+                .b = p.w1,
+                .a_scale = p.a_scale,
+                .b_scale = p.w1_scale,
+                .out = .{ .dl = &z_gate },
+            }, scratch, stream);
+            try launchProduct(dev, plan.mm_plan.?, .{
+                .a = p.a,
+                .b = p.w_up,
+                .a_scale = p.a_scale,
+                .b_scale = p.up_scale,
+                .out = .{ .dl = &z_up },
+            }, scratch, stream);
+
+            var h_size = [_]i64{@intCast(plan.h_bytes)};
+            const h: bind.DLTensor = .{
+                .data = @ptrFromInt(ws + plan.z_bytes),
+                .device = p.a.dl.device,
+                .ndim = 1,
+                .dtype = .{ .code = bind.kDLUInt, .bits = 8, .lanes = 1 },
+                .shape = &h_size,
+                .strides = null,
+                .byte_offset = 0,
+            };
+            return activations.glu_quantize.launchSplitComposed(.{
+                .z_gate = .{ .dl = &z_gate },
+                .z_up = .{ .dl = &z_up },
+                .format = p.format,
+                .activation = p.activation,
+                .clamp_limit = p.clamp_limit,
+                .hidden = p.hidden,
+                .h_out = p.h_out,
+                .h_scale_out = p.h_scale_out,
+                .workspace = if (plan.h_bytes > 0) .{ .dl = &h } else null,
+            }, stream);
+        }
+
         var shape = [_]i64{ m, 2 * half };
         const z = try project(dev, plan, p, p.w1, p.w1_scale, &shape, ws, stream);
         var h_size = [_]i64{@intCast(plan.h_bytes)};
@@ -1540,13 +1722,19 @@ pub fn launchGemmGluQuantize(p: GemmGluQuantizeParams, stream: bind.CUstream) !v
             const atom = block and isScale4DAtom(p.a_scale);
             const x = scaleRowsCols(p.a_scale, k, block, atom);
             const w = scaleRowsCols(p.w1_scale, k, block, false);
+            const wu_scale = if (views) scaleRowsCols(p.up_scale, k, block, false) else w;
             var flags: u32 = 0;
             if (p.a_scale.dl.isE8m0()) flags |= 1;
-            if (p.w1_scale.dl.isE8m0()) flags |= 6;
+            if (views) {
+                if (p.w1_scale.dl.isE8m0()) flags |= 2;
+                if (p.up_scale.dl.isE8m0()) flags |= 4;
+            } else {
+                if (p.w1_scale.dl.isE8m0()) flags |= 6;
+            }
             if (atom) flags |= 16;
 
-            const b2 = b + @as(u64, half) * k;
-            const sb2 = sb + p.w1_scale.dl.nbytes() / 2;
+            const b2 = if (views) p.w_up.dl.addr() else b + @as(u64, half) * k;
+            const sb2 = if (views) p.up_scale.dl.addr() else sb + p.w1_scale.dl.nbytes() / 2;
             const spans = if (p.format == .mxfp8) hidden / 128 else types.ceilDiv(hidden, 512);
             try registry.launch(dev.device_id, kern, plan.launch, stream, .{
                 .a = a,
@@ -1567,8 +1755,8 @@ pub fn launchGemmGluQuantize(p: GemmGluQuantizeParams, stream: bind.CUstream) !v
                 .sa_blocks = x.blocks,
                 .sg_rows = w.rows,
                 .sg_blocks = w.blocks,
-                .su_rows = w.rows,
-                .su_blocks = w.blocks,
+                .su_rows = wu_scale.rows,
+                .su_blocks = wu_scale.blocks,
                 .flags = flags,
                 .z_stride = 0,
                 .code_stride = lastDim(p.h_out.dl),

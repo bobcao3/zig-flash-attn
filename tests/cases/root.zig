@@ -1,5 +1,3 @@
-//! Aggregates declarative test and benchmark cases across all 20 registered ops.
-
 const std = @import("std");
 const host = @import("host");
 const kc = @import("../kernel_case.zig");
@@ -8,6 +6,7 @@ pub const elementwise = @import("elementwise.zig");
 pub const norm = @import("norm.zig");
 pub const quantize = @import("quantize.zig");
 pub const activations = @import("activations.zig");
+pub const moe = @import("moe.zig");
 pub const gemm = @import("gemm.zig");
 pub const attn = @import("attn.zig");
 
@@ -16,6 +15,7 @@ pub const Family = enum {
     norm,
     quantize,
     activations,
+    moe,
     gemm,
     attn,
 
@@ -30,22 +30,13 @@ pub const Family = enum {
 
 pub fn familyForOp(comptime op_name: []const u8) Family {
     @setEvalBranchQuota(20_000);
-    if (comptime std.mem.eql(u8, op_name, "axpby") or std.mem.eql(u8, op_name, "randn")) return .elementwise;
-    if (comptime std.mem.eql(u8, op_name, "rms_norm") or
-        std.mem.eql(u8, op_name, "rms_norm_residual") or
-        std.mem.eql(u8, op_name, "qk_rms_norm_rope")) return .norm;
-    if (comptime std.mem.eql(u8, op_name, "quantize_fp8") or
-        std.mem.eql(u8, op_name, "quantize_mxfp8")) return .quantize;
-    if (comptime std.mem.eql(u8, op_name, "glu_quantize") or
-        std.mem.eql(u8, op_name, "glu_bwd") or
-        std.mem.eql(u8, op_name, "glu_quantize_mxfp8_bwd")) return .activations;
-    if (comptime std.mem.eql(u8, op_name, "gemm_bf16") or
-        std.mem.eql(u8, op_name, "gemm_fp8") or
-        std.mem.eql(u8, op_name, "gemm_mxfp8") or
-        std.mem.eql(u8, op_name, "gemm_glu_quantize") or
-        std.mem.eql(u8, op_name, "gemm_mxfp8_qk_rms_norm_rope")) return .gemm;
-    return .attn;
+    inline for (catalog.registered_ops) |op| {
+        if (comptime std.mem.eql(u8, op.name, op_name)) return @field(Family, op.family);
+    }
+    @compileError("Unknown op: " ++ op_name);
 }
+
+pub const catalog = @import("catalog.zig");
 
 pub fn casesForOp(comptime op_name: []const u8) []const kc.KernelCase(host.ops_table.all_ops[host.ops_table.findIndex(op_name)].Op.Params) {
     @setEvalBranchQuota(20_000);
@@ -69,5 +60,7 @@ pub fn casesForOp(comptime op_name: []const u8) []const kc.KernelCase(host.ops_t
     if (comptime std.mem.eql(u8, op_name, "prepare_inter_seq_meta")) return &attn.prepare_inter_seq_meta_cases;
     if (comptime std.mem.eql(u8, op_name, "inter_seq_attn_fwd")) return &attn.inter_seq_attn_fwd_cases;
     if (comptime std.mem.eql(u8, op_name, "inter_seq_attn_bwd")) return &attn.inter_seq_attn_bwd_cases;
+    if (comptime std.mem.eql(u8, op_name, "rms_norm_varlen")) return norm.rms_norm_varlen_cases;
+    if (comptime familyForOp(op_name) == .moe) return @field(moe, op_name ++ "_cases");
     @compileError("Unknown op in casesForOp: " ++ op_name);
 }

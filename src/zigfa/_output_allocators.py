@@ -10,6 +10,11 @@ from torch.compiler import is_compiling as _is_compiling
 
 from . import _ops
 
+def _checked_div(n, d):
+    if d <= 0 or n % d:
+        raise ValueError("Expected a positive divisor and exact division")
+    return n // d
+
 _E8M0 = getattr(torch, "float8_e8m0fnu", torch.uint8)
 
 
@@ -59,6 +64,18 @@ def allocate_rms_norm_outputs(x, *, weight=None, fp8_scale_in=None, fp8_scaling=
             out = torch.empty(x.shape, dtype=torch.float8_e4m3fn, device=x.device)
         if scales_out is None:
             scales_out = torch.empty_strided((_t0, (x.shape[-1] // 128)), (1, _t0), dtype=torch.uint8, device=x.device)
+        return (out, scales_out)
+    elif fp8_scaling == 5:
+        if out is None:
+            out = torch.empty(x.shape, dtype=torch.float8_e4m3fn, device=x.device)
+        if scales_out is None:
+            scales_out = torch.empty((((math.prod(x.shape[:-1]) + 127) // 128), ((x.shape[-1] + 127) // 128), 32, 16), dtype=torch.uint8, device=x.device)
+        return (out, scales_out)
+    elif fp8_scaling == 6:
+        if out is None:
+            out = torch.empty(x.shape, dtype=torch.float8_e4m3fn, device=x.device)
+        if scales_out is None:
+            scales_out = torch.empty((*x.shape[:-1], 1), dtype=torch.uint8, device=x.device)
         return (out, scales_out)
     raise ValueError(f"Invalid fp8_scaling for rms_norm: {fp8_scaling}")
 
@@ -544,3 +561,245 @@ def allocate_inter_seq_attn_bwd_outputs(q, k, v, out, dout, lse, cu_seqlens_q, c
             _ws_bytes = (((((((_w0 * 4) + 255) // 256) * 256) * 2) + (((((((_w0 + 3) // 4) * 4) * 8) + 255) // 256) * 256)) + ((((((((q.shape[1] * (q.shape[0] + _w1)) * q.shape[2]) * 4) + 255) // 256) * 256) + ((((((_w2 * q.shape[2]) * 4) + ((((_w2 * (q.shape[2] // 8)) + 3) // 4) * 16)) + 255) // 256) * 256)) + ((((k.shape[0] * 8) + 255) // 256) * 256)))
         workspace = torch.empty((_ws_bytes,), dtype=torch.uint8, device=q.device)
     return (dq, dk, dv, workspace)
+
+
+def allocate_grouped_gemm_bf16_outputs(a, b, offsets, *, out=None):
+    if out is None:
+        out = torch.empty((a.shape[0], b.shape[1]), dtype=torch.bfloat16, device=a.device)
+    return (out,)
+
+
+def allocate_grouped_gemm_bf16_gated_outputs(a, w_gate, w_up, offsets, *, activation=0, out=None):
+    if out is None:
+        out = torch.empty((a.shape[0], w_gate.shape[1]), dtype=torch.bfloat16, device=a.device)
+    return (out,)
+
+
+def allocate_dispatch_tokens_bf16_outputs(x, padded_order, padded_offsets, *, top_k=0, out=None):
+    if out is None:
+        out = torch.empty((padded_order.shape[0], x.shape[-1]), dtype=x.dtype, device=x.device)
+    return (out,)
+
+
+def allocate_combine_tokens_bf16_outputs(y, gather_index, padded_to_src, combine_sorted, *, top_k=0, out=None):
+    if out is None:
+        out = torch.empty((_checked_div(gather_index.shape[0], top_k), y.shape[-1]), dtype=torch.bfloat16, device=y.device)
+    return (out,)
+
+
+def allocate_dispatch_tokens_mxfp8_outputs(x, x_scale, padded_order, padded_offsets, *, top_k=0, out=None, scales_out=None):
+    if out is None:
+        out = torch.empty((padded_order.shape[0], x.shape[-1]), dtype=x.dtype, device=x.device)
+    if scales_out is None:
+        scales_out = torch.empty((((padded_order.shape[0] + 127) // 128), ((x.shape[-1] + 127) // 128), 32, 16), dtype=torch.uint8, device=x.device)
+    return (out, scales_out)
+
+
+def allocate_grouped_gemm_mxfp8_outputs(a, b, a_scale, b_scale, offsets, *, out=None, n=None):
+    _n = out.shape[-1] if out is not None else (b.shape[1] if n is None else n)
+    if out is None:
+        out = torch.empty((a.shape[0], _n), dtype=torch.bfloat16, device=a.device)
+    return (out,)
+
+
+def allocate_grouped_gemm_mxfp8_glu_quantize_outputs(a, w_gate, w_up, a_scale, gate_scale, up_scale, offsets, *, activation=0, hidden=0, out=None, scales_out=None):
+    _t0 = ((hidden + 127) // 128)
+    if out is None:
+        out = torch.empty((a.shape[0], (_t0 * 128)), dtype=torch.float8_e4m3fn, device=a.device)
+    if scales_out is None:
+        scales_out = torch.empty((((a.shape[0] + 127) // 128), _t0, 32, 16), dtype=torch.uint8, device=a.device)
+    return (out, scales_out)
+
+
+def allocate_rms_norm_varlen_outputs(x, weight, cu_seqlens, *, fp8_scaling=0, out=None, scales_out=None):
+    if fp8_scaling == 0:
+        if out is None:
+            out = torch.empty(x.shape, dtype=x.dtype, device=x.device)
+        return (out, None)
+    elif fp8_scaling == 2:
+        if out is None:
+            out = torch.empty(x.shape, dtype=torch.float8_e4m3fn, device=x.device)
+        if scales_out is None:
+            scales_out = torch.empty((*x.shape[:-1], 1), dtype=torch.float32, device=x.device)
+        return (out, scales_out)
+    elif fp8_scaling == 3:
+        _t0 = math.prod(x.shape[:-1])
+        if out is None:
+            out = torch.empty(x.shape, dtype=torch.float8_e4m3fn, device=x.device)
+        if scales_out is None:
+            scales_out = torch.empty_strided((_t0, (x.shape[-1] // 128)), (1, _t0), dtype=torch.float32, device=x.device)
+        return (out, scales_out)
+    elif fp8_scaling == 4:
+        _t0 = math.prod(x.shape[:-1])
+        if out is None:
+            out = torch.empty(x.shape, dtype=torch.float8_e4m3fn, device=x.device)
+        if scales_out is None:
+            scales_out = torch.empty_strided((_t0, (x.shape[-1] // 128)), (1, _t0), dtype=torch.uint8, device=x.device)
+        return (out, scales_out)
+    elif fp8_scaling == 5:
+        if out is None:
+            out = torch.empty(x.shape, dtype=torch.float8_e4m3fn, device=x.device)
+        if scales_out is None:
+            scales_out = torch.empty((((math.prod(x.shape[:-1]) + 127) // 128), ((x.shape[-1] + 127) // 128), 32, 16), dtype=torch.uint8, device=x.device)
+        return (out, scales_out)
+    elif fp8_scaling == 6:
+        if out is None:
+            out = torch.empty(x.shape, dtype=torch.float8_e4m3fn, device=x.device)
+        if scales_out is None:
+            scales_out = torch.empty((*x.shape[:-1], 1), dtype=torch.uint8, device=x.device)
+        return (out, scales_out)
+    raise ValueError(f"Invalid fp8_scaling for rms_norm_varlen: {fp8_scaling}")
+
+
+def allocate_select_experts_outputs(logits, *, bias=None, bias_rows=None, expert_scale=None, top_k=0, score_mode=0, n_group=0, topk_group=0, expert_ids=None, combine_weights=None):
+    if expert_ids is None:
+        expert_ids = torch.empty((logits.shape[0], top_k), dtype=torch.int32, device=logits.device)
+    if combine_weights is None:
+        combine_weights = torch.empty((logits.shape[0], top_k), dtype=torch.float32, device=logits.device)
+    return (expert_ids, combine_weights)
+
+
+def allocate_sort_routing_outputs(expert_ids, combine_weights, *, bias_rows=None, num_experts=0, pad_align=1, expert_start=0, num_bias_rows=0, padded_order=None, padded_offsets=None, gather_index=None, padded_to_src=None, combine_sorted=None, counts=None, row_counts=None, workspace=None):
+    if bias_rows is None:
+        if pad_align == 1:
+            _t0 = (expert_ids.shape[0] * expert_ids.shape[1])
+            if padded_order is None:
+                padded_order = torch.empty((_t0,), dtype=torch.int32, device=expert_ids.device)
+            if padded_offsets is None:
+                padded_offsets = torch.empty(((num_experts + 1),), dtype=torch.int32, device=expert_ids.device)
+            if gather_index is None:
+                gather_index = torch.empty((_t0,), dtype=torch.int32, device=expert_ids.device)
+            if padded_to_src is None:
+                padded_to_src = torch.empty((_t0,), dtype=torch.int32, device=expert_ids.device)
+            if combine_sorted is None:
+                combine_sorted = torch.empty((_t0,), dtype=torch.float32, device=expert_ids.device)
+            if counts is None:
+                counts = torch.empty((num_experts,), dtype=torch.int32, device=expert_ids.device)
+            if workspace is None:
+                _dev_id = 0 if expert_ids.device.index is None else expert_ids.device.index
+                if not _is_compiling():
+                    _ws_bytes = _ops.query_ws_bytes(29, _dev_id, _ops.dtype_id(expert_ids.dtype), expert_ids.ndim, *expert_ids.shape, _ops.dtype_id(combine_weights.dtype), combine_weights.ndim, *combine_weights.shape, *_opt_tensor_flat(bias_rows), int(num_experts), int(pad_align), int(expert_start), int(num_bias_rows), 0, 0, 0, 0, 0, 0, 0, 0)
+                else:
+                    _ws_bytes = ((((2 + num_bias_rows) * (num_experts * (((expert_ids.shape[0] * expert_ids.shape[1]) + 255) // 256))) + (num_experts + 1)) * 4)
+                if _is_compiling() or _ws_bytes > 0:
+                    workspace = torch.empty((_ws_bytes,), dtype=torch.uint8, device=expert_ids.device)
+            return (padded_order, padded_offsets, gather_index, padded_to_src, combine_sorted, counts, None, workspace)
+        elif pad_align == 128:
+            _t0 = (expert_ids.shape[0] * expert_ids.shape[1])
+            _t1 = (_t0 + (128 * num_experts))
+            if padded_order is None:
+                padded_order = torch.empty((_t1,), dtype=torch.int32, device=expert_ids.device)
+            if padded_offsets is None:
+                padded_offsets = torch.empty(((num_experts + 1),), dtype=torch.int32, device=expert_ids.device)
+            if gather_index is None:
+                gather_index = torch.empty((_t0,), dtype=torch.int32, device=expert_ids.device)
+            if padded_to_src is None:
+                padded_to_src = torch.empty((_t1,), dtype=torch.int32, device=expert_ids.device)
+            if combine_sorted is None:
+                combine_sorted = torch.empty((_t0,), dtype=torch.float32, device=expert_ids.device)
+            if counts is None:
+                counts = torch.empty((num_experts,), dtype=torch.int32, device=expert_ids.device)
+            if workspace is None:
+                _dev_id = 0 if expert_ids.device.index is None else expert_ids.device.index
+                if not _is_compiling():
+                    _ws_bytes = _ops.query_ws_bytes(29, _dev_id, _ops.dtype_id(expert_ids.dtype), expert_ids.ndim, *expert_ids.shape, _ops.dtype_id(combine_weights.dtype), combine_weights.ndim, *combine_weights.shape, *_opt_tensor_flat(bias_rows), int(num_experts), int(pad_align), int(expert_start), int(num_bias_rows), 0, 0, 0, 0, 0, 0, 0, 0)
+                else:
+                    _ws_bytes = ((((2 + num_bias_rows) * (num_experts * (((expert_ids.shape[0] * expert_ids.shape[1]) + 255) // 256))) + (num_experts + 1)) * 4)
+                if _is_compiling() or _ws_bytes > 0:
+                    workspace = torch.empty((_ws_bytes,), dtype=torch.uint8, device=expert_ids.device)
+            return (padded_order, padded_offsets, gather_index, padded_to_src, combine_sorted, counts, None, workspace)
+        raise ValueError(f"Invalid pad_align for sort_routing: {pad_align}")
+    else:
+        if pad_align == 1:
+            _t0 = (expert_ids.shape[0] * expert_ids.shape[1])
+            if padded_order is None:
+                padded_order = torch.empty((_t0,), dtype=torch.int32, device=expert_ids.device)
+            if padded_offsets is None:
+                padded_offsets = torch.empty(((num_experts + 1),), dtype=torch.int32, device=expert_ids.device)
+            if gather_index is None:
+                gather_index = torch.empty((_t0,), dtype=torch.int32, device=expert_ids.device)
+            if padded_to_src is None:
+                padded_to_src = torch.empty((_t0,), dtype=torch.int32, device=expert_ids.device)
+            if combine_sorted is None:
+                combine_sorted = torch.empty((_t0,), dtype=torch.float32, device=expert_ids.device)
+            if counts is None:
+                counts = torch.empty((num_experts,), dtype=torch.int32, device=expert_ids.device)
+            if row_counts is None:
+                row_counts = torch.empty((num_bias_rows, num_experts), dtype=torch.int32, device=expert_ids.device)
+            if workspace is None:
+                _dev_id = 0 if expert_ids.device.index is None else expert_ids.device.index
+                if not _is_compiling():
+                    _ws_bytes = _ops.query_ws_bytes(29, _dev_id, _ops.dtype_id(expert_ids.dtype), expert_ids.ndim, *expert_ids.shape, _ops.dtype_id(combine_weights.dtype), combine_weights.ndim, *combine_weights.shape, *_opt_tensor_flat(bias_rows), int(num_experts), int(pad_align), int(expert_start), int(num_bias_rows), 0, 0, 0, 0, 0, 0, 2, 0, 0, 0)
+                else:
+                    _ws_bytes = ((((2 + num_bias_rows) * (num_experts * (((expert_ids.shape[0] * expert_ids.shape[1]) + 255) // 256))) + (num_experts + 1)) * 4)
+                if _is_compiling() or _ws_bytes > 0:
+                    workspace = torch.empty((_ws_bytes,), dtype=torch.uint8, device=expert_ids.device)
+            return (padded_order, padded_offsets, gather_index, padded_to_src, combine_sorted, counts, row_counts, workspace)
+        elif pad_align == 128:
+            _t0 = (expert_ids.shape[0] * expert_ids.shape[1])
+            _t1 = (_t0 + (128 * num_experts))
+            if padded_order is None:
+                padded_order = torch.empty((_t1,), dtype=torch.int32, device=expert_ids.device)
+            if padded_offsets is None:
+                padded_offsets = torch.empty(((num_experts + 1),), dtype=torch.int32, device=expert_ids.device)
+            if gather_index is None:
+                gather_index = torch.empty((_t0,), dtype=torch.int32, device=expert_ids.device)
+            if padded_to_src is None:
+                padded_to_src = torch.empty((_t1,), dtype=torch.int32, device=expert_ids.device)
+            if combine_sorted is None:
+                combine_sorted = torch.empty((_t0,), dtype=torch.float32, device=expert_ids.device)
+            if counts is None:
+                counts = torch.empty((num_experts,), dtype=torch.int32, device=expert_ids.device)
+            if row_counts is None:
+                row_counts = torch.empty((num_bias_rows, num_experts), dtype=torch.int32, device=expert_ids.device)
+            if workspace is None:
+                _dev_id = 0 if expert_ids.device.index is None else expert_ids.device.index
+                if not _is_compiling():
+                    _ws_bytes = _ops.query_ws_bytes(29, _dev_id, _ops.dtype_id(expert_ids.dtype), expert_ids.ndim, *expert_ids.shape, _ops.dtype_id(combine_weights.dtype), combine_weights.ndim, *combine_weights.shape, *_opt_tensor_flat(bias_rows), int(num_experts), int(pad_align), int(expert_start), int(num_bias_rows), 0, 0, 0, 0, 0, 0, 2, 0, 0, 0)
+                else:
+                    _ws_bytes = ((((2 + num_bias_rows) * (num_experts * (((expert_ids.shape[0] * expert_ids.shape[1]) + 255) // 256))) + (num_experts + 1)) * 4)
+                if _is_compiling() or _ws_bytes > 0:
+                    workspace = torch.empty((_ws_bytes,), dtype=torch.uint8, device=expert_ids.device)
+            return (padded_order, padded_offsets, gather_index, padded_to_src, combine_sorted, counts, row_counts, workspace)
+        raise ValueError(f"Invalid pad_align for sort_routing: {pad_align}")
+
+
+def allocate_gemm_glu_quantize_views_outputs(a, w1, w_up, a_scale, w1_scale, up_scale, *, format=0, activation=0, gate_first=False, hidden=0, fast_accum=False, h_out=None, h_scale_out=None, z_out=None, return_z_out=False, workspace=None):
+    if format == 0:
+        if return_z_out or z_out is not None:
+            raise ValueError("gemm_glu_quantize_views: UnsupportedOptions")
+        else:
+            _t0 = ((hidden + 127) // 128)
+            if h_out is None:
+                h_out = torch.empty((a.shape[0], (_t0 * 128)), dtype=torch.float8_e4m3fn, device=a.device)
+            if h_scale_out is None:
+                h_scale_out = torch.empty((((a.shape[0] + 127) // 128), _t0, 32, 16), dtype=torch.uint8, device=a.device)
+            return (h_out, h_scale_out, None, workspace)
+    elif format == 1:
+        if return_z_out or z_out is not None:
+            raise ValueError("gemm_glu_quantize_views: UnsupportedOptions")
+        else:
+            if h_out is None:
+                h_out = torch.empty((a.shape[0], hidden), dtype=torch.float8_e4m3fn, device=a.device)
+            if h_scale_out is None:
+                h_scale_out = torch.empty((((a.shape[0] + 127) // 128), ((hidden + 511) // 512), 32, 16), dtype=torch.uint8, device=a.device)
+            return (h_out, h_scale_out, None, workspace)
+    elif format == 2:
+        if return_z_out or z_out is not None:
+            raise ValueError("gemm_glu_quantize_views: UnsupportedOptions")
+        else:
+            if h_out is None:
+                h_out = torch.empty((a.shape[0], hidden), dtype=torch.float8_e4m3fn, device=a.device)
+            if h_scale_out is None:
+                h_scale_out = torch.empty((((a.shape[0] + 127) // 128), ((hidden + 511) // 512), 32, 16), dtype=torch.float32, device=a.device)
+            return (h_out, h_scale_out, None, workspace)
+    elif format == 3:
+        if return_z_out or z_out is not None:
+            raise ValueError("gemm_glu_quantize_views: UnsupportedOptions")
+        else:
+            if h_out is None:
+                h_out = torch.empty((a.shape[0], hidden), dtype=torch.float8_e4m3fn, device=a.device)
+            if h_scale_out is None:
+                h_scale_out = torch.empty((a.shape[0], 1), dtype=torch.float32, device=a.device)
+            return (h_out, h_scale_out, None, workspace)
+    raise ValueError(f"Invalid format for gemm_glu_quantize_views: {format}")
