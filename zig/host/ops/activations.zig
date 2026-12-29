@@ -362,6 +362,7 @@ pub const glu_quantize = struct {
 
     pub const Exec = struct {
         choice: selection.GluQuantizePlan,
+        half: u64,
     };
     pub fn plan(env: host.PlanEnv, p: Params) !?Exec {
         const z = p.z.dl;
@@ -390,12 +391,13 @@ pub const glu_quantize = struct {
         const choice = try select(dev, .{ .format = format, .activation = act, .rows = rows, .padded = padded, .hidden = hidden, .budget = ws_slice.bytes });
         return .{
             .choice = choice,
+            .half = half,
         };
     }
     pub fn run(ctx: host.Context, p: Params, exec: Exec) !void {
         const choice = exec.choice;
         const z = p.z.dl;
-        const half = z.dim(1);
+        const half = exec.half;
         try submit(choice, ctx.workspace(), z, z.dim(0), half, 2 * half, half, p.format, p.activation, p.gate_first, p.clamp_limit, @backingInt(p.hidden), p.h_out, p.h_scale_out, ctx, false);
     }
     pub fn launchComposed(p: Params, ctx: host.Context) !void {
@@ -729,4 +731,38 @@ test "GLU selection and rowwise workspace follow format and architecture" {
         try std.testing.expect(g_wide_ge.second != null);
         _ = try selection.selectGluBwd(dev, .mxfp8_operands, .swiglu, 128, 2048);
     }
+}
+
+test "glu_quantize.plan records half width from z[M, 2H]" {
+    var z_shape = [_]i64{ 130, 2048 };
+    var h_shape = [_]i64{ 130, 1024 };
+    var s_shape = [_]i64{ 2, 8, 32, 16 };
+    const mk = struct {
+        fn dl(addr: u64, et: bind.ElementType, sh: []i64) bind.DLTensor {
+            return .{
+                .data = @ptrFromInt(addr),
+                .device = .{ .device_type = bind.kDLCUDA, .device_id = 0 },
+                .ndim = @intCast(sh.len),
+                .dtype = et.toDL(),
+                .shape = sh.ptr,
+                .strides = null,
+                .byte_offset = 0,
+            };
+        }
+    }.dl;
+    const z_dl = mk(0x10000, .bf16, &z_shape);
+    const h_dl = mk(0x20000, .fp8_e4m3, &h_shape);
+    const s_dl = mk(0x30000, .e8m0, &s_shape);
+    const exec = (try glu_quantize.plan(.{ .dev = host.DeviceInfo.synthetic(89, 128) }, .{
+        .z = .{ .dl = &z_dl },
+        .format = .mxfp8,
+        .activation = .swiglu,
+        .gate_first = true,
+        .clamp_limit = std.math.inf(f64),
+        .hidden = @fromBackingInt(1024),
+        .h_out = .{ .dl = &h_dl },
+        .h_scale_out = .{ .dl = &s_dl },
+        .workspace = null,
+    })).?;
+    try std.testing.expectEqual(@as(u64, 1024), exec.half);
 }

@@ -669,12 +669,13 @@ pub const PythonLayoutEmitter = struct {
 };
 
 fn fieldBranch(comptime Op: type, comptime fname: []const u8) ?tl.LayoutBranch {
-    if (tl.ParamKind.fromZigType(@FieldType(Op.Params, fname)) == .int_enum) return .enum_values;
-    if (!@hasDecl(Op, "layout_branches")) return null;
-    const lb = Op.layout_branches;
-    if (@hasField(@TypeOf(lb), fname)) {
-        return @as(tl.LayoutBranch, @field(lb, fname));
+    if (@hasDecl(Op, "layout_branches")) {
+        const lb = Op.layout_branches;
+        if (@hasField(@TypeOf(lb), fname)) {
+            return @as(tl.LayoutBranch, @field(lb, fname));
+        }
     }
+    if (tl.ParamKind.fromZigType(@FieldType(Op.Params, fname)) == .int_enum) return .enum_values;
     return null;
 }
 

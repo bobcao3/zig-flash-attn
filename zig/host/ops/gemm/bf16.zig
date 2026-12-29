@@ -173,10 +173,19 @@ pub const gemm_bf16 = struct {
     pub fn plan(env: host.PlanEnv, p: Params) !?Exec {
         if (!p.a.dl.isCuda() or !p.b.dl.isCuda() or !p.out.dl.isCuda()) return error.ExpectedCudaTensor;
         const dev = env.dev;
-        const m = prodLeadingDims(p.a.dl);
-        const k = lastDim(p.a.dl);
-        const n = lastDim(p.out.dl);
-        if (m == 0 or n == 0 or k == 0) return null;
+        const m_u64 = blk: {
+            if (p.a.dl.ndim < 2) break :blk @as(u64, 1);
+            var rows: u64 = 1;
+            const lead: usize = @intCast(p.a.dl.ndim - 1);
+            for (0..lead) |i| rows = std.math.mul(u64, rows, p.a.dl.dim(i)) catch return error.InvalidShape;
+            break :blk rows;
+        };
+        const k_u64: u64 = if (p.a.dl.ndim == 0) 0 else p.a.dl.dim(@intCast(p.a.dl.ndim - 1));
+        const n_u64: u64 = if (p.out.dl.ndim == 0) 0 else p.out.dl.dim(@intCast(p.out.dl.ndim - 1));
+        if (m_u64 == 0 or n_u64 == 0 or k_u64 == 0) return null;
+        const m = try types.toU32(m_u64);
+        const k = try types.toU32(k_u64);
+        const n = try types.toU32(n_u64);
 
         const kind: selection.GemmKind = if (p.b_up != null) .gated else if (p.out.dl.isF32()) .store_f32 else .store_bf16;
         const ws_slice = env.workspace;

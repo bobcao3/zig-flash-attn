@@ -232,6 +232,35 @@ pub fn byteCounts(p: anytype) WorkCounts {
     }
     return result;
 }
+pub fn workCountsForOp(comptime Op: type, p: Op.Params) WorkCounts {
+    return if (@hasDecl(Op, "workCounts")) Op.workCounts(p) else byteCounts(p);
+}
+fn resolveOpWorkspace(
+    comptime Op: type,
+    p: Op.Params,
+    dev: ?DeviceInfo,
+    stream: CUstream,
+    inherited: ?context.WorkspaceSlice,
+) !context.WorkspaceSlice {
+    if (comptime !@hasField(Op.Params, "workspace")) return inherited orelse .{};
+    const explicit_only = comptime (@hasDecl(Op, "allocate_workspace") and Op.allocate_workspace);
+    const d = dev orelse return .{};
+    const ws_opt: ?MutTensor = p.workspace;
+    if (explicit_only) {
+        if (ws_opt) |w| {
+            if (!w.dl.isCuda()) return error.ExpectedCudaTensor;
+            if (w.dl.device.device_id != d.device_id) return error.DeviceMismatch;
+            const nbytes = w.dl.nbytes();
+            if (nbytes == 0) return .{};
+            if (w.dl.data == null) return error.NullPointer;
+            return .{ .ptr = w.dl.addr(), .bytes = nbytes };
+        }
+        return .{};
+    }
+    if (ws_opt != null) return try @import("workspace.zig").resolve(d.device_id, stream, ws_opt);
+    if (inherited) |ws| return ws;
+    return try @import("workspace.zig").resolve(d.device_id, stream, null);
+}
 pub fn execute(comptime Op: type, p: Op.Params, stream: CUstream) !void {
     const info = @typeInfo(Op.Params).@"struct";
     var dev: ?DeviceInfo = null;
@@ -241,8 +270,13 @@ pub fn execute(comptime Op: type, p: Op.Params, stream: CUstream) !void {
             if (dl.isCuda()) dev = try device.getInfo(dl.device.device_id) else if (!(@hasDecl(Op, "supports_cpu") and Op.supports_cpu and dl.isCpu())) return error.ExpectedCudaTensor;
         }
     }
-    const ws = if (@hasField(Op.Params, "workspace")) try @import("workspace.zig").resolve(dev.?.device_id, stream, p.workspace) else context.WorkspaceSlice{};
+    const ws = try resolveOpWorkspace(Op, p, dev, stream, null);
     const state = context.State{ .env = .{ .dev = dev orelse .synthetic(0, 0), .workspace = ws }, .stream = stream };
+    try invoke(Op, p, &state);
+}
+pub fn invokeOnContext(comptime Op: type, p: Op.Params, parent: *const context.State) !void {
+    const ws = try resolveOpWorkspace(Op, p, parent.env.dev, parent.stream, parent.env.workspace);
+    const state = context.State{ .env = .{ .dev = parent.env.dev, .workspace = ws }, .stream = parent.stream };
     try invoke(Op, p, &state);
 }
 pub fn invoke(comptime Op: type, p: Op.Params, state: *const context.State) !void {
@@ -927,7 +961,7 @@ pub fn BindOp(comptime ns: [:0]const u8, comptime name: [:0]const u8, comptime O
             break :blk out ++ ", void*)";
         };
 
-        comptime {
+        pub fn exportSymbols() void {
             @export(&tvmFfi, .{ .name = tvm_sym_name });
             @export(&CShimWrapper.call, .{ .name = cshim_sym_name });
         }
@@ -993,7 +1027,7 @@ pub fn ExportRegistry(comptime ns: [:0]const u8, comptime all_ops: anytype) type
         }
 
         comptime {
-            for (all_ops) |B| _ = B;
+            for (all_ops) |B| B.exportSymbols();
             @export(&opsManifest, .{ .name = "zig_ops_manifest" });
             @export(&registerAllOps, .{ .name = "zig_register_all_ops" });
             @export(&opWorkspaceBytes, .{ .name = "zig_op_workspace_bytes" });

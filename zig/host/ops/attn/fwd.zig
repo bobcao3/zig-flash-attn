@@ -207,6 +207,7 @@ pub const attn_fwd = struct {
             @intCast(p.cu_seqlens_q.?.dl.dim(0) - 1)
         else
             @intCast(q_dl.dim(0));
+        if (num_head_kv == 0 or num_head_q % num_head_kv != 0) return error.InvalidShape;
         const qpk = num_head_q / num_head_kv;
         const wl: i32 = @intCast(p.window_left);
         const wr: i32 = @intCast(p.window_right);

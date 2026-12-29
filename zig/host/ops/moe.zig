@@ -709,7 +709,16 @@ pub const sort_routing = struct {
         const alignment: u32 = @intCast(@backingInt(p.pad_align));
         const capacity = p.padded_order.dl.numel();
         const selected = try select(dev, .{ .pairs = m, .experts = e, .rows = @intCast(@backingInt(p.num_bias_rows)), .capacity = capacity, .alignment = alignment });
-        if (selected.bytes > env.workspace.bytes or (selected.bytes != 0 and env.workspace.ptr == 0)) return error.WorkspaceTooSmall;
+        var ws_addr: u64 = 0;
+        if (selected.bytes > 0) {
+            const ws = p.workspace orelse return error.MissingOutput;
+            if (!ws.dl.isCuda()) return error.ExpectedCudaTensor;
+            if (ws.dl.device.device_id != dev.device_id) return error.DeviceMismatch;
+            if (!ws.dl.isContiguous()) return error.ExpectedContiguous;
+            if (ws.dl.nbytes() < selected.bytes or ws.dl.addr() == 0) return error.WorkspaceTooSmall;
+            if ((ws.dl.addr() % 4) != 0) return error.AlignmentRequired;
+            ws_addr = ws.dl.addr();
+        }
         const choice = selected.steps;
         const args: wire.Host(ops.moe_family.SortRouting) = .{
             .expert_ids = p.expert_ids.dl.addr(),
@@ -722,7 +731,7 @@ pub const sort_routing = struct {
             .combine_sorted = p.combine_sorted.dl.addr(),
             .counts = p.counts.dl.addr(),
             .row_counts = if (p.row_counts) |r| r.dl.addr() else 0,
-            .workspace = env.workspace.ptr,
+            .workspace = ws_addr,
             .pairs = @intCast(m),
             .experts = @intCast(e),
             .k = @intCast(p.expert_ids.dl.dim(1)),
@@ -890,4 +899,53 @@ test "router dynamic expert bounds, workspace and PDL" {
             }
         }
     }
+}
+
+test "sort_routing.plan requires explicit workspace on large inputs even with non-empty PlanEnv workspace" {
+    var ids_shape = [_]i64{ 128, 8 }; // m = 1024 > small_limit (512)
+    var map_shape = [_]i64{1024 + 128 * 8};
+    var off_shape = [_]i64{9};
+    var g_shape = [_]i64{1024};
+    var cnt_shape = [_]i64{8};
+    const mk = struct {
+        fn dl(addr: u64, et: bind.ElementType, sh: []i64) bind.DLTensor {
+            return .{
+                .data = @ptrFromInt(addr),
+                .device = .{ .device_type = bind.kDLCUDA, .device_id = 0 },
+                .ndim = @intCast(sh.len),
+                .dtype = et.toDL(),
+                .shape = sh.ptr,
+                .strides = null,
+                .byte_offset = 0,
+            };
+        }
+    }.dl;
+    const ids_dl = mk(0x10000, .i32, &ids_shape);
+    const w_dl = mk(0x20000, .f32, &ids_shape);
+    const map_dl = mk(0x30000, .i32, &map_shape);
+    const off_dl = mk(0x40000, .i32, &off_shape);
+    const g_dl = mk(0x50000, .i32, &g_shape);
+    const p2s_dl = mk(0x60000, .i32, &map_shape);
+    const cs_dl = mk(0x70000, .f32, &g_shape);
+    const cnt_dl = mk(0x80000, .i32, &cnt_shape);
+    try std.testing.expectError(error.MissingOutput, sort_routing.plan(
+        .{ .dev = DeviceInfo.synthetic(89, 128), .workspace = .{ .ptr = 0x90000, .bytes = 32 * 1024 * 1024 } },
+        .{
+            .expert_ids = .{ .dl = &ids_dl },
+            .combine_weights = .{ .dl = &w_dl },
+            .bias_rows = null,
+            .num_experts = @fromBackingInt(8),
+            .pad_align = .align128,
+            .expert_start = -1,
+            .num_bias_rows = @fromBackingInt(0),
+            .padded_order = .{ .dl = &map_dl },
+            .padded_offsets = .{ .dl = &off_dl },
+            .gather_index = .{ .dl = &g_dl },
+            .padded_to_src = .{ .dl = &p2s_dl },
+            .combine_sorted = .{ .dl = &cs_dl },
+            .counts = .{ .dl = &cnt_dl },
+            .row_counts = null,
+            .workspace = null,
+        },
+    ));
 }

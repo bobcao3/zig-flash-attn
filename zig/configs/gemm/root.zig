@@ -1,5 +1,4 @@
 const ops = @import("../contract.zig");
-const std = @import("../std");
 const wire = @import("../wire.zig");
 pub const Reduce = struct {
     partials: wire.Read(@Vector(4, f32)),

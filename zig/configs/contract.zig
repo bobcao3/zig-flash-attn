@@ -164,9 +164,11 @@ pub const DeviceModule = struct {
 pub fn validate(comptime ms: []const DeviceModule) void {
     @setEvalBranchQuota(80_000_000);
     for (ms, 0..) |m, i| {
+        if (m.kernels.len == 0) @compileError("empty device module " ++ m.name);
         if (m.kernels.len > max_kernels_per_module) @compileError("more than 16 kernels in module " ++ m.name);
         for (ms[0..i]) |prev| if (std.mem.eql(u8, m.name, prev.name)) @compileError("duplicate device module");
         for (m.kernels, 0..) |k, j| {
+            if (k.block != .unspecified and k.launch.threads == 0) @compileError("zero threads for explicit block policy in " ++ m.name);
             wire.validate(k.Contract);
             for (ms[0 .. i + 1], 0..) |p, h| {
                 for (p.kernels[0..if (h == i) j else p.kernels.len]) |other| {

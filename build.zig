@@ -72,6 +72,7 @@ fn defaultHostTarget(host: std.Target) std.Target.Query {
 pub fn build(b: *std.Build) void {
     comptime {
         @setEvalBranchQuota(80_000_000);
+        catalog.validateFamilies();
         ops.validate(catalog.modules);
     }
     @setEvalBranchQuota(40_000_000);
@@ -325,8 +326,8 @@ pub fn build(b: *std.Build) void {
         filtered_ref_run.addFileInput(b.path("tests/torch/runner.py"));
         filtered_ref_run.addFileInput(b.path("tests/torch/__main__.py"));
         filtered_ref_run.addFileInput(b.path("tests/torch/reference/_common.py"));
-        for ([_][]const u8{ "elementwise", "norm", "quantize", "activations", "gemm", "moe", "attn" }) |fam| {
-            filtered_ref_run.addFileInput(b.path(b.fmt("tests/torch/reference/{s}.py", .{fam})));
+        inline for (catalog.families) |fam| {
+            filtered_ref_run.addFileInput(b.path(b.fmt("tests/torch/reference/{s}.py", .{fam.name})));
         }
 
         const fallback_run = b.addRunArtifact(gpu_runner_exe);

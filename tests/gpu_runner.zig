@@ -2542,7 +2542,7 @@ fn benchOneCase(
     const median_us = quantileSorted(&sorted, 0.50);
     const p95_us = quantileSorted(&sorted, 0.95);
 
-    const work = bind.BindOp("zfa", op_name, Op).workCounts(prepared.params);
+    const work = bind.workCountsForOp(Op, prepared.params);
     const use_fp16_accum = dev.sm_arch == 89 and
         if (comptime @hasField(Op.Params, "fast_accum")) prepared.params.fast_accum else false;
     const roof = sol_bench.evaluateRooflineForOp(sol, work, median_us, use_fp16_accum);

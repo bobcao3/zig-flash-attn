@@ -74,6 +74,41 @@ pub const modules: []const contract.DeviceModule = blk: {
     for (families) |f| result = result ++ f.config.modules;
     break :blk result;
 };
+pub fn validateFamilies() void {
+    @setEvalBranchQuota(100_000);
+    for (families, 0..) |f, i| {
+        for (families[0..i]) |prev| {
+            if (std.mem.eql(u8, f.name, prev.name)) @compileError("duplicate catalog family " ++ f.name);
+        }
+        for (f.family_deps) |dep| {
+            if (std.mem.eql(u8, dep, f.name)) @compileError("self-dependent catalog family " ++ f.name);
+            var found = false;
+            for (families) |other| {
+                if (std.mem.eql(u8, other.name, dep)) {
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) @compileError("unknown family_deps entry " ++ dep ++ " in " ++ f.name);
+        }
+    }
+    var visited: [families.len]u8 = @splat(0);
+    for (0..families.len) |i| checkFamilyAcyclic(i, &visited);
+}
+
+fn familyIndex(comptime name: []const u8) usize {
+    for (families, 0..) |f, i| if (std.mem.eql(u8, f.name, name)) return i;
+    unreachable;
+}
+
+fn checkFamilyAcyclic(comptime idx: usize, comptime visited: *[families.len]u8) void {
+    if (visited[idx] == 2) return;
+    if (visited[idx] == 1) @compileError("cyclic family_deps involving " ++ families[idx].name);
+    visited[idx] = 1;
+    for (families[idx].family_deps) |dep| checkFamilyAcyclic(familyIndex(dep), visited);
+    visited[idx] = 2;
+}
+
 pub fn needs(op: OpBuildInfo, name: []const u8) bool {
     if (std.mem.eql(u8, op.family, name)) return true;
     inline for (families) |f| if (std.mem.eql(u8, op.family, f.name)) {

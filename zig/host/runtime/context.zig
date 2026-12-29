@@ -29,7 +29,7 @@ pub const Context = *const opaque {
         try driver.memsetD32Async(addr, value, n, ctx.state().stream);
     }
     pub fn call(ctx: Context, comptime Op: type, p: Op.Params) !void {
-        return bind.invoke(Op, p, ctx.state());
+        return bind.invokeOnContext(Op, p, ctx.state());
     }
     pub inline fn tma(_: Context) type {
         return @import("tma.zig");

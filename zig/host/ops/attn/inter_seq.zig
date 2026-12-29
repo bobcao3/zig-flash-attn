@@ -288,6 +288,7 @@ pub const inter_seq_attn_fwd = struct {
         const num_head_kv: u32 = @intCast(k_dl.dim(1));
         const head_dim: u32 = @intCast(q_dl.dim(2));
         const num_seq: u32 = @intCast(p.cu_seqlens_q.dl.dim(0) - 1);
+        if (num_head_kv == 0 or num_head_q % num_head_kv != 0) return error.InvalidShape;
         const qpk = num_head_q / num_head_kv;
         const wl: i32 = @intCast(p.window_left);
         const wr: i32 = @intCast(p.window_right);
@@ -725,6 +726,7 @@ pub const inter_seq_attn_bwd = struct {
         const num_head_kv: u32 = @intCast(k_dl.dim(1));
         const head_dim: u32 = @intCast(q_dl.dim(2));
         const num_seq: u32 = @intCast(p.cu_seqlens_q.dl.dim(0) - 1);
+        if (num_head_kv == 0 or num_head_q % num_head_kv != 0) return error.InvalidShape;
         const qpk = num_head_q / num_head_kv;
         const wl: i32 = @intCast(p.window_left);
         const wr: i32 = @intCast(p.window_right);
