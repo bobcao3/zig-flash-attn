@@ -1,4 +1,5 @@
-const ops = @import("../contract.zig");
+const gemm = @import("root.zig");
+const ops = @import("../device_module.zig");
 const std = @import("std");
 
 pub const weight_rows = 128;
@@ -105,7 +106,7 @@ fn specKernels(comptime spec: ModuleSpec) []const ops.KernelSpec {
         kernel.* = .{
             .Key = Key(variant),
             .block = .required,
-            .Contract = ops.gemm.Sm90Decode,
+            .KernelAbi = gemm.Sm90Decode,
             .launch = .{
                 .threads = threads,
                 .shared_bytes = variant.sharedBytes(),
@@ -126,7 +127,7 @@ pub const modules: []const ops.DeviceModule = modules: {
         list[index] = .{
             .name = moduleName(spec),
 
-            .package = ops.gemm.wgmma,
+            .package = gemm.wgmma,
 
             .arch = 90,
             .targets = &.{"sm_90a"},

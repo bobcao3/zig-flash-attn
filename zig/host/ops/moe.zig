@@ -1,15 +1,15 @@
 const std = @import("std");
 const host = @import("host");
-const types = host.types;
+const types = host.device_table;
 const bind = host.layout;
 const configs = @import("configs");
-const ops = configs.contract;
-const wire = configs.wire;
+const ops = configs.device_module;
+const kernel_abi = configs.kernel_abi;
 pub const selection = struct {
     pub const Activation = enum(i64) { silu, gelu_tanh };
-    pub const GluActivation = enum(i64) { swiglu, geglu_tanh };
-    pub fn Plan(comptime kind: ops.moe.Kind) type {
-        const Args = (ops.moe.Spec{ .kind = kind }).Contract();
+    pub const GluActivation = ops.GluActivation;
+    pub fn Plan(comptime kind: configs.moe.moe.Kind) type {
+        const Args = (configs.moe.moe.Spec{ .kind = kind }).KernelAbi();
         return struct {
             kernel: types.Slots(Args),
             launch: types.LaunchConfig,
@@ -20,9 +20,9 @@ pub const selection = struct {
         if (!(limit > 0) or (gelu and !std.math.isPositiveInf(limit))) return error.InvalidClamp;
     }
 
-    pub fn select(dev: types.DeviceInfo, comptime kind: ops.moe.Kind, act: ops.GluActivation, rows: u64, columns: u64, experts: u64) !Plan(kind) {
+    pub fn select(dev: types.DeviceInfo, comptime kind: configs.moe.moe.Kind, act: ops.GluActivation, rows: u64, columns: u64, experts: u64) !Plan(kind) {
         const gen = dev.smGen() orelse return error.UnsupportedArch;
-        inline for (ops.moe.specs) |spec| {
+        inline for (configs.moe.moe.specs) |spec| {
             if (comptime spec.kind == kind) {
                 if (spec.activation == act) {
                     if (dev.sm_arch < spec.arch()) return error.UnsupportedArch;
@@ -33,7 +33,7 @@ pub const selection = struct {
                         .dispatch_tokens_bf16 => .{ @intCast(rows), 1, 1 },
                         .combine_tokens_bf16 => blk: {
                             const chunks = columns / 8;
-                            const gy = types.ceilDiv(chunks, ops.moe.combine_bf16_threads);
+                            const gy = types.ceilDiv(chunks, configs.moe.moe.combine_bf16_threads);
                             if (gy > std.math.maxInt(u16)) return error.GridDimOverflow;
                             break :blk .{ @intCast(rows), @intCast(gy), 1 };
                         },
@@ -71,7 +71,7 @@ pub const selection = struct {
             launch: types.LaunchConfig,
         };
     }
-    fn routerPlan(dev: types.DeviceInfo, kernel: anytype, blocks: u64) !RouterPlan(ops.ContractOf(@TypeOf(kernel))) {
+    fn routerPlan(dev: types.DeviceInfo, kernel: anytype, blocks: u64) !RouterPlan(ops.KernelAbiOf(@TypeOf(kernel))) {
         const gen = dev.smGen() orelse return error.UnsupportedArch;
         if (blocks > std.math.maxInt(i32)) return error.GridDimOverflow;
         return .{
@@ -84,7 +84,7 @@ pub const selection = struct {
         };
     }
 
-    pub fn selectExperts(dev: types.DeviceInfo, tokens: u64, experts: u64, mode: router.ScoreMode, grouped: bool) !RouterPlan(ops.moe_family.SelectExperts) {
+    pub fn selectExperts(dev: types.DeviceInfo, tokens: u64, experts: u64, mode: router.ScoreMode, grouped: bool) !RouterPlan(configs.moe.SelectExperts) {
         inline for (router.policies) |policy| {
             if (mode == policy.mode and grouped == policy.grouped) {
                 const blocks = if (!grouped and experts <= 32) types.ceilDiv(tokens, router.select_threads / 32) else tokens;
@@ -95,7 +95,7 @@ pub const selection = struct {
     }
 
     pub const SortPlan = struct {
-        steps: [3]RouterPlan(ops.moe_family.SortRouting) = undefined,
+        steps: [3]RouterPlan(configs.moe.SortRouting) = undefined,
         len: usize = 0,
     };
 
@@ -244,7 +244,7 @@ fn Dispatch(comptime mx: bool) type {
             }
             return .{ .out = out };
         }
-        pub const Exec = host.Launch(if (mx) ops.moe_family.DispatchTokensMxfp8 else ops.moe_family.DispatchTokensBf16);
+        pub const Exec = host.Launch(if (mx) configs.moe.DispatchTokensMxfp8 else configs.moe.DispatchTokensBf16);
         pub fn plan(env: host.PlanEnv, p: Params) !?Exec {
             if (!p.x.dl.isCuda()) return error.ExpectedCudaTensor;
             const dev = env.dev;
@@ -321,7 +321,7 @@ pub const combine_tokens_bf16 = struct {
     pub fn workCounts(p: Params) bind.WorkCounts {
         return counts(p, p.gather_index.dl.numel() * p.y.dl.dim(1) * 2, .none);
     }
-    pub const Exec = host.Launch(ops.moe_family.CombineTokensBf16);
+    pub const Exec = host.Launch(configs.moe.CombineTokensBf16);
     pub fn plan(env: host.PlanEnv, p: Params) !?Exec {
         if (!p.y.dl.isCuda()) return error.ExpectedCudaTensor;
         const dev = env.dev;
@@ -358,7 +358,7 @@ pub const grouped_gemm_mxfp8 = Grouped(true, false);
 pub const grouped_gemm_mxfp8_glu_quantize = Grouped(true, true);
 
 fn Grouped(comptime mx: bool, comptime gated: bool) type {
-    const kind: ops.moe.Kind = if (mx) (if (gated) .grouped_gemm_mxfp8_glu_quantize else .grouped_gemm_mxfp8) else (if (gated) .grouped_gemm_bf16_gated else .grouped_gemm_bf16);
+    const kind: configs.moe.moe.Kind = if (mx) (if (gated) .grouped_gemm_mxfp8_glu_quantize else .grouped_gemm_mxfp8) else (if (gated) .grouped_gemm_bf16_gated else .grouped_gemm_bf16);
     const align_elems: u64 = if (mx) 16 else 8;
     return struct {
         pub const Params = switch (kind) {
@@ -420,7 +420,7 @@ fn Grouped(comptime mx: bool, comptime gated: bool) type {
         pub fn workCounts(p: Params) bind.WorkCounts {
             return counts(p, p.out.dl.numel() * p.a.dl.dim(1) * (if (gated) @as(u64, 4) else 2), if (mx) .mxfp8_tensor_core else .bf16_tensor_core);
         }
-        pub const Exec = host.Launch(if (mx) ops.moe_family.GroupedMx else ops.moe_family.GroupedBf16);
+        pub const Exec = host.Launch(if (mx) configs.moe.GroupedMxfp8 else configs.moe.GroupedBf16);
         pub fn plan(env: host.PlanEnv, p: Params) !?Exec {
             if (!p.a.dl.isCuda()) return error.ExpectedCudaTensor;
             const dev = env.dev;
@@ -503,7 +503,7 @@ fn Grouped(comptime mx: bool, comptime gated: bool) type {
     };
 }
 
-const router = ops.router;
+const router = configs.moe.router;
 pub const ScoreMode = router.ScoreMode;
 pub const PadAlign = router.PadAlign;
 
@@ -581,7 +581,7 @@ pub const select_experts = struct {
         };
     }
 
-    pub const Exec = host.Launch(ops.moe_family.SelectExperts);
+    pub const Exec = host.Launch(configs.moe.SelectExperts);
     pub fn plan(env: host.PlanEnv, p: Params) !?Exec {
         if (!p.logits.dl.isCuda()) return error.ExpectedCudaTensor;
         const route_scale_f32: f32 = @floatCast(p.route_scale);
@@ -698,7 +698,7 @@ pub const sort_routing = struct {
         };
     }
 
-    pub const Exec = union(enum) { clear, sort: struct { steps: selection.SortPlan, args: wire.Host(ops.moe_family.SortRouting) } };
+    pub const Exec = union(enum) { clear, sort: struct { steps: selection.SortPlan, args: kernel_abi.HostArgs(configs.moe.SortRouting) } };
     pub fn plan(env: host.PlanEnv, p: Params) !?Exec {
         if (!p.expert_ids.dl.isCuda()) return error.ExpectedCudaTensor;
         const dev = env.dev;
@@ -720,7 +720,7 @@ pub const sort_routing = struct {
             ws_addr = ws.dl.addr();
         }
         const choice = selected.steps;
-        const args: wire.Host(ops.moe_family.SortRouting) = .{
+        const args: kernel_abi.HostArgs(configs.moe.SortRouting) = .{
             .expert_ids = p.expert_ids.dl.addr(),
             .combine_weights = p.combine_weights.dl.addr(),
             .bias_rows = if (p.bias_rows) |b| b.dl.addr() else 0,
@@ -867,7 +867,7 @@ test "router dynamic expert bounds, workspace and PDL" {
     }));
     for (test_arches) |sm| {
         const device = DeviceInfo.synthetic(sm, 128);
-        inline for (configs.ops.router.policies) |policy| {
+        inline for (configs.moe.router.policies) |policy| {
             const plan = try sel.selectExperts(device, 31, 32, policy.mode, policy.grouped);
             try std.testing.expectEqualStrings(policy.Key().symbol, types.metadata(plan.kernel).name);
             try std.testing.expectEqual(sm >= 90, plan.launch.pdl);

@@ -13,7 +13,7 @@ const hw_base = @import("hw_base");
 const hw_async = @import("hw_async");
 const mma = @import("hw_mma_sm120");
 const gemm_common = @import("gemm_common");
-const configurations = configs.ops.gemm_decode_sm120;
+const configurations = configs.gemm.gemm_decode_sm120;
 const tma = hw_async.tma_nd;
 const pipeline = hw_async.pipeline;
 const mbarrier = hw_async.mbarrier;
@@ -353,8 +353,8 @@ pub fn Decode(comptime tokens: u32) type {
         pub fn Kernel(comptime recipe: Recipe) type {
             return struct {
                 pub fn kernel(args_wire: anytype) void {
-                    const map_w = args_wire.map_w;
-                    const map_x = args_wire.map_x;
+                    const map_w = args_wire.w_map;
+                    const map_x = args_wire.x_map;
                     const out = args_wire.out;
                     const bias = args_wire.bias;
                     const residual = args_wire.residual;

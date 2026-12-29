@@ -9,7 +9,7 @@ comptime {
         configs.catalog.configFor(options.family).modules[options.module_index];
     for (module.kernels) |k| {
         const Impl = k.Key.Body(pkg);
-        const Entry = configs.wire.Entry(k.Contract, k.Key, k.options(), Impl);
+        const Entry = configs.kernel_abi.Entry(k.KernelAbi, k.Key, k.options(), Impl);
         @export(&Entry.entry, .{ .name = k.Key.symbol });
     }
 }

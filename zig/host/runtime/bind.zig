@@ -7,7 +7,7 @@
 //! `zig_last_error`. Contains zero symbolic tape in `libzigfa.so`.
 
 const std = @import("std");
-const types = @import("catalog.zig");
+const types = @import("device_table.zig");
 const device = @import("device.zig");
 pub const tensor_layout = @import("layout.zig");
 

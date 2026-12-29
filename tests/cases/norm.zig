@@ -34,7 +34,7 @@ fn rmsNormBenchCase(
     comptime dynamic_group: []const u8,
     comptime rows: u64,
     comptime d: u64,
-    comptime fp8_scaling: host.ops.norm.selection.Fp8Scaling,
+    comptime fp8_scaling: host.ops.norm.selection.NormScaling,
 ) kc.KernelCase(launch.RmsNormParams) {
     const is_fp8 = fp8_scaling != .none;
     return .{

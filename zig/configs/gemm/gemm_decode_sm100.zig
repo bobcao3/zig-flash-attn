@@ -1,4 +1,5 @@
-const ops = @import("../contract.zig");
+const gemm = @import("root.zig");
+const ops = @import("../device_module.zig");
 const std = @import("std");
 
 pub const Recipe = enum { mxfp8, fp8_block128, fp8_rowwise };
@@ -54,7 +55,7 @@ fn kernels() [recipes.len * token_tiles.len]ops.KernelSpec {
     var list: [recipes.len * token_tiles.len]ops.KernelSpec = undefined;
     inline for (recipes, 0..) |recipe, r| {
         inline for (token_tiles, 0..) |tokens, t| {
-            list[r * token_tiles.len + t] = .{ .Key = Key(recipe, tokens), .block = .maximum, .Contract = ops.gemm.Sm100Decode, .launch = .{
+            list[r * token_tiles.len + t] = .{ .Key = Key(recipe, tokens), .block = .maximum, .KernelAbi = gemm.Sm100Decode, .launch = .{
                 .threads = threads,
                 .shared_bytes = sharedBytes(recipe, tokens),
                 .tile_m = tile_rows,
@@ -72,7 +73,7 @@ const kernel_list = kernels();
 pub const modules: []const ops.DeviceModule = &.{.{
     .name = "gemm_decode_sm100",
 
-    .package = ops.gemm.tcgen05,
+    .package = gemm.tcgen05,
     .arch = 100,
     .targets = &.{"sm_100f"},
     .kernels = &kernel_list,

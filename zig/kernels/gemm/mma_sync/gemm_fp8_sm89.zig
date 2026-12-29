@@ -18,7 +18,7 @@ const epilogue = activations.pointwise;
 const fp8_swizzled = hw_base.fp8.swizzled;
 const warp_functions = hw_base.warp;
 const quad_store = @import("gemm_common").quad_store;
-const configurations = configs.ops.gemm_fp8_sm89;
+const configurations = configs.gemm.gemm_fp8_sm89;
 pub const decode = @import("gemm_decode_sm89.zig");
 
 const Chunk = bf16.Chunk;
@@ -286,7 +286,7 @@ pub fn Gemm(
             /// The raster order visits panels of `panel` tile rows, or tile columns with `along_m`,
             /// using serpentine (snake) traversal across consecutive panels for L2 reuse.
             inline fn tileAt(p: Problem, index: u32) Tile {
-                const pos = configs.ops.raster.serpentineTile(
+                const pos = configs.raster.serpentineTile(
                     index,
                     p.tiles_m,
                     p.tiles_n,

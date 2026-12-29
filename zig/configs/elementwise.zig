@@ -1,16 +1,16 @@
-const ops = @import("contract.zig");
+const ops = @import("device_module.zig");
 const std = @import("std");
-const wire = @import("wire.zig");
+const kernel_abi = @import("kernel_abi.zig");
 pub const Axpby = struct {
-    x: wire.Read(@Vector(4, u32)),
-    y: wire.Read(@Vector(4, u32)),
-    out: wire.Write(@Vector(4, u32)),
+    x: kernel_abi.Read(@Vector(4, u32)),
+    y: kernel_abi.Read(@Vector(4, u32)),
+    out: kernel_abi.Write(@Vector(4, u32)),
     count: u64,
     alpha: f32,
     beta: f32,
 };
 pub const Randn = struct {
-    out: wire.KeyedWrite,
+    out: kernel_abi.KeyedWrite,
     count: u64,
     k0: u32,
     k1: u32,
@@ -46,12 +46,12 @@ pub const axpby = struct {
         .package = .{ .name = "elementwise", .path = "zig/kernels/elementwise/root.zig", .imports = &.{ops.hw} },
         .arch = 80,
         .kernels = &.{
-            .{ .Key = Key(.bf16), .block = .required, .max_registers = if (ops.packed_float) 32 else null, .Contract = Axpby, .launch = launch },
-            .{ .Key = Key(.f32), .block = .required, .max_registers = if (ops.packed_float) 32 else null, .Contract = Axpby, .launch = launch },
+            .{ .Key = Key(.bf16), .block = .required, .max_registers = if (ops.packed_float) 32 else null, .KernelAbi = Axpby, .launch = launch },
+            .{ .Key = Key(.f32), .block = .required, .max_registers = if (ops.packed_float) 32 else null, .KernelAbi = Axpby, .launch = launch },
         },
     }};
 
-    const launch: ops.Launch = .{ .threads = threads, .chunks_per_thread = chunks_per_thread };
+    const launch: ops.LaunchMeta = .{ .threads = threads, .chunks_per_thread = chunks_per_thread };
 };
 pub const randn = struct {
     const builtin = @import("builtin");
@@ -100,11 +100,11 @@ pub const randn = struct {
         .package = .{ .name = "elementwise", .path = "zig/kernels/elementwise/root.zig", .imports = &.{ops.hw} },
         .arch = 80,
         .kernels = &.{
-            .{ .Key = Key(.f32), .block = .required, .max_registers = if (ops.packed_float) 32 else null, .Contract = Randn, .launch = .{ .threads = threads, .chunks_per_thread = quadsPerThread(.f32) } },
-            .{ .Key = Key(.bf16), .block = .required, .max_registers = if (ops.packed_float) 32 else null, .Contract = Randn, .launch = .{ .threads = threads, .chunks_per_thread = quadsPerThread(.bf16) } },
-            .{ .Key = Key(.f16), .block = .required, .max_registers = if (ops.packed_float) 32 else null, .Contract = Randn, .launch = .{ .threads = threads, .chunks_per_thread = quadsPerThread(.f16) } },
-            .{ .Key = Key(.fp8_e4m3), .block = .required, .max_registers = if (ops.packed_float) 32 else null, .Contract = Randn, .launch = .{ .threads = threads, .chunks_per_thread = quadsPerThread(.fp8_e4m3) } },
-            .{ .Key = Key(.fp8_e5m2), .block = .required, .max_registers = if (ops.packed_float) 32 else null, .Contract = Randn, .launch = .{ .threads = threads, .chunks_per_thread = quadsPerThread(.fp8_e5m2) } },
+            .{ .Key = Key(.f32), .block = .required, .max_registers = if (ops.packed_float) 32 else null, .KernelAbi = Randn, .launch = .{ .threads = threads, .chunks_per_thread = quadsPerThread(.f32) } },
+            .{ .Key = Key(.bf16), .block = .required, .max_registers = if (ops.packed_float) 32 else null, .KernelAbi = Randn, .launch = .{ .threads = threads, .chunks_per_thread = quadsPerThread(.bf16) } },
+            .{ .Key = Key(.f16), .block = .required, .max_registers = if (ops.packed_float) 32 else null, .KernelAbi = Randn, .launch = .{ .threads = threads, .chunks_per_thread = quadsPerThread(.f16) } },
+            .{ .Key = Key(.fp8_e4m3), .block = .required, .max_registers = if (ops.packed_float) 32 else null, .KernelAbi = Randn, .launch = .{ .threads = threads, .chunks_per_thread = quadsPerThread(.fp8_e4m3) } },
+            .{ .Key = Key(.fp8_e5m2), .block = .required, .max_registers = if (ops.packed_float) 32 else null, .KernelAbi = Randn, .launch = .{ .threads = threads, .chunks_per_thread = quadsPerThread(.fp8_e5m2) } },
         },
     }};
 

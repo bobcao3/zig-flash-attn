@@ -9,7 +9,7 @@ const configs = @import("configs");
 const hw_base = @import("hw_base");
 const bf16 = hw_base.bf16;
 const epilogue = @import("activations").pointwise;
-const configurations = configs.ops.gemm_bf16_sm80;
+const configurations = configs.gemm.gemm_bf16_sm80;
 
 const segments = @import("segments.zig");
 const Chunk = bf16.Chunk;
@@ -39,7 +39,7 @@ pub inline fn rasterPosition(
     tiles_m: u32,
     tiles_n: u32,
 ) Position {
-    const t = configs.ops.raster.serpentineTile(tile, tiles_m, tiles_n, panel, by_columns);
+    const t = configs.raster.serpentineTile(tile, tiles_m, tiles_n, panel, by_columns);
     return .{ .row_tile = t.m, .column_tile = t.n };
 }
 

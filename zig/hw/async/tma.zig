@@ -9,7 +9,7 @@ const thread = hw_base.thread;
 const Chunk = fragments.Chunk;
 const Sm80FwdTiling = configs.Sm80FwdTiling;
 
-pub const TensorMap = configs.ops.TensorMap;
+pub const TensorMap = configs.kernel_abi.TensorMap;
 
 pub fn Layout(comptime row_chunks: comptime_int) type {
     return SwizzledLayout(row_chunks, configs.swizzleBytes(row_chunks));

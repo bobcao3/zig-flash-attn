@@ -9,8 +9,8 @@ const hw_base = @import("hw_base");
 const hw_async = @import("hw_async");
 const mma = @import("hw_mma_sm120");
 const gemm_common = @import("gemm_common");
-const configurations = configs.ops.gemm_fp8_sm120;
-const raster = configs.ops.raster;
+const configurations = configs.gemm.gemm_fp8_sm120;
+const raster = configs.raster;
 const tma = hw_async.tma_nd;
 const pipeline = hw_async.pipeline;
 const mbarrier = hw_async.mbarrier;
@@ -905,8 +905,8 @@ pub fn Gemm(comptime tile: Tile, comptime epilogue: Epilogue) type {
                 }
 
                 pub fn kernel(args_wire: anytype) void {
-                    const map_a = args_wire.map_a;
-                    const map_b = args_wire.map_b;
+                    const map_a = args_wire.a_map;
+                    const map_b = args_wire.b_map;
                     const out = args_wire.out;
                     const bias = args_wire.bias;
                     const residual = args_wire.residual;
@@ -936,8 +936,8 @@ pub fn Gemm(comptime tile: Tile, comptime epilogue: Epilogue) type {
                 /// panel rasterization; work groups `[split_band * tiles_n, ...)` compute the last
                 /// row band over the K blocks of split `s` and write FP32 partials.
                 pub fn kernelSplit(args_wire: anytype) void {
-                    const map_a = args_wire.map_a;
-                    const map_b = args_wire.map_b;
+                    const map_a = args_wire.a_map;
+                    const map_b = args_wire.b_map;
                     const out = args_wire.out;
                     const bias = args_wire.bias;
                     const residual = args_wire.residual;
@@ -986,8 +986,8 @@ pub fn Gemm(comptime tile: Tile, comptime epilogue: Epilogue) type {
                 }
 
                 pub fn kernelLowRank(args_wire: anytype) void {
-                    const map_a = args_wire.map_a;
-                    const map_b = args_wire.map_b;
+                    const map_a = args_wire.a_map;
+                    const map_b = args_wire.b_map;
                     const out = args_wire.out;
                     const bias = args_wire.bias;
                     const residual = args_wire.residual;
@@ -1020,8 +1020,8 @@ pub fn Gemm(comptime tile: Tile, comptime epilogue: Epilogue) type {
                 }
 
                 pub fn kernelGlu(args_wire: anytype) void {
-                    const map_a = args_wire.map_a;
-                    const map_b = args_wire.map_b;
+                    const map_a = args_wire.a_map;
+                    const map_b = args_wire.b_map;
                     const codes = args_wire.codes;
                     const h_scales = args_wire.h_scales;
                     const z = args_wire.z;
@@ -1056,8 +1056,8 @@ pub fn Gemm(comptime tile: Tile, comptime epilogue: Epilogue) type {
                 }
 
                 pub fn kernelQkv(args_wire: anytype) void {
-                    const map_a = args_wire.map_a;
-                    const map_b = args_wire.map_b;
+                    const map_a = args_wire.a_map;
+                    const map_b = args_wire.b_map;
                     const q = args_wire.q;
                     const kv = args_wire.kv;
                     const z = args_wire.z;

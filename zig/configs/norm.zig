@@ -1,18 +1,18 @@
-const ops = @import("contract.zig");
+const ops = @import("device_module.zig");
 const std = @import("std");
-const wire = @import("wire.zig");
+const kernel_abi = @import("kernel_abi.zig");
 pub const RmsNorm = struct {
-    x: wire.Read(@Vector(4, u32)),
+    x: kernel_abi.Read(@Vector(4, u32)),
     x_stride: u32,
-    w: wire.OptionalRead(@Vector(4, u32)),
+    w: kernel_abi.OptionalRead(@Vector(4, u32)),
     w_stride: u32,
     w_group_rows: u32,
-    r: wire.OptionalRead(@Vector(4, u32)),
+    r: kernel_abi.OptionalRead(@Vector(4, u32)),
     r_stride: u32,
     r_group_rows: u32,
-    y: wire.Write(@Vector(4, u32)),
+    y: kernel_abi.Write(@Vector(4, u32)),
     y_stride: u32,
-    y_scales: wire.KeyedOptionalWrite,
+    y_scales: kernel_abi.KeyedOptionalWrite,
     y_scale_stride: u32,
     rows: u32,
     width: u32,
@@ -20,15 +20,15 @@ pub const RmsNorm = struct {
     eps: f32,
 };
 pub const RmsNormVarlen = struct {
-    x: wire.Read(@Vector(4, u32)),
+    x: kernel_abi.Read(@Vector(4, u32)),
     x_stride: u32,
-    w: wire.OptionalRead(@Vector(4, u32)),
+    w: kernel_abi.OptionalRead(@Vector(4, u32)),
     w_stride: u32,
-    cu_seqlens: wire.Read(u32),
+    cu_seqlens: kernel_abi.Read(u32),
     batch: u32,
-    y: wire.Write(@Vector(4, u32)),
+    y: kernel_abi.Write(@Vector(4, u32)),
     y_stride: u32,
-    y_scales: wire.KeyedOptionalWrite,
+    y_scales: kernel_abi.KeyedOptionalWrite,
     y_scale_stride: u32,
     rows: u32,
     width: u32,
@@ -36,12 +36,12 @@ pub const RmsNormVarlen = struct {
     eps: f32,
 };
 pub const QkRope = struct {
-    z: wire.Read(@Vector(4, u32)),
-    q: wire.Write(@Vector(4, u32)),
-    kv: wire.Write(@Vector(4, u32)),
-    qk_scales: wire.Read(u16),
+    z: kernel_abi.Read(@Vector(4, u32)),
+    q: kernel_abi.Write(@Vector(4, u32)),
+    kv: kernel_abi.Write(@Vector(4, u32)),
+    qk_scales: kernel_abi.Read(u16),
     scales_bf16: u32,
-    rope: wire.Read(f32),
+    rope: kernel_abi.Read(f32),
     rows: u32,
     attn_dim: u32,
     rope_width: u32,
@@ -216,7 +216,7 @@ pub const rms_norm = struct {
                 .Key = Key(options, size),
                 .block = .maximum,
                 .max_registers = if (ops.sm >= 100) size.max_registers else null,
-                .Contract = RmsNorm,
+                .KernelAbi = RmsNorm,
                 .launch = .{
                     .threads = size.threads,
                     .max_width = size.maxWidth(),
@@ -240,7 +240,7 @@ pub const rms_norm = struct {
     };
 };
 pub const rms_norm_varlen = struct {
-    const dense = ops.rms_norm;
+    const dense = rms_norm;
     pub const instances = blk: {
         var list: [13]dense.Options = undefined;
         var count: usize = 0;
@@ -282,7 +282,7 @@ pub const rms_norm_varlen = struct {
                 .Key = Key(options, size),
                 .block = .maximum,
                 .max_registers = if (ops.sm >= 100) size.max_registers else null,
-                .Contract = RmsNormVarlen,
+                .KernelAbi = RmsNormVarlen,
                 .launch = .{
                     .threads = size.threads,
                     .max_width = size.maxWidth(),
@@ -338,7 +338,7 @@ pub const qk_rms_norm_rope = struct {
             list = list ++ .{ops.KernelSpec{
                 .Key = Key(head_dim),
                 .block = .required,
-                .Contract = QkRope,
+                .KernelAbi = QkRope,
                 .launch = .{ .threads = threads },
             }};
         }

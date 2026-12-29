@@ -1,4 +1,5 @@
-const ops = @import("../contract.zig");
+const gemm = @import("root.zig");
+const ops = @import("../device_module.zig");
 const std = @import("std");
 
 pub const Recipe = @import("gemm_fp8_sm120.zig").Recipe;
@@ -48,7 +49,7 @@ const kernels = kernels: {
             list = list ++ .{ops.KernelSpec{
                 .Key = Key(recipe, tokens),
                 .block = .required,
-                .Contract = ops.gemm.Sm120Decode,
+                .KernelAbi = gemm.Sm120Decode,
                 .launch = .{
                     .threads = threads,
                     .shared_bytes = sharedBytes(tokens),
@@ -66,7 +67,7 @@ const kernels = kernels: {
 pub const modules: []const ops.DeviceModule = &.{.{
     .name = "gemm_decode_sm120",
 
-    .package = ops.gemm.sm120,
+    .package = gemm.sm120,
     .arch = 120,
     .targets = &.{"sm_120f"},
     .kernels = kernels,

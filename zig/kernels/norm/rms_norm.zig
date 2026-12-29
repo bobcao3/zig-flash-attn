@@ -7,7 +7,7 @@ const bf16 = hw_base.bf16;
 const fp8 = hw_base.fp8;
 const vec256 = hw_base.vec256;
 const warp = hw_base.warp;
-const configurations = configs.ops.rms_norm;
+const configurations = configs.norm.rms_norm;
 const pair = hw_base.pair;
 
 const Pair = pair.Pair;

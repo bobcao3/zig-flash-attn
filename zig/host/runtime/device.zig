@@ -2,7 +2,7 @@
 
 const std = @import("std");
 const driver = @import("driver.zig");
-const types = @import("catalog.zig");
+const types = @import("device_table.zig");
 
 pub const max_devices = 16;
 

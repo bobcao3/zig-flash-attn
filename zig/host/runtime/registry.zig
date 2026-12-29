@@ -5,7 +5,7 @@ const std = @import("std");
 const configs = @import("configs");
 const driver = @import("driver.zig");
 const device = @import("device.zig");
-const types = @import("catalog.zig");
+const dt = @import("device_table.zig");
 
 const DlInfo = extern struct {
     dli_fname: ?[*:0]const u8,
@@ -97,9 +97,9 @@ fn getCubinDir() ![]const u8 {
 const DeviceCache = struct {
     mu: std.atomic.Value(u32) = .init(0),
     primary_ctx: driver.CUcontext = null,
-    ops_mods: [types.ops_module_count]driver.CUmodule = @splat(null),
-    smem: [types.ops_kernel_count]std.atomic.Value(u32) = @splat(.init(0)),
-    ops_funcs: [types.ops_kernel_count]std.atomic.Value(usize) = @splat(.init(0)),
+    device_mods: [dt.device_module_count]driver.CUmodule = @splat(null),
+    smem: [dt.device_kernel_count]std.atomic.Value(u32) = @splat(.init(0)),
+    device_funcs: [dt.device_kernel_count]std.atomic.Value(usize) = @splat(.init(0)),
 };
 
 var caches: [device.max_devices]DeviceCache = @splat(.{});
@@ -114,7 +114,7 @@ fn ensurePrimaryCtx(cache: *DeviceCache, drv: *const driver.Driver, device_id: i
     return ctx;
 }
 
-fn loadModuleFile(drv: *const driver.Driver, module_entry: types.OpsModuleEntry) !driver.CUmodule {
+fn loadModuleFile(drv: *const driver.Driver, module_entry: dt.DeviceModuleEntry) !driver.CUmodule {
     const dir = try getCubinDir();
     var path_buf: [max_path_len]u8 = undefined;
     const path = std.fmt.bufPrint(path_buf[0 .. max_path_len - 1], "{s}/{s}.cubin", .{ dir, module_entry.name }) catch return error.PathTooLong;
@@ -142,19 +142,19 @@ fn loadModuleFile(drv: *const driver.Driver, module_entry: types.OpsModuleEntry)
 /// A smaller concurrent launch must never lower another launch's limit.
 pub fn getFunction(device_id: i32, kernel_id: u16, requested: u32) !driver.CUfunction {
     if (device_id < 0 or device_id >= device.max_devices) return error.InvalidDevice;
-    if (kernel_id >= types.ops_kernel_count) return error.InvalidKernelId;
+    if (kernel_id >= dt.device_kernel_count) return error.InvalidKernelId;
     const cache = &caches[@intCast(device_id)];
 
-    const k_entry = types.ops_kernels[kernel_id];
+    const k_entry = dt.device_kernels[kernel_id];
     const required = @max(k_entry.launch.shared_bytes, if (requested > 49152) requested else 0);
     const limit = &cache.smem[kernel_id];
-    const cached = cache.ops_funcs[kernel_id].load(.acquire);
+    const cached = cache.device_funcs[kernel_id].load(.acquire);
     if (cached != 0 and limit.load(.acquire) >= required) return @ptrFromInt(cached);
 
     lockSpin(&cache.mu);
     defer unlockSpin(&cache.mu);
 
-    const again = cache.ops_funcs[kernel_id].load(.monotonic);
+    const again = cache.device_funcs[kernel_id].load(.monotonic);
     if (again != 0 and limit.load(.monotonic) >= required) return @ptrFromInt(again);
 
     const drv = try driver.get();
@@ -164,18 +164,18 @@ pub fn getFunction(device_id: i32, kernel_id: u16, requested: u32) !driver.CUfun
     defer _ = drv.cuCtxPopCurrent(&popped);
 
     const m_idx = k_entry.module_idx;
-    if (cache.ops_mods[m_idx] == null) {
-        cache.ops_mods[m_idx] = try loadModuleFile(drv, types.ops_modules[m_idx]);
+    if (cache.device_mods[m_idx] == null) {
+        cache.device_mods[m_idx] = try loadModuleFile(drv, dt.device_modules[m_idx]);
     }
 
     var func: driver.CUfunction = @ptrFromInt(again);
-    if (func == null and (drv.cuModuleGetFunction(&func, cache.ops_mods[m_idx], k_entry.name.ptr) != driver.CUDA_SUCCESS or func == null))
+    if (func == null and (drv.cuModuleGetFunction(&func, cache.device_mods[m_idx], k_entry.name.ptr) != driver.CUDA_SUCCESS or func == null))
         return error.KernelSymbolNotFound;
     if (required > 0) {
         if (drv.cuFuncSetAttribute(func, driver.CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, @intCast(required)) != driver.CUDA_SUCCESS)
             return error.CudaSetSmemFailed;
         limit.store(required, .release);
     }
-    cache.ops_funcs[kernel_id].store(@intFromPtr(func), .release);
+    cache.device_funcs[kernel_id].store(@intFromPtr(func), .release);
     return func;
 }

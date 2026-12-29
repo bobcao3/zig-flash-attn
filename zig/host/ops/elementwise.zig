@@ -1,15 +1,15 @@
 const std = @import("std");
 const host = @import("host");
-const types = host.types;
+const types = host.device_table;
 const bind = host.layout;
 const configs = @import("configs");
-const ops = configs.contract;
-const wire = configs.wire;
+const ops = configs.device_module;
+const kernel_abi = configs.kernel_abi;
 pub const selection = struct {
-    pub const RandnDtype = configs.ops.randn.Dtype;
+    pub const RandnDtype = configs.elementwise.randn.Dtype;
 
     pub const RandnPlan = struct {
-        kernel: types.Slots(ops.elementwise.Randn),
+        kernel: types.Slots(configs.elementwise.Randn),
         launch: types.LaunchConfig,
     };
 
@@ -17,10 +17,10 @@ pub const selection = struct {
         const gen = dev.smGen() orelse return error.UnsupportedArch;
 
         const kernel = switch (dtype) {
-            inline else => |dt| types.slot(configs.ops.randn.Key(dt)),
+            inline else => |dt| types.slot(configs.elementwise.randn.Key(dt)),
         };
 
-        const threads: u32 = configs.ops.randn.threads;
+        const threads: u32 = configs.elementwise.randn.threads;
         const block: [3]u32 = .{ threads, 1, 1 };
 
         if (count == 0) {
@@ -35,7 +35,7 @@ pub const selection = struct {
             };
         }
 
-        const elems_per_thread: u64 = 4 * @as(u64, configs.ops.randn.quadsPerThread(dtype));
+        const elems_per_thread: u64 = 4 * @as(u64, configs.elementwise.randn.quadsPerThread(dtype));
         const groups = types.ceilDiv(count, elems_per_thread);
         const gx = try types.toGridDim(types.ceilDiv(groups, @as(u64, threads)));
 
@@ -50,10 +50,10 @@ pub const selection = struct {
         };
     }
 
-    pub const Element = configs.ops.axpby.Element;
+    pub const Element = configs.elementwise.axpby.Element;
 
     pub const AxpbyPlan = struct {
-        kernel: types.Slots(ops.elementwise.Axpby),
+        kernel: types.Slots(configs.elementwise.Axpby),
         launch: types.LaunchConfig,
     };
 
@@ -71,11 +71,11 @@ pub const selection = struct {
         const res = gen.resources();
 
         const kernel = switch (elem) {
-            inline else => |e| types.slot(configs.ops.axpby.Key(e)),
+            inline else => |e| types.slot(configs.elementwise.axpby.Key(e)),
         };
 
-        const threads: u32 = configs.ops.axpby.threads;
-        const chunks_per_thread: u64 = configs.ops.axpby.chunks_per_thread;
+        const threads: u32 = configs.elementwise.axpby.threads;
+        const chunks_per_thread: u64 = configs.elementwise.axpby.chunks_per_thread;
         const block: [3]u32 = .{ threads, 1, 1 };
 
         if (count == 0) {
@@ -212,7 +212,7 @@ pub const randn = struct {
         };
     }
     pub fn run(ctx: host.Context, p: Params, exec: Exec) !void {
-        const seed = configs.ops.randn.deriveSeed(@bitCast(p.key), exec.dims);
+        const seed = configs.elementwise.randn.deriveSeed(@bitCast(p.key), exec.dims);
         try ctx.launch(exec.gpu.kernel, exec.gpu.launch, .{
             .out = p.out.dl.addr(),
             .count = exec.count,
@@ -279,7 +279,7 @@ pub const axpby = struct {
         };
     }
 
-    pub const Exec = host.Launch(ops.elementwise.Axpby);
+    pub const Exec = host.Launch(configs.elementwise.Axpby);
     pub fn plan(env: host.PlanEnv, p: Params) !?Exec {
         const x_dl = p.x.dl;
         const y_dl = p.y.dl;
@@ -373,7 +373,7 @@ fn checkNoPartialOverlap(a: u64, b: u64, byte_len: u64) !void {
     if (diff < byte_len) return error.OverlappingTensors;
 }
 
-const random = configs.ops.randn;
+const random = configs.elementwise.randn;
 
 pub const Dtype = random.Dtype;
 

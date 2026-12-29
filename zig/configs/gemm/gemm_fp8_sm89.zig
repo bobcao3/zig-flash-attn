@@ -1,4 +1,5 @@
-const ops = @import("../contract.zig");
+const gemm = @import("root.zig");
+const ops = @import("../device_module.zig");
 const std = @import("std");
 
 pub const ScaleFormat = ops.ScaleFormat;
@@ -557,7 +558,7 @@ fn moduleTargets(comptime spec: ModuleSpec) ?[]const []const u8 {
     };
 }
 
-fn tiledLaunch(comptime scaling: Scaling, comptime tiling: Tiling) ops.Launch {
+fn tiledLaunch(comptime scaling: Scaling, comptime tiling: Tiling) ops.LaunchMeta {
     return .{
         .threads = tiling.threads(),
         .shared_bytes = tiling.sharedBytes(scaling),
@@ -581,7 +582,7 @@ fn specKernels(comptime spec: ModuleSpec) []const ops.KernelSpec {
                     .Key = gemmKey(variant, .store, s.activation, tiling),
                     .block = .required,
                     .min_blocks = 1,
-                    .Contract = ops.gemm.Sm89Store,
+                    .KernelAbi = gemm.Sm89Store,
                     .launch = tiledLaunch(s.scaling, tiling),
                 }};
             }
@@ -591,7 +592,7 @@ fn specKernels(comptime spec: ModuleSpec) []const ops.KernelSpec {
                         .Key = mxfp8FewRowsKey(s.activation),
                         .block = .required,
                         .min_blocks = 2,
-                        .Contract = ops.gemm.Sm89Store,
+                        .KernelAbi = gemm.Sm89Store,
                         .launch = .{
                             .threads = mxfp8_few_rows_threads,
                             .shared_bytes = mxfp8_few_rows_shared_bytes,
@@ -605,7 +606,7 @@ fn specKernels(comptime spec: ModuleSpec) []const ops.KernelSpec {
                         .Key = decodeContigKey(s.scaling, s.activation),
                         .block = .required,
                         .min_blocks = 3,
-                        .Contract = ops.gemm.Sm89Store,
+                        .KernelAbi = gemm.Sm89Store,
                         .launch = .{
                             .threads = 256,
                             .shared_bytes = 0,
@@ -622,7 +623,7 @@ fn specKernels(comptime spec: ModuleSpec) []const ops.KernelSpec {
                             .Key = decodeKey(s.scaling, s.activation, max_m),
                             .block = .required,
                             .min_blocks = 2,
-                            .Contract = ops.gemm.Sm89Store,
+                            .KernelAbi = gemm.Sm89Store,
                             .launch = .{
                                 .threads = decode_k_warps * 32,
                                 .shared_bytes = 0,
@@ -645,7 +646,7 @@ fn specKernels(comptime spec: ModuleSpec) []const ops.KernelSpec {
                     .Key = gemmKey(variant, .gated, s.activation, tiling),
                     .block = .required,
                     .min_blocks = 1,
-                    .Contract = ops.gemm.Sm89Gated,
+                    .KernelAbi = gemm.Sm89Gated,
                     .launch = tiledLaunch(s.scaling, tiling),
                 }};
             }
@@ -658,7 +659,7 @@ fn specKernels(comptime spec: ModuleSpec) []const ops.KernelSpec {
                         .Key = lowRankKey(variant, tiling),
                         .block = .required,
                         .min_blocks = 1,
-                        .Contract = ops.gemm.Sm89LowRank,
+                        .KernelAbi = gemm.Sm89LowRank,
                         .launch = tiledLaunch(.mxfp8, tiling),
                     }};
                 }
@@ -673,7 +674,7 @@ fn specKernels(comptime spec: ModuleSpec) []const ops.KernelSpec {
                             .Key = gluKey(variant, glu_act, fmt, tiling),
                             .block = .required,
                             .min_blocks = 1,
-                            .Contract = ops.gemm.Sm89Glu,
+                            .KernelAbi = gemm.Sm89Glu,
                             .launch = tiledLaunch(g.scaling, tiling),
                         }};
                     }
@@ -689,7 +690,7 @@ fn specKernels(comptime spec: ModuleSpec) []const ops.KernelSpec {
                             .Key = gluKey(variant, glu_act, .e8m0, tiling),
                             .block = .required,
                             .min_blocks = 1,
-                            .Contract = ops.gemm.Sm89Glu,
+                            .KernelAbi = gemm.Sm89Glu,
                             .launch = tiledLaunch(.mxfp8, tiling),
                         }};
                     }
@@ -705,7 +706,7 @@ fn specKernels(comptime spec: ModuleSpec) []const ops.KernelSpec {
                         .Key = gemmKey(variant, .qk_rms_norm_rope, .none, tiling),
                         .block = .required,
                         .min_blocks = 1,
-                        .Contract = ops.gemm.Sm89Qkv,
+                        .KernelAbi = gemm.Sm89Qkv,
                         .launch = tiledLaunch(.mxfp8, tiling),
                     }};
                 }
@@ -722,7 +723,7 @@ pub const modules: []const ops.DeviceModule = modules: {
         list[index] = .{
             .name = moduleName(spec),
 
-            .package = ops.gemm.mma_sync,
+            .package = gemm.mma_sync,
 
             .arch = 89,
             .targets = moduleTargets(spec),

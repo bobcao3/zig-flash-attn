@@ -1,11 +1,11 @@
-const ops = @import("contract.zig");
+const ops = @import("device_module.zig");
 const std = @import("std");
-const wire = @import("wire.zig");
+const kernel_abi = @import("kernel_abi.zig");
 pub const GroupedBf16 = struct {
-    a: wire.Read(u16),
-    gate: wire.Read(u16),
-    up: wire.Read(u16),
-    offsets: wire.Read(u32),
+    a: kernel_abi.Read(u16),
+    gate: kernel_abi.Read(u16),
+    up: kernel_abi.Read(u16),
+    offsets: kernel_abi.Read(u32),
     out: u64,
     gate_stride: u64,
     up_stride: u64,
@@ -17,11 +17,11 @@ pub const GroupedBf16 = struct {
     k: u32,
     limit: f32,
 };
-pub const GroupedMx = struct {
-    a: wire.Read(u8),
-    gate: wire.Read(u8),
-    up: wire.Read(u8),
-    offsets: wire.Read(u32),
+pub const GroupedMxfp8 = struct {
+    a: kernel_abi.Read(u8),
+    gate: kernel_abi.Read(u8),
+    up: kernel_abi.Read(u8),
+    offsets: kernel_abi.Read(u32),
     out: u64,
     sa: u64,
     sg: u64,
@@ -42,12 +42,12 @@ pub const GroupedMx = struct {
     limit: f32,
 };
 pub const SelectExperts = struct {
-    logits: wire.Read(f32),
-    bias: wire.OptionalRead(f32),
-    bias_rows: wire.OptionalRead(u32),
-    expert_scale: wire.OptionalRead(f32),
-    expert_ids: wire.Write(u32),
-    combine_weights: wire.Write(f32),
+    logits: kernel_abi.Read(f32),
+    bias: kernel_abi.OptionalRead(f32),
+    bias_rows: kernel_abi.OptionalRead(u32),
+    expert_scale: kernel_abi.OptionalRead(f32),
+    expert_ids: kernel_abi.Write(u32),
+    combine_weights: kernel_abi.Write(f32),
     tokens: u32,
     experts: u32,
     k: u32,
@@ -58,17 +58,17 @@ pub const SelectExperts = struct {
     eps: f32,
 };
 pub const SortRouting = struct {
-    expert_ids: wire.Read(u32),
-    combine_weights: wire.Read(u32),
-    bias_rows: wire.OptionalRead(u32),
-    padded_order: wire.Write(u32),
-    padded_offsets: wire.Write(u32),
-    gather_index: wire.Write(u32),
-    padded_to_src: wire.Write(u32),
-    combine_sorted: wire.Write(u32),
-    counts: wire.Write(u32),
-    row_counts: wire.OptionalWrite(u32),
-    workspace: wire.OptionalWrite(u32),
+    expert_ids: kernel_abi.Read(u32),
+    combine_weights: kernel_abi.Read(u32),
+    bias_rows: kernel_abi.OptionalRead(u32),
+    padded_order: kernel_abi.Write(u32),
+    padded_offsets: kernel_abi.Write(u32),
+    gather_index: kernel_abi.Write(u32),
+    padded_to_src: kernel_abi.Write(u32),
+    combine_sorted: kernel_abi.Write(u32),
+    counts: kernel_abi.Write(u32),
+    row_counts: kernel_abi.OptionalWrite(u32),
+    workspace: kernel_abi.OptionalWrite(u32),
     pairs: u32,
     experts: u32,
     k: u32,
@@ -79,10 +79,10 @@ pub const SortRouting = struct {
     tiles: u32,
 };
 pub const DispatchTokensBf16 = struct {
-    x: wire.Read(@Vector(4, u32)),
-    padded_order: wire.Read(i32),
-    padded_offsets: wire.Read(i32),
-    out: wire.Write(@Vector(4, u32)),
+    x: kernel_abi.Read(@Vector(4, u32)),
+    padded_order: kernel_abi.Read(i32),
+    padded_offsets: kernel_abi.Read(i32),
+    out: kernel_abi.Write(@Vector(4, u32)),
     x_stride: u32,
     out_stride: u32,
     num_experts: u32,
@@ -91,11 +91,11 @@ pub const DispatchTokensBf16 = struct {
     top_k: u32,
 };
 pub const CombineTokensBf16 = struct {
-    y: wire.Read(@Vector(4, u32)),
-    gather_index: wire.Read(i32),
-    padded_to_src: wire.Read(i32),
-    combine_sorted: wire.Read(f32),
-    out: wire.Write(@Vector(4, u32)),
+    y: kernel_abi.Read(@Vector(4, u32)),
+    gather_index: kernel_abi.Read(i32),
+    padded_to_src: kernel_abi.Read(i32),
+    combine_sorted: kernel_abi.Read(f32),
+    out: kernel_abi.Write(@Vector(4, u32)),
     y_stride: u32,
     out_stride: u32,
     tokens: u32,
@@ -103,12 +103,12 @@ pub const CombineTokensBf16 = struct {
     top_k: u32,
 };
 pub const DispatchTokensMxfp8 = struct {
-    x: wire.Read(@Vector(4, u32)),
-    x_scale: wire.Read(u32),
-    padded_order: wire.Read(i32),
-    padded_offsets: wire.Read(i32),
-    out: wire.Write(@Vector(4, u32)),
-    out_scale: wire.Write(@Vector(4, u32)),
+    x: kernel_abi.Read(@Vector(4, u32)),
+    x_scale: kernel_abi.Read(u32),
+    padded_order: kernel_abi.Read(i32),
+    padded_offsets: kernel_abi.Read(i32),
+    out: kernel_abi.Write(@Vector(4, u32)),
+    out_scale: kernel_abi.Write(@Vector(4, u32)),
     x_stride: u32,
     out_stride: u32,
     num_experts: u32,
@@ -176,7 +176,7 @@ pub const router = struct {
     fn module(comptime op: []const u8, comptime specs: anytype, comptime kind: type, comptime threads: u32) ops.DeviceModule {
         var kernels: [specs.len]ops.KernelSpec = undefined;
         for (specs, 0..) |spec, i| {
-            kernels[i] = .{ .Key = spec.Key(), .block = .required, .Contract = kind, .launch = .{ .threads = threads } };
+            kernels[i] = .{ .Key = spec.Key(), .block = .required, .KernelAbi = kind, .launch = .{ .threads = threads } };
         }
         const final = kernels;
         return .{
@@ -227,13 +227,13 @@ pub const moe = struct {
                 else => @tagName(s.kind),
             };
         }
-        pub fn Contract(comptime s: Spec) type {
+        pub fn KernelAbi(comptime s: Spec) type {
             return switch (s.kind) {
                 .dispatch_tokens_bf16 => DispatchTokensBf16,
                 .combine_tokens_bf16 => CombineTokensBf16,
                 .dispatch_tokens_mxfp8 => DispatchTokensMxfp8,
                 .grouped_gemm_bf16, .grouped_gemm_bf16_gated => GroupedBf16,
-                .grouped_gemm_mxfp8, .grouped_gemm_mxfp8_glu_quantize => GroupedMx,
+                .grouped_gemm_mxfp8, .grouped_gemm_mxfp8_glu_quantize => GroupedMxfp8,
             };
         }
         pub fn arch(comptime s: Spec) u32 {
@@ -242,7 +242,7 @@ pub const moe = struct {
                 else => 80,
             };
         }
-        pub fn launch(comptime s: Spec) ops.Launch {
+        pub fn launch(comptime s: Spec) ops.LaunchMeta {
             return switch (s.kind) {
                 .grouped_gemm_bf16, .grouped_gemm_bf16_gated => .{ .threads = bf_tile.threads(), .shared_bytes = bf_tile.sharedBytes(), .tile_m = 128, .tile_n = if (s.kind == .grouped_gemm_bf16) 128 else 64, .tile_k = 32 },
                 .grouped_gemm_mxfp8, .grouped_gemm_mxfp8_glu_quantize => blk: {
@@ -255,9 +255,10 @@ pub const moe = struct {
             };
         }
     };
-    pub const bf_tile = ops.gemm_bf16_sm80.tiling_128x128x32;
-    pub fn mxTile(comptime kind: Kind) ops.gemm_fp8_sm89.Tiling {
-        return ops.gemm_fp8_sm89.mxfp8_tilings[if (kind == .grouped_gemm_mxfp8) 1 else 0];
+    const gemm_cfg = @import("gemm/root.zig");
+    pub const bf_tile = gemm_cfg.gemm_bf16_sm80.tiling_128x128x32;
+    pub fn mxTile(comptime kind: Kind) gemm_cfg.gemm_fp8_sm89.Tiling {
+        return gemm_cfg.gemm_fp8_sm89.mxfp8_tilings[if (kind == .grouped_gemm_mxfp8) 1 else 0];
     }
     pub const specs = [_]Spec{
         .{ .kind = .dispatch_tokens_bf16 }, .{ .kind = .combine_tokens_bf16 },             .{ .kind = .dispatch_tokens_mxfp8 },
@@ -270,13 +271,13 @@ pub const moe = struct {
             const token = spec.launch().tile_m == 0;
             const sm = std.fmt.comptimePrint("sm{d}", .{spec.arch()});
 
-            const kernel = ops.KernelSpec{ .Key = spec.Key(), .block = .required, .min_blocks = if (!token and spec.arch() == 89) 1 else null, .Contract = spec.Contract(), .launch = spec.launch() };
+            const kernel = ops.KernelSpec{ .Key = spec.Key(), .block = .required, .min_blocks = if (!token and spec.arch() == 89) 1 else null, .KernelAbi = spec.KernelAbi(), .launch = spec.launch() };
             list[i] = .{
                 .name = spec.name() ++ "_" ++ sm,
 
                 .arch = spec.arch(),
                 .targets = null,
-                .package = if (token) .{ .name = "moe", .path = "zig/kernels/moe/root.zig", .imports = &.{ops.hw} } else ops.gemm.mma_sync,
+                .package = if (token) .{ .name = "moe", .path = "zig/kernels/moe/root.zig", .imports = &.{ops.hw} } else gemm_cfg.mma_sync,
 
                 .kernels = &.{kernel},
             };

@@ -2,7 +2,7 @@ const std = @import("std");
 const configurations = @import("zig/configs/root.zig");
 
 const Source = configurations.Source;
-const ops = configurations.ops;
+const dm = configurations.device_module;
 const Sha256 = std.crypto.hash.sha2.Sha256;
 
 const catalog = configurations.catalog;
@@ -98,7 +98,7 @@ pub fn build(b: *std.Build) void {
     comptime {
         @setEvalBranchQuota(80_000_000);
         catalog.validateFamilies();
-        ops.validate(catalog.modules);
+        dm.validate(catalog.modules);
     }
     @setEvalBranchQuota(40_000_000);
     const optimize_option =
@@ -529,7 +529,7 @@ fn collectLocalCubins(
                 assemble.addArg("-o");
                 const image = assemble.addOutputFileArg2(b.fmt("{s}.{s}.cubin", .{ module.name, local_sm }), .{});
                 pack.addFileArg2(image, .{ .prefix = b.fmt("--image3=kind=elf,sm={s},file=", .{
-                    ops.targetSmSuffix(local_sm),
+                    dm.targetSmSuffix(local_sm),
                 }) });
                 out.append(b.allocator, .{
                     .name = module.name,
@@ -540,7 +540,7 @@ fn collectLocalCubins(
         } else {
             const module_targets = selectedOpsTargets(b, module, &filter);
             if (module_targets.len > 0) {
-                const cpu = ops.ptxCpu(module, local_sm);
+                const cpu = dm.ptxCpu(module, local_sm);
                 const ptx = devicePtx(b, module, optimize, cpu, profiling_off_mod);
                 const pack = opsPack(b, fatbinary, false);
                 const cubin = pack.addOutputFileArg2(b.fmt("{s}.local.cubin", .{module.name}), .{ .prefix = "--create=" });
@@ -549,7 +549,7 @@ fn collectLocalCubins(
                 assemble.addArg("-o");
                 const image = assemble.addOutputFileArg2(b.fmt("{s}.{s}.cubin", .{ module.name, local_sm }), .{});
                 pack.addFileArg2(image, .{ .prefix = b.fmt("--image3=kind=elf,sm={s},file=", .{
-                    ops.targetSmSuffix(local_sm),
+                    dm.targetSmSuffix(local_sm),
                 }) });
                 out.append(b.allocator, .{
                     .name = module.name,
@@ -599,7 +599,7 @@ fn buildSolCubinLocal(
     assemble.addArg("-o");
     const image = assemble.addOutputFileArg2(b.fmt("sol_bw.{s}.cubin", .{local_sm}), .{});
     pack.addFileArg2(image, .{ .prefix = b.fmt("--image3=kind=elf,sm={s},file=", .{
-        ops.targetSmSuffix(local_sm),
+        dm.targetSmSuffix(local_sm),
     }) });
     return cubin;
 }
@@ -986,9 +986,9 @@ fn buildSolCubin(
     const sol_targets = if (targets == null) defaultSolTargets() else solCubinTargets();
     for (sol_targets) |target| {
         if (selected(targets, target)) {
-            if (ops.isPtxTarget(target)) {
+            if (dm.isPtxTarget(target)) {
                 pack.addFileArg2(ptx, .{ .prefix = b.fmt("--image3=kind=ptx,sm={s},file=", .{
-                    ops.targetSmSuffix(target),
+                    dm.targetSmSuffix(target),
                 }) });
             } else {
                 const assemble = b.addSystemCommand(&.{ ptxas, b.fmt("-arch={s}", .{target}) });
@@ -996,7 +996,7 @@ fn buildSolCubin(
                 assemble.addArg("-o");
                 const image = assemble.addOutputFileArg2(b.fmt("sol_bw.{s}.cubin", .{target}), .{});
                 pack.addFileArg2(image, .{ .prefix = b.fmt("--image3=kind=elf,sm={s},file=", .{
-                    ops.targetSmSuffix(target),
+                    dm.targetSmSuffix(target),
                 }) });
             }
             images += 1;
@@ -1063,7 +1063,7 @@ fn buildOps(
     @setEvalBranchQuota(40_000_000);
     var manifest: std.Io.Writer.Allocating = .init(b.allocator);
     manifest.writer.writeAll("# kernel module arch") catch @panic("OOM");
-    inline for (@typeInfo(ops.Launch).@"struct".field_names) |field_name| {
+    inline for (@typeInfo(dm.LaunchMeta).@"struct".field_names) |field_name| {
         manifest.writer.print(" {s}", .{field_name}) catch @panic("OOM");
     }
     manifest.writer.print("\n# sources sha256 {s}\n# options", .{&sourceDigest(b)}) catch
@@ -1077,7 +1077,7 @@ fn buildOps(
     manifest.writer.writeByte('\n') catch @panic("OOM");
 
     var module_installs: std.ArrayList(*std.Build.Step) = .empty;
-    inline for (ops.modules) |module| {
+    inline for (dm.modules) |module| {
         if (comptime module.attention != null) continue;
         const module_targets = selectedOpsTargets(b, module, targets);
         manifest.writer.print("# targets {s}", .{module.name}) catch @panic("OOM");
@@ -1088,7 +1088,7 @@ fn buildOps(
         inline for (module.kernels) |kernel| {
             manifest.writer.print("{s} {s} {d}", .{ kernel.Key.symbol, module.name, module.arch }) catch
                 @panic("OOM");
-            inline for (@typeInfo(ops.Launch).@"struct".field_names) |field_name| {
+            inline for (@typeInfo(dm.LaunchMeta).@"struct".field_names) |field_name| {
                 manifest.writer.print(" {d}", .{@field(kernel.launch, field_name)}) catch
                     @panic("OOM");
             }
@@ -1115,9 +1115,9 @@ fn isKnownTarget(name: []const u8) bool {
             if (std.mem.eql(u8, target, name)) return true;
         }
     }
-    inline for (ops.modules) |module| {
+    inline for (dm.modules) |module| {
         if (comptime module.attention != null) continue;
-        for (comptime ops.cubinTargets(module)) |target| {
+        for (comptime dm.cubinTargets(module)) |target| {
             if (std.mem.eql(u8, target, name)) return true;
         }
     }
@@ -1126,12 +1126,12 @@ fn isKnownTarget(name: []const u8) bool {
 
 fn selectedOpsTargets(
     b: *std.Build,
-    comptime module: ops.DeviceModule,
+    comptime module: dm.DeviceModule,
     filter: ?[]const []const u8,
 ) []const []const u8 {
-    if (filter == null) return comptime ops.defaultTargets(module);
+    if (filter == null) return comptime dm.defaultTargets(module);
     var list: std.ArrayList([]const u8) = .empty;
-    for (comptime ops.cubinTargets(module)) |target| {
+    for (comptime dm.cubinTargets(module)) |target| {
         if (selected(filter, target)) list.append(b.allocator, target) catch @panic("OOM");
     }
     return list.items;
@@ -1140,7 +1140,7 @@ fn selectedOpsTargets(
 fn addAttnInstance(
     b: *std.Build,
     step: *std.Build.Step,
-    comptime module: ops.DeviceModule,
+    comptime module: dm.DeviceModule,
     optimize: std.lang.Optimize,
     profiling_mod: *std.Build.Module,
     ptxas: []const u8,
@@ -1158,9 +1158,9 @@ fn addAttnInstance(
     const attn_targets = if (targets == null) comptime defaultAttnTargets(source) else comptime cubinTargets(source);
     for (attn_targets) |target| {
         if (selected(targets, target)) {
-            if (ops.isPtxTarget(target)) {
+            if (dm.isPtxTarget(target)) {
                 pack.addFileArg2(ptx, .{ .prefix = b.fmt("--image3=kind=ptx,sm={s},file=", .{
-                    ops.targetSmSuffix(target),
+                    dm.targetSmSuffix(target),
                 }) });
             } else {
                 const assemble = b.addSystemCommand(&.{ ptxas, b.fmt("-arch={s}", .{target}) });
@@ -1168,7 +1168,7 @@ fn addAttnInstance(
                 assemble.addArg("-o");
                 const image = assemble.addOutputFileArg2(b.fmt("{s}.{s}.cubin", .{ name, target }), .{});
                 pack.addFileArg2(image, .{ .prefix = b.fmt("--image3=kind=elf,sm={s},file=", .{
-                    ops.targetSmSuffix(target),
+                    dm.targetSmSuffix(target),
                 }) });
             }
             images += 1;
@@ -1186,7 +1186,7 @@ fn addAttnInstance(
     return false;
 }
 
-fn familyOf(comptime module: ops.DeviceModule) []const u8 {
+fn familyOf(comptime module: dm.DeviceModule) []const u8 {
     for (catalog.families) |family| for (family.config.modules) |m| {
         if (std.mem.eql(u8, module.name, m.name)) return family.name;
     };
@@ -1197,7 +1197,7 @@ const DeviceGraph = struct {
     b: *std.Build,
     configs: *std.Build.Module,
     cache: std.StringHashMapUnmanaged(*std.Build.Module) = .empty,
-    fn resolve(g: *DeviceGraph, spec: ops.DeviceImport) *std.Build.Module {
+    fn resolve(g: *DeviceGraph, spec: dm.DeviceImport) *std.Build.Module {
         if (g.cache.get(spec.name)) |m| return m;
         const m = g.b.createModule(.{ .root_source_file = g.b.path(spec.path), .target = g.configs.resolved_target, .optimize = g.configs.optimize });
         m.addImport("configs", g.configs);
@@ -1209,7 +1209,7 @@ const DeviceGraph = struct {
 
 fn devicePtx(
     b: *std.Build,
-    comptime module: ops.DeviceModule,
+    comptime module: dm.DeviceModule,
     optimize: std.lang.Optimize,
     cpu: []const u8,
     profiling_mod: *std.Build.Module,
@@ -1251,7 +1251,7 @@ fn devicePtx(
             .{ .name = "device", .module = graph.resolve(module.package) },
         },
     });
-    const own = module.attention != null or std.mem.eql(u8, cpu, ops.ownCpu(module));
+    const own = module.attention != null or std.mem.eql(u8, cpu, dm.ownCpu(module));
     const kernel = b.addExecutable(.{
         .name = if (own) module.name else b.fmt("{s}_sm{s}", .{ module.name, cpu["sm_".len..] }),
         .use_llvm = false,
@@ -1262,7 +1262,7 @@ fn devicePtx(
 
 fn addOpsModule(
     b: *std.Build,
-    comptime module: ops.DeviceModule,
+    comptime module: dm.DeviceModule,
     optimize: std.lang.Optimize,
     profiling_off_mod: *std.Build.Module,
     ptxas: []const u8,
@@ -1272,7 +1272,7 @@ fn addOpsModule(
     cubins: *std.ArrayList(CubinEntry),
 ) void {
     if (targets.len == 0) {
-        const ptx = devicePtx(b, module, optimize, ops.ownCpu(module), profiling_off_mod);
+        const ptx = devicePtx(b, module, optimize, dm.ownCpu(module), profiling_off_mod);
         const ptx_install = b.addInstallFile(ptx, b.fmt("ptx/{s}.ptx", .{module.name}));
         installs.append(b.allocator, &ptx_install.step) catch @panic("OOM");
         return;
@@ -1283,12 +1283,12 @@ fn addOpsModule(
     var ptxs: [8]std.Build.LazyPath = undefined;
     var compiled: usize = 0;
     for (targets) |target| {
-        const cpu = ops.ptxCpu(module, target);
+        const cpu = dm.ptxCpu(module, target);
         const ptx = for (cpus[0..compiled], ptxs[0..compiled]) |known, known_ptx| {
             if (std.mem.eql(u8, known, cpu)) break known_ptx;
         } else ptx: {
             const ptx = devicePtx(b, module, optimize, cpu, profiling_off_mod);
-            const name = if (std.mem.eql(u8, cpu, ops.ownCpu(module)))
+            const name = if (std.mem.eql(u8, cpu, dm.ownCpu(module)))
                 b.fmt("ptx/{s}.ptx", .{module.name})
             else
                 b.fmt("ptx/{s}.sm{s}.ptx", .{ module.name, cpu["sm_".len..] });
@@ -1299,9 +1299,9 @@ fn addOpsModule(
             compiled += 1;
             break :ptx ptx;
         };
-        if (ops.isPtxTarget(target)) {
+        if (dm.isPtxTarget(target)) {
             pack.addFileArg2(ptx, .{ .prefix = b.fmt("--image3=kind=ptx,sm={s},file=", .{
-                ops.targetSmSuffix(target),
+                dm.targetSmSuffix(target),
             }) });
         } else {
             const assemble = b.addSystemCommand(&.{ ptxas, b.fmt("-arch={s}", .{target}) });
@@ -1309,7 +1309,7 @@ fn addOpsModule(
             assemble.addArg("-o");
             const image = assemble.addOutputFileArg2(b.fmt("{s}.{s}.cubin", .{ module.name, target }), .{});
             pack.addFileArg2(image, .{ .prefix = b.fmt("--image3=kind=elf,sm={s},file=", .{
-                ops.targetSmSuffix(target),
+                dm.targetSmSuffix(target),
             }) });
         }
     }
@@ -1364,21 +1364,21 @@ fn negativeTests(b: *std.Build, step: *std.Build.Step, target: std.Build.Resolve
     const preamble =
         \\const cfg=@import("configs");
         \\const host=@import("host");
-        \\const contract=cfg.contract;
-        \\const original=contract.elementwise.modules[0];
+        \\const dm=cfg.device_module;
+        \\const original=cfg.elementwise.modules[0];
         \\const kernel=original.kernels[0];
         \\comptime {
         \\ @setEvalBranchQuota(4000000);
     ;
     const examples = [_]struct { []const u8, []const u8 }{
-        .{ "_=contract.slot(struct{});", "absent specialization key" },
-        .{ "var m=original;m.kernels=&.{kernel,kernel};contract.validate(&.{m});", "duplicate specialization key" },
-        .{ "var m=original;var copy=kernel;copy.Key=struct{pub const symbol=kernel.Key.symbol;};m.kernels=&.{kernel,copy};contract.validate(&.{m});", "duplicate kernel symbol" },
-        .{ "var m=original;m.name=\"oversized\";m.kernels=&@as([17]contract.KernelSpec,@splat(kernel));contract.validate(&.{m});", "more than 16 kernels in module oversized" },
-        .{ "cfg.wire.validate(struct{activation:u32});", "runtime specialization field: activation" },
+        .{ "_=dm.slot(struct{});", "absent specialization key" },
+        .{ "var m=original;m.kernels=&.{kernel,kernel};dm.validate(&.{m});", "duplicate specialization key" },
+        .{ "var m=original;var copy=kernel;copy.Key=struct{pub const symbol=kernel.Key.symbol;};m.kernels=&.{kernel,copy};dm.validate(&.{m});", "duplicate kernel symbol" },
+        .{ "var m=original;m.name=\"oversized\";m.kernels=&@as([17]dm.KernelSpec,@splat(kernel));dm.validate(&.{m});", "more than 16 kernels in module oversized" },
+        .{ "cfg.kernel_abi.validate(struct{activation:u32});", "runtime specialization field: activation" },
         .{ "_=cfg.catalog.operator(struct{},cfg.catalog.operators[0].name);", "missing operator axpby" },
         .{ "_= @import(\"../runtime/driver.zig\");", "outside module path" },
-        .{ "const ctx:host.Context=undefined;_ = ctx.launch(contract.slot(contract.axpby.Key(.bf16)),undefined,@as(cfg.wire.Host(contract.elementwise.Randn),undefined)) catch unreachable;", "found 'wire.project(elementwise.Randn,{},.host)'" },
+        .{ "const ctx:host.Context=undefined;_ = ctx.launch(dm.slot(cfg.elementwise.axpby.Key(.bf16)),undefined,@as(cfg.kernel_abi.HostArgs(cfg.elementwise.Randn),undefined)) catch unreachable;", "found 'kernel_abi.project(elementwise.Randn,{},.host)'" },
     };
     const files = b.addWriteFiles();
     for (examples, 0..) |example, i| {

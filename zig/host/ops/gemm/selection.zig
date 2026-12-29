@@ -1,16 +1,16 @@
 const std = @import("std");
 const host = @import("host");
-const types = host.types;
+const types = host.device_table;
 const configs = @import("configs");
-const ops = configs.contract;
+const ops = configs.device_module;
 
 pub const GemmKind = enum(u8) { store_bf16 = 0, store_f32 = 1, gated = 2 };
 pub const Activation = enum(i64) { none = 0, silu = 1, gelu_tanh = 2, gelu = 3 };
 pub const GemmFp8Scaling = enum(u8) { tensorwise = 0, rowwise = 1, block128 = 2, mxfp8 = 3 };
-pub const Recipe = @import("activations").selection.GluFormat;
-pub const GluAct = @import("activations").selection.GluAct;
+pub const Fp8Format = ops.Fp8Format;
+pub const GluActivation = ops.GluActivation;
 
-pub const ReduceEpilogue = ops.gemm_decode_reduce.Epilogue;
+pub const ReduceEpilogue = configs.gemm.gemm_decode_reduce.Epilogue;
 
 pub const ArchPath = enum(u8) {
     sm89_tiled = 0,
@@ -25,9 +25,9 @@ pub const ArchPath = enum(u8) {
 };
 
 pub const Sm80Kernel = union(enum) {
-    bf16: types.Slots(ops.gemm.Sm80Bf16),
-    f32: types.Slots(ops.gemm.Sm80F32),
-    gated: types.Slots(ops.gemm.Sm80Gated),
+    bf16: types.Slots(configs.gemm.Sm80Bf16),
+    f32: types.Slots(configs.gemm.Sm80F32),
+    gated: types.Slots(configs.gemm.Sm80Gated),
 
     pub fn id(self: Sm80Kernel) u16 {
         return switch (self) {
@@ -41,7 +41,7 @@ pub const Sm80Kernel = union(enum) {
         };
     }
 
-    pub fn launchMeta(self: Sm80Kernel) ops.Launch {
+    pub fn launchMeta(self: Sm80Kernel) ops.LaunchMeta {
         return switch (self) {
             inline else => |kern| types.metadata(kern).launch,
         };
@@ -49,10 +49,10 @@ pub const Sm80Kernel = union(enum) {
 };
 
 pub const Sm89Kernel = union(enum) {
-    store: types.Slots(ops.gemm.Sm89Store),
-    gated: types.Slots(ops.gemm.Sm89Gated),
-    glu: types.Slots(ops.gemm.Sm89Glu),
-    qkv: types.Slots(ops.gemm.Sm89Qkv),
+    store: types.Slots(configs.gemm.Sm89Store),
+    gated: types.Slots(configs.gemm.Sm89Gated),
+    glu: types.Slots(configs.gemm.Sm89Glu),
+    qkv: types.Slots(configs.gemm.Sm89Qkv),
 
     pub fn id(self: Sm89Kernel) u16 {
         return switch (self) {
@@ -66,7 +66,7 @@ pub const Sm89Kernel = union(enum) {
         };
     }
 
-    pub fn launchMeta(self: Sm89Kernel) ops.Launch {
+    pub fn launchMeta(self: Sm89Kernel) ops.LaunchMeta {
         return switch (self) {
             inline else => |kern| types.metadata(kern).launch,
         };
@@ -74,19 +74,19 @@ pub const Sm89Kernel = union(enum) {
 };
 
 pub const GemmFp8Kernel = union(enum) {
-    sm89_store: types.Slots(ops.gemm.Sm89Store),
-    sm89_gated: types.Slots(ops.gemm.Sm89Gated),
-    sm89_low_rank: types.Slots(ops.gemm.Sm89LowRank),
-    sm90_decode: types.Slots(ops.gemm.Sm90Decode),
-    sm90_store: types.Slots(ops.gemm.Sm90Store),
-    sm90_split: types.Slots(ops.gemm.Sm90Split),
-    sm100_decode: types.Slots(ops.gemm.Sm100Decode),
-    sm100_store: types.Slots(ops.gemm.Sm100Store),
-    sm100_low_rank: types.Slots(ops.gemm.Sm100LowRank),
-    sm120_decode: types.Slots(ops.gemm.Sm120Decode),
-    sm120_store: types.Slots(ops.gemm.Sm120Store),
-    sm120_split: types.Slots(ops.gemm.Sm120Split),
-    sm120_low_rank: types.Slots(ops.gemm.Sm120LowRank),
+    sm89_store: types.Slots(configs.gemm.Sm89Store),
+    sm89_gated: types.Slots(configs.gemm.Sm89Gated),
+    sm89_low_rank: types.Slots(configs.gemm.Sm89LowRank),
+    sm90_decode: types.Slots(configs.gemm.Sm90Decode),
+    sm90_store: types.Slots(configs.gemm.Sm90Store),
+    sm90_split: types.Slots(configs.gemm.Sm90Split),
+    sm100_decode: types.Slots(configs.gemm.Sm100Decode),
+    sm100_store: types.Slots(configs.gemm.Sm100Store),
+    sm100_low_rank: types.Slots(configs.gemm.Sm100LowRank),
+    sm120_decode: types.Slots(configs.gemm.Sm120Decode),
+    sm120_store: types.Slots(configs.gemm.Sm120Store),
+    sm120_split: types.Slots(configs.gemm.Sm120Split),
+    sm120_low_rank: types.Slots(configs.gemm.Sm120LowRank),
 
     pub fn id(self: GemmFp8Kernel) u16 {
         return switch (self) {
@@ -100,7 +100,7 @@ pub const GemmFp8Kernel = union(enum) {
         };
     }
 
-    pub fn launchMeta(self: GemmFp8Kernel) ops.Launch {
+    pub fn launchMeta(self: GemmFp8Kernel) ops.LaunchMeta {
         return switch (self) {
             inline else => |kern| types.metadata(kern).launch,
         };
@@ -109,13 +109,13 @@ pub const GemmFp8Kernel = union(enum) {
 
 pub const ProjectionKernel = union(enum) {
     composed: GemmFp8Kernel,
-    sm89_glu: types.Slots(ops.gemm.Sm89Glu),
-    sm90_glu: types.Slots(ops.gemm.Sm90Glu),
-    sm100_glu: types.Slots(ops.gemm.Sm100Glu),
-    sm120_glu: types.Slots(ops.gemm.Sm120Glu),
-    sm89_qkv: types.Slots(ops.gemm.Sm89Qkv),
-    sm100_qkv: types.Slots(ops.gemm.Sm100Qkv),
-    sm120_qkv: types.Slots(ops.gemm.Sm120Qkv),
+    sm89_glu: types.Slots(configs.gemm.Sm89Glu),
+    sm90_glu: types.Slots(configs.gemm.Sm90Glu),
+    sm100_glu: types.Slots(configs.gemm.Sm100Glu),
+    sm120_glu: types.Slots(configs.gemm.Sm120Glu),
+    sm89_qkv: types.Slots(configs.gemm.Sm89Qkv),
+    sm100_qkv: types.Slots(configs.gemm.Sm100Qkv),
+    sm120_qkv: types.Slots(configs.gemm.Sm120Qkv),
 
     pub fn id(self: ProjectionKernel) u16 {
         return switch (self) {
@@ -131,7 +131,7 @@ pub const ProjectionKernel = union(enum) {
         };
     }
 
-    pub fn launchMeta(self: ProjectionKernel) ops.Launch {
+    pub fn launchMeta(self: ProjectionKernel) ops.LaunchMeta {
         return switch (self) {
             .composed => |kern| kern.launchMeta(),
             inline else => |kern| types.metadata(kern).launch,
@@ -154,7 +154,7 @@ pub const GemmSm80Plan = struct {
     by_columns: u32,
     launch: types.LaunchConfig,
     tail_n: u32 = 0,
-    tail_kernel: ?types.Slots(ops.gemm.Sm80Bf16) = null,
+    tail_kernel: ?types.Slots(configs.gemm.Sm80Bf16) = null,
     tail_tiles_m: u32 = 0,
     tail_tiles_n: u32 = 0,
     tail_panel: u32 = 1,
@@ -169,7 +169,7 @@ pub const GemmFp8Kind = enum(u8) { store = 0, gated = 1, glu = 2 };
 
 pub const GemmFp8Sm89Plan = struct {
     kernel: Sm89Kernel,
-    low_rank_kernel: ?types.Slots(ops.gemm.Sm89LowRank) = null,
+    low_rank_kernel: ?types.Slots(configs.gemm.Sm89LowRank) = null,
     scaling: GemmFp8Scaling,
     kind: GemmFp8Kind,
     fast_accum: bool,
@@ -184,7 +184,7 @@ pub const GemmFp8Sm89Plan = struct {
     along_m: u32,
     launch: types.LaunchConfig,
     tail_n: u32 = 0,
-    tail_kernel: ?types.Slots(ops.gemm.Sm89Store) = null,
+    tail_kernel: ?types.Slots(configs.gemm.Sm89Store) = null,
     tail_tiles_m: u32 = 0,
     tail_tiles_n: u32 = 0,
     tail_panel: u32 = 1,
@@ -197,10 +197,10 @@ pub const GemmFp8Sm89Plan = struct {
 
 pub const GemmFp8Plan = struct {
     path: ArchPath,
-    recipe: Recipe,
+    recipe: Fp8Format,
     kernel: GemmFp8Kernel,
-    tail_kernel: ?types.Slots(ops.gemm.Sm120Store) = null, // sm120 square tail kernel if tail_bands > 0
-    reduce_kernel: ?types.Slots(ops.gemm.Reduce) = null,
+    tail_kernel: ?types.Slots(configs.gemm.Sm120Store) = null, // sm120 square tail kernel if tail_bands > 0
+    reduce_kernel: ?types.Slots(configs.gemm.Reduce) = null,
     tile_m: u32,
     tile_n: u32,
     tile_k: u32,
@@ -263,7 +263,7 @@ const Sm80Tile = struct {
     threads: u32,
 };
 
-const sm80 = ops.gemm_bf16_sm80;
+const sm80 = configs.gemm.gemm_bf16_sm80;
 
 fn toSm80Act(act: Activation) sm80.Activation {
     return switch (act) {
@@ -638,7 +638,7 @@ pub fn gemmWorkspaceBytes(dev: types.DeviceInfo, kind: GemmKind, m: u32, n: u32,
 
 const Sm89Tile = struct {
     kernel: Sm89Kernel,
-    low_rank_kernel: ?types.Slots(ops.gemm.Sm89LowRank),
+    low_rank_kernel: ?types.Slots(configs.gemm.Sm89LowRank),
     tile_m: u32,
     tile_n: u32,
     tile_k: u32,
@@ -673,7 +673,7 @@ fn sm89Tile(comptime kern: Sm89Kernel, comptime low_rank_key: ?type, comptime k_
     };
 }
 
-const sm89 = ops.gemm_fp8_sm89;
+const sm89 = configs.gemm.gemm_fp8_sm89;
 
 /// Maps `(device FP8 F32 Tensor Core rate, scaling format, fast_accum)` to the canonical
 /// `sm_89` accumulation policy. Full-rate `sm_89` uses unpromoted `QMMA.F32` (`.fast_f32`)
@@ -753,7 +753,7 @@ fn sm89Candidates(scaling: GemmFp8Scaling, accum: sm89.Accumulation, gated: bool
     unreachable;
 }
 
-fn sm89DecodeKernel(scaling: GemmFp8Scaling, activation: Activation, m: u32) types.Slots(ops.gemm.Sm89Store) {
+fn sm89DecodeKernel(scaling: GemmFp8Scaling, activation: Activation, m: u32) types.Slots(configs.gemm.Sm89Store) {
     const act = toSm89Act(activation);
     return switch (scaling) {
         .block128 => switch (act) {
@@ -849,7 +849,7 @@ fn sm89GluTiles(
     };
 }
 
-fn sm89GluCandidates(recipe: Recipe, act: GluAct, accum: sm89.Accumulation) []const Sm89Tile {
+fn sm89GluCandidates(recipe: Fp8Format, act: GluActivation, accum: sm89.Accumulation) []const Sm89Tile {
     const glu_act: sm89.GluActivation = switch (act) {
         .swiglu => .swiglu,
         .geglu_tanh => .geglu_tanh,
@@ -874,7 +874,7 @@ fn sm89GluCandidates(recipe: Recipe, act: GluAct, accum: sm89.Accumulation) []co
     unreachable;
 }
 
-fn sm89GluKernel(dev: types.DeviceInfo, recipe: Recipe, act: GluAct, accum: sm89.Accumulation, m: u32, cols: u32, k: u32) types.Slots(ops.gemm.Sm89Glu) {
+fn sm89GluKernel(dev: types.DeviceInfo, recipe: Fp8Format, act: GluActivation, accum: sm89.Accumulation, m: u32, cols: u32, k: u32) types.Slots(configs.gemm.Sm89Glu) {
     const scaling = recipeToSm89Scaling(recipe);
     const candidates = sm89GluCandidates(recipe, act, accum);
     const sms = @max(@as(u32, 1), dev.sm_count);
@@ -897,8 +897,8 @@ fn sm89GluKernel(dev: types.DeviceInfo, recipe: Recipe, act: GluAct, accum: sm89
 
 pub fn selectGemmFp8GluSm89(
     dev: types.DeviceInfo,
-    recipe: Recipe,
-    act: GluAct,
+    recipe: Fp8Format,
+    act: GluActivation,
     fast_accum: bool,
     allow_stream_k: bool,
     m: u32,
@@ -1110,7 +1110,7 @@ pub fn selectGemmFp8Sm89(
     // running the narrow N-tail with a smaller pure-DP tile (reading A hot from L2, zero redundant
     // B reads, zero extra workspace).
     var tail_n: u32 = 0;
-    var tail_kernel: ?types.Slots(ops.gemm.Sm89Store) = null;
+    var tail_kernel: ?types.Slots(configs.gemm.Sm89Store) = null;
     var tail_tiles_m: u32 = 0;
     var tail_tiles_n: u32 = 0;
     var tail_panel: u32 = 1;
@@ -1223,8 +1223,8 @@ fn partialCount(tiles: u32, k_blocks: u32, ctas: u32) u32 {
     return total;
 }
 
-pub fn decodeReduceKernel(recipe: Recipe, epilogue: ReduceEpilogue) types.Slots(ops.gemm.Reduce) {
-    const reduce = ops.gemm_decode_reduce;
+pub fn decodeReduceKernel(recipe: Fp8Format, epilogue: ReduceEpilogue) types.Slots(configs.gemm.Reduce) {
+    const reduce = configs.gemm.gemm_decode_reduce;
     return switch (recipe) {
         inline else => |r| switch (epilogue) {
             inline else => |e| types.slot(reduce.Key(@field(reduce.Recipe, @tagName(r)), e)),
@@ -1232,7 +1232,7 @@ pub fn decodeReduceKernel(recipe: Recipe, epilogue: ReduceEpilogue) types.Slots(
     };
 }
 
-fn recipeToSm89Scaling(recipe: Recipe) GemmFp8Scaling {
+fn recipeToSm89Scaling(recipe: Fp8Format) GemmFp8Scaling {
     return switch (recipe) {
         .mxfp8 => .mxfp8,
         .fp8_block128_e8m0, .fp8_block128_f32 => .block128,
@@ -1240,22 +1240,22 @@ fn recipeToSm89Scaling(recipe: Recipe) GemmFp8Scaling {
     };
 }
 
-fn decodeSm90Kernel(recipe: Recipe, token_tile: u32, has_bias: bool) types.Slots(ops.gemm.Sm90Decode) {
-    const cfg = ops.gemm_decode_sm90;
+fn decodeSm90Kernel(recipe: Fp8Format, token_tile: u32, has_bias: bool) types.Slots(configs.gemm.Sm90Decode) {
+    const cfg = configs.gemm.gemm_decode_sm90;
     inline for (cfg.variants) |v| {
-        if (recipe == @field(Recipe, @tagName(v.recipe)) and token_tile == v.tokens and has_bias == (v.epilogue == .bias))
+        if (recipe == @field(Fp8Format, @tagName(v.recipe)) and token_tile == v.tokens and has_bias == (v.epilogue == .bias))
             return types.slot(cfg.Key(v));
     }
     unreachable;
 }
 
-fn gemmFp8Sm90StoreKernel(recipe: Recipe, has_bias: bool, fast_accum: bool) types.Slots(ops.gemm.Sm90Store) {
-    const cfg = ops.gemm_fp8_sm90;
+fn gemmFp8Sm90StoreKernel(recipe: Fp8Format, has_bias: bool, fast_accum: bool) types.Slots(configs.gemm.Sm90Store) {
+    const cfg = configs.gemm.gemm_fp8_sm90;
     const want_ep: cfg.Epilogue = if (has_bias) .bias else .store;
     const want_promoted = !(recipe == .fp8_rowwise and !has_bias and fast_accum);
     inline for (cfg.variants) |v| {
         if (comptime !v.glu() and !v.split_tail and v.consumers == 2) {
-            if (recipe == @field(Recipe, @tagName(v.recipe)) and v.epilogue == want_ep and v.promoted == want_promoted) {
+            if (recipe == @field(Fp8Format, @tagName(v.recipe)) and v.epilogue == want_ep and v.promoted == want_promoted) {
                 return types.slot(cfg.Key(v));
             }
         }
@@ -1263,11 +1263,11 @@ fn gemmFp8Sm90StoreKernel(recipe: Recipe, has_bias: bool, fast_accum: bool) type
     unreachable;
 }
 
-fn gemmFp8Sm90SplitKernel(recipe: Recipe) types.Slots(ops.gemm.Sm90Split) {
-    const cfg = ops.gemm_fp8_sm90;
+fn gemmFp8Sm90SplitKernel(recipe: Fp8Format) types.Slots(configs.gemm.Sm90Split) {
+    const cfg = configs.gemm.gemm_fp8_sm90;
     inline for (cfg.variants) |v| {
         if (comptime v.split_tail) {
-            if (recipe == @field(Recipe, @tagName(v.recipe))) {
+            if (recipe == @field(Fp8Format, @tagName(v.recipe))) {
                 return types.slot(cfg.Key(v));
             }
         }
@@ -1275,10 +1275,10 @@ fn gemmFp8Sm90SplitKernel(recipe: Recipe) types.Slots(ops.gemm.Sm90Split) {
     unreachable;
 }
 
-fn decodeSm100Kernel(recipe: Recipe, token_tile: u32) types.Slots(ops.gemm.Sm100Decode) {
-    const cfg = ops.gemm_decode_sm100;
+fn decodeSm100Kernel(recipe: Fp8Format, token_tile: u32) types.Slots(configs.gemm.Sm100Decode) {
+    const cfg = configs.gemm.gemm_decode_sm100;
     inline for (cfg.recipes) |r| {
-        const format = if (r == .fp8_block128) .fp8_block128_e8m0 else @field(Recipe, @tagName(r));
+        const format = if (r == .fp8_block128) .fp8_block128_e8m0 else @field(Fp8Format, @tagName(r));
         if (recipe == format) {
             inline for (cfg.token_tiles) |t| if (t == token_tile) return types.slot(cfg.Key(r, t));
         }
@@ -1286,8 +1286,8 @@ fn decodeSm100Kernel(recipe: Recipe, token_tile: u32) types.Slots(ops.gemm.Sm100
     unreachable;
 }
 
-fn gemmFp8Sm100Kernel(recipe: Recipe, transpose_a: bool, has_low_rank: bool) GemmFp8Kernel {
-    const cfg = ops.gemm_fp8_sm100;
+fn gemmFp8Sm100Kernel(recipe: Fp8Format, transpose_a: bool, has_low_rank: bool) GemmFp8Kernel {
+    const cfg = configs.gemm.gemm_fp8_sm100;
     if (transpose_a) return .{ .sm100_store = types.slot(cfg.Key(.mxfp8, .gemm_tn)) };
     if (has_low_rank) return .{ .sm100_low_rank = types.slot(cfg.Key(.mxfp8, .gemm_low_rank)) };
     return .{ .sm100_store = switch (recipe) {
@@ -1298,8 +1298,8 @@ fn gemmFp8Sm100Kernel(recipe: Recipe, transpose_a: bool, has_low_rank: bool) Gem
     } };
 }
 
-fn decodeSm120Kernel(recipe: Recipe, token_tile: u32) types.Slots(ops.gemm.Sm120Decode) {
-    const cfg = ops.gemm_decode_sm120;
+fn decodeSm120Kernel(recipe: Fp8Format, token_tile: u32) types.Slots(configs.gemm.Sm120Decode) {
+    const cfg = configs.gemm.gemm_decode_sm120;
     inline for (cfg.token_tiles) |t| {
         if (t == token_tile) return switch (recipe) {
             inline else => |r| types.slot(cfg.Key(@field(cfg.Recipe, @tagName(r)), t)),
@@ -1308,23 +1308,23 @@ fn decodeSm120Kernel(recipe: Recipe, token_tile: u32) types.Slots(ops.gemm.Sm120
     unreachable;
 }
 
-fn gemmFp8Sm120WideKernel(recipe: Recipe, has_low_rank: bool) GemmFp8Kernel {
-    const cfg = ops.gemm_fp8_sm120;
+fn gemmFp8Sm120WideKernel(recipe: Fp8Format, has_low_rank: bool) GemmFp8Kernel {
+    const cfg = configs.gemm.gemm_fp8_sm120;
     if (has_low_rank) return .{ .sm120_low_rank = types.slot(cfg.lowRankKernelKey(cfg.wide)) };
     return .{ .sm120_store = switch (recipe) {
         inline else => |r| types.slot(cfg.Key(@field(cfg.Recipe, @tagName(r)), cfg.wide)),
     } };
 }
 
-fn gemmFp8Sm120SplitKernel(recipe: Recipe) types.Slots(ops.gemm.Sm120Split) {
-    const cfg = ops.gemm_fp8_sm120;
+fn gemmFp8Sm120SplitKernel(recipe: Fp8Format) types.Slots(configs.gemm.Sm120Split) {
+    const cfg = configs.gemm.gemm_fp8_sm120;
     return switch (recipe) {
         inline else => |r| types.slot(cfg.splitKernelKey(@field(cfg.Recipe, @tagName(r)), cfg.wide)),
     };
 }
 
-fn gemmFp8Sm120SquareStoreKernel(recipe: Recipe) types.Slots(ops.gemm.Sm120Store) {
-    const cfg = ops.gemm_fp8_sm120;
+fn gemmFp8Sm120SquareStoreKernel(recipe: Fp8Format) types.Slots(configs.gemm.Sm120Store) {
+    const cfg = configs.gemm.gemm_fp8_sm120;
     return switch (recipe) {
         inline else => |r| types.slot(cfg.Key(@field(cfg.Recipe, @tagName(r)), cfg.square)),
     };
@@ -1351,7 +1351,7 @@ fn sm120TailCost(bands: u32, wide_cols: u32, sq_cols: u32, sms: u32, tail: u32) 
     return @as(f64, @floatFromInt(w_waves)) + 0.56 * @as(f64, @floatFromInt(s_waves)) + if (tail > 0) @as(f64, 0.1) else 0.0;
 }
 
-pub fn fromSm89(s89: GemmFp8Sm89Plan, recipe: Recipe, has_low_rank: bool) GemmFp8Plan {
+pub fn fromSm89(s89: GemmFp8Sm89Plan, recipe: Fp8Format, has_low_rank: bool) GemmFp8Plan {
     const kern: GemmFp8Kernel = if (has_low_rank)
         .{ .sm89_low_rank = s89.low_rank_kernel.? }
     else switch (s89.kernel) {
@@ -1377,7 +1377,7 @@ pub fn fromSm89(s89: GemmFp8Sm89Plan, recipe: Recipe, has_low_rank: bool) GemmFp
     };
 }
 
-fn decodePlan(path: ArchPath, recipe: Recipe, epilogue: ReduceEpilogue, kern: GemmFp8Kernel, tiles: u32, blocks: u32, ctas: u32) GemmFp8Plan {
+fn decodePlan(path: ArchPath, recipe: Fp8Format, epilogue: ReduceEpilogue, kern: GemmFp8Kernel, tiles: u32, blocks: u32, ctas: u32) GemmFp8Plan {
     const kl = kern.launchMeta();
     const reduce = hasSharedTiles(tiles, blocks, ctas);
     const ws: u64 = if (reduce) @as(u64, ctas) * 2 * kl.tile_n * kl.tile_m * @sizeOf(f32) else 0;
@@ -1419,7 +1419,7 @@ fn decodeWorkspaceBytes(tiles: u32, blocks: u32, ctas: u32, token_tile: u32) u64
 
 fn blackwellDecode(
     comptime path: ArchPath,
-    recipe: Recipe,
+    recipe: Fp8Format,
     epilogue: ReduceEpilogue,
     sms: u32,
     m: u32,
@@ -1466,7 +1466,7 @@ fn blackwellDecode(
 
 pub fn selectGemmFp8(
     dev: types.DeviceInfo,
-    recipe: Recipe,
+    recipe: Fp8Format,
     m: u32,
     n: u32,
     padded_n: u32,
@@ -1769,12 +1769,12 @@ pub fn selectGemmFp8(
     }
 }
 
-fn gemmFp8Sm90GluKernel(recipe: Recipe, act: GluAct) types.Slots(ops.gemm.Sm90Glu) {
-    const cfg = ops.gemm_fp8_sm90;
+fn gemmFp8Sm90GluKernel(recipe: Fp8Format, act: GluActivation) types.Slots(configs.gemm.Sm90Glu) {
+    const cfg = configs.gemm.gemm_fp8_sm90;
     const ep: cfg.Epilogue = if (act == .swiglu) .swiglu else .geglu_tanh;
     inline for (cfg.variants) |v| {
         if (comptime v.glu()) {
-            if (recipe == @field(Recipe, @tagName(v.recipe)) and v.epilogue == ep) {
+            if (recipe == @field(Fp8Format, @tagName(v.recipe)) and v.epilogue == ep) {
                 return types.slot(cfg.Key(v));
             }
         }
@@ -1782,8 +1782,8 @@ fn gemmFp8Sm90GluKernel(recipe: Recipe, act: GluAct) types.Slots(ops.gemm.Sm90Gl
     unreachable;
 }
 
-fn gemmFp8Sm120GluKernel(recipe: Recipe, act: GluAct) types.Slots(ops.gemm.Sm120Glu) {
-    const cfg = ops.gemm_fp8_sm120;
+fn gemmFp8Sm120GluKernel(recipe: Fp8Format, act: GluActivation) types.Slots(configs.gemm.Sm120Glu) {
+    const cfg = configs.gemm.gemm_fp8_sm120;
     const ep: cfg.Epilogue = if (act == .swiglu) .swiglu else .geglu_tanh;
     return switch (recipe) {
         inline else => |r| switch (ep) {
@@ -1826,8 +1826,8 @@ fn fusedProjection(dev: types.DeviceInfo, gen: types.SmGen, kern: ProjectionKern
 
 pub fn selectGemmGluQuantize(
     dev: types.DeviceInfo,
-    recipe: Recipe,
-    act: GluAct,
+    recipe: Fp8Format,
+    act: GluActivation,
     m: u32,
     half: u32,
     hidden: u32,
@@ -1841,8 +1841,8 @@ pub fn selectGemmGluQuantize(
 
 pub fn selectGemmGluQuantizeEx(
     dev: types.DeviceInfo,
-    recipe: Recipe,
-    act: GluAct,
+    recipe: Fp8Format,
+    act: GluActivation,
     m: u32,
     half: u32,
     hidden: u32,
@@ -1898,9 +1898,9 @@ pub fn selectGemmGluQuantizeEx(
             else
                 null,
             .sm100 => if (recipe != .mxfp8) null else .{ .sm100_glu = if (act == .swiglu)
-                types.slot(ops.gemm_fp8_sm100.Key(.mxfp8, .gemm_glu_quantize_swiglu))
+                types.slot(configs.gemm.gemm_fp8_sm100.Key(.mxfp8, .gemm_glu_quantize_swiglu))
             else
-                types.slot(ops.gemm_fp8_sm100.Key(.mxfp8, .gemm_glu_quantize_geglu_tanh)) },
+                types.slot(configs.gemm.gemm_fp8_sm100.Key(.mxfp8, .gemm_glu_quantize_geglu_tanh)) },
             .sm120 => if (recipe == .fp8_rowwise and has_z_out) null else .{ .sm120_glu = gemmFp8Sm120GluKernel(recipe, act) },
             .sm80, .sm86, .sm89 => null,
         };
@@ -1943,7 +1943,7 @@ pub fn selectGemmMxfp8QkRmsNormRope(
             .sm89 => if (attn_dim % 256 == 0) {
                 const accum = resolveSm89Accumulation(dev, .mxfp8, fast_accum);
                 const t = comptime sm89.mxfp8_tilings[0];
-                const qkv_kern: types.Slots(ops.gemm.Sm89Qkv) = switch (accum) {
+                const qkv_kern: types.Slots(configs.gemm.Sm89Qkv) = switch (accum) {
                     .promoted => types.slot(sm89.gemmKey(.{ .scaling = .mxfp8, .accumulation = .promoted }, .qk_rms_norm_rope, .none, t)),
                     .fast_f16 => types.slot(sm89.gemmKey(.{ .scaling = .mxfp8, .accumulation = .fast_f16 }, .qk_rms_norm_rope, .none, t)),
                     .fast_f32 => unreachable,
@@ -1958,9 +1958,9 @@ pub fn selectGemmMxfp8QkRmsNormRope(
                 };
             },
             .sm100 => if (attn_dim % 128 == 0)
-                return fusedProjection(dev, gen, .{ .sm100_qkv = types.slot(ops.gemm_fp8_sm100.Key(.mxfp8, .gemm_qk_rms_norm_rope)) }, m, 3 * attn_dim, k, 0),
+                return fusedProjection(dev, gen, .{ .sm100_qkv = types.slot(configs.gemm.gemm_fp8_sm100.Key(.mxfp8, .gemm_qk_rms_norm_rope)) }, m, 3 * attn_dim, k, 0),
             .sm120 => if (attn_dim % 256 == 0)
-                return fusedProjection(dev, gen, .{ .sm120_qkv = types.slot(ops.gemm_fp8_sm120.qkRmsNormRopeKernelKey(ops.gemm_fp8_sm120.wide)) }, m, 3 * attn_dim, k, 0),
+                return fusedProjection(dev, gen, .{ .sm120_qkv = types.slot(configs.gemm.gemm_fp8_sm120.qkRmsNormRopeKernelKey(configs.gemm.gemm_fp8_sm120.wide)) }, m, 3 * attn_dim, k, 0),
             .sm80, .sm86, .sm90 => {},
         }
     }

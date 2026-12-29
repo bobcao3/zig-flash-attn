@@ -1,6 +1,6 @@
 const std = @import("std");
 const host = @import("host");
-const types = host.types;
+const types = host.device_table;
 const bind = host.layout;
 const selection = @import("root.zig").selection;
 const tensorStrides3 = @import("root.zig").tensorStrides3;

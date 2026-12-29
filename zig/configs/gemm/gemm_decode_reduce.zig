@@ -1,4 +1,5 @@
-const ops = @import("../contract.zig");
+const gemm = @import("root.zig");
+const ops = @import("../device_module.zig");
 const std = @import("std");
 
 pub const Recipe = enum { mxfp8, fp8_block128_e8m0, fp8_block128_f32, fp8_rowwise };
@@ -36,7 +37,7 @@ pub fn kernelName(comptime recipe: Recipe, comptime epilogue: Epilogue) []const 
 pub const modules: []const ops.DeviceModule = &.{.{
     .name = "gemm_decode_reduce",
 
-    .package = ops.gemm.decode_reduce,
+    .package = gemm.decode_reduce,
     .arch = 89,
     .kernels = kernels(),
 }};
@@ -48,7 +49,7 @@ fn kernels() []const ops.KernelSpec {
             list = list ++ .{ops.KernelSpec{
                 .Key = Key(@field(Recipe, recipe), @field(Epilogue, epilogue)),
                 .block = .required,
-                .Contract = ops.gemm.Reduce,
+                .KernelAbi = gemm.Reduce,
                 .launch = .{ .threads = threads, .tile_n = tile_columns, .tile_m = rows_per_work_group },
             }};
         }

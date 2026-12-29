@@ -1,10 +1,10 @@
 const std = @import("std");
 const host = @import("host");
-const types = host.types;
+const types = host.device_table;
 const bind = host.layout;
 const configs = @import("configs");
-const ops = configs.contract;
-const wire = configs.wire;
+const ops = configs.device_module;
+const kernel_abi = configs.kernel_abi;
 pub const selection = @import("selection.zig");
 
 pub const AttnFwdParams = @import("fwd.zig").AttnFwdParams;
@@ -50,14 +50,14 @@ pub fn encodeAttnMap(
     box_heads: u32,
     box_rows: u32,
     swizzle_bytes: u32,
-) !wire.TensorMap {
+) !kernel_abi.TensorMap {
     const b: u64 = if (varlen) 1 else dl.dim(0);
     const s: u64 = if (varlen) dl.dim(0) else dl.dim(1);
     const h: u64 = if (varlen) dl.dim(1) else dl.dim(2);
     const d: u64 = if (varlen) dl.dim(2) else dl.dim(3);
     const st = tensorStrides3(dl, varlen);
     const sb: u64 = if (varlen) s * st.r else st.b;
-    return ctx.tma().encodeAttn4D(
+    return ctx.encodeTmaAttn4D(
         dl.addr(),
         b,
         s,
@@ -422,7 +422,7 @@ pub fn varlenAttnFlops(tq: u64, tk: u64, b: u64, hq: u64, d: u64, wl: i64, wr: i
     return if (wl < 0 and wr == 0) raw / 2 else raw;
 }
 
-pub fn fwdSlot(idx: u16) types.AttnSlot {
+pub fn fwdSlot(idx: u16) types.AttnFwdSlot {
     return @fromBackingInt(types.attn_modules[idx].slots[@backingInt(types.AttnKernelKind.fwd)].?);
 }
 
@@ -434,12 +434,12 @@ fn matching(comptime Role: types.AttnKernelKind, comptime Args: type) []const ty
         for (configs.attn.modules) |mod| {
             next: for (mod.kernels) |k| {
                 if (k.Key.kind != Role) continue;
-                for (list[0..count]) |c| if (c == k.Contract) continue :next;
-                for (@typeInfo(k.Contract).@"struct".field_names) |name| {
+                for (list[0..count]) |c| if (c == k.KernelAbi) continue :next;
+                for (@typeInfo(k.KernelAbi).@"struct".field_names) |name| {
                     if (Role == .fwd and configs.profiling and std.mem.eql(u8, name, "profiling_buf")) continue;
                     if (!@hasField(Args, name)) continue :next;
                 }
-                list[count] = k.Contract;
+                list[count] = k.KernelAbi;
                 count += 1;
             }
         }
@@ -452,7 +452,7 @@ pub fn submit(ctx: host.Context, idx: u16, comptime role: types.AttnKernelKind, 
     const id = types.attn_modules[idx].slots[@backingInt(role)] orelse return error.MissingKernel;
     inline for (comptime matching(role, @TypeOf(values))) |C| {
         if (std.enums.fromInt(types.Slots(C), id)) |slot| {
-            var args: wire.Host(C) = undefined;
+            var args: kernel_abi.HostArgs(C) = undefined;
             inline for (@typeInfo(C).@"struct".field_names) |name| {
                 if (comptime role == .fwd and configs.profiling and std.mem.eql(u8, name, "profiling_buf")) {
                     @field(args, name) = if (@hasField(@TypeOf(values), "profiling_buf")) values.profiling_buf else 0;

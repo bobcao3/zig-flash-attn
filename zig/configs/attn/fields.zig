@@ -1,5 +1,5 @@
 const std = @import("std");
-const wire = @import("../wire.zig");
+const kernel_abi = @import("../kernel_abi.zig");
 const cfg = @import("root.zig");
 const root_cfg = @import("../root.zig");
 pub const backward_sequence = .{
@@ -12,19 +12,19 @@ pub fn strides(comptime tensor: []const u8) [3][]const u8 {
     return .{ tensor ++ "_batch_stride", tensor ++ "_row_stride", tensor ++ "_head_stride" };
 }
 
-pub const Prepare = struct {
+pub const AttnPrepareVarlenNumBlocks = struct {
     scheduler_metadata: u64,
     cu_seqlens: u64,
     cu_seqlens_other: u64,
     num_batch: u32,
     num_block: u32,
 };
-pub const Transpose = struct {
+pub const InterSeqTranspose = struct {
     visibility_bits: u64,
     visibility_bits_t: u64,
     count: u32,
 };
-pub const Table = struct {
+pub const InterSeqBlockTable = struct {
     cu_seqlens_q: u64,
     cu_seqlens_k: u64,
     cu_visible_k: u64,
@@ -40,7 +40,7 @@ pub const Table = struct {
     window_size_right: i32,
     packing: u32,
 };
-pub const Count = struct {
+pub const InterSeqCountVisibleTokens = struct {
     visibility_bits: u64,
     visibility_bits_t: u64,
     cu_seqlens_q: u64,
@@ -49,7 +49,7 @@ pub const Count = struct {
     cu_visible_q: u64,
     count: u32,
 };
-pub const Pre = struct {
+pub const AttnBwdPreprocess = struct {
     o: u64,
     do: u64,
     lse: u64,
@@ -75,11 +75,11 @@ pub const Pre = struct {
     dk_states: u64,
     dk_state_chunks: u32,
 };
-pub const Clear = struct {
+pub const AttnBwdClear = struct {
     accumulator: u64,
     chunks: u32,
 };
-pub const Post = struct {
+pub const AttnBwdPostprocess = struct {
     dq_accum: u64,
     dq: u64,
     pivot_sum: u64,
@@ -111,7 +111,7 @@ pub const Post = struct {
     lse_head_stride: u64,
     num_batch: u32,
 };
-pub const Fix = struct {
+pub const AttnBwdFixDk = struct {
     dk_accum: u64,
     dk_states: u64,
     dk: u64,
@@ -122,7 +122,7 @@ pub const Fix = struct {
     dk_row_stride: u64,
     dk_head_stride: u64,
 };
-pub const Persistent = struct {
+pub const AttnInterSeqPersistent = struct {
     q: u64,
     k: u64,
     v: u64,
@@ -165,7 +165,7 @@ fn physical(comptime names: anytype) type {
     inline for (0..names.len) |i| {
         const n = names[i];
         fields[i] = n;
-        types[i] = if (std.mem.endsWith(u8, n, "_map")) wire.TensorMap else if (std.mem.startsWith(u8, n, "softmax_scale")) f32 else if (std.mem.startsWith(u8, n, "window_size_")) i32 else if (std.mem.startsWith(u8, n, "num_") or std.mem.startsWith(u8, n, "seqlen_") or std.mem.eql(u8, n, "qhead_per_kvhead") or std.mem.eql(u8, n, "l2_bytes") or std.mem.eql(u8, n, "o_accum_warps")) u32 else u64;
+        types[i] = if (std.mem.endsWith(u8, n, "_map")) kernel_abi.TensorMap else if (std.mem.startsWith(u8, n, "softmax_scale")) f32 else if (std.mem.startsWith(u8, n, "window_size_")) i32 else if (std.mem.startsWith(u8, n, "num_") or std.mem.startsWith(u8, n, "seqlen_") or std.mem.eql(u8, n, "qhead_per_kvhead") or std.mem.eql(u8, n, "l2_bytes") or std.mem.eql(u8, n, "o_accum_warps")) u32 else u64;
     }
     return @Struct(.auto, null, &fields, &types, &@splat(.{}));
 }
@@ -177,7 +177,7 @@ fn appendProfilingBuf(comptime Base: type) type {
     return @Struct(.auto, null, &names, &types, &@splat(.{}));
 }
 
-pub fn Contract(comptime inst: cfg.Instance, comptime role: cfg.AttnKernelKind) type {
+pub fn KernelAbi(comptime inst: cfg.Instance, comptime role: cfg.AttnKernelKind) type {
     const info = inst.launch;
     const sched = if (info.scheduler_metadata != 0) .{"scheduler_metadata"} else .{};
     const inter = if (info.inter_sequence != 0) .{ "visibility_bits", "window_sizes" } else .{};
@@ -192,14 +192,14 @@ pub fn Contract(comptime inst: cfg.Instance, comptime role: cfg.AttnKernelKind) 
     const pref = .{ "o", "lse", "cu_seqlens_q", "cu_seqlens_k", "seqlen_q", "seqlen_k", "qhead_per_kvhead", "softmax_scale_log2", "window_size_left", "window_size_right" };
     const tma_tail = .{ "num_m_blocks", "num_head", "num_batch" } ++ strides("o") ++ .{ "lse_batch_stride", "lse_head_stride" };
     return switch (role) {
-        .fwd_prepare, .bwd_prepare => Prepare,
-        .bwd_clear => Clear,
-        .bwd_preprocess => Pre,
-        .bwd_postprocess => Post,
-        .bwd_fix_dk => Fix,
-        .inter_seq_transpose => Transpose,
-        .inter_seq_count => Count,
-        .inter_seq_block_table => Table,
+        .fwd_prepare, .bwd_prepare => AttnPrepareVarlenNumBlocks,
+        .bwd_clear => AttnBwdClear,
+        .bwd_preprocess => AttnBwdPreprocess,
+        .bwd_postprocess => AttnBwdPostprocess,
+        .bwd_fix_dk => AttnBwdFixDk,
+        .inter_seq_transpose => InterSeqTranspose,
+        .inter_seq_count => InterSeqCountVisibleTokens,
+        .inter_seq_block_table => InterSeqBlockTable,
         .fwd => switch (inst.source) {
             .flash_fwd_sm80 => physical(.{ "q", "k", "v" } ++ pref ++ strides("q") ++ strides("k") ++ strides("v") ++ strides("o") ++ end ++ sched ++
                 (if (info.split_kv != 0) .{ "o_accum", "split_counters", "num_splits", "o_accum_warps" } else .{}) ++ inter ++
@@ -207,14 +207,14 @@ pub fn Contract(comptime inst: cfg.Instance, comptime role: cfg.AttnKernelKind) 
             .flash_fwd_sm120 => physical(maps ++ pref ++ strides("o") ++ end ++ sched ++ l2 ++ prof),
             .flash_fwd_sm90 => physical(maps ++ pref ++ tma_tail ++ .{"tile_count_semaphore"} ++ sched ++ l2 ++ prof),
             .flash_fwd_sm100 => physical(maps ++ .{"o_map"} ++ pref ++ tma_tail ++ sched ++ l2 ++ prof),
-            .flash_fwd_persistent_sm80 => appendProfilingBuf(Persistent),
+            .flash_fwd_persistent_sm80 => appendProfilingBuf(AttnInterSeqPersistent),
             else => blk: {
-                const f = @typeInfo(Persistent).@"struct";
+                const f = @typeInfo(AttnInterSeqPersistent).@"struct";
                 var names: [f.field_names.len][]const u8 = undefined;
                 var types: [names.len]type = undefined;
                 for (f.field_names, f.field_types, 0..) |n, T, i| {
                     names[i] = if (i < 3) n ++ "_map" else n;
-                    types[i] = if (i < 3) wire.TensorMap else T;
+                    types[i] = if (i < 3) kernel_abi.TensorMap else T;
                 }
                 break :blk appendProfilingBuf(@Struct(.auto, null, &names, &types, &@splat(.{})));
             },

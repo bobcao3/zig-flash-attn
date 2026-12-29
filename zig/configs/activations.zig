@@ -1,10 +1,10 @@
-const ops = @import("contract.zig");
+const ops = @import("device_module.zig");
 const std = @import("std");
-const wire = @import("wire.zig");
+const kernel_abi = @import("kernel_abi.zig");
 pub const GluBlock = struct {
-    z: wire.Read(@Vector(4, u32)),
-    codes: wire.Write(@Vector(4, u32)),
-    scales: wire.KeyedWrite,
+    z: kernel_abi.Read(@Vector(4, u32)),
+    codes: kernel_abi.Write(@Vector(4, u32)),
+    scales: kernel_abi.KeyedWrite,
     rows: u32,
     padded: u32,
     hidden: u32,
@@ -16,8 +16,8 @@ pub const GluBlock = struct {
     limit: f32,
 };
 pub const GluRow = struct {
-    z: wire.Read(@Vector(4, u32)),
-    out: wire.Write(@Vector(4, u32)),
+    z: kernel_abi.Read(@Vector(4, u32)),
+    out: kernel_abi.Write(@Vector(4, u32)),
     rows: u32,
     padded: u32,
     hidden: u32,
@@ -27,9 +27,9 @@ pub const GluRow = struct {
     limit: f32,
 };
 pub const GluRowQuant = struct {
-    z: wire.Read(@Vector(4, u32)),
-    codes: wire.Write(@Vector(4, u32)),
-    scales: wire.Write(f32),
+    z: kernel_abi.Read(@Vector(4, u32)),
+    codes: kernel_abi.Write(@Vector(4, u32)),
+    scales: kernel_abi.Write(f32),
     padded: u32,
     hidden: u32,
     z_row_stride: u32,
@@ -38,26 +38,26 @@ pub const GluRowQuant = struct {
     limit: f32,
 };
 pub const GluBackward = struct {
-    dh: wire.Read(u32),
-    z: wire.Read(u32),
-    dz: wire.Write(u32),
-    dz_q: wire.OptionalWrite(u16),
-    s_dz: wire.OptionalWrite(u8),
-    h: wire.OptionalWrite(u32),
+    dh: kernel_abi.Read(u32),
+    z: kernel_abi.Read(u32),
+    dz: kernel_abi.Write(u32),
+    dz_q: kernel_abi.OptionalWrite(u16),
+    s_dz: kernel_abi.OptionalWrite(u8),
+    h: kernel_abi.OptionalWrite(u32),
     rows: u32,
     hidden: u32,
     gate_first: u32,
     limit: f32,
 };
 pub const GluOperands = struct {
-    dh: wire.Read(u32),
-    z: wire.Read(u32),
-    dz_rw: wire.Write(u16),
-    s_dz_rw: wire.Write(u8),
-    dz_cw: wire.Write(u16),
-    s_dz_cw: wire.Write(u8),
-    h_cw: wire.Write(u16),
-    s_h_cw: wire.Write(u8),
+    dh: kernel_abi.Read(u32),
+    z: kernel_abi.Read(u32),
+    dz_rw: kernel_abi.Write(u16),
+    s_dz_rw: kernel_abi.Write(u8),
+    dz_cw: kernel_abi.Write(u16),
+    s_dz_cw: kernel_abi.Write(u8),
+    h_cw: kernel_abi.Write(u16),
+    s_h_cw: kernel_abi.Write(u8),
     rows: u32,
     hidden: u32,
     padded: u32,
@@ -144,7 +144,7 @@ pub const glu_quantize = struct {
                 list = list ++ .{ops.KernelSpec{
                     .Key = Key(format, activation),
                     .block = .required,
-                    .Contract = switch (format) {
+                    .KernelAbi = switch (format) {
                         .mxfp8, .block128_e8m0, .block128_f32 => GluBlock,
                         .rowwise => GluRow,
                         .rowwise_one_pass_narrow, .rowwise_one_pass_mid, .rowwise_one_pass => GluRowQuant,
@@ -157,7 +157,7 @@ pub const glu_quantize = struct {
     }
 };
 pub const glu_bwd = struct {
-    pub const Activation = ops.glu_quantize.Activation;
+    pub const Activation = glu_quantize.Activation;
 
     pub const threads = 128;
     pub const operands_threads = 256;
@@ -201,7 +201,7 @@ pub const glu_bwd = struct {
                     .Key = Key(outputs, activation),
                     .block = .required,
                     .min_blocks = if (outputs == .operands) 4 else null,
-                    .Contract = if (outputs == .operands) GluOperands else GluBackward,
+                    .KernelAbi = if (outputs == .operands) GluOperands else GluBackward,
                     .launch = .{ .threads = if (outputs == .operands) operands_threads else threads },
                 }};
             }

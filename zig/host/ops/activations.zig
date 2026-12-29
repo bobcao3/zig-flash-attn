@@ -1,38 +1,30 @@
 const std = @import("std");
 const host = @import("host");
-const types = host.types;
+const types = host.device_table;
 const bind = host.layout;
 const configs = @import("configs");
-const ops = configs.contract;
-const wire = configs.wire;
+const ops = configs.device_module;
+const kernel_abi = configs.kernel_abi;
 pub const selection = struct {
-    pub const GluFormat = enum(i64) {
-        mxfp8 = 0,
-        fp8_block128_e8m0 = 1,
-        fp8_block128_f32 = 2,
-        fp8_rowwise = 3,
-    };
+    pub const Fp8Format = ops.Fp8Format;
 
-    pub const GluAct = enum(i64) {
-        swiglu = 0,
-        geglu_tanh = 1,
-    };
+    pub const GluActivation = ops.GluActivation;
 
     pub const GluBwdMode = enum {
         mxfp8_operands,
         bf16,
     };
 
-    pub const glu_threads: u32 = ops.glu_quantize.threads;
-    pub const glu_narrow_row_threads: u32 = ops.glu_quantize.narrow_row_threads;
-    pub const glu_chunk_values: u64 = ops.glu_quantize.chunk_values;
-    pub const glu_row_chunks: u64 = ops.glu_quantize.row_chunks;
+    pub const glu_threads: u32 = configs.activations.glu_quantize.threads;
+    pub const glu_narrow_row_threads: u32 = configs.activations.glu_quantize.narrow_row_threads;
+    pub const glu_chunk_values: u64 = configs.activations.glu_quantize.chunk_values;
+    pub const glu_row_chunks: u64 = configs.activations.glu_quantize.row_chunks;
     pub const glu_one_pass_narrow_max_hidden: u64 = glu_narrow_row_threads * glu_chunk_values; // 2048
     pub const glu_one_pass_mid_max_hidden: u64 = glu_threads * glu_chunk_values; // 4096
     pub const glu_one_pass_max_hidden: u64 = glu_threads * glu_row_chunks * glu_chunk_values; // 24576
 
-    pub const glu_bwd_threads: u32 = ops.glu_bwd.threads;
-    pub const glu_bwd_operands_threads: u32 = ops.glu_bwd.operands_threads;
+    pub const glu_bwd_threads: u32 = configs.activations.glu_bwd.threads;
+    pub const glu_bwd_operands_threads: u32 = configs.activations.glu_bwd.operands_threads;
 
     pub const atom_rows: u64 = @import("quantize").selection.atom_rows;
     pub const atom_blocks: u64 = @import("quantize").selection.atom_blocks;
@@ -40,8 +32,8 @@ pub const selection = struct {
     pub const block128_tile: u64 = @import("quantize").selection.block128_tile;
 
     pub const GluBwdKernel = union(enum) {
-        bf16: types.Slots(ops.activations.GluBackward),
-        operands: types.Slots(ops.activations.GluOperands),
+        bf16: types.Slots(configs.activations.GluBackward),
+        operands: types.Slots(configs.activations.GluOperands),
 
         pub inline fn id(self: @This()) u16 {
             return switch (self) {
@@ -62,9 +54,9 @@ pub const selection = struct {
     };
 
     pub const GluQuantizeKernel = union(enum) {
-        block: types.Slots(ops.activations.GluBlock),
-        row: types.Slots(ops.activations.GluRow),
-        row_quant: types.Slots(ops.activations.GluRowQuant),
+        block: types.Slots(configs.activations.GluBlock),
+        row: types.Slots(configs.activations.GluRow),
+        row_quant: types.Slots(configs.activations.GluRowQuant),
 
         pub inline fn id(self: @This()) u16 {
             return switch (self) {
@@ -78,7 +70,7 @@ pub const selection = struct {
             };
         }
 
-        pub inline fn launchMeta(self: @This()) types.OpsLaunch {
+        pub inline fn launchMeta(self: @This()) types.LaunchMeta {
             return switch (self) {
                 inline else => |k| types.metadata(k).launch,
             };
@@ -92,32 +84,32 @@ pub const selection = struct {
         workspace_bytes: u64 = 0,
     };
 
-    fn gluBlockKernel(comptime format: ops.glu_quantize.Format, act: GluAct) types.Slots(ops.activations.GluBlock) {
+    fn gluBlockKernel(comptime format: configs.activations.glu_quantize.Format, act: GluActivation) types.Slots(configs.activations.GluBlock) {
         return switch (act) {
-            inline else => |a| types.slot(ops.glu_quantize.Key(format, @field(ops.glu_quantize.Activation, @tagName(a)))),
+            inline else => |a| types.slot(configs.activations.glu_quantize.Key(format, @field(configs.activations.glu_quantize.Activation, @tagName(a)))),
         };
     }
 
-    fn gluRowKernel(act: GluAct) types.Slots(ops.activations.GluRow) {
+    fn gluRowKernel(act: GluActivation) types.Slots(configs.activations.GluRow) {
         return switch (act) {
-            inline else => |a| types.slot(ops.glu_quantize.Key(.rowwise, @field(ops.glu_quantize.Activation, @tagName(a)))),
+            inline else => |a| types.slot(configs.activations.glu_quantize.Key(.rowwise, @field(configs.activations.glu_quantize.Activation, @tagName(a)))),
         };
     }
 
-    fn gluRowQuantKernel(comptime format: ops.glu_quantize.Format, act: GluAct) types.Slots(ops.activations.GluRowQuant) {
+    fn gluRowQuantKernel(comptime format: configs.activations.glu_quantize.Format, act: GluActivation) types.Slots(configs.activations.GluRowQuant) {
         return switch (act) {
-            inline else => |a| types.slot(ops.glu_quantize.Key(format, @field(ops.glu_quantize.Activation, @tagName(a)))),
+            inline else => |a| types.slot(configs.activations.glu_quantize.Key(format, @field(configs.activations.glu_quantize.Activation, @tagName(a)))),
         };
     }
 
-    fn rowwiseOnePassKind(act: GluAct, hidden: u64) ?ops.glu_quantize.Format {
+    fn rowwiseOnePassKind(act: GluActivation, hidden: u64) ?configs.activations.glu_quantize.Format {
         if (hidden <= glu_one_pass_narrow_max_hidden) return .rowwise_one_pass_narrow;
         if (hidden <= glu_one_pass_mid_max_hidden) return .rowwise_one_pass_mid;
         if (act == .swiglu and hidden <= glu_one_pass_max_hidden) return .rowwise_one_pass;
         return null;
     }
 
-    pub fn gluQuantizeWorkspaceBytes(format: GluFormat, act: GluAct, rows: u64, hidden: u64) u64 {
+    pub fn gluQuantizeWorkspaceBytes(format: Fp8Format, act: GluActivation, rows: u64, hidden: u64) u64 {
         if (format == .fp8_rowwise and rowwiseOnePassKind(act, hidden) == null) {
             return rows * hidden * @sizeOf(u16);
         }
@@ -126,8 +118,8 @@ pub const selection = struct {
 
     pub fn selectGluQuantize(
         dev: types.DeviceInfo,
-        format: GluFormat,
-        act: GluAct,
+        format: Fp8Format,
+        act: GluActivation,
         rows: u64,
         padded: u64,
         hidden: u64,
@@ -165,7 +157,7 @@ pub const selection = struct {
             .fp8_rowwise => if (one_pass) |kind| switch (kind) {
                 .rowwise_one_pass_narrow => .{ .row_quant = gluRowQuantKernel(.rowwise_one_pass_narrow, act) },
                 .rowwise_one_pass_mid => .{ .row_quant = gluRowQuantKernel(.rowwise_one_pass_mid, act) },
-                .rowwise_one_pass => .{ .row_quant = types.slot(ops.glu_quantize.Key(.rowwise_one_pass, .swiglu)) },
+                .rowwise_one_pass => .{ .row_quant = types.slot(configs.activations.glu_quantize.Key(.rowwise_one_pass, .swiglu)) },
                 else => unreachable,
             } else .{ .row = gluRowKernel(act) },
         };
@@ -181,7 +173,7 @@ pub const selection = struct {
     pub fn selectGluBwd(
         dev: types.DeviceInfo,
         mode: GluBwdMode,
-        act: GluAct,
+        act: GluActivation,
         rows: u64,
         hidden: u64,
     ) !Plan {
@@ -196,11 +188,11 @@ pub const selection = struct {
         return .{
             .kernel = switch (act) {
                 inline else => |a| blk: {
-                    const activation = @field(ops.glu_bwd.Activation, @tagName(a));
+                    const activation = @field(configs.activations.glu_bwd.Activation, @tagName(a));
                     break :blk if (operands)
-                        .{ .operands = types.slot(ops.glu_bwd.Key(.operands, activation)) }
+                        .{ .operands = types.slot(configs.activations.glu_bwd.Key(.operands, activation)) }
                     else
-                        .{ .bf16 = types.slot(ops.glu_bwd.Key(.bf16, activation)) };
+                        .{ .bf16 = types.slot(configs.activations.glu_bwd.Key(.bf16, activation)) };
                 },
             },
             .launch = .{
@@ -217,8 +209,8 @@ pub const selection = struct {
 
 pub const GluQuantizeParams = struct {
     z: bind.Tensor,
-    format: selection.GluFormat,
-    activation: selection.GluAct,
+    format: selection.Fp8Format,
+    activation: selection.GluActivation,
     gate_first: bool,
     clamp_limit: f64,
     hidden: host.Dim,
@@ -230,8 +222,8 @@ pub const GluQuantizeParams = struct {
 pub const SplitGluQuantizeParams = struct {
     z_gate: bind.Tensor,
     z_up: bind.Tensor,
-    format: selection.GluFormat,
-    activation: selection.GluAct,
+    format: selection.Fp8Format,
+    activation: selection.GluActivation,
     clamp_limit: f64,
     hidden: host.Dim,
     h_out: bind.MutTensor,
@@ -242,7 +234,7 @@ pub const SplitGluQuantizeParams = struct {
 pub const GluQuantizeMxfp8BwdParams = struct {
     dh: bind.Tensor,
     z: bind.Tensor,
-    activation: selection.GluAct,
+    activation: selection.GluActivation,
     gate_first: bool,
     clamp_limit: f64,
     dz_row: bind.MutTensor,
@@ -256,7 +248,7 @@ pub const GluQuantizeMxfp8BwdParams = struct {
 pub const GluBwdParams = struct {
     dh: bind.Tensor,
     z: bind.Tensor,
-    activation: selection.GluAct,
+    activation: selection.GluActivation,
     gate_first: bool,
     clamp_limit: f64,
     dz: bind.MutTensor,
@@ -298,7 +290,7 @@ const GluQuantizeWorkspace = struct {
 pub const glu_quantize = struct {
     pub const Params = GluQuantizeParams;
     pub const Workspace = GluQuantizeWorkspace;
-    const Request = struct { format: selection.GluFormat, activation: selection.GluAct, rows: u64, padded: u64, hidden: u64, budget: u64 };
+    const Request = struct { format: selection.Fp8Format, activation: selection.GluActivation, rows: u64, padded: u64, hidden: u64, budget: u64 };
     fn select(dev: types.DeviceInfo, req: Request) !selection.GluQuantizePlan {
         return selection.selectGluQuantize(dev, req.format, req.activation, req.rows, req.padded, req.hidden, req.budget);
     }
@@ -433,8 +425,8 @@ pub const glu_quantize = struct {
         padded: u64,
         row_stride_elems: u64,
         hi_offset_elems: u64,
-        format: selection.GluFormat,
-        act: selection.GluAct,
+        format: selection.Fp8Format,
+        act: selection.GluActivation,
         gate_first: bool,
         clamp_limit: f64,
         hidden_i64: i64,
@@ -463,8 +455,8 @@ pub const glu_quantize = struct {
         padded: u64,
         row_stride_elems: u64,
         hi_offset_elems: u64,
-        format: selection.GluFormat,
-        _: selection.GluAct,
+        format: selection.Fp8Format,
+        _: selection.GluActivation,
         gate_first: bool,
         clamp_limit: f64,
         hidden_i64: i64,
@@ -590,7 +582,7 @@ pub const glu_bwd = struct {
         };
     }
 
-    pub const Exec = host.Launch(ops.activations.GluBackward);
+    pub const Exec = host.Launch(configs.activations.GluBackward);
     pub fn plan(env: host.PlanEnv, p: Params) !?Exec {
         const dh = p.dh.dl;
         const z = p.z.dl;
@@ -669,7 +661,7 @@ pub const glu_quantize_mxfp8_bwd = struct {
         };
     }
 
-    pub const Exec = host.Launch(ops.activations.GluOperands);
+    pub const Exec = host.Launch(configs.activations.GluOperands);
     pub fn plan(env: host.PlanEnv, p: Params) !?Exec {
         const dh = p.dh.dl;
         const z = p.z.dl;

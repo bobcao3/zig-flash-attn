@@ -1,4 +1,5 @@
-const ops = @import("../contract.zig");
+const gemm = @import("root.zig");
+const ops = @import("../device_module.zig");
 const std = @import("std");
 
 const raster = @import("../raster.zig");
@@ -89,11 +90,11 @@ fn kernel(comptime recipe: Recipe, comptime operation: Operation) ops.KernelSpec
     return .{
         .Key = Key(recipe, operation),
         .block = .maximum,
-        .Contract = switch (operation) {
-            .gemm, .gemm_tn => ops.gemm.Sm100Store,
-            .gemm_low_rank => ops.gemm.Sm100LowRank,
-            .gemm_glu_quantize_swiglu, .gemm_glu_quantize_geglu_tanh => ops.gemm.Sm100Glu,
-            .gemm_qk_rms_norm_rope => ops.gemm.Sm100Qkv,
+        .KernelAbi = switch (operation) {
+            .gemm, .gemm_tn => gemm.Sm100Store,
+            .gemm_low_rank => gemm.Sm100LowRank,
+            .gemm_glu_quantize_swiglu, .gemm_glu_quantize_geglu_tanh => gemm.Sm100Glu,
+            .gemm_qk_rms_norm_rope => gemm.Sm100Qkv,
         },
         .launch = .{
             .threads = threads,
@@ -109,7 +110,7 @@ fn kernel(comptime recipe: Recipe, comptime operation: Operation) ops.KernelSpec
 pub const modules: []const ops.DeviceModule = &.{.{
     .name = "gemm_fp8_sm100",
 
-    .package = ops.gemm.tcgen05,
+    .package = gemm.tcgen05,
     .arch = 100,
     .targets = &.{"sm_100f"},
     .kernels = &.{

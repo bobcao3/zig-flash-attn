@@ -272,17 +272,15 @@ pub const AttnKernelKind = enum(u8) {
     }
 };
 
-pub const vertical = true;
-const contract = @import("../contract.zig");
-const wire = @import("../wire.zig");
-const abi = @import("fields.zig");
+const dm = @import("../device_module.zig");
+const fields = @import("fields.zig");
 pub const Instance = struct { source: Source, head_dim: u32, variant_index: u16, variant_name: []const u8, launch: Launch };
-const attn = contract.DeviceImport{ .name = "attn", .path = "zig/attn/root.zig", .imports = &[_]contract.DeviceImport{ contract.hw, contract.async_hw } };
-fn device(comptime source: Source) contract.DeviceImport {
-    const pkg = contract.DeviceImport{ .name = "kernels", .path = "zig/kernels/attn/" ++ @tagName(source.family()) ++ "/root.zig", .imports = &[_]contract.DeviceImport{ contract.hw, contract.async_hw, attn } ++ switch (source.family()) {
+const attn = dm.DeviceImport{ .name = "attn", .path = "zig/attn/root.zig", .imports = &[_]dm.DeviceImport{ dm.hw, dm.async_hw } };
+fn device(comptime source: Source) dm.DeviceImport {
+    const pkg = dm.DeviceImport{ .name = "kernels", .path = "zig/kernels/attn/" ++ @tagName(source.family()) ++ "/root.zig", .imports = &[_]dm.DeviceImport{ dm.hw, dm.async_hw, attn } ++ switch (source.family()) {
         .mma_sync => .{},
-        .wgmma => .{contract.wgmma},
-        .tcgen05 => .{contract.tcgen05},
+        .wgmma => .{dm.wgmma},
+        .tcgen05 => .{dm.tcgen05},
     } };
     return .{ .name = "attention", .path = "zig/kernels/attn/body.zig", .imports = &.{ pkg, attn } };
 }
@@ -295,7 +293,7 @@ pub fn Key(comptime inst: Instance, comptime role: AttnKernelKind) type {
         }
     };
 }
-fn spec(comptime inst: Instance, comptime role: AttnKernelKind) contract.KernelSpec {
+fn spec(comptime inst: Instance, comptime role: AttnKernelKind) dm.KernelSpec {
     const info = inst.launch;
     const main = role.usesDynamicSmem();
     const threads = if (main) info.threads else switch (role) {
@@ -310,28 +308,28 @@ fn spec(comptime inst: Instance, comptime role: AttnKernelKind) contract.KernelS
         .flash_fwd_sm90 => @min(limit, 248),
         else => limit,
     };
-    return .{ .Key = Key(inst, role), .Contract = abi.Contract(inst, role), .block = .required, .max_registers = regs, .cluster = if (main and info.cluster_ctas != 0) info.cluster_ctas else null, .min_blocks = if (role == .bwd_postprocess and info.arch == 90) 8 else null, .launch = .{ .threads = threads, .shared_bytes = if (main) info.shared_bytes else 0 } };
+    return .{ .Key = Key(inst, role), .KernelAbi = fields.KernelAbi(inst, role), .block = .required, .max_registers = regs, .cluster = if (main and info.cluster_ctas != 0) info.cluster_ctas else null, .min_blocks = if (role == .bwd_postprocess and info.arch == 90) 8 else null, .launch = .{ .threads = threads, .shared_bytes = if (main) info.shared_bytes else 0 } };
 }
-pub fn deviceModule(comptime source: Source, comptime hd: u32, comptime index: usize) contract.DeviceModule {
+pub fn deviceModule(comptime source: Source, comptime hd: u32, comptime index: usize) dm.DeviceModule {
     @setEvalBranchQuota(2_000_000);
     const info = launch(source, hd, index);
     const v = variants(source, hd)[index].specialization.name();
     const inst = Instance{ .source = source, .head_dim = hd, .variant_index = @intCast(index), .variant_name = v, .launch = info };
     const bwd = std.mem.startsWith(u8, @tagName(source), "flash_bwd");
     const persistent = std.mem.startsWith(u8, @tagName(source), "flash_fwd_persistent");
-    const ks: []const contract.KernelSpec = if (bwd)
-        &[_]contract.KernelSpec{ spec(inst, .bwd), spec(inst, .bwd_preprocess) } ++
+    const ks: []const dm.KernelSpec = if (bwd)
+        &[_]dm.KernelSpec{ spec(inst, .bwd), spec(inst, .bwd_preprocess) } ++
             (if (info.dq_block_m != 0) .{spec(inst, .bwd_dq)} else .{ spec(inst, .bwd_postprocess), spec(inst, .bwd_fix_dk), spec(inst, .bwd_clear) }) ++
             (if (info.scheduler_metadata != 0) .{spec(inst, .bwd_prepare)} else .{})
     else
-        &[_]contract.KernelSpec{spec(inst, .fwd)} ++
+        &[_]dm.KernelSpec{spec(inst, .fwd)} ++
             (if (info.scheduler_metadata != 0) .{spec(inst, .fwd_prepare)} else .{}) ++
             (if (persistent or (source == .flash_fwd_sm80 and info.inter_sequence != 0)) .{ spec(inst, .inter_seq_transpose), spec(inst, .inter_seq_count), spec(inst, .inter_seq_block_table) } else .{});
     return .{ .name = std.fmt.comptimePrint("{s}{s}_hd{d}", .{ @tagName(source), v, hd }), .package = device(source), .arch = source.arch(), .kernels = ks, .attention = inst };
 }
-pub const modules: []const contract.DeviceModule = blk: {
+pub const modules: []const dm.DeviceModule = blk: {
     @setEvalBranchQuota(20_000_000);
-    var result: []const contract.DeviceModule = &.{};
+    var result: []const dm.DeviceModule = &.{};
     for (std.enums.values(Source)) |src| for (src.headDims()) |hd| for (0..variants(src, hd).len) |i| {
         result = result ++ .{deviceModule(src, hd, i)};
     };

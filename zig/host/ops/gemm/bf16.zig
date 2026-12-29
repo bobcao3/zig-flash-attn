@@ -1,4 +1,4 @@
-const types = host.types;
+const types = host.device_table;
 const std = @import("std");
 const host = @import("host");
 const bind = host.layout;

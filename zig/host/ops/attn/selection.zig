@@ -1,8 +1,8 @@
 const std = @import("std");
 const host = @import("host");
-const types = host.types;
+const types = host.device_table;
 const configs = @import("configs");
-const ops = configs.contract;
+const ops = configs.device_module;
 
 pub const DeviceInfo = types.DeviceInfo;
 pub const Source = types.Source;

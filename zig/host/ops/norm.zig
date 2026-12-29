@@ -1,12 +1,12 @@
 const std = @import("std");
 const host = @import("host");
-const types = host.types;
+const types = host.device_table;
 const bind = host.layout;
 const configs = @import("configs");
-const ops = configs.contract;
-const wire = configs.wire;
+const ops = configs.device_module;
+const kernel_abi = configs.kernel_abi;
 pub const selection = struct {
-    const norm_config = configs.ops.rms_norm;
+    const norm_config = configs.norm.rms_norm;
 
     pub const Element = norm_config.Element;
     pub const Weight = norm_config.Weight;
@@ -18,7 +18,6 @@ pub const selection = struct {
     pub const sizesOf = norm_config.sizesOf;
     pub const Key = norm_config.Key;
 
-    pub const Fp8Scaling = NormScaling;
     pub const NormScaling = enum(i64) { none = 0, tensorwise = 1, rowwise = 2, block128_f32 = 3, block128_e8m0 = 4, mxfp8 = 5, rowwise_e8m0 = 6 };
     pub const VarlenNormScaling = enum(i64) { none = 0, rowwise = 2, block128_f32 = 3, block128_e8m0 = 4, mxfp8 = 5, rowwise_e8m0 = 6 };
     pub const ResidualFp8Scaling = enum(i64) {
@@ -30,7 +29,7 @@ pub const selection = struct {
     };
 
     pub const RmsNormPlan = struct {
-        kernel: types.Slots(ops.norm.RmsNorm),
+        kernel: types.Slots(configs.norm.RmsNorm),
         instance_idx: u16,
         chunks_per_thread: u32,
         launch: types.LaunchConfig,
@@ -45,9 +44,9 @@ pub const selection = struct {
     };
 
     /// Comptime lookup table verifying every `norm_config` kernel exists in `ops_kernels`.
-    const kernel_table: [instances.len][max_sizes]?types.Slots(ops.norm.RmsNorm) = blk: {
+    const kernel_table: [instances.len][max_sizes]?types.Slots(configs.norm.RmsNorm) = blk: {
         @setEvalBranchQuota(2_000_000);
-        var table: [instances.len][max_sizes]?types.Slots(ops.norm.RmsNorm) = @splat(@splat(null));
+        var table: [instances.len][max_sizes]?types.Slots(configs.norm.RmsNorm) = @splat(@splat(null));
         for (instances, 0..) |opts, i_idx| {
             const opts_sizes = sizesOf(opts);
             for (opts_sizes, 0..) |size, s_idx| {
@@ -66,7 +65,7 @@ pub const selection = struct {
         break :blk total;
     };
 
-    pub fn lookupKernel(instance_idx: u16, size_idx: usize) types.Slots(ops.norm.RmsNorm) {
+    pub fn lookupKernel(instance_idx: u16, size_idx: usize) types.Slots(configs.norm.RmsNorm) {
         return kernel_table[instance_idx][size_idx].?;
     }
 
@@ -240,7 +239,7 @@ pub const selection = struct {
     }
 
     pub const RmsNormVarlenPlan = struct {
-        kernel: types.Slots(ops.norm.RmsNormVarlen),
+        kernel: types.Slots(configs.norm.RmsNormVarlen),
         instance_idx: u16,
         chunks_per_thread: u32,
         launch: types.LaunchConfig,
@@ -248,7 +247,7 @@ pub const selection = struct {
 
     pub fn selectRmsNormVarlen(dev: types.DeviceInfo, opts: Options, rows: u32, width: u32) !RmsNormVarlenPlan {
         @setEvalBranchQuota(2_000_000);
-        const packed_norm = configs.ops.rms_norm_varlen;
+        const packed_norm = configs.norm.rms_norm_varlen;
         const plan = try selectRmsNorm(dev, opts, rows, width);
         inline for (packed_norm.instances, 0..) |instance, i| {
             if (std.meta.eql(instance, opts)) {
@@ -267,7 +266,7 @@ pub const selection = struct {
         return error.UnsupportedOptions;
     }
 
-    pub const qk_rope_threads: u32 = configs.ops.qk_rms_norm_rope.threads;
+    pub const qk_rope_threads: u32 = configs.norm.qk_rms_norm_rope.threads;
 
     pub fn ropeWidth(rope_numel: u64, rows: u64, head_dim: u64) !u32 {
         if (rows == 0 or rope_numel == 0 or rope_numel % rows != 0) return error.InvalidRopeShape;
@@ -277,12 +276,12 @@ pub const selection = struct {
     }
 
     pub const QkRmsNormRopePlan = struct {
-        kernel: types.Slots(ops.norm.QkRope),
+        kernel: types.Slots(configs.norm.QkRope),
         launch: types.LaunchConfig,
     };
 
-    fn qkRmsNormRopeKernel(head_dim: i64) !types.Slots(ops.norm.QkRope) {
-        const cfg = configs.ops.qk_rms_norm_rope;
+    fn qkRmsNormRopeKernel(head_dim: i64) !types.Slots(configs.norm.QkRope) {
+        const cfg = configs.norm.qk_rms_norm_rope;
         inline for (cfg.head_dims) |d| {
             if (head_dim == d) return types.slot(cfg.Key(d));
         }
@@ -319,7 +318,7 @@ pub const RmsNormParams = struct {
     fp8_scale_in: ?bind.Tensor, // static scalar f32 for fp8_tensorwise
     a: f64, // fp32 scalar in (a + W)
     eps: f64,
-    fp8_scaling: selection.Fp8Scaling,
+    fp8_scaling: selection.NormScaling,
     out: bind.MutTensor,
     scales_out: ?bind.MutTensor,
 };
@@ -344,7 +343,7 @@ const RmsNormArgs = struct {
     fp8_scale_in: ?bind.Tensor,
     a: f64,
     eps: f64,
-    fp8_scaling: selection.Fp8Scaling,
+    fp8_scaling: selection.NormScaling,
     out: bind.MutTensor,
     scales_out: ?bind.MutTensor,
 };
@@ -355,7 +354,7 @@ fn rmsNormOutputLayouts(
     weight: ?@TypeOf(eval.*).TensorDescriptor,
     residual: ?@TypeOf(eval.*).TensorDescriptor,
     fp8_scale_in: ?@TypeOf(eval.*).TensorDescriptor,
-    fp8_scaling: selection.Fp8Scaling,
+    fp8_scaling: selection.NormScaling,
 ) !bind.OutputLayouts(@TypeOf(eval.*), RmsNormParams) {
     try eval.requireCuda(x);
     try eval.requireMinRank(x, 1);
@@ -750,7 +749,7 @@ fn resolveBroadcast(
     return error.ShapeMismatch;
 }
 
-const NormExec = union(enum) { packed_rows: host.Launch(ops.norm.RmsNormVarlen), dense: host.Launch(ops.norm.RmsNorm) };
+const NormExec = union(enum) { packed_rows: host.Launch(configs.norm.RmsNormVarlen), dense: host.Launch(configs.norm.RmsNorm) };
 fn planRms(env: host.PlanEnv, p: RmsNormArgs) !?NormExec {
     const x_dl = p.x.dl;
     if (!x_dl.isCuda()) return error.ExpectedCudaTensor;
@@ -1033,7 +1032,7 @@ pub const qk_rms_norm_rope = struct {
         };
     }
 
-    pub const Exec = host.Launch(ops.norm.QkRope);
+    pub const Exec = host.Launch(configs.norm.QkRope);
     pub fn plan(env: host.PlanEnv, p: Params) !?Exec {
         const z = p.z.dl;
         const qk_scales = p.qk_scales.dl;

@@ -1,35 +1,35 @@
-const ops = @import("contract.zig");
+const ops = @import("device_module.zig");
 const std = @import("std");
-const wire = @import("wire.zig");
+const kernel_abi = @import("kernel_abi.zig");
 pub const QuantizeLinear = struct {
-    input: wire.Read(@Vector(4, u32)),
+    input: kernel_abi.Read(@Vector(4, u32)),
     input_stride: u32,
-    codes: wire.Write(@Vector(2, u32)),
-    scales: wire.KeyedWrite,
+    codes: kernel_abi.Write(@Vector(2, u32)),
+    scales: kernel_abi.KeyedWrite,
     scale_stride: u32,
     rows: u32,
     width: u32,
 };
 pub const QuantizeTensor = struct {
-    input: wire.Read(@Vector(4, u32)),
+    input: kernel_abi.Read(@Vector(4, u32)),
     input_stride: u32,
-    codes: wire.Write(@Vector(2, u32)),
+    codes: kernel_abi.Write(@Vector(2, u32)),
     rows: u32,
     width: u32,
-    scale: wire.Write(f32),
+    scale: kernel_abi.Write(f32),
     amax: u64,
 };
 pub const Amax = struct {
-    input: wire.Read(@Vector(4, u32)),
+    input: kernel_abi.Read(@Vector(4, u32)),
     input_stride: u32,
     rows: u32,
     width: u32,
-    amax: wire.Write(u32),
+    amax: kernel_abi.Write(u32),
 };
 pub const QuantizeBlock = struct {
-    input: wire.Read(@Vector(4, u32)),
-    codes: wire.Write(@Vector(4, u32)),
-    scales: wire.KeyedWrite,
+    input: kernel_abi.Read(@Vector(4, u32)),
+    codes: kernel_abi.Write(@Vector(4, u32)),
+    scales: kernel_abi.KeyedWrite,
     rows: u32,
     width: u32,
     code_rows: u32,
@@ -37,31 +37,31 @@ pub const QuantizeBlock = struct {
     scale_width: u32,
 };
 pub const QuantizeTile = struct {
-    input: wire.Read(@Vector(4, u32)),
-    codes: wire.Write(@Vector(4, u32)),
-    scales: wire.KeyedWrite,
+    input: kernel_abi.Read(@Vector(4, u32)),
+    codes: kernel_abi.Write(@Vector(4, u32)),
+    scales: kernel_abi.KeyedWrite,
     width: u32,
     scale_width: u32,
 };
 pub const QuantizeRow = struct {
-    input: wire.Read(@Vector(4, u32)),
-    codes: wire.Write(@Vector(4, u32)),
-    scales: wire.Write(f32),
+    input: kernel_abi.Read(@Vector(4, u32)),
+    codes: kernel_abi.Write(@Vector(4, u32)),
+    scales: kernel_abi.Write(f32),
     rows: u32,
     width: u32,
 };
 pub const QuantizeHeld = struct {
-    input: wire.Read(@Vector(4, u32)),
-    codes: wire.Write(@Vector(4, u32)),
-    scales: wire.Write(f32),
+    input: kernel_abi.Read(@Vector(4, u32)),
+    codes: kernel_abi.Write(@Vector(4, u32)),
+    scales: kernel_abi.Write(f32),
     width: u32,
 };
 pub const QuantizeColumn = struct {
-    input: wire.KeyedRead,
-    row_codes: wire.OptionalWrite(u16),
-    row_scales: wire.OptionalWrite(u8),
-    col_codes: wire.Write(u16),
-    col_scales: wire.Write(u8),
+    input: kernel_abi.KeyedRead,
+    row_codes: kernel_abi.OptionalWrite(u16),
+    row_scales: kernel_abi.OptionalWrite(u8),
+    col_codes: kernel_abi.Write(u16),
+    col_scales: kernel_abi.Write(u8),
     rows: u32,
     width: u32,
     code_width: u32,
@@ -127,7 +127,7 @@ pub const quantize_fp8_linear = struct {
                     kernels = kernels ++ .{ops.KernelSpec{
                         .Key = Key(quantizer, element, format),
                         .block = .required,
-                        .Contract = switch (quantizer) {
+                        .KernelAbi = switch (quantizer) {
                             .block128, .tile128 => QuantizeLinear,
                             .tensorwise => QuantizeTensor,
                             .amax => Amax,
@@ -260,7 +260,7 @@ pub const quantize_fp8_swizzled = struct {
                             .mxfp8_col, .mxfp8_dual => if (ops.packed_float) 32 else if (ops.sm < 90) 40 else null,
                             else => null,
                         },
-                        .Contract = switch (quantizer) {
+                        .KernelAbi = switch (quantizer) {
                             .mxfp8, .block128 => QuantizeBlock,
                             .mxfp8_col, .mxfp8_dual => QuantizeColumn,
                             .tile128 => QuantizeTile,

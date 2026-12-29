@@ -40,7 +40,7 @@ pub const registered_ops = [_]OpBuildInfo{
 
 /// The two-view projection shares the GLU case set but has its own binding.
 pub const operators = registered_ops ++ [_]OpBuildInfo{.{ .name = "gemm_glu_quantize_views", .family = "gemm" }};
-const contract = @import("contract.zig");
+const device_module = @import("device_module.zig");
 pub const Family = struct {
     name: []const u8,
     host_source: []const u8,
@@ -62,21 +62,21 @@ pub fn operator(comptime source: type, comptime name: []const u8) type {
     if (!@hasDecl(source, name)) @compileError("missing operator " ++ name);
     return @field(source, name);
 }
-fn family(comptime name: []const u8, comptime cfg: type, comptime deps: []const []const u8) Family {
-    return .{ .name = name, .host_source = "zig/host/ops/" ++ name ++ (if (@hasDecl(cfg, "vertical")) "/root" else "") ++ ".zig", .cases_source = "tests/cases/" ++ name ++ ".zig", .family_deps = deps, .config = cfg };
+fn family(comptime name: []const u8, comptime host_source: []const u8, comptime cfg: type, comptime deps: []const []const u8) Family {
+    return .{ .name = name, .host_source = host_source, .cases_source = "tests/cases/" ++ name ++ ".zig", .family_deps = deps, .config = cfg };
 }
 pub const families = [_]Family{
-    family("moe", @import("moe.zig"), &.{ "quantize", "activations" }),
-    family("elementwise", @import("elementwise.zig"), &.{}),
-    family("norm", @import("norm.zig"), &.{"quantize"}),
-    family("quantize", @import("quantize.zig"), &.{}),
-    family("activations", @import("activations.zig"), &.{"quantize"}),
-    family("gemm", @import("gemm/root.zig"), &.{ "norm", "quantize", "activations" }),
-    family("attn", @import("attn/root.zig"), &.{}),
+    family("moe", "zig/host/ops/moe.zig", @import("moe.zig"), &.{ "quantize", "activations" }),
+    family("elementwise", "zig/host/ops/elementwise.zig", @import("elementwise.zig"), &.{}),
+    family("norm", "zig/host/ops/norm.zig", @import("norm.zig"), &.{"quantize"}),
+    family("quantize", "zig/host/ops/quantize.zig", @import("quantize.zig"), &.{}),
+    family("activations", "zig/host/ops/activations.zig", @import("activations.zig"), &.{"quantize"}),
+    family("gemm", "zig/host/ops/gemm/root.zig", @import("gemm/root.zig"), &.{ "norm", "quantize", "activations" }),
+    family("attn", "zig/host/ops/attn/root.zig", @import("attn/root.zig"), &.{}),
 };
-pub const modules: []const contract.DeviceModule = blk: {
+pub const modules: []const device_module.DeviceModule = blk: {
     @setEvalBranchQuota(30_000_000);
-    var result: []const contract.DeviceModule = &.{};
+    var result: []const device_module.DeviceModule = &.{};
     for (families) |f| result = result ++ f.config.modules;
     break :blk result;
 };

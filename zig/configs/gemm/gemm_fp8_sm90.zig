@@ -1,4 +1,5 @@
-const ops = @import("../contract.zig");
+const gemm = @import("root.zig");
+const ops = @import("../device_module.zig");
 const std = @import("std");
 
 const raster = @import("../raster.zig");
@@ -156,7 +157,7 @@ const kernels = kernels: {
         .Key = Key(variant),
         .block = .required,
         .cluster = cluster_ctas,
-        .Contract = if (variant.glu()) ops.gemm.Sm90Glu else if (variant.split_tail) ops.gemm.Sm90Split else ops.gemm.Sm90Store,
+        .KernelAbi = if (variant.glu()) gemm.Sm90Glu else if (variant.split_tail) gemm.Sm90Split else gemm.Sm90Store,
         .launch = .{
             .threads = variant.threads(),
             .shared_bytes = variant.sharedBytes(),
@@ -173,7 +174,7 @@ const kernels = kernels: {
 pub const modules: []const ops.DeviceModule = &.{.{
     .name = "gemm_fp8_sm90",
 
-    .package = ops.gemm.wgmma,
+    .package = gemm.wgmma,
     .arch = 90,
     .targets = &.{"sm_90a"},
     .kernels = kernels,

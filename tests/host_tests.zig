@@ -31,7 +31,7 @@ fn decodeE4m3Fn(byte: u8) f64 {
 }
 
 test "preshiftE4m3x4 exhaustive bit-exactness across all 256 byte values, 4 lanes, and d=0..8" {
-    const fp8_cfg = configs.ops.gemm_fp8_sm89;
+    const fp8_cfg = configs.gemm.gemm_fp8_sm89;
     const neighbor_bytes = [_]u8{ 0x00, 0x01, 0x07, 0x17, 0x18, 0x1F, 0x7E, 0x7F, 0x80, 0x81, 0x98, 0xFE, 0xFF };
     inline for (.{ 0, 1, 2, 3, 4, 5, 6, 7, 8 }) |d| {
         const shift: u4 = @intCast(d);
@@ -187,9 +187,9 @@ test "ref_compare bitwise, ulp, ulp_split, and atol_rtol" {
     try std.testing.expect(r_sub.passed);
 }
 
-test "configs.ops.raster.serpentineTile is a bijection across odd/non-divisible grids" {
+test "configs.raster.serpentineTile is a bijection across odd/non-divisible grids" {
     const alloc = std.testing.allocator;
-    const raster = configs.ops.raster;
+    const raster = configs.raster;
     const grids = [_][2]u32{
         .{ 1, 1 },
         .{ 1, 7 },
@@ -286,8 +286,8 @@ test "linear chunk counts validate in u64 before grid narrowing" {
         try std.testing.expectError(error.GridDimOverflow, host.ops.gemm.selection.selectGemmGluQuantize(DeviceInfo.synthetic(arch, 96), .mxfp8, .swiglu, 1 << 24, 1 << 24, 1 << 24, 128, false, false, unlimited_ws));
     }
     try std.testing.expectError(error.GridDimOverflow, host.ops.gemm.gemm_glu_quantize.Workspace.exactBytes(dev, .{
-        .format = host.ops.gemm.selection.Recipe.mxfp8,
-        .activation = host.ops.gemm.selection.GluAct.swiglu,
+        .format = host.ops.gemm.selection.Fp8Format.mxfp8,
+        .activation = host.ops.gemm.selection.GluActivation.swiglu,
         .m = 1 << 21,
         .half = 65536,
         .hidden = 32768,
@@ -320,7 +320,7 @@ test "unaligned N%8!=0 falls back to tiled on SM89/SM90/SM120 and is rejected on
 }
 
 test "SmGen resource table models SM80-SM121 generations distinctly and accurately" {
-    const types = host.runtime.catalog;
+    const types = host.runtime.device_table;
     try std.testing.expectEqual(@as(?types.SmGen, null), types.SmGen.fromSmArch(75));
     try std.testing.expectEqual(@as(?types.SmGen, .sm80), types.SmGen.fromSmArch(80));
     try std.testing.expectEqual(@as(?types.SmGen, .sm86), types.SmGen.fromSmArch(86));
@@ -387,7 +387,7 @@ test "Attention and QKV selector edge cases: SM120 QKV k-alignment, twoCtaHeadSp
     const dev100 = DeviceInfo.synthetic(100, 148); // slots = 74
     const facts = attn.ShapeFacts.init(false, 1, 4096, 4096, 32, 4, 128, 4096, 4096);
     const bwd_idx = try attn.selectAttnBwd(dev100, facts, attn.Window.unbounded, unlimited_ws);
-    const bwd_info = host.runtime.catalog.attn_modules[bwd_idx].launch;
+    const bwd_info = host.runtime.device_table.attn_modules[bwd_idx].launch;
     const splits = attn.twoCtaHeadSplits(dev100, bwd_info, facts, attn.Window.unbounded);
     try std.testing.expect(splits >= 1 and splits <= facts.qhead_per_kvhead);
 
@@ -397,8 +397,8 @@ test "Attention and QKV selector edge cases: SM120 QKV k-alignment, twoCtaHeadSp
         const f = attn.ShapeFacts.init(false, 2, 1024, 1024, 16, 4, 128, 1024, 1024);
         const fwd_i = try attn.selectAttnFwd(dev, f, .{ .left = -1, .right = 0 }, null, unlimited_ws);
         const bwd_i = try attn.selectAttnBwd(dev, f, .{ .left = -1, .right = 0 }, unlimited_ws);
-        try std.testing.expectEqual(dev.resources().?.attn_std_arch, host.runtime.catalog.attn_modules[fwd_i].launch.arch);
-        try std.testing.expectEqual(dev.resources().?.attn_std_arch, host.runtime.catalog.attn_modules[bwd_i].launch.arch);
+        try std.testing.expectEqual(dev.resources().?.attn_std_arch, host.runtime.device_table.attn_modules[fwd_i].launch.arch);
+        try std.testing.expectEqual(dev.resources().?.attn_std_arch, host.runtime.device_table.attn_modules[bwd_i].launch.arch);
     }
 }
 
@@ -494,7 +494,7 @@ test "pdl host parity across all op selectors" {
         try std.testing.expectEqual(expect_pdl, gb_bf16.launch.pdl);
 
         // FP8 GEMM (tiled, decode, split, and SM89 direct/fallback)
-        const recipe: gemm.Recipe = if (arch == 90) .fp8_block128_e8m0 else .mxfp8;
+        const recipe: gemm.Fp8Format = if (arch == 90) .fp8_block128_e8m0 else .mxfp8;
         const p_tiled = try gemm.selectGemmFp8(dev, recipe, 1024, 4096, 4096, 4096, false, false, false, false, false, unlimited_ws);
         try std.testing.expectEqual(expect_pdl, p_tiled.launch.pdl);
         if (p_tiled.sm89_plan) |sp| {
@@ -565,7 +565,7 @@ test "pdl host parity across all op selectors" {
     try std.testing.expectEqual(@as(i32, 6), host.runtime.driver.CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION);
 
     // FlashAttention manifest PDL parity: dense & varlen SM90/SM100 fwd enabled; SM80 fwd/bwd & SM120 fwd disabled.
-    for (host.runtime.catalog.attn_modules) |m| {
+    for (host.runtime.device_table.attn_modules) |m| {
         switch (m.source) {
             .flash_fwd_sm90, .flash_fwd_sm100, .flash_bwd_sm90 => try std.testing.expectEqual(@as(u32, 1), m.launch.pdl),
             .flash_fwd_sm80, .flash_bwd_sm80, .flash_fwd_sm120 => try std.testing.expectEqual(@as(u32, 0), m.launch.pdl),
@@ -709,7 +709,7 @@ test "strict workspace-budget enforcement across SM80/SM89/SM90/SM100/SM120 GEMM
             else => unreachable,
         };
         const dev = DeviceInfo.synthetic(arch, sms);
-        const recipe: gemm.Recipe = if (arch == 90) .fp8_block128_e8m0 else .mxfp8;
+        const recipe: gemm.Fp8Format = if (arch == 90) .fp8_block128_e8m0 else .mxfp8;
         for ([_]u32{ 1, 4, 16, 64, 128, 128 * 11, 1024, 4096 }) |m| {
             for ([_]u32{ 128, 1024, 4096, 12288 }) |n| {
                 for (budgets) |budget| {
@@ -779,7 +779,7 @@ test "strict workspace-budget enforcement across SM80/SM89/SM90/SM100/SM120 GEMM
         const dec_facts = attn.ShapeFacts.init(false, 2, 1, 8192, 16, 4, 128, 1, 8192);
         for (budgets) |budget| {
             const mod_idx = try attn.selectAttnFwd(dev, dec_facts, attn.Window.unbounded, null, budget);
-            const info = host.runtime.catalog.attn_modules[mod_idx].launch;
+            const info = host.runtime.device_table.attn_modules[mod_idx].launch;
             const bps = if (info.split_kv != 0) attn.conservativeBlocksPerSm(dev, info) else 1;
             const ws = attn.computeFwdWorkspace(dev, info, dec_facts, attn.Window.unbounded, bps, budget);
             try std.testing.expect(ws.total_bytes <= budget);
@@ -793,7 +793,7 @@ test "strict workspace-budget enforcement across SM80/SM89/SM90/SM100/SM120 GEMM
         // Varlen shape with batch >= 4: 0 B skips scheduler_metadata variant cleanly.
         const vl_facts = attn.ShapeFacts.init(true, 4, 512, 512, 8, 8, 128, 128, 128);
         const vl_mod0 = try attn.selectAttnFwd(dev, vl_facts, attn.Window.unbounded, null, 0);
-        const vl_ws0 = attn.computeFwdWorkspace(dev, host.runtime.catalog.attn_modules[vl_mod0].launch, vl_facts, attn.Window.unbounded, 1, 0);
+        const vl_ws0 = attn.computeFwdWorkspace(dev, host.runtime.device_table.attn_modules[vl_mod0].launch, vl_facts, attn.Window.unbounded, 1, 0);
         try std.testing.expectEqual(@as(u64, 0), vl_ws0.total_bytes);
         try std.testing.expect(!vl_ws0.has_sched_meta);
     }
@@ -804,7 +804,7 @@ test "strict workspace-budget enforcement across SM80/SM89/SM90/SM100/SM120 GEMM
     const sm90_facts = attn.ShapeFacts.init(false, 2, 1024, 1024, 16, 4, 128, 1024, 1024);
     try std.testing.expectError(error.WorkspaceRequired, attn.selectAttnFwd(dev90, sm90_facts, attn.Window.unbounded, null, 0));
     const sm90_mod = try attn.selectAttnFwd(dev90, sm90_facts, attn.Window.unbounded, null, 256);
-    const sm90_ws = attn.computeFwdWorkspace(dev90, host.runtime.catalog.attn_modules[sm90_mod].launch, sm90_facts, attn.Window.unbounded, 1, 256);
+    const sm90_ws = attn.computeFwdWorkspace(dev90, host.runtime.device_table.attn_modules[sm90_mod].launch, sm90_facts, attn.Window.unbounded, 1, 256);
     try std.testing.expectEqual(@as(u64, 256), sm90_ws.total_bytes);
 }
 
@@ -812,15 +812,15 @@ test "each device kernel has one typed slot, matching contract, and matching lau
     @setEvalBranchQuota(20_000_000);
     const ops_index = host.ops;
     std.testing.refAllDecls(ops_index);
-    const contract = configs.contract;
-    const kernels = host.runtime.catalog.ops_kernels;
+    const dm = configs.device_module;
+    const kernels = host.runtime.device_table.device_kernels;
     comptime var id: usize = 0;
-    comptime for (contract.modules, 0..) |m, mi| {
+    comptime for (dm.modules, 0..) |m, mi| {
         if (m.kernels.len > 16) @compileError("device module exceeds 16 entries");
         for (m.kernels) |k| {
-            const s = contract.slot(k.Key);
+            const s = dm.slot(k.Key);
             if (@backingInt(s) != id) @compileError("typed slot ID mismatch");
-            if (contract.ContractOf(@TypeOf(s)) != k.Contract) @compileError("typed slot contract mismatch");
+            if (dm.KernelAbiOf(@TypeOf(s)) != k.KernelAbi) @compileError("typed slot contract mismatch");
             if (kernels[id].module_idx != mi) @compileError("slot module index mismatch");
             if (!std.mem.eql(u8, k.Key.symbol, kernels[id].name)) @compileError("slot symbol mismatch");
             if (!std.meta.eql(k.launch, kernels[id].launch)) @compileError("slot launch metadata mismatch");

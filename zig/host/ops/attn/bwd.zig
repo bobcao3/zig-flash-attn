@@ -1,9 +1,9 @@
 const configs = @import("configs");
 const std = @import("std");
 const host = @import("host");
-const types = host.types;
+const types = host.device_table;
 const bind = host.layout;
-const wire = configs.wire;
+const kernel_abi = configs.kernel_abi;
 const selection = @import("root.zig").selection;
 const Strides3 = @import("root.zig").Strides3;
 const LseStrides = @import("root.zig").LseStrides;
@@ -679,10 +679,10 @@ pub const attn_bwd = struct {
             } else {
                 // bulk_reduce == 1 (SM120, SM90, SM100 1-CTA/2-CTA hd64..128)
                 const dqa_map = if (info.dq_accum_interleave != 0)
-                    try ctx.tma().encodeDqAccum5D(dq_accum_ptr, num_head_q, ws.accum_rows_q, head_dim, info.block_m, info.dq_accum_box_columns)
+                    try ctx.encodeTmaDqAccum5D(dq_accum_ptr, num_head_q, ws.accum_rows_q, head_dim, info.block_m, info.dq_accum_box_columns)
                 else blk: {
                     const box_r: u32 = if (info.dq_accum_box_rows != 0) info.dq_accum_box_rows else info.block_m;
-                    break :blk try ctx.tma().encodeDqAccum4D(dq_accum_ptr, num_head_q, ws.accum_rows_q, head_dim, info.dq_accum_box_columns, box_r);
+                    break :blk try ctx.encodeTmaDqAccum4D(dq_accum_ptr, num_head_q, ws.accum_rows_q, head_dim, info.dq_accum_box_columns, box_r);
                 };
                 const q_map = if (row_q > 0)
                     try encodeAttnMap(ctx, q_dl, varlen, info.box_columns, 1, info.block_m, info.swizzle_bytes)
@@ -700,8 +700,8 @@ pub const attn_bwd = struct {
                     try encodeAttnMap(ctx, do_dl, varlen, info.box_columns, 1, info.block_m, info.swizzle_bytes)
                 else
                     dqa_map;
-                var dk_map: wire.TensorMap = undefined;
-                var dv_map: wire.TensorMap = undefined;
+                var dk_map: kernel_abi.TensorMap = undefined;
+                var dv_map: kernel_abi.TensorMap = undefined;
                 if (info.dkv_box_rows != 0) {
                     dk_map = if (row_k > 0)
                         try encodeAttnMap(ctx, dk_dl, varlen, info.box_columns, 1, info.dkv_box_rows, info.swizzle_bytes)

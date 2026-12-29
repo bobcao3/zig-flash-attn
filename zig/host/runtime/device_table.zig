@@ -5,8 +5,8 @@ const configs = @import("configs");
 
 pub const Source = configs.Source;
 pub const AttnLaunch = configs.Launch;
-pub const OpsModule = configs.contract.DeviceModule;
-pub const OpsLaunch = configs.ops.Launch;
+pub const DeviceModule = configs.device_module.DeviceModule;
+pub const LaunchMeta = configs.device_module.LaunchMeta;
 
 pub const MemClass = enum { hbm, gddr };
 
@@ -303,7 +303,7 @@ pub const attn_modules = blk: {
     for (configs.catalog.modules, 0..) |m, idx| {
         if (m.attention) |a| {
             entries[i] = .{ .source = a.source, .head_dim = a.head_dim, .variant_index = a.variant_index, .name = m.name ++ "", .variant_name = a.variant_name, .launch = a.launch };
-            for (m.kernels, 0..) |k, j| entries[i].slots[@backingInt(k.Key.kind)] = ops_modules[idx].kernel_start + @as(u16, @intCast(j));
+            for (m.kernels, 0..) |k, j| entries[i].slots[@backingInt(k.Key.kind)] = device_modules[idx].kernel_start + @as(u16, @intCast(j));
             i += 1;
         }
     }
@@ -318,7 +318,7 @@ pub fn findAttnModule(source: Source, head_dim: u32, variant_name: []const u8) ?
     return null;
 }
 
-pub const OpsModuleEntry = struct {
+pub const DeviceModuleEntry = struct {
     name: [:0]const u8,
     arch: u32,
     kernel_start: u16,
@@ -326,27 +326,27 @@ pub const OpsModuleEntry = struct {
     has_profiling_zones: bool,
 };
 
-pub const OpsKernelEntry = struct {
+pub const DeviceKernelEntry = struct {
     module_idx: u16,
     name: [:0]const u8,
     arch: u32,
-    launch: OpsLaunch,
+    launch: LaunchMeta,
 };
 
-pub const ops_module_count: usize = configs.ops.modules.len;
+pub const device_module_count: usize = configs.device_module.modules.len;
 
-pub const ops_kernel_count: usize = blk: {
+pub const device_kernel_count: usize = blk: {
     @setEvalBranchQuota(4_000_000);
     var total: usize = 0;
-    for (configs.ops.modules) |m| total += m.kernels.len;
+    for (configs.device_module.modules) |m| total += m.kernels.len;
     break :blk total;
 };
 
-pub const ops_modules: [ops_module_count]OpsModuleEntry = blk: {
+pub const device_modules: [device_module_count]DeviceModuleEntry = blk: {
     @setEvalBranchQuota(4_000_000);
-    var mods: [ops_module_count]OpsModuleEntry = undefined;
+    var mods: [device_module_count]DeviceModuleEntry = undefined;
     var k_cursor: usize = 0;
-    for (configs.ops.modules, 0..) |m, mi| {
+    for (configs.device_module.modules, 0..) |m, mi| {
         const has_zones = if (m.attention != null) blk_z: {
             for (m.kernels) |k| if (k.Key.kind == .fwd) break :blk_z true;
             break :blk_z false;
@@ -363,11 +363,11 @@ pub const ops_modules: [ops_module_count]OpsModuleEntry = blk: {
     break :blk mods;
 };
 
-pub const ops_kernels: [ops_kernel_count]OpsKernelEntry = blk: {
+pub const device_kernels: [device_kernel_count]DeviceKernelEntry = blk: {
     @setEvalBranchQuota(4_000_000);
-    var ks: [ops_kernel_count]OpsKernelEntry = undefined;
+    var ks: [device_kernel_count]DeviceKernelEntry = undefined;
     var k_cursor: usize = 0;
-    for (configs.ops.modules, 0..) |m, mi| {
+    for (configs.device_module.modules, 0..) |m, mi| {
         for (m.kernels) |k| {
             ks[k_cursor] = .{
                 .module_idx = @intCast(mi),
@@ -381,10 +381,10 @@ pub const ops_kernels: [ops_kernel_count]OpsKernelEntry = blk: {
     break :blk ks;
 };
 
-pub const Slots = configs.contract.Slots;
-pub const slot = configs.contract.slot;
-pub fn metadata(k: anytype) OpsKernelEntry {
-    return ops_kernels[@backingInt(k)];
+pub const Slots = configs.device_module.Slots;
+pub const slot = configs.device_module.slot;
+pub fn metadata(k: anytype) DeviceKernelEntry {
+    return device_kernels[@backingInt(k)];
 }
 pub fn ceilDiv(a: anytype, b: anytype) @TypeOf(a) {
     if (a == 0) return 0;
@@ -414,7 +414,7 @@ pub fn chunkGrid(chunks: u64, threads: u32) !u32 {
 pub fn isAligned(addr: u64, alignment: u64) bool {
     return addr % alignment == 0;
 }
-pub const AttnSlot = blk: {
+pub const AttnFwdSlot = blk: {
     @setEvalBranchQuota(4000000);
     var names: [attn_modules.len][]const u8 = undefined;
     var ids: [attn_modules.len]u16 = undefined;

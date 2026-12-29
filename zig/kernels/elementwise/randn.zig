@@ -8,7 +8,7 @@ const configs = @import("configs");
 const hw_base = @import("hw_base");
 const arch = hw_base.arch;
 const bf16 = hw_base.bf16;
-const configurations = configs.ops.randn;
+const configurations = configs.elementwise.randn;
 
 const Dtype = configurations.Dtype;
 const threads = configurations.threads;

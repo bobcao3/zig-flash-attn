@@ -1,13 +1,13 @@
 const std = @import("std");
 const host = @import("host");
-const types = host.types;
+const types = host.device_table;
 const bind = host.layout;
 const configs = @import("configs");
-const ops = configs.contract;
-const wire = configs.wire;
+const ops = configs.device_module;
+const kernel_abi = configs.kernel_abi;
 pub const selection = struct {
-    const swizzled = ops.quantize_fp8_swizzled;
-    const linear = ops.quantize_fp8_linear;
+    const swizzled = configs.quantize.quantize_fp8_swizzled;
+    const linear = configs.quantize.quantize_fp8_linear;
 
     pub const Fp8Granularity = enum(i64) {
         tensorwise = 0,
@@ -45,8 +45,8 @@ pub const selection = struct {
     pub const block128_tile: u64 = 128;
 
     pub const Mxfp8Kernel = union(enum) {
-        block: types.Slots(ops.quantize.QuantizeBlock),
-        column: types.Slots(ops.quantize.QuantizeColumn),
+        block: types.Slots(configs.quantize.QuantizeBlock),
+        column: types.Slots(configs.quantize.QuantizeColumn),
 
         pub fn id(self: Mxfp8Kernel) u16 {
             return switch (self) {
@@ -60,7 +60,7 @@ pub const selection = struct {
             };
         }
 
-        pub fn launchMeta(self: Mxfp8Kernel) ops.Launch {
+        pub fn launchMeta(self: Mxfp8Kernel) ops.LaunchMeta {
             return switch (self) {
                 inline else => |k| types.metadata(k).launch,
             };
@@ -68,12 +68,12 @@ pub const selection = struct {
     };
 
     pub const Fp8Kernel = union(enum) {
-        tensor: types.Slots(ops.quantize.QuantizeTensor),
-        linear: types.Slots(ops.quantize.QuantizeLinear),
-        block: types.Slots(ops.quantize.QuantizeBlock),
-        tile: types.Slots(ops.quantize.QuantizeTile),
-        row: types.Slots(ops.quantize.QuantizeRow),
-        held: types.Slots(ops.quantize.QuantizeHeld),
+        tensor: types.Slots(configs.quantize.QuantizeTensor),
+        linear: types.Slots(configs.quantize.QuantizeLinear),
+        block: types.Slots(configs.quantize.QuantizeBlock),
+        tile: types.Slots(configs.quantize.QuantizeTile),
+        row: types.Slots(configs.quantize.QuantizeRow),
+        held: types.Slots(configs.quantize.QuantizeHeld),
 
         pub fn id(self: Fp8Kernel) u16 {
             return switch (self) {
@@ -87,7 +87,7 @@ pub const selection = struct {
             };
         }
 
-        pub fn launchMeta(self: Fp8Kernel) ops.Launch {
+        pub fn launchMeta(self: Fp8Kernel) ops.LaunchMeta {
             return switch (self) {
                 inline else => |k| types.metadata(k).launch,
             };
@@ -102,7 +102,7 @@ pub const selection = struct {
     pub const QuantizeFp8Plan = struct {
         kernel: Fp8Kernel,
         launch: types.LaunchConfig,
-        amax_kernel: ?types.Slots(ops.quantize.Amax) = null,
+        amax_kernel: ?types.Slots(configs.quantize.Amax) = null,
         amax_launch: ?types.LaunchConfig = null,
     };
 
@@ -161,7 +161,7 @@ pub const selection = struct {
         };
     }
 
-    fn launch(meta: ops.Launch, x: u32, y: u32, pdl: bool) types.LaunchConfig {
+    fn launch(meta: ops.LaunchMeta, x: u32, y: u32, pdl: bool) types.LaunchConfig {
         return .{
             .grid = .{ x, y, 1 },
             .block = .{ meta.threads, 1, 1 },

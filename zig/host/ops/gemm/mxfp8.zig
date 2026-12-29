@@ -1,6 +1,6 @@
 const std = @import("std");
 const host = @import("host");
-const types = host.types;
+const types = host.device_table;
 const bind = host.layout;
 const selection = @import("root.zig").selection;
 const gemmFp8PlanIsSplitK = @import("root.zig").gemmFp8PlanIsSplitK;
@@ -35,7 +35,7 @@ pub const gemm_mxfp8 = struct {
     };
 
     const Request = struct {
-        format: selection.Recipe,
+        format: selection.Fp8Format,
         m: u32,
         n: u32,
         padded_n: u32,

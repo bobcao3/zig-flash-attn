@@ -1,12 +1,12 @@
-const ops = @import("../contract.zig");
-const wire = @import("../wire.zig");
+const ops = @import("../device_module.zig");
+const kernel_abi = @import("../kernel_abi.zig");
 pub const Reduce = struct {
-    partials: wire.Read(@Vector(4, f32)),
-    y: wire.Write(@Vector(2, u32)),
+    partials: kernel_abi.Read(@Vector(4, f32)),
+    y: kernel_abi.Write(@Vector(2, u32)),
     bias: u64,
-    residual: wire.OptionalRead(@Vector(2, u32)),
-    scale_a: wire.OptionalRead(f32),
-    scale_w: wire.OptionalRead(f32),
+    residual: kernel_abi.OptionalRead(@Vector(2, u32)),
+    scale_a: kernel_abi.OptionalRead(f32),
+    scale_w: kernel_abi.OptionalRead(f32),
     m: u32,
     n: u32,
     padded_n: u32,
@@ -15,8 +15,8 @@ pub const Reduce = struct {
     token_tile: u32,
 };
 pub const Sm80Bf16 = struct {
-    a: wire.Read(u16),
-    b: wire.Read(u16),
+    a: kernel_abi.Read(u16),
+    b: kernel_abi.Read(u16),
     out: u64,
     bias: u64,
     residual: u64,
@@ -35,8 +35,8 @@ pub const Sm80Bf16 = struct {
     dp_tiles: u32,
 };
 pub const Sm80F32 = struct {
-    a: wire.Read(u16),
-    b: wire.Read(u16),
+    a: kernel_abi.Read(u16),
+    b: kernel_abi.Read(u16),
     out: u64,
     bias: u64,
     partials: u64,
@@ -53,9 +53,9 @@ pub const Sm80F32 = struct {
     dp_tiles: u32,
 };
 pub const Sm80Gated = struct {
-    a: wire.Read(u16),
-    b: wire.Read(u16),
-    b_up: wire.Read(u16),
+    a: kernel_abi.Read(u16),
+    b: kernel_abi.Read(u16),
+    b_up: kernel_abi.Read(u16),
     out: u64,
     bias: u64,
     bias_up: u64,
@@ -75,11 +75,11 @@ pub const Sm80Gated = struct {
     dp_tiles: u32,
 };
 pub const Sm89Store = struct {
-    a: wire.Read(u8),
-    b: wire.Read(u8),
+    a: kernel_abi.Read(u8),
+    b: kernel_abi.Read(u8),
     scale_a: u64,
     scale_b: u64,
-    out: wire.Write(@Vector(4, u32)),
+    out: kernel_abi.Write(@Vector(4, u32)),
     bias: u64,
     residual: u64,
     workspace: u64,
@@ -101,11 +101,11 @@ pub const Sm89Store = struct {
     dp_tiles: u32,
 };
 pub const Sm89LowRank = struct {
-    a: wire.Read(u8),
-    b: wire.Read(u8),
+    a: kernel_abi.Read(u8),
+    b: kernel_abi.Read(u8),
     scale_a: u64,
     scale_b: u64,
-    out: wire.Write(@Vector(4, u32)),
+    out: kernel_abi.Write(@Vector(4, u32)),
     bias: u64,
     residual: u64,
     low: u64,
@@ -130,13 +130,13 @@ pub const Sm89LowRank = struct {
     dp_tiles: u32,
 };
 pub const Sm89Gated = struct {
-    a: wire.Read(u8),
-    gate: wire.Read(u8),
-    up: wire.Read(u8),
+    a: kernel_abi.Read(u8),
+    gate: kernel_abi.Read(u8),
+    up: kernel_abi.Read(u8),
     scale_a: u64,
     scale_gate: u64,
     scale_up: u64,
-    out: wire.Write(@Vector(4, u32)),
+    out: kernel_abi.Write(@Vector(4, u32)),
     bias_gate: u64,
     bias_up: u64,
     residual: u64,
@@ -161,9 +161,9 @@ pub const Sm89Gated = struct {
     dp_tiles: u32,
 };
 pub const Sm89Glu = struct {
-    a: wire.Read(u8),
-    gate: wire.Read(u8),
-    up: wire.Read(u8),
+    a: kernel_abi.Read(u8),
+    gate: kernel_abi.Read(u8),
+    up: kernel_abi.Read(u8),
     scale_a: u64,
     scale_gate: u64,
     scale_up: u64,
@@ -195,8 +195,8 @@ pub const Sm89Glu = struct {
     dp_tiles: u32,
 };
 pub const Sm89Qkv = struct {
-    a: wire.Read(u8),
-    b: wire.Read(u8),
+    a: kernel_abi.Read(u8),
+    b: kernel_abi.Read(u8),
     scale_a: u64,
     scale_b: u64,
     q: u64,
@@ -219,13 +219,13 @@ pub const Sm89Qkv = struct {
     dp_tiles: u32,
 };
 pub const Sm90Decode = struct {
-    w_map: wire.TensorMap,
-    a_map: wire.TensorMap,
-    y: wire.Write(u16),
-    workspace: wire.Write(f32),
+    w_map: kernel_abi.TensorMap,
+    a_map: kernel_abi.TensorMap,
+    y: kernel_abi.Write(u16),
+    workspace: kernel_abi.Write(f32),
     s_a: u64,
     s_w: u64,
-    bias: wire.Read(u16),
+    bias: kernel_abi.Read(u16),
     m: u32,
     n: u32,
     tiles: u32,
@@ -233,12 +233,12 @@ pub const Sm90Decode = struct {
     scale_blocks: u32,
 };
 pub const Sm90Store = struct {
-    a_map: wire.TensorMap,
-    b_map: wire.TensorMap,
-    y: wire.Write(u32),
+    a_map: kernel_abi.TensorMap,
+    b_map: kernel_abi.TensorMap,
+    y: kernel_abi.Write(u32),
     s_a: u64,
     s_b: u64,
-    bias: wire.Read(u32),
+    bias: kernel_abi.Read(u32),
     m: u32,
     width: u32,
     k_blocks: u32,
@@ -248,9 +248,9 @@ pub const Sm90Store = struct {
     by_columns: u32,
 };
 pub const Sm90Split = struct {
-    a_map: wire.TensorMap,
-    b_map: wire.TensorMap,
-    y: wire.Write(u32),
+    a_map: kernel_abi.TensorMap,
+    b_map: kernel_abi.TensorMap,
+    y: kernel_abi.Write(u32),
     s_a: u64,
     s_b: u64,
     partials: u64,
@@ -266,9 +266,9 @@ pub const Sm90Split = struct {
     by_columns: u32,
 };
 pub const Sm90Glu = struct {
-    a_map: wire.TensorMap,
-    b_map: wire.TensorMap,
-    codes: wire.Write(u32),
+    a_map: kernel_abi.TensorMap,
+    b_map: kernel_abi.TensorMap,
+    codes: kernel_abi.Write(u32),
     h_scales: u64,
     z: u64,
     s_a: u64,
@@ -284,17 +284,17 @@ pub const Sm90Glu = struct {
     by_columns: u32,
 };
 pub const Sm100Decode = struct {
-    weight_map: wire.TensorMap,
-    activation_map: wire.TensorMap,
-    weight_scale_map: wire.TensorMap,
-    activation_scale_map: wire.TensorMap,
-    weight_words: wire.OptionalRead(u32),
-    row_scales: wire.OptionalRead(f32),
-    column_scales: wire.OptionalRead(f32),
-    bias: wire.OptionalRead(u16),
-    residual: wire.OptionalRead(u16),
-    y: wire.Write(u16),
-    workspace: wire.OptionalWrite(f32),
+    weight_map: kernel_abi.TensorMap,
+    activation_map: kernel_abi.TensorMap,
+    weight_scale_map: kernel_abi.TensorMap,
+    activation_scale_map: kernel_abi.TensorMap,
+    weight_words: kernel_abi.OptionalRead(u32),
+    row_scales: kernel_abi.OptionalRead(f32),
+    column_scales: kernel_abi.OptionalRead(f32),
+    bias: kernel_abi.OptionalRead(u16),
+    residual: kernel_abi.OptionalRead(u16),
+    y: kernel_abi.Write(u16),
+    workspace: kernel_abi.OptionalWrite(f32),
     m: u32,
     n: u32,
     k_blocks: u32,
@@ -304,16 +304,16 @@ pub const Sm100Decode = struct {
     residual_stride: u32,
 };
 pub const Sm100Store = struct {
-    a_map: wire.TensorMap,
-    b_map: wire.TensorMap,
-    a_scale_map: wire.TensorMap,
-    b_scale_map: wire.TensorMap,
-    y_map: wire.TensorMap,
-    weight_scales: wire.OptionalRead(u32),
-    row_scales: wire.OptionalRead(f32),
-    column_scales: wire.OptionalRead(@Vector(4, f32)),
-    bias: wire.OptionalRead(@Vector(4, u32)),
-    residual: wire.OptionalRead(@Vector(4, u32)),
+    a_map: kernel_abi.TensorMap,
+    b_map: kernel_abi.TensorMap,
+    a_scale_map: kernel_abi.TensorMap,
+    b_scale_map: kernel_abi.TensorMap,
+    y_map: kernel_abi.TensorMap,
+    weight_scales: kernel_abi.OptionalRead(u32),
+    row_scales: kernel_abi.OptionalRead(f32),
+    column_scales: kernel_abi.OptionalRead(@Vector(4, f32)),
+    bias: kernel_abi.OptionalRead(@Vector(4, u32)),
+    residual: kernel_abi.OptionalRead(@Vector(4, u32)),
     rows: u32,
     width: u32,
     k_blocks: u32,
@@ -326,15 +326,15 @@ pub const Sm100Store = struct {
     by_columns: u32,
 };
 pub const Sm100LowRank = struct {
-    a_map: wire.TensorMap,
-    b_map: wire.TensorMap,
-    a_scale_map: wire.TensorMap,
-    b_scale_map: wire.TensorMap,
-    y_map: wire.TensorMap,
-    low_map: wire.TensorMap,
-    up_map: wire.TensorMap,
-    bias: wire.OptionalRead(@Vector(4, u32)),
-    residual: wire.OptionalRead(@Vector(4, u32)),
+    a_map: kernel_abi.TensorMap,
+    b_map: kernel_abi.TensorMap,
+    a_scale_map: kernel_abi.TensorMap,
+    b_scale_map: kernel_abi.TensorMap,
+    y_map: kernel_abi.TensorMap,
+    low_map: kernel_abi.TensorMap,
+    up_map: kernel_abi.TensorMap,
+    bias: kernel_abi.OptionalRead(@Vector(4, u32)),
+    residual: kernel_abi.OptionalRead(@Vector(4, u32)),
     rows: u32,
     width: u32,
     k_blocks: u32,
@@ -346,14 +346,14 @@ pub const Sm100LowRank = struct {
     by_columns: u32,
 };
 pub const Sm100Glu = struct {
-    a_map: wire.TensorMap,
-    b_map: wire.TensorMap,
-    a_scale_map: wire.TensorMap,
-    b_scale_map: wire.TensorMap,
-    z_map: wire.TensorMap,
-    codes: wire.Write(@Vector(4, u32)),
-    h_scales: wire.Write(u16),
-    z: wire.OptionalWrite(@Vector(4, u32)),
+    a_map: kernel_abi.TensorMap,
+    b_map: kernel_abi.TensorMap,
+    a_scale_map: kernel_abi.TensorMap,
+    b_scale_map: kernel_abi.TensorMap,
+    z_map: kernel_abi.TensorMap,
+    codes: kernel_abi.Write(@Vector(4, u32)),
+    h_scales: kernel_abi.Write(u16),
+    z: kernel_abi.OptionalWrite(@Vector(4, u32)),
     rows: u32,
     hidden: u32,
     k_blocks: u32,
@@ -366,15 +366,15 @@ pub const Sm100Glu = struct {
     by_columns: u32,
 };
 pub const Sm100Qkv = struct {
-    a_map: wire.TensorMap,
-    b_map: wire.TensorMap,
-    a_scale_map: wire.TensorMap,
-    b_scale_map: wire.TensorMap,
-    q: wire.Write(@Vector(4, u32)),
-    kv: wire.Write(@Vector(4, u32)),
-    z: wire.OptionalWrite(@Vector(4, u32)),
-    qk_scales: wire.Read(u16),
-    rope: wire.Read(@Vector(2, f32)),
+    a_map: kernel_abi.TensorMap,
+    b_map: kernel_abi.TensorMap,
+    a_scale_map: kernel_abi.TensorMap,
+    b_scale_map: kernel_abi.TensorMap,
+    q: kernel_abi.Write(@Vector(4, u32)),
+    kv: kernel_abi.Write(@Vector(4, u32)),
+    z: kernel_abi.OptionalWrite(@Vector(4, u32)),
+    qk_scales: kernel_abi.Read(u16),
+    rope: kernel_abi.Read(@Vector(2, f32)),
     scales_bf16: u32,
     rows: u32,
     attn_dim: u32,
@@ -387,8 +387,8 @@ pub const Sm100Qkv = struct {
     by_columns: u32,
 };
 pub const Sm120Decode = struct {
-    map_w: wire.TensorMap,
-    map_x: wire.TensorMap,
+    w_map: kernel_abi.TensorMap,
+    x_map: kernel_abi.TensorMap,
     out: u64,
     bias: u64,
     residual: u64,
@@ -402,8 +402,8 @@ pub const Sm120Decode = struct {
     ctas: u32,
 };
 pub const Sm120Store = struct {
-    map_a: wire.TensorMap,
-    map_b: wire.TensorMap,
+    a_map: kernel_abi.TensorMap,
+    b_map: kernel_abi.TensorMap,
     out: u64,
     bias: u64,
     residual: u64,
@@ -417,8 +417,8 @@ pub const Sm120Store = struct {
     by_columns: u32,
 };
 pub const Sm120Split = struct {
-    map_a: wire.TensorMap,
-    map_b: wire.TensorMap,
+    a_map: kernel_abi.TensorMap,
+    b_map: kernel_abi.TensorMap,
     out: u64,
     bias: u64,
     residual: u64,
@@ -434,8 +434,8 @@ pub const Sm120Split = struct {
     by_columns: u32,
 };
 pub const Sm120LowRank = struct {
-    map_a: wire.TensorMap,
-    map_b: wire.TensorMap,
+    a_map: kernel_abi.TensorMap,
+    b_map: kernel_abi.TensorMap,
     out: u64,
     bias: u64,
     residual: u64,
@@ -452,8 +452,8 @@ pub const Sm120LowRank = struct {
     by_columns: u32,
 };
 pub const Sm120Glu = struct {
-    map_a: wire.TensorMap,
-    map_b: wire.TensorMap,
+    a_map: kernel_abi.TensorMap,
+    b_map: kernel_abi.TensorMap,
     codes: u64,
     h_scales: u64,
     z: u64,
@@ -469,8 +469,8 @@ pub const Sm120Glu = struct {
     by_columns: u32,
 };
 pub const Sm120Qkv = struct {
-    map_a: wire.TensorMap,
-    map_b: wire.TensorMap,
+    a_map: kernel_abi.TensorMap,
+    b_map: kernel_abi.TensorMap,
     q: u64,
     kv: u64,
     z: u64,
@@ -498,7 +498,6 @@ pub const gemm_decode_sm120 = @import("gemm_decode_sm120.zig");
 pub const gemm_decode_reduce = @import("gemm_decode_reduce.zig");
 pub const modules: []const ops.DeviceModule = gemm_bf16_sm80.modules ++ gemm_fp8_sm89.modules ++ gemm_fp8_sm90.modules ++ gemm_fp8_sm100.modules ++ gemm_fp8_sm120.modules ++ gemm_decode_sm90.modules ++ gemm_decode_sm100.modules ++ gemm_decode_sm120.modules ++ gemm_decode_reduce.modules;
 
-pub const vertical = true;
 const norm = ops.DeviceImport{ .name = "norm", .path = "zig/kernels/norm/root.zig", .imports = &.{ops.hw} };
 const act = ops.DeviceImport{ .name = "activations", .path = "zig/kernels/activations/root.zig", .imports = &.{ops.hw} };
 const common = ops.DeviceImport{ .name = "gemm_common", .path = "zig/kernels/gemm/common/root.zig", .imports = &.{ ops.hw, norm } };

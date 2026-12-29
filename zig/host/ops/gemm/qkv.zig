@@ -1,6 +1,6 @@
 const std = @import("std");
 const host = @import("host");
-const types = host.types;
+const types = host.device_table;
 const bind = host.layout;
 const selection = @import("root.zig").selection;
 const gemmFp8PlanIsSplitK = @import("root.zig").gemmFp8PlanIsSplitK;
@@ -284,8 +284,8 @@ pub const gemm_mxfp8_qk_rms_norm_rope = struct {
                 const a_map = try fp8Map(ctx, p.a.dl.addr(), m, k, 128);
                 const b_map = try fp8Map(ctx, p.b.dl.addr(), 3 * dim, k, gen.resources().qkv_b_map_rows);
                 return ctx.launch(kern, choice.launch, .{
-                    .map_a = a_map,
-                    .map_b = b_map,
+                    .a_map = a_map,
+                    .b_map = b_map,
                     .q = q,
                     .kv = kv,
                     .z = z,

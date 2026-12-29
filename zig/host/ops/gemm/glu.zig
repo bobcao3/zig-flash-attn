@@ -1,6 +1,6 @@
 const std = @import("std");
 const host = @import("host");
-const types = host.types;
+const types = host.device_table;
 const bind = host.layout;
 const selection = @import("root.zig").selection;
 const gemmFp8PlanIsSplitK = @import("root.zig").gemmFp8PlanIsSplitK;
@@ -23,8 +23,8 @@ pub const GemmGluQuantizeParams = struct {
     w1: bind.Tensor,
     a_scale: bind.Tensor,
     w1_scale: bind.Tensor,
-    format: selection.Recipe,
-    activation: selection.GluAct,
+    format: selection.Fp8Format,
+    activation: selection.GluActivation,
     gate_first: bool,
     clamp_limit: f64,
     hidden: host.Dim,
@@ -47,8 +47,8 @@ fn GluProjection(comptime views: bool) type {
             a_scale: bind.Tensor,
             w1_scale: bind.Tensor,
             up_scale: bind.Tensor,
-            format: selection.Recipe,
-            activation: selection.GluAct,
+            format: selection.Fp8Format,
+            activation: selection.GluActivation,
             gate_first: bool,
             clamp_limit: f64,
             hidden: host.Dim,
@@ -63,8 +63,8 @@ fn GluProjection(comptime views: bool) type {
         };
 
         const Request = struct {
-            format: selection.Recipe,
-            act: selection.GluAct,
+            format: selection.Fp8Format,
+            act: selection.GluActivation,
             m: u32,
             half: u32,
             hidden: u32,
@@ -460,7 +460,7 @@ fn GluProjection(comptime views: bool) type {
                     const b_map = try fp8Map(ctx, b, 2 * half, k, gen.resources().glu_b_map_rows);
                     const stride = @as(u64, half) * 2;
                     const z_map = if (z != 0)
-                        try ctx.tma().encode3D(ctx.tma().DATA_TYPE_BFLOAT16, z, m, 2, half, 2 * stride, stride, 32, 1, 64, ctx.tma().SWIZZLE_128B)
+                        try ctx.encodeTma3D(host.tma.DATA_TYPE_BFLOAT16, z, m, 2, half, 2 * stride, stride, 32, 1, 64, host.tma.SWIZZLE_128B)
                     else
                         a_map;
                     try ctx.launch(kern, choice.launch, .{
@@ -489,8 +489,8 @@ fn GluProjection(comptime views: bool) type {
                     const a_map = try fp8Map(ctx, a, m, k, 128);
                     const b_map = try fp8Map(ctx, b, 2 * half, k, gen.resources().glu_b_map_rows);
                     try ctx.launch(kern, choice.launch, .{
-                        .map_a = a_map,
-                        .map_b = b_map,
+                        .a_map = a_map,
+                        .b_map = b_map,
                         .codes = codes,
                         .h_scales = scales,
                         .z = z,
@@ -514,7 +514,7 @@ fn GluProjection(comptime views: bool) type {
     };
 }
 
-fn validateGluScale(s: bind.Tensor, format: selection.Recipe, rows: u64, k: u64, input: bool) !void {
+fn validateGluScale(s: bind.Tensor, format: selection.Fp8Format, rows: u64, k: u64, input: bool) !void {
     const dl = s.dl;
     if (!dl.isCuda()) return error.ExpectedCudaTensor;
     if (format == .mxfp8 or format == .fp8_block128_e8m0) {

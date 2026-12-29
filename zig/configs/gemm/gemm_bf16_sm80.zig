@@ -1,4 +1,5 @@
-const ops = @import("../contract.zig");
+const gemm = @import("root.zig");
+const ops = @import("../device_module.zig");
 const std = @import("std");
 
 pub const Kind = enum { store_bf16, store_f32, gated };
@@ -206,7 +207,7 @@ pub fn moduleName(comptime spec: ModuleSpec) []const u8 {
     });
 }
 
-fn launch(comptime tiling: Tiling) ops.Launch {
+fn launch(comptime tiling: Tiling) ops.LaunchMeta {
     return .{
         .threads = tiling.threads(),
         .shared_bytes = tiling.sharedBytes(),
@@ -223,9 +224,9 @@ fn launch(comptime tiling: Tiling) ops.Launch {
 fn specKernels(comptime spec: ModuleSpec) []const ops.KernelSpec {
     const ts = tilingsOf(spec.kind);
     const Contract: type = switch (spec.kind) {
-        .store_bf16 => ops.gemm.Sm80Bf16,
-        .store_f32 => ops.gemm.Sm80F32,
-        .gated => ops.gemm.Sm80Gated,
+        .store_bf16 => gemm.Sm80Bf16,
+        .store_f32 => gemm.Sm80F32,
+        .gated => gemm.Sm80Gated,
     };
     var list: [ts.len + few_rows.len]ops.KernelSpec = undefined;
     var i: usize = 0;
@@ -233,7 +234,7 @@ fn specKernels(comptime spec: ModuleSpec) []const ops.KernelSpec {
         list[i] = .{
             .Key = Key(spec.kind, spec.activation, tiling),
             .block = .required,
-            .Contract = Contract,
+            .KernelAbi = Contract,
             .launch = launch(tiling),
         };
         i += 1;
@@ -242,7 +243,7 @@ fn specKernels(comptime spec: ModuleSpec) []const ops.KernelSpec {
         list[i] = .{
             .Key = fewRowsKey(spec.kind, spec.activation, shape),
             .block = .required,
-            .Contract = Contract,
+            .KernelAbi = Contract,
             .launch = .{
                 .threads = shape.threads(),
                 .shared_bytes = shape.sharedBytes(),
@@ -265,7 +266,7 @@ pub const modules: []const ops.DeviceModule = modules: {
         list[index] = .{
             .name = moduleName(spec),
 
-            .package = ops.gemm.mma_sync,
+            .package = gemm.mma_sync,
 
             .arch = 80,
             .kernels = specKernels(spec),

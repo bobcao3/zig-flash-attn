@@ -1,10 +1,10 @@
 const std = @import("std");
 const host = @import("host");
-const types = host.types;
+const types = host.device_table;
 const bind = host.layout;
 const configs = @import("configs");
-const ops = configs.contract;
-const wire = configs.wire;
+const ops = configs.device_module;
+const kernel_abi = configs.kernel_abi;
 pub const selection = @import("selection.zig");
 
 pub const GemmBf16Params = @import("bf16.zig").GemmBf16Params;
@@ -310,12 +310,12 @@ pub fn launchSm89(choice: selection.GemmFp8Sm89Plan, p: Product, epilogue: ?Gemm
     }
 }
 
-pub fn fp8Map(ctx: host.Context, addr: u64, rows: u32, cols: u32, tile_rows: u32) !wire.TensorMap {
-    return ctx.tma().encode2D(ctx.tma().DATA_TYPE_UINT8, addr, rows, cols, cols, tile_rows, 128, ctx.tma().SWIZZLE_128B);
+pub fn fp8Map(ctx: host.Context, addr: u64, rows: u32, cols: u32, tile_rows: u32) !kernel_abi.TensorMap {
+    return ctx.encodeTma2D(host.tma.DATA_TYPE_UINT8, addr, rows, cols, cols, tile_rows, 128, host.tma.SWIZZLE_128B);
 }
 
-pub fn scaleMap(ctx: host.Context, scale: bind.Tensor) !wire.TensorMap {
-    return ctx.tma().encodeScaleAtoms(scale.dl.addr(), scale.dl.nbytes() / 512);
+pub fn scaleMap(ctx: host.Context, scale: bind.Tensor) !kernel_abi.TensorMap {
+    return ctx.encodeTmaScaleAtoms(scale.dl.addr(), scale.dl.nbytes() / 512);
 }
 
 pub fn launchProduct(_: types.DeviceInfo, choice: selection.GemmFp8Plan, p: Product, ws: u64, ctx: host.Context) !void {
@@ -388,8 +388,8 @@ pub fn launchProduct(_: types.DeviceInfo, choice: selection.GemmFp8Plan, p: Prod
             const w_map = try fp8Map(ctx, b, padded_n, k, 128);
             const x_map = try fp8Map(ctx, a, m, k, choice.token_tile);
             try ctx.launch(kern, choice.launch, .{
-                .map_w = w_map,
-                .map_x = x_map,
+                .w_map = w_map,
+                .x_map = x_map,
                 .out = out,
                 .bias = bias,
                 .residual = res,
@@ -455,15 +455,15 @@ pub fn launchProduct(_: types.DeviceInfo, choice: selection.GemmFp8Plan, p: Prod
             const b_map = try fp8Map(ctx, b, padded_n, k, 128);
             const a_scale = try scaleMap(ctx, p.a_scale);
             const b_scale = try scaleMap(ctx, p.b_scale);
-            const y_map = try ctx.tma().encode2D(ctx.tma().DATA_TYPE_BFLOAT16, out, m, n, @as(u64, out_stride) * 2, 32, 64, ctx.tma().SWIZZLE_128B);
+            const y_map = try ctx.encodeTma2D(host.tma.DATA_TYPE_BFLOAT16, out, m, n, @as(u64, out_stride) * 2, 32, 64, host.tma.SWIZZLE_128B);
             const tm = types.ceilDiv(m, 256);
             const tn = types.ceilDiv(n, 256);
             const rank = lastDim(p.low.?.dl);
-            const rank_step = @import("configs").ops.gemm_fp8_sm100.rank_step;
+            const rank_step = configs.gemm.gemm_fp8_sm100.rank_step;
             if (rank == 0 or rank % rank_step != 0 or rank != lastDim(p.up.?.dl)) return error.InvalidShape;
             const stride = @as(u64, rank) * 2;
-            const low = try ctx.tma().encode2D(ctx.tma().DATA_TYPE_BFLOAT16, optAddr(p.low), m, rank, stride, 128, 64, ctx.tma().SWIZZLE_128B);
-            const up = try ctx.tma().encode2D(ctx.tma().DATA_TYPE_BFLOAT16, optAddr(p.up), n, rank, stride, 128, 64, ctx.tma().SWIZZLE_128B);
+            const low = try ctx.encodeTma2D(host.tma.DATA_TYPE_BFLOAT16, optAddr(p.low), m, rank, stride, 128, 64, host.tma.SWIZZLE_128B);
+            const up = try ctx.encodeTma2D(host.tma.DATA_TYPE_BFLOAT16, optAddr(p.up), n, rank, stride, 128, 64, host.tma.SWIZZLE_128B);
             return ctx.launch(kern, choice.launch, .{
                 .a_map = a_map,
                 .b_map = b_map,
@@ -490,7 +490,7 @@ pub fn launchProduct(_: types.DeviceInfo, choice: selection.GemmFp8Plan, p: Prod
             const b_map = if (choice.transpose_a) try fp8Map(ctx, b, k, n, 128) else try fp8Map(ctx, b, padded_n, k, 128);
             const a_scale = if (choice.recipe == .fp8_rowwise) a_map else try scaleMap(ctx, p.a_scale);
             const b_scale = if (choice.recipe == .mxfp8) try scaleMap(ctx, p.b_scale) else a_scale;
-            const y_map = try ctx.tma().encode2D(ctx.tma().DATA_TYPE_BFLOAT16, out, m, n, @as(u64, out_stride) * 2, 32, 64, ctx.tma().SWIZZLE_128B);
+            const y_map = try ctx.encodeTma2D(host.tma.DATA_TYPE_BFLOAT16, out, m, n, @as(u64, out_stride) * 2, 32, 64, host.tma.SWIZZLE_128B);
             const tm = types.ceilDiv(m, 256);
             const tn = types.ceilDiv(n, 256);
             const blocks = if (choice.recipe == .fp8_block128_e8m0) scale_blocks / 4 else if (choice.transpose_a) types.ceilDiv(m, 128) else k_blocks;
@@ -521,8 +521,8 @@ pub fn launchProduct(_: types.DeviceInfo, choice: selection.GemmFp8Plan, p: Prod
             const a_map = try fp8Map(ctx, a, m, k, 128);
             const b_map = try fp8Map(ctx, b, padded_n, k, 256);
             try ctx.launch(kern, choice.launch, .{
-                .map_a = a_map,
-                .map_b = b_map,
+                .a_map = a_map,
+                .b_map = b_map,
                 .out = out,
                 .bias = bias,
                 .residual = res,
@@ -542,8 +542,8 @@ pub fn launchProduct(_: types.DeviceInfo, choice: selection.GemmFp8Plan, p: Prod
             const a_map = try fp8Map(ctx, a, m, k, 128);
             const b_map = try fp8Map(ctx, b, padded_n, k, 256);
             return ctx.launch(kern, choice.launch, .{
-                .map_a = a_map,
-                .map_b = b_map,
+                .a_map = a_map,
+                .b_map = b_map,
                 .out = out,
                 .bias = bias,
                 .residual = res,
@@ -565,8 +565,8 @@ pub fn launchProduct(_: types.DeviceInfo, choice: selection.GemmFp8Plan, p: Prod
             const b_map = try fp8Map(ctx, b, padded_n, k, 256);
             const split_row = (choice.bands - choice.tail_bands) * 128;
             try ctx.launch(kern, choice.launch, .{
-                .map_a = a_map,
-                .map_b = b_map,
+                .a_map = a_map,
+                .b_map = b_map,
                 .out = out,
                 .bias = bias,
                 .residual = res,
@@ -596,8 +596,8 @@ pub fn launchProduct(_: types.DeviceInfo, choice: selection.GemmFp8Plan, p: Prod
                 const tail_a = try fp8Map(ctx, a + @as(u64, split_row) * k, rows, k, 128);
                 const tail_b = try fp8Map(ctx, b, padded_n, k, 128);
                 try ctx.launch(tail_kern, cfg, .{
-                    .map_a = tail_a,
-                    .map_b = tail_b,
+                    .a_map = tail_a,
+                    .b_map = tail_b,
                     .out = out + bytes,
                     .bias = bias,
                     .residual = offset(res, bytes),
@@ -786,8 +786,8 @@ test "multi-arch workspace exact <= bound for glu_quantize, gemm_glu_quantize, g
             const eval: HostEval = .{ .device = dev };
             for (ms) |m| {
                 // glu_quantize
-                for (std.enums.values(@import("activations").selection.GluFormat)) |fmt| {
-                    for (std.enums.values(@import("activations").selection.GluAct)) |act| {
+                for (std.enums.values(@import("activations").selection.Fp8Format)) |fmt| {
+                    for (std.enums.values(@import("activations").selection.GluActivation)) |act| {
                         const l = try host.resolveHostOutputLayouts(GluOp, dev, .{
                             .z = HostEval.TensorDescriptor.init(&.{ m, 2048 }, .bf16),
                             .format = fmt,
@@ -807,7 +807,7 @@ test "multi-arch workspace exact <= bound for glu_quantize, gemm_glu_quantize, g
                     }
                 }
                 // gemm_glu_quantize
-                for (std.enums.values(selection.Recipe)) |rec| {
+                for (std.enums.values(selection.Fp8Format)) |rec| {
                     for ([_]bool{ false, true }) |has_z| {
                         for ([_]bool{ false, true }) |fast| {
                             const l = try host.resolveHostOutputLayouts(GemmGluOp, dev, .{
@@ -826,7 +826,7 @@ test "multi-arch workspace exact <= bound for glu_quantize, gemm_glu_quantize, g
                             const exact = if (l.workspace) |w| try w.nbytes() else 0;
                             const bound = GemmGluOp.Workspace.boundBytes(&eval, .{
                                 .format = rec,
-                                .activation = selection.GluAct.swiglu,
+                                .activation = selection.GluActivation.swiglu,
                                 .m = m,
                                 .half = 1024,
                                 .hidden = 1024,
@@ -854,7 +854,7 @@ test "multi-arch workspace exact <= bound for glu_quantize, gemm_glu_quantize, g
                                 const v_exact = if (vl.workspace) |w| try w.nbytes() else 0;
                                 const v_bound = GemmGluViewsOp.Workspace.boundBytes(&eval, .{
                                     .format = rec,
-                                    .activation = selection.GluAct.swiglu,
+                                    .activation = selection.GluActivation.swiglu,
                                     .m = m,
                                     .half = 1024,
                                     .hidden = 1024,
@@ -955,8 +955,8 @@ test "SM80/SM89 GEMM selectors return valid bounded raster parameters across all
                             }
                         }
                     }
-                    for (std.enums.values(sel.Recipe)) |recipe| {
-                        for (std.enums.values(sel.GluAct)) |glu_act| {
+                    for (std.enums.values(sel.Fp8Format)) |recipe| {
+                        for (std.enums.values(sel.GluActivation)) |glu_act| {
                             for ([_]bool{ false, true }) |fast| {
                                 const p = try sel.selectGemmFp8GluSm89(dev, recipe, glu_act, fast, true, m, n, k, unlimited_ws);
                                 try std.testing.expect(p.panel >= 1);
@@ -995,7 +995,7 @@ test "SM80/SM89 GEMM selectors return valid bounded raster parameters across all
 
 test "sm120 gemm rasterPosition bijection, serpentine order, PDL, and split-K coverage" {
     const alloc = std.testing.allocator;
-    const raster = configs.ops.raster;
+    const raster = configs.raster;
     const max_tiles = 33 * 48;
     const seen = try alloc.alloc(bool, max_tiles);
     defer alloc.free(seen);
@@ -1170,8 +1170,8 @@ test "sm120 gemm rasterPosition bijection, serpentine order, PDL, and split-K co
 
 test "gemm_fp8_sm90 cluster-pair and gemm_fp8_sm100 serpentine rasterization bijections and L2 host plans" {
     const alloc = std.testing.allocator;
-    const sm90_cfg = configs.ops.gemm_fp8_sm90;
-    const sm100_cfg = configs.ops.gemm_fp8_sm100;
+    const sm90_cfg = configs.gemm.gemm_fp8_sm90;
+    const sm100_cfg = configs.gemm.gemm_fp8_sm100;
 
     // Cover odd, prime, non-divisible, single-row, single-col, and wide/tall grids.
     const dims = [_]u32{ 1, 2, 3, 5, 7, 8, 11, 13, 17, 25 };
@@ -1290,7 +1290,7 @@ test "GLU only fuses complete halves and preserves the padded projection in fall
     const gemm = selection;
     for ([_]u32{ 89, 90, 100, 120 }) |arch| {
         const dev = DeviceInfo.synthetic(arch, 96);
-        const recipe: gemm.Recipe = if (arch == 90) .fp8_block128_e8m0 else .mxfp8;
+        const recipe: gemm.Fp8Format = if (arch == 90) .fp8_block128_e8m0 else .mxfp8;
         for ([_]bool{ false, true }) |saved| {
             const p = try gemm.selectGemmGluQuantize(dev, recipe, .swiglu, 128, 512, 400, 1024, saved, false, unlimited_ws);
             try std.testing.expect(!p.fused);
@@ -1357,7 +1357,7 @@ test "SM89 Stream-K uses logical N for native and SM100 fallback tiling" {
 
 test "SM100 low rank handles three-step tails and rejects misaligned residual rows" {
     const gemm = selection;
-    const cfg = configs.ops.gemm_fp8_sm100;
+    const cfg = configs.gemm.gemm_fp8_sm100;
     for ([_]u32{ 16, 32, 48, 64, 112, 176 }) |rank| {
         const steps = rank / cfg.rank_step;
         var consumed: u32 = 0;
@@ -1472,8 +1472,8 @@ test "specialized GEMM epilogue dispatch selects distinct kernels for every acti
     //    dataflow order (`_glu_silu_quantize` / `_glu_gelu_tanh_quantize`).
     var glu_ids: [18]u16 = undefined;
     var idx: usize = 0;
-    for (std.enums.values(gemm.Recipe)) |recipe| {
-        for (std.enums.values(gemm.GluAct)) |glu_act| {
+    for (std.enums.values(gemm.Fp8Format)) |recipe| {
+        for (std.enums.values(gemm.GluActivation)) |glu_act| {
             const expected_glu = if (glu_act == .swiglu) "_glu_silu_quantize_" else "_glu_gelu_tanh_quantize_";
             for ([_]bool{ false, true }) |fast| {
                 const p = try gemm.selectGemmGluQuantize(dev89_consumer, recipe, glu_act, 1024, 4096, 4096, 4096, false, fast, unlimited_ws);
@@ -1545,7 +1545,7 @@ test "SM89 FP8/MXFP8 accumulation dispatch by fp8_f32_full_rate across store, ga
     try std.testing.expect(!std.mem.endsWith(u8, b128_gated_fast.kernel.name(), "_fast_accum"));
 
     // GLU on full-rate sm_89
-    for (std.enums.values(gemm.Recipe)) |recipe| {
+    for (std.enums.values(gemm.Fp8Format)) |recipe| {
         const g_prom = try gemm.selectGemmGluQuantize(full_rate, recipe, .swiglu, 4096, 4096, 4096, 4096, false, false, unlimited_ws);
         try std.testing.expect(g_prom.fused);
         try std.testing.expect(!std.mem.endsWith(u8, g_prom.kernel.name(), "_fast_accum"));
@@ -1581,7 +1581,7 @@ test "SM89 FP8/MXFP8 accumulation dispatch by fp8_f32_full_rate across store, ga
         try std.testing.expect(p_f16.fast_accum);
     }
 
-    for (std.enums.values(gemm.Recipe)) |recipe| {
+    for (std.enums.values(gemm.Fp8Format)) |recipe| {
         const g_f16 = try gemm.selectGemmGluQuantize(consumer, recipe, .swiglu, 4096, 4096, 4096, 4096, false, true, unlimited_ws);
         try std.testing.expect(g_f16.fused);
         try std.testing.expect(std.mem.endsWith(u8, g_f16.kernel.name(), "_f16_fast_accum"));
@@ -1727,7 +1727,7 @@ test "K=128 scale disambiguation, rowwise E8M0 rejection, and two-view GLU fallb
     try std.testing.expect(!p89_tail.fused and p89_tail.z_bytes == 256 * 1024 * 2);
     for ([_]u32{ 90, 100, 120 }) |arch| {
         const dev = DeviceInfo.synthetic(arch, 132);
-        const rec: gemm.Recipe = if (arch == 90) .fp8_block128_e8m0 else .mxfp8;
+        const rec: gemm.Fp8Format = if (arch == 90) .fp8_block128_e8m0 else .mxfp8;
         const p_tv = try gemm.selectGemmGluQuantizeEx(dev, rec, .swiglu, 256, 512, 512, 512, false, false, true, unlimited_ws);
         try std.testing.expect(!p_tv.fused);
         try std.testing.expectEqual(@as(u64, 256 * 1024 * 2), p_tv.z_bytes);

@@ -1,7 +1,7 @@
 //! Pure-CPU output-layout evaluation, buffer validation, and roofline work-counting
 //! primitives for `BindOp`.
 //!
-//! Imports ONLY `std` and `catalog.zig` -- zero CUDA driver, `dlopen`, or Python
+//! Imports ONLY `std` and `device_table.zig` -- zero CUDA driver, `dlopen`, or Python
 //! dependencies.
 //!
 //! - `HostLayoutEvaluator` (`is_symbolic = false`, `Extent = u64`) compiles every arithmetic
@@ -11,7 +11,7 @@
 //!   emit straight-line Python allocators into `src/zigfa/_output_allocators.py`.
 
 const std = @import("std");
-const types = @import("catalog.zig");
+const types = @import("device_table.zig");
 
 pub const DeviceInfo = types.DeviceInfo;
 
@@ -152,7 +152,7 @@ pub const ParamKind = enum {
         if (T == bool) return .bool;
         if (@typeInfo(T) == .@"enum" and @typeInfo(T).@"enum".tag_type == i64) return .int_enum;
         @compileError("Unsupported op parameter type: " ++ @typeName(T) ++
-            " (allowed: Tensor, ?Tensor, MutTensor, ?MutTensor, i64, enum(i64), f64, bool)");
+            " (allowed: Tensor, ?Tensor, MutTensor, ?MutTensor, i64, Dim, enum(i64), f64, bool)");
     }
 };
 

@@ -2,7 +2,7 @@
 //! Performs zero GPU memory allocation by design; callers own all device buffers.
 
 const std = @import("std");
-const types = @import("catalog.zig");
+const dt = @import("device_table.zig");
 
 extern "c" fn dlopen(filename: ?[*:0]const u8, flags: c_int) ?*anyopaque;
 extern "c" fn dlsym(handle: ?*anyopaque, symbol: [*:0]const u8) ?*anyopaque;
@@ -54,7 +54,7 @@ pub const CUlaunchConfig = extern struct {
     num_attrs: u32,
 };
 
-pub const CUtensorMap = @import("configs").ops.TensorMap;
+pub const CUtensorMap = @import("configs").kernel_abi.TensorMap;
 
 comptime {
     if (@alignOf(CUlaunchAttribute) != 8 or @offsetOf(CUlaunchAttribute, "value") != 8 or @sizeOf(CUlaunchAttribute) != 72)
@@ -215,7 +215,7 @@ pub fn Function(comptime Args: type) type {
 
         pub const Abi = Args;
 
-        pub fn launch(self: @This(), cfg: types.LaunchConfig, stream: CUstream, args: Args) !void {
+        pub fn launch(self: @This(), cfg: dt.LaunchConfig, stream: CUstream, args: Args) !void {
             const field_names = @typeInfo(Args).@"struct".field_names;
             var params: [field_names.len]?*anyopaque = undefined;
             inline for (field_names, 0..) |fname, i| {
@@ -230,7 +230,7 @@ pub fn Function(comptime Args: type) type {
 
 pub fn launch(
     func: CUfunction,
-    cfg: types.LaunchConfig,
+    cfg: dt.LaunchConfig,
     params: ?[*]?*anyopaque,
     stream: CUstream,
 ) !void {

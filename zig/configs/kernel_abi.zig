@@ -28,7 +28,6 @@ pub fn OptionalWrite(comptime T: type) type {
 pub const KeyedRead = Read(void);
 pub const KeyedWrite = Write(void);
 pub const KeyedOptionalWrite = OptionalWrite(void);
-pub const KeyedOptionalRead = OptionalRead(void);
 
 pub fn validate(comptime C: type) void {
     const info = @typeInfo(C).@"struct";
@@ -39,8 +38,8 @@ pub fn validate(comptime C: type) void {
         }
         switch (@typeInfo(T)) {
             .int, .float => {},
-            .@"struct" => if (T != TensorMap and !@hasDecl(T, "DevicePointer")) @compileError("invalid wire marker"),
-            else => @compileError("invalid wire type"),
+            .@"struct" => if (T != TensorMap and !@hasDecl(T, "DevicePointer")) @compileError("invalid kernel ABI marker"),
+            else => @compileError("invalid kernel ABI type"),
         }
     }
 }
@@ -55,13 +54,13 @@ fn project(comptime C: type, comptime key: anytype, comptime view: View) type {
         return @Struct(.auto, null, fields.field_names, &types, &@splat(.{}));
     }
 }
-pub fn Host(comptime C: type) type {
+pub fn HostArgs(comptime C: type) type {
     return project(C, {}, .host);
 }
-pub fn Device(comptime C: type, comptime key: anytype) type {
+pub fn DeviceParams(comptime C: type, comptime key: anytype) type {
     return project(C, key, .device);
 }
-pub fn Body(comptime C: type, comptime key: anytype) type {
+pub fn BodyArgs(comptime C: type, comptime key: anytype) type {
     return project(C, key, .body);
 }
 
@@ -70,7 +69,7 @@ pub fn Body(comptime C: type, comptime key: anytype) type {
 pub fn Entry(comptime C: type, comptime key: anytype, comptime options: std.lang.CallingConvention.NvptxKernelOptions, comptime Impl: type) type {
     comptime validate(C);
     return struct {
-        const fields = @typeInfo(Device(C, key)).@"struct";
+        const fields = @typeInfo(DeviceParams(C, key)).@"struct";
         fn Argument(comptime i: usize) type {
             return if (i < fields.field_types.len) fields.field_types[i] else void;
         }
@@ -145,7 +144,7 @@ pub fn Entry(comptime C: type, comptime key: anytype, comptime options: std.lang
                 if (comptime Argument(45) == TensorMap) &a45 else a45, if (comptime Argument(46) == TensorMap) &a46 else a46, if (comptime Argument(47) == TensorMap) &a47 else a47,
             };
 
-            var args: Body(C, key) = undefined;
+            var args: BodyArgs(C, key) = undefined;
             inline for (fields.field_names, 0..) |name, i| @field(args, name) = arguments[i];
             @call(.always_inline, Impl.run, .{args});
         }

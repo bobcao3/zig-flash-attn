@@ -4,35 +4,38 @@ const driver = @import("driver.zig");
 
 pub const CUtensorMap = driver.CUtensorMap;
 
-// CUtensorMapDataType (cuda.h)
-pub const DATA_TYPE_UINT8: i32 = 0;
-pub const DATA_TYPE_FLOAT32: i32 = 7;
-pub const DATA_TYPE_BFLOAT16: i32 = 9;
+/// Pure CUDA TMA descriptor constants (safe for planning/host without driver access).
+pub const Constants = struct {
+    // CUtensorMapDataType (cuda.h)
+    pub const DATA_TYPE_UINT8: i32 = 0;
+    pub const DATA_TYPE_FLOAT32: i32 = 7;
+    pub const DATA_TYPE_BFLOAT16: i32 = 9;
 
-// CUtensorMapInterleave
-pub const INTERLEAVE_NONE: i32 = 0;
+    // CUtensorMapInterleave
+    pub const INTERLEAVE_NONE: i32 = 0;
 
-// CUtensorMapSwizzle
-pub const SWIZZLE_NONE: i32 = 0;
-pub const SWIZZLE_32B: i32 = 1;
-pub const SWIZZLE_64B: i32 = 2;
-pub const SWIZZLE_128B: i32 = 3;
+    // CUtensorMapSwizzle
+    pub const SWIZZLE_NONE: i32 = 0;
+    pub const SWIZZLE_32B: i32 = 1;
+    pub const SWIZZLE_64B: i32 = 2;
+    pub const SWIZZLE_128B: i32 = 3;
 
-// CUtensorMapL2promotion
-pub const L2_PROMOTION_256B: i32 = 3;
+    // CUtensorMapL2promotion
+    pub const L2_PROMOTION_256B: i32 = 3;
 
-// CUtensorMapFloatOOBfill
-pub const OOB_FILL_NONE: i32 = 0;
+    // CUtensorMapFloatOOBfill
+    pub const OOB_FILL_NONE: i32 = 0;
 
-pub fn swizzleFromBytes(bytes: u32) i32 {
-    return switch (bytes) {
-        0 => SWIZZLE_NONE,
-        32 => SWIZZLE_32B,
-        64 => SWIZZLE_64B,
-        128 => SWIZZLE_128B,
-        else => SWIZZLE_128B,
-    };
-}
+    pub fn swizzleFromBytes(bytes: u32) i32 {
+        return switch (bytes) {
+            0 => SWIZZLE_NONE,
+            32 => SWIZZLE_32B,
+            64 => SWIZZLE_64B,
+            128 => SWIZZLE_128B,
+            else => SWIZZLE_128B,
+        };
+    }
+};
 
 fn encodeTiled(
     data_type: i32,
@@ -56,10 +59,10 @@ fn encodeTiled(
         global_strides,
         box_dim,
         &elem_strides,
-        INTERLEAVE_NONE,
+        Constants.INTERLEAVE_NONE,
         swizzle,
-        L2_PROMOTION_256B,
-        OOB_FILL_NONE,
+        Constants.L2_PROMOTION_256B,
+        Constants.OOB_FILL_NONE,
     );
     if (rc != driver.CUDA_SUCCESS) return error.TmaEncodeFailed;
     return map;
@@ -104,7 +107,7 @@ pub fn encode3D(
 
 /// 2D scale-atom map for SM100 tcgen05: views [num_atoms, 512] u8 as [num_atoms, 128] f32, box (1, 128), swizzle NONE.
 pub fn encodeScaleAtoms(global_addr: u64, num_atoms: u64) !CUtensorMap {
-    return encode2D(DATA_TYPE_FLOAT32, global_addr, num_atoms, 128, 512, 1, 128, SWIZZLE_NONE);
+    return encode2D(Constants.DATA_TYPE_FLOAT32, global_addr, num_atoms, 128, 512, 1, 128, Constants.SWIZZLE_NONE);
 }
 
 /// 4D BF16 attention operand (B, S, H, D) with element strides (sB, sS, sH, 1).
@@ -125,7 +128,7 @@ pub fn encodeAttn4D(
     const gdim = [4]u64{ d, h, s, b };
     const gstr = [3]u64{ sh_elems * 2, ss_elems * 2, sb_elems * 2 };
     const bdim = [4]u32{ box_cols, box_heads, box_rows, 1 };
-    return encodeTiled(DATA_TYPE_BFLOAT16, 4, global_addr, &gdim, &gstr, &bdim, swizzleFromBytes(swizzle_bytes));
+    return encodeTiled(Constants.DATA_TYPE_BFLOAT16, 4, global_addr, &gdim, &gstr, &bdim, Constants.swizzleFromBytes(swizzle_bytes));
 }
 
 /// 4D FP32 dq_accum TMA reduce map for SM120 / SM100: (1, accum_rows, H, D).
@@ -140,7 +143,7 @@ pub fn encodeDqAccum4D(
     const gdim = [4]u64{ d, h, accum_rows, 1 };
     const gstr = [3]u64{ accum_rows * d * 4, d * 4, h * accum_rows * d * 4 };
     const bdim = [4]u32{ box_cols, 1, box_rows, 1 };
-    return encodeTiled(DATA_TYPE_FLOAT32, 4, global_addr, &gdim, &gstr, &bdim, swizzleFromBytes(box_cols * 4));
+    return encodeTiled(Constants.DATA_TYPE_FLOAT32, 4, global_addr, &gdim, &gstr, &bdim, Constants.swizzleFromBytes(box_cols * 4));
 }
 
 /// 5D FP32 interleaved dq_accum TMA reduce map for SM90.
@@ -156,5 +159,5 @@ pub fn encodeDqAccum5D(
     const gdim = [5]u64{ d, 2, accum_rows, groups, h };
     const gstr = [4]u64{ 4 * d * 4, d * 4, 8 * d * 4, accum_rows * d * 4 };
     const bdim = [5]u32{ box_cols, 2, 4, groups, 1 };
-    return encodeTiled(DATA_TYPE_FLOAT32, 5, global_addr, &gdim, &gstr, &bdim, swizzleFromBytes(box_cols * 4));
+    return encodeTiled(Constants.DATA_TYPE_FLOAT32, 5, global_addr, &gdim, &gstr, &bdim, Constants.swizzleFromBytes(box_cols * 4));
 }

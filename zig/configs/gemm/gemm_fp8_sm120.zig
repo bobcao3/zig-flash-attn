@@ -1,4 +1,5 @@
-const ops = @import("../contract.zig");
+const gemm = @import("root.zig");
+const ops = @import("../device_module.zig");
 const std = @import("std");
 
 pub const Recipe = enum { mxfp8, fp8_block128_e8m0, fp8_block128_f32, fp8_rowwise };
@@ -27,7 +28,7 @@ pub const Tile = struct {
         return tile.stages * tile.stageBytes() + swizzle_alignment;
     }
 
-    fn launch(tile: Tile) ops.Launch {
+    fn launch(tile: Tile) ops.LaunchMeta {
         return .{
             .threads = tile.threads(),
             .shared_bytes = tile.sharedBytes(),
@@ -185,14 +186,14 @@ fn recipeKernels(comptime recipe: Recipe) []const ops.KernelSpec {
         list = list ++ .{ops.KernelSpec{
             .Key = Key(recipe, tile),
             .block = .required,
-            .Contract = ops.gemm.Sm120Store,
+            .KernelAbi = gemm.Sm120Store,
             .launch = tile.launch(),
         }};
         if (hasSplit(tile)) {
             list = list ++ .{ops.KernelSpec{
                 .Key = splitKernelKey(recipe, tile),
                 .block = .required,
-                .Contract = ops.gemm.Sm120Split,
+                .KernelAbi = gemm.Sm120Split,
                 .launch = tile.launch(),
             }};
         }
@@ -200,7 +201,7 @@ fn recipeKernels(comptime recipe: Recipe) []const ops.KernelSpec {
             list = list ++ .{ops.KernelSpec{
                 .Key = lowRankKernelKey(tile),
                 .block = .required,
-                .Contract = ops.gemm.Sm120LowRank,
+                .KernelAbi = gemm.Sm120LowRank,
                 .launch = tile.launch(),
             }};
         }
@@ -208,7 +209,7 @@ fn recipeKernels(comptime recipe: Recipe) []const ops.KernelSpec {
             list = list ++ .{ops.KernelSpec{
                 .Key = qkRmsNormRopeKernelKey(tile),
                 .block = .required,
-                .Contract = ops.gemm.Sm120Qkv,
+                .KernelAbi = gemm.Sm120Qkv,
                 .launch = tile.launch(),
             }};
         }
@@ -217,7 +218,7 @@ fn recipeKernels(comptime recipe: Recipe) []const ops.KernelSpec {
                 list = list ++ .{ops.KernelSpec{
                     .Key = gluKernelKey(recipe, activation, tile),
                     .block = .required,
-                    .Contract = ops.gemm.Sm120Glu,
+                    .KernelAbi = gemm.Sm120Glu,
                     .launch = tile.launch(),
                 }};
             }
@@ -232,7 +233,7 @@ pub const modules: []const ops.DeviceModule = modules: {
         list[index] = .{
             .name = std.fmt.comptimePrint("gemm_{s}_sm120", .{@tagName(recipe)}),
 
-            .package = ops.gemm.sm120,
+            .package = gemm.sm120,
 
             .arch = 120,
             .targets = &.{"sm_120f"},

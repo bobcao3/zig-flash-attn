@@ -5,7 +5,7 @@ const hw_base = @import("hw_base");
 const arch = hw_base.arch;
 const bf16 = hw_base.bf16;
 const pair = hw_base.pair;
-const moe_cfg = configs.ops.moe;
+const moe_cfg = configs.moe.moe;
 
 const Chunk = bf16.Chunk;
 const Pair = pair.Pair;

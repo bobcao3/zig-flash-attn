@@ -1,6 +1,6 @@
 const std = @import("std");
 const host = @import("host");
-const types = host.types;
+const types = host.device_table;
 const bind = host.layout;
 const selection = @import("root.zig").selection;
 const gemmFp8PlanIsSplitK = @import("root.zig").gemmFp8PlanIsSplitK;
@@ -80,7 +80,7 @@ pub const gemm_fp8 = struct {
                 }
             }
         }
-        const recipe: selection.Recipe = switch (scaling) {
+        const recipe: selection.Fp8Format = switch (scaling) {
             .rowwise, .tensorwise => .fp8_rowwise,
             .block128 => if (sa.element_type.isE8m0Compatible()) .fp8_block128_e8m0 else .fp8_block128_f32,
             .mxfp8 => .mxfp8,

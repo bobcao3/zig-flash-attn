@@ -10,7 +10,7 @@ const pair = hw_base.pair;
 
 const Chunk = bf16.Chunk;
 
-pub const Activation = configs.ops.Activation;
+pub const Activation = configs.device_module.Activation;
 
 pub inline fn activate(comptime activation: Activation, x: f32) f32 {
     return switch (activation) {

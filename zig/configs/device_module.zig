@@ -1,41 +1,20 @@
 const std = @import("std");
-const wire = @import("wire.zig");
+const kernel_abi = @import("kernel_abi.zig");
 const catalog = @import("catalog.zig");
 pub const sm = if (@import("builtin").cpu.arch.isNvptx()) std.nvptx.gpu.sm else 0;
 pub const packed_float = sm == 100 or sm == 103 or sm == 110;
-pub const TensorMap = wire.TensorMap;
-pub const raster = @import("raster.zig");
-pub const moe_family = catalog.configFor("moe");
-pub const elementwise = catalog.configFor("elementwise");
-pub const norm = catalog.configFor("norm");
-pub const quantize = catalog.configFor("quantize");
-pub const activations = catalog.configFor("activations");
-pub const gemm = catalog.configFor("gemm");
-pub const router = moe_family.router;
-pub const moe = moe_family.moe;
-pub const axpby = elementwise.axpby;
-pub const randn = elementwise.randn;
-pub const rms_norm = norm.rms_norm;
-pub const rms_norm_varlen = norm.rms_norm_varlen;
-pub const qk_rms_norm_rope = norm.qk_rms_norm_rope;
-pub const quantize_fp8_linear = quantize.quantize_fp8_linear;
-pub const quantize_fp8_swizzled = quantize.quantize_fp8_swizzled;
-pub const glu_quantize = activations.glu_quantize;
-pub const glu_bwd = activations.glu_bwd;
-pub const gemm_bf16_sm80 = gemm.gemm_bf16_sm80;
-pub const gemm_fp8_sm89 = gemm.gemm_fp8_sm89;
-pub const gemm_fp8_sm90 = gemm.gemm_fp8_sm90;
-pub const gemm_fp8_sm100 = gemm.gemm_fp8_sm100;
-pub const gemm_fp8_sm120 = gemm.gemm_fp8_sm120;
-pub const gemm_decode_sm90 = gemm.gemm_decode_sm90;
-pub const gemm_decode_sm100 = gemm.gemm_decode_sm100;
-pub const gemm_decode_sm120 = gemm.gemm_decode_sm120;
-pub const gemm_decode_reduce = gemm.gemm_decode_reduce;
+pub const TensorMap = kernel_abi.TensorMap;
 pub const ScaleFormat = enum { f32, e8m0 };
 pub const Activation = enum(u32) { none, silu, gelu_tanh, gelu };
-pub const GluActivation = enum(u32) {
-    swiglu,
-    geglu_tanh,
+pub const Fp8Format = enum(i64) {
+    mxfp8 = 0,
+    fp8_block128_e8m0 = 1,
+    fp8_block128_f32 = 2,
+    fp8_rowwise = 3,
+};
+pub const GluActivation = enum(i64) {
+    swiglu = 0,
+    geglu_tanh = 1,
 
     /// Canonical gate activation token for dataflow-ordered kernel names (`_glu_silu_quantize`,
     /// `_glu_gelu_tanh_quantize`), avoiding `_glu` + `_swiglu` stutter.
@@ -47,7 +26,7 @@ pub const GluActivation = enum(u32) {
     }
 };
 
-pub const Launch = struct {
+pub const LaunchMeta = struct {
     threads: u32,
     shared_bytes: u32 = 0,
     tile_m: u32 = 0,
@@ -123,8 +102,8 @@ pub const max_kernels_per_module: usize = 16;
 pub const BlockPolicy = enum { required, maximum, unspecified };
 pub const KernelSpec = struct {
     Key: type,
-    Contract: type,
-    launch: Launch,
+    KernelAbi: type,
+    launch: LaunchMeta,
     block: BlockPolicy,
     max_registers: ?u32 = null,
     min_blocks: ?u32 = null,
@@ -169,7 +148,7 @@ pub fn validate(comptime ms: []const DeviceModule) void {
         for (ms[0..i]) |prev| if (std.mem.eql(u8, m.name, prev.name)) @compileError("duplicate device module");
         for (m.kernels, 0..) |k, j| {
             if (k.block != .unspecified and k.launch.threads == 0) @compileError("zero threads for explicit block policy in " ++ m.name);
-            wire.validate(k.Contract);
+            kernel_abi.validate(k.KernelAbi);
             for (ms[0 .. i + 1], 0..) |p, h| {
                 for (p.kernels[0..if (h == i) j else p.kernels.len]) |other| {
                     if (k.Key == other.Key) @compileError("duplicate specialization key");
@@ -183,20 +162,20 @@ pub fn validate(comptime ms: []const DeviceModule) void {
 pub const modules = catalog.modules;
 
 /// The enum values are global kernel IDs. A slot can only name an entry
-/// whose physical contract matches C, even when symbols repeat across cubins.
-pub fn Slots(comptime C: type) type {
+/// whose physical parameter ABI matches P, even when symbols repeat across cubins.
+pub fn Slots(comptime P: type) type {
     comptime {
         @setEvalBranchQuota(4_000_000);
         var count: usize = 0;
         for (modules) |m| for (m.kernels) |k| {
-            if (k.Contract == C) count += 1;
+            if (k.KernelAbi == P) count += 1;
         };
         var names: [count][]const u8 = undefined;
         var values: [count]u16 = undefined;
         var i: usize = 0;
         var id: u16 = 0;
         for (modules) |m| for (m.kernels) |k| {
-            if (k.Contract == C) {
+            if (k.KernelAbi == P) {
                 names[i] = m.name ++ "." ++ k.Key.symbol;
                 values[i] = id;
                 i += 1;
@@ -215,11 +194,11 @@ pub fn byId(comptime id: u16) KernelSpec {
     }
     unreachable;
 }
-pub fn ContractOf(comptime S: type) type {
+pub fn KernelAbiOf(comptime S: type) type {
     comptime {
-        const C = byId(@backingInt(std.enums.values(S)[0])).Contract;
-        if (S != Slots(C)) @compileError("invalid kernel slot");
-        return C;
+        const P = byId(@backingInt(std.enums.values(S)[0])).KernelAbi;
+        if (S != Slots(P)) @compileError("invalid kernel slot");
+        return P;
     }
 }
 fn index(comptime Key: type) u16 {
@@ -231,6 +210,6 @@ fn index(comptime Key: type) u16 {
     };
     @compileError("absent specialization key");
 }
-pub fn slot(comptime Key: type) Slots(byId(index(Key)).Contract) {
+pub fn slot(comptime Key: type) Slots(byId(index(Key)).KernelAbi) {
     return @fromBackingInt(@intCast(comptime index(Key)));
 }

@@ -9,7 +9,7 @@ const pair = @import("pair.zig");
 
 pub const e4m3_max = 448;
 
-pub const ScaleFormat = configs.ops.ScaleFormat;
+pub const ScaleFormat = configs.device_module.ScaleFormat;
 
 pub const Codes = @Vector(2, u32);
 
@@ -414,8 +414,8 @@ pub inline fn packCodes(quotients: [4]pair.Pair) Codes {
 /// Shared FP8/MXFP8 quantization helpers for `swizzled_128x4` scale-atom layouts
 /// (used by standalone quantizers, GLU quantizers, and fused GEMM/GLU epilogues).
 pub const swizzled = struct {
-    pub const Element = configs.ops.quantize_fp8_swizzled.Element;
-    pub const chunk_values = configs.ops.quantize_fp8_swizzled.chunk_values;
+    pub const Element = configs.quantize.quantize_fp8_swizzled.Element;
+    pub const chunk_values = configs.quantize.quantize_fp8_swizzled.chunk_values;
     pub const Words = @Vector(4, u32);
     pub const Values = [chunk_values]f32;
     pub const atom_rows = 128;

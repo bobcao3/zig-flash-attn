@@ -13,7 +13,7 @@ const bf16 = hw_base.bf16;
 const pair = hw_base.pair;
 const vec256 = hw_base.vec256;
 const warp = hw_base.warp;
-const configurations = configs.ops.qk_rms_norm_rope;
+const configurations = configs.norm.qk_rms_norm_rope;
 
 const Words = bf16.Chunk;
 const F32x4 = @Vector(4, f32);
