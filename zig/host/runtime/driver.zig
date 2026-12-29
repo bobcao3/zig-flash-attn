@@ -99,14 +99,13 @@ pub const Driver = struct {
     cuDeviceGetAttribute: FnCuDeviceGetAttribute,
     cuDeviceGetName: ?FnCuDeviceGetName,
     cuDevicePrimaryCtxRetain: FnCuDevicePrimaryCtxRetain,
-    cuDevicePrimaryCtxRelease: ?FnCuDevicePrimaryCtxRelease,
     cuCtxPushCurrent: FnCuCtxPushCurrent,
     cuCtxPopCurrent: FnCuCtxPopCurrent,
     cuModuleLoad: FnCuModuleLoad,
     cuModuleLoadData: FnCuModuleLoadData,
     cuModuleUnload: ?FnCuModuleUnload,
     cuModuleGetFunction: FnCuModuleGetFunction,
-    cuModuleGetGlobal: ?FnCuModuleGetGlobal,
+    cuModuleGetGlobal: FnCuModuleGetGlobal,
     cuFuncSetAttribute: FnCuFuncSetAttribute,
     cuOccupancyMaxActiveBlocksPerMultiprocessor: FnCuOccupancy,
     cuLaunchKernel: FnCuLaunchKernel,
@@ -155,7 +154,6 @@ pub fn get() !*const Driver {
             init_state.store(3, .release);
             return error.CudaDriverSymbolMissing;
         },
-        .cuDevicePrimaryCtxRelease = sym(FnCuDevicePrimaryCtxRelease, lib, "cuDevicePrimaryCtxRelease_v2") orelse sym(FnCuDevicePrimaryCtxRelease, lib, "cuDevicePrimaryCtxRelease"),
         .cuCtxPushCurrent = sym(FnCuCtxPushCurrent, lib, "cuCtxPushCurrent_v2") orelse sym(FnCuCtxPushCurrent, lib, "cuCtxPushCurrent") orelse {
             init_state.store(3, .release);
             return error.CudaDriverSymbolMissing;
@@ -177,7 +175,10 @@ pub fn get() !*const Driver {
             init_state.store(3, .release);
             return error.CudaDriverSymbolMissing;
         },
-        .cuModuleGetGlobal = sym(FnCuModuleGetGlobal, lib, "cuModuleGetGlobal_v2") orelse sym(FnCuModuleGetGlobal, lib, "cuModuleGetGlobal"),
+        .cuModuleGetGlobal = sym(FnCuModuleGetGlobal, lib, "cuModuleGetGlobal_v2") orelse {
+            init_state.store(3, .release);
+            return error.CudaDriverSymbolMissing;
+        },
         .cuFuncSetAttribute = sym(FnCuFuncSetAttribute, lib, "cuFuncSetAttribute") orelse {
             init_state.store(3, .release);
             return error.CudaDriverSymbolMissing;
@@ -202,7 +203,10 @@ pub fn get() !*const Driver {
         .cuTensorMapEncodeTiled = sym(FnCuTensorMapEncodeTiled, lib, "cuTensorMapEncodeTiled"),
     };
 
-    _ = drv.cuInit(0);
+    if (drv.cuInit(0) != CUDA_SUCCESS) {
+        init_state.store(3, .release);
+        return error.CudaInitFailed;
+    }
     g_driver = drv;
     init_state.store(2, .release);
     return &g_driver;

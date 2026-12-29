@@ -3,7 +3,6 @@ const host = @import("host");
 const dt = host.device_table;
 const configs = @import("configs");
 const ops = configs.device_module;
-const kernel_abi = configs.kernel_abi;
 pub const selection = struct {
     pub const Fp8Format = ops.Fp8Format;
 

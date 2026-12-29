@@ -65,6 +65,10 @@ pub fn HostArgs(comptime P: type) type {
     }
 }
 
+pub fn pointerAlign(comptime P: type, comptime field_name: []const u8) u64 {
+    return @typeInfo(@FieldType(P, field_name)).pointer.alignment().toByteUnits();
+}
+
 pub fn DeviceParams(comptime P: type) type {
     comptime {
         validate(P);

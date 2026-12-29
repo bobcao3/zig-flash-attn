@@ -2,18 +2,18 @@
 
 const std = @import("std");
 const driver = @import("driver.zig");
-const types = @import("device_table.zig");
+const dt = @import("device_table.zig");
 
 pub const max_devices = 16;
 
 const Slot = struct {
     state: std.atomic.Value(u32) = .init(0), // 0=uninit, 1=loading, 2=ready
-    info: types.DeviceInfo = undefined,
+    info: dt.DeviceInfo = undefined,
 };
 
 var slots: [max_devices]Slot = @splat(.{});
 
-pub fn getInfo(device_id: i32) !types.DeviceInfo {
+pub fn getInfo(device_id: i32) !dt.DeviceInfo {
     if (device_id < 0 or device_id >= max_devices) return error.InvalidDevice;
     const slot = &slots[@intCast(device_id)];
     if (slot.state.load(.acquire) == 2) return slot.info;
@@ -47,7 +47,7 @@ pub fn getInfo(device_id: i32) !types.DeviceInfo {
     }
 
     const sm_arch: u32 = @intCast(major * 10 + minor);
-    const has_tma = if (types.SmGen.fromSmArch(sm_arch)) |gen| gen.resources().has_tma else false;
+    const has_tma = if (dt.SmGen.fromSmArch(sm_arch)) |gen| gen.resources().has_tma else false;
     var fp8_f32_full_rate = true;
     if (sm_arch == 89) {
         if (drv.cuDeviceGetName) |get_name| {

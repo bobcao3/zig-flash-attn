@@ -218,7 +218,10 @@ pub fn byId(comptime id: u16) KernelSpec {
 }
 pub fn HostArgsOf(comptime S: type) type {
     comptime {
-        const H = kernel_abi.HostArgs(byId(@backingInt(std.enums.values(S)[0])).KernelAbi);
+        if (@typeInfo(S) != .@"enum") @compileError("invalid kernel slot");
+        const vals = std.enums.values(S);
+        if (vals.len == 0) @compileError("invalid kernel slot");
+        const H = kernel_abi.HostArgs(byId(@backingInt(vals[0])).KernelAbi);
         if (S != SlotsForHost(H)) @compileError("invalid kernel slot");
         return H;
     }

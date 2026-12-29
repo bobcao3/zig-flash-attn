@@ -4,6 +4,7 @@ const registry = @import("registry.zig");
 const dt = @import("device_table.zig");
 const bind = @import("bind.zig");
 const tma = @import("tma.zig");
+const profiling = @import("profiling.zig");
 pub const WorkspaceSlice = @import("workspace.zig").Slice;
 pub const PlanEnv = struct { dev: dt.DeviceInfo, workspace: WorkspaceSlice = .{} };
 pub const State = struct { env: PlanEnv, stream: driver.CUstream };
@@ -17,6 +18,9 @@ pub const Context = *const opaque {
     }
     pub fn workspace(ctx: Context) WorkspaceSlice {
         return ctx.state().env.workspace;
+    }
+    pub fn profilingBuf(ctx: Context) u64 {
+        return profiling.get(ctx.device().device_id);
     }
     pub fn launch(ctx: Context, k: anytype, config: dt.LaunchConfig, args: cfg.device_module.HostArgsOf(@TypeOf(k))) !void {
         const func: driver.Function(@TypeOf(args)) = .{ .raw = try registry.getFunction(ctx.device().device_id, @backingInt(k), config.shared_bytes) };

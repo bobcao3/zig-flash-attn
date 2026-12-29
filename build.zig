@@ -1378,7 +1378,7 @@ fn negativeTests(b: *std.Build, step: *std.Build.Step, target: std.Build.Resolve
         .{ "cfg.kernel_abi.validate(struct{activation:u32});", "runtime specialization field: activation" },
         .{ "_=cfg.catalog.operator(struct{},cfg.catalog.operators[0].name);", "missing operator axpby" },
         .{ "_= @import(\"../runtime/driver.zig\");", "outside module path" },
-        .{ "const ctx:host.Context=undefined;_ = ctx.launch(dm.slot(cfg.elementwise.axpby.Key(.bf16)),undefined,@as(cfg.kernel_abi.HostArgs(cfg.elementwise.RandnHost),undefined)) catch unreachable;", "[0..8],&.{ u64, u64, u32, u32, u32, u32, f32, f32 }[0..8])'" },
+        .{ "const ctx:host.Context=undefined;_ = ctx.launch(dm.slot(cfg.elementwise.axpby.Key(.bf16)),undefined,@as(cfg.kernel_abi.HostArgs(cfg.elementwise.Randn(f32)),undefined)) catch unreachable;", "[0..8],&.{ u64, u64, u32, u32, u32, u32, f32, f32 }[0..8])'" },
         .{ "cfg.kernel_abi.validate(struct{x:*const u32});", "kernel ABI pointer must be many-item ([*]T): x" },
     };
     const files = b.addWriteFiles();

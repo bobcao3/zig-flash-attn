@@ -125,14 +125,21 @@ fn loadModuleFile(drv: *const driver.Driver, module_entry: dt.DeviceModuleEntry)
         return error.CubinLoadFailed;
     }
     if (module_entry.has_profiling_zones) {
-        if (drv.cuModuleGetGlobal) |get_global| {
-            var ptr: u64 = 0;
-            var size: usize = 0;
-            const has_zones = get_global(&ptr, &size, mod, "profile_zones") == driver.CUDA_SUCCESS;
-            if (has_zones != configs.profiling) {
+        const CUDA_ERROR_NOT_FOUND: driver.CUresult = 500;
+        var ptr: u64 = 0;
+        var size: usize = 0;
+        const rc = drv.cuModuleGetGlobal(&ptr, &size, mod, "profile_zones");
+        const has_zones = switch (rc) {
+            driver.CUDA_SUCCESS => true,
+            CUDA_ERROR_NOT_FOUND => false,
+            else => {
                 if (drv.cuModuleUnload) |unload| _ = unload(mod);
-                return error.ProfilingAbiMismatch;
-            }
+                return error.ProfilingAbiCheckFailed;
+            },
+        };
+        if (has_zones != configs.profiling) {
+            if (drv.cuModuleUnload) |unload| _ = unload(mod);
+            return error.ProfilingAbiMismatch;
         }
     }
     return mod;

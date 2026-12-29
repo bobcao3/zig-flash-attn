@@ -185,7 +185,7 @@ pub fn Recorder(comptime ZoneEnum: type, comptime options: Options) type {
         inline fn mark(self: *Self, comptime zone: ZoneEnum, comptime ends: bool) void {
             @setEvalBranchQuota(100_000);
             if (self.control == null) return;
-            if (std.debug.runtime_safety) std.debug.assert(nvptx.activemask() == 0xffff_ffff);
+            if (comptime std.debug.runtime_safety) std.debug.assert(nvptx.activemask() == 0xffff_ffff);
             const event: u32 = comptime @bitCast(Record{
                 .ticks = 0,
                 .end = ends,

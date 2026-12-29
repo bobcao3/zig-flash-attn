@@ -30,10 +30,11 @@ pub const Amax = struct {
     amax: [*]u32,
 };
 pub fn QuantizeBlock(comptime Scale: type) type {
+    const scale_align: usize = if (Scale == f32) 16 else 4;
     return struct {
         input: [*]const @Vector(4, u32),
         codes: [*]@Vector(4, u32),
-        scales: [*]Scale,
+        scales: [*]align(scale_align) Scale,
         rows: u32,
         width: u32,
         code_rows: u32,
@@ -68,9 +69,9 @@ pub const QuantizeHeld = struct {
 pub fn QuantizeColumn(comptime Elem: type, comptime dual: bool) type {
     return struct {
         input: [*]const Elem,
-        row_codes: if (dual) [*]u16 else [*]allowzero u16,
-        row_scales: if (dual) [*]u8 else [*]allowzero u8,
-        col_codes: [*]u16,
+        row_codes: if (dual) [*]align(4) u16 else [*]allowzero align(4) u16,
+        row_scales: if (dual) [*]align(4) u8 else [*]allowzero align(4) u8,
+        col_codes: [*]align(4) u16,
         col_scales: [*]u8,
         rows: u32,
         width: u32,

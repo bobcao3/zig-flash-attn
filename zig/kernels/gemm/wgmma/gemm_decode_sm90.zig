@@ -31,10 +31,10 @@ extern var shared_storage: [0]u8 align(1024) addrspace(.shared);
 
 const Problem = struct {
     y: [*]addrspace(.global) u16,
-    workspace: [*]addrspace(.global) f32,
+    workspace: [*]allowzero addrspace(.global) f32,
     s_a: u64,
     s_w: u64,
-    bias: [*]addrspace(.global) const u16,
+    bias: [*]allowzero addrspace(.global) const u16,
     m: u32,
     n: u32,
     scale_blocks: u32,

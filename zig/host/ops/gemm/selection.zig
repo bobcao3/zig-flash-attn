@@ -850,10 +850,6 @@ fn sm89GluTiles(
 }
 
 fn sm89GluCandidates(recipe: Fp8Format, act: GluActivation, accum: sm89.Accumulation) []const Sm89Tile {
-    const glu_act: sm89.GluActivation = switch (act) {
-        .swiglu => .swiglu,
-        .geglu_tanh => .geglu_tanh,
-    };
     const scaling: sm89.Scaling = switch (recipe) {
         .mxfp8 => .mxfp8,
         .fp8_block128_e8m0, .fp8_block128_f32 => .block128,
@@ -865,7 +861,7 @@ fn sm89GluCandidates(recipe: Fp8Format, act: GluActivation, accum: sm89.Accumula
             inline for (comptime sm89.gluScaleFormats(v.scaling)) |sf| {
                 if (sf == fmt) {
                     inline for (std.enums.values(sm89.GluActivation)) |ga| {
-                        if (ga == glu_act) return sm89GluTiles(v, ga, sf);
+                        if (ga == act) return sm89GluTiles(v, ga, sf);
                     }
                 }
             }

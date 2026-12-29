@@ -1,6 +1,5 @@
 const ops = @import("device_module.zig");
 const std = @import("std");
-const kernel_abi = @import("kernel_abi.zig");
 pub const GroupedBf16 = struct {
     a: [*]const u16,
     gate: [*]const u16,

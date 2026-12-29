@@ -357,7 +357,7 @@ fn matching(comptime Role: dt.AttnKernelKind, comptime Args: type) []const type 
                 count += 1;
             }
         }
-        if (count == 0) @compileError("no matching attention contract for " ++ @tagName(Role));
+        if (count == 0) @compileError("no matching attention kernel ABI for " ++ @tagName(Role));
         const result = list[0..count].*;
         return &result;
     }
@@ -369,7 +369,7 @@ pub fn submit(ctx: host.Context, idx: u16, comptime role: dt.AttnKernelKind, cfg
             var args: kernel_abi.HostArgs(C) = undefined;
             inline for (@typeInfo(C).@"struct".field_names) |name| {
                 if (comptime role == .fwd and configs.profiling and std.mem.eql(u8, name, "profiling_buf")) {
-                    @field(args, name) = if (@hasField(@TypeOf(values), "profiling_buf")) values.profiling_buf else 0;
+                    @field(args, name) = if (@hasField(@TypeOf(values), "profiling_buf")) values.profiling_buf else ctx.profilingBuf();
                 } else {
                     @field(args, name) = @field(values, name);
                 }

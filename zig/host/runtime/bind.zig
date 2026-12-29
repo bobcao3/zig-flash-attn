@@ -7,7 +7,7 @@
 //! `zig_last_error`. Contains zero symbolic tape in `libzigfa.so`.
 
 const std = @import("std");
-const types = @import("device_table.zig");
+const dt = @import("device_table.zig");
 const device = @import("device.zig");
 pub const layout = @import("layout.zig");
 
@@ -90,19 +90,23 @@ pub fn setLastError(msg: [*:0]const u8) void {
 
 const FnTvmEnvGetStream = *const fn (i32, i32) callconv(.c) ?*anyopaque;
 const FnTvmErrorSet = *const fn ([*:0]const u8, [*:0]const u8) callconv(.c) void;
-var tvm_syms_checked: std.atomic.Value(u32) = .init(0);
+var tvm_syms_state: std.atomic.Value(u32) = .init(0); // 0=uninit, 1=loading, 2=ready
 var p_tvm_get_stream: ?FnTvmEnvGetStream = null;
 var p_tvm_err_set: ?FnTvmErrorSet = null;
 
 fn resolveTvmSyms() void {
-    if (tvm_syms_checked.load(.acquire) != 0) return;
+    if (tvm_syms_state.load(.acquire) == 2) return;
+    while (tvm_syms_state.cmpxchgWeak(0, 1, .acquire, .monotonic) != null) {
+        if (tvm_syms_state.load(.acquire) == 2) return;
+        std.atomic.spinLoopHint();
+    }
     if (dlsym(RTLD_DEFAULT, "TVMFFIEnvGetStream")) |p| {
         p_tvm_get_stream = @ptrCast(@alignCast(p));
     }
     if (dlsym(RTLD_DEFAULT, "TVMFFIErrorSetRaisedFromCStr")) |p| {
         p_tvm_err_set = @ptrCast(@alignCast(p));
     }
-    tvm_syms_checked.store(1, .release);
+    tvm_syms_state.store(2, .release);
 }
 
 fn setTvmError(msg: [*:0]const u8) void {
@@ -131,12 +135,8 @@ fn cDeclType(comptime kind: ParamKind) []const u8 {
     };
 }
 
-pub fn OpParams(comptime Op: type) type {
-    return Op.Params;
-}
-
-pub fn layoutArgsFromParams(comptime Op: type, params: OpParams(Op)) !OutputLayoutArgs(HostLayoutEvaluator, Op.Params) {
-    const Params = OpParams(Op);
+pub fn layoutArgsFromParams(comptime Op: type, params: Op.Params) !OutputLayoutArgs(HostLayoutEvaluator, Op.Params) {
+    const Params = Op.Params;
 
     const ArgsT = OutputLayoutArgs(HostLayoutEvaluator, Op.Params);
     const s_info = @typeInfo(Params).@"struct";
@@ -168,8 +168,8 @@ pub fn resolveHostOutputLayouts(
     comptime Op: type,
     dev: DeviceInfo,
     args: OutputLayoutArgs(HostLayoutEvaluator, Op.Params),
-) !OutputLayouts(HostLayoutEvaluator, OpParams(Op)) {
-    const Params = OpParams(Op);
+) !OutputLayouts(HostLayoutEvaluator, Op.Params) {
+    const Params = Op.Params;
     const s_info = @typeInfo(Params).@"struct";
     const eval: HostLayoutEvaluator = .{ .device = dev };
     var layouts = try Op.layouts(&eval, args);
@@ -191,9 +191,9 @@ pub fn resolveHostOutputLayouts(
 pub fn validateOutputBuffers(
     comptime Op: type,
     dev: DeviceInfo,
-    params: OpParams(Op),
+    params: Op.Params,
 ) !void {
-    const Params = OpParams(Op);
+    const Params = Op.Params;
     const s_info = @typeInfo(Params).@"struct";
     const args = try layoutArgsFromParams(Op, params);
     const eval: layout.HostEvaluator(.validate_outputs_only) = .{ .device = dev };
@@ -750,6 +750,8 @@ pub fn BindOp(comptime ns: [:0]const u8, comptime name: [:0]const u8, comptime O
 
             const stream: CUstream = if (num_args == N + 1 and args[N].type_index == kTVMFFIOpaquePtr)
                 args[N].payload.v_ptr
+            else if (!have_dev)
+                null
             else blk: {
                 resolveTvmSyms();
                 break :blk if (p_tvm_get_stream) |f| f(kDLCUDA, first_dev) else null;
@@ -797,7 +799,7 @@ pub fn BindOp(comptime ns: [:0]const u8, comptime name: [:0]const u8, comptime O
                 }
             }
             var stream: ?*anyopaque = null;
-            _ = Abi.get_stream(dev_id, &stream);
+            if (have_dev) _ = Abi.get_stream(dev_id, &stream);
             ffi_args[N] = .{ .type_index = kTVMFFIOpaquePtr, .zero_padding = 0, .payload = .{ .v_ptr = stream } };
 
             var res = TVMFFIAny{ .type_index = kTVMFFINone, .zero_padding = 0, .payload = .{ .v_uint64 = 0 } };

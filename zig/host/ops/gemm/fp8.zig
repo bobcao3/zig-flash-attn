@@ -5,6 +5,9 @@ const selection = @import("root.zig").selection;
 const gemmFp8PlanIsSplitK = @import("root.zig").gemmFp8PlanIsSplitK;
 const ScaleDescriptor = @import("root.zig").ScaleDescriptor;
 const inferScaling = @import("root.zig").inferScaling;
+const validateScaleShapes = @import("root.zig").validateScaleShapes;
+const validateRuntimeScale = @import("root.zig").validateRuntimeScale;
+const validateOptionalBiasResidual = @import("root.zig").validateOptionalBiasResidual;
 const requireWorkspaceSlice = @import("root.zig").requireWorkspaceSlice;
 const prodLeadingDims = @import("root.zig").prodLeadingDims;
 const lastDim = @import("root.zig").lastDim;
@@ -79,6 +82,12 @@ pub const gemm_fp8 = struct {
                 }
             }
         }
+        const up_desc: ?ScaleDescriptor = if (runtime)
+            (if (args.up_scale) |us| try ScaleDescriptor.fromDL(us.dl) else null)
+        else
+            args.up_scale;
+        if (args.b_up != null and up_desc == null) return error.MissingUpScale;
+        try validateScaleShapes(scaling, sa, sb, up_desc, m, padded_n, k, false);
         const recipe: selection.Fp8Format = switch (scaling) {
             .rowwise, .tensorwise => .fp8_rowwise,
             .block128 => if (sa.element_type.isE8m0Compatible()) .fp8_block128_e8m0 else .fp8_block128_f32,
@@ -199,11 +208,16 @@ pub const gemm_fp8 = struct {
     };
     pub fn plan(env: host.PlanEnv, p: Params) !?Exec {
         if (!p.a.dl.isCuda() or !p.b.dl.isCuda() or !p.out.dl.isCuda()) return error.ExpectedCudaTensor;
+        const dev_id = p.a.dl.device.device_id;
+        if (p.b.dl.device.device_id != dev_id or p.out.dl.device.device_id != dev_id) return error.DeviceMismatch;
         const dev = env.dev;
         const m = prodLeadingDims(p.a.dl);
         const k = lastDim(p.a.dl);
         const n = lastDim(p.out.dl);
         if (m == 0 or n == 0 or k == 0) return null;
+        try validateRuntimeScale(dev_id, p.a_scale.dl);
+        try validateRuntimeScale(dev_id, p.b_scale.dl);
+        if (p.up_scale) |us| try validateRuntimeScale(dev_id, us.dl);
         const product: Product = .{
             .a = p.a,
             .b = p.b,
@@ -222,6 +236,7 @@ pub const gemm_fp8 = struct {
             .k = k,
             .budget = ws_slice.bytes,
         });
+        try validateOptionalBiasResidual(dev_id, p.bias, p.bias_up, p.residual, m, n, choice.recipe == .mxfp8 and choice.sm89_plan != null);
         const ws = try requireWorkspaceSlice(ws_slice, choice.total_workspace_bytes);
         if (choice.sm89_plan == null) try selection.validateStrides(choice, n, rowStrideElems(p.out.dl), residualStride(p.residual));
         return .{

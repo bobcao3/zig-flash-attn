@@ -11,9 +11,9 @@
 //!   emit straight-line Python allocators into `src/zigfa/_output_allocators.py`.
 
 const std = @import("std");
-const types = @import("device_table.zig");
+const device_table = @import("device_table.zig");
 
-pub const DeviceInfo = types.DeviceInfo;
+pub const DeviceInfo = device_table.DeviceInfo;
 
 pub const kDLCPU: i32 = 1;
 pub const kDLCUDA: i32 = 2;

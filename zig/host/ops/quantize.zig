@@ -3,7 +3,6 @@ const host = @import("host");
 const dt = host.device_table;
 const configs = @import("configs");
 const ops = configs.device_module;
-const kernel_abi = configs.kernel_abi;
 pub const selection = struct {
     const swizzled = configs.quantize.quantize_fp8_swizzled;
     const linear = configs.quantize.quantize_fp8_linear;
@@ -483,7 +482,11 @@ pub const quantize_fp8 = struct {
             if (!dt.isAligned(sc_dl.addr(), 4)) return error.AlignmentRequired;
         } else if (granularity == .block128 or granularity == .tile128) {
             const sc_dl = (p.scale_out orelse return error.MissingScalesOut).dl;
-            if (!e8m0 and !dt.isAligned(sc_dl.addr(), 4)) return error.AlignmentRequired;
+            const sc_align: u64 = if (scale_layout == .swizzled_128x4)
+                (if (e8m0) configs.kernel_abi.pointerAlign(configs.quantize.QuantizeBlock(u8), "scales") else configs.kernel_abi.pointerAlign(configs.quantize.QuantizeBlock(f32), "scales"))
+            else
+                (if (e8m0) 1 else 4);
+            if (!dt.isAligned(sc_dl.addr(), sc_align)) return error.AlignmentRequired;
         }
         const q_align: u64 = if (granularity == .rowwise or (scale_layout == .swizzled_128x4 and granularity != .tensorwise)) 16 else 8;
         if (!dt.isAligned(p.q_out.dl.addr(), q_align)) return error.AlignmentRequired;

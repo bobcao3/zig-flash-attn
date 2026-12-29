@@ -3,7 +3,6 @@ const host = @import("host");
 const device_table = host.device_table;
 const configs = @import("configs");
 const ops = configs.device_module;
-const kernel_abi = configs.kernel_abi;
 pub const selection = struct {
     pub const RandnDtype = configs.elementwise.randn.Dtype;
 

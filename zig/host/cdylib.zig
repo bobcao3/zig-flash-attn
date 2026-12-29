@@ -5,6 +5,7 @@ const rng = host.ops.elementwise;
 const device = @import("runtime").device;
 const registry = @import("runtime").registry;
 const workspace = @import("runtime").workspace;
+const profiling = @import("runtime").profiling;
 
 const bound_ops = blk: {
     @setEvalBranchQuota(100_000);
@@ -54,6 +55,14 @@ export fn zig_clear_stream_workspace(device_id: i32, stream: ?*anyopaque) callco
 
 export fn zig_get_workspace_bytes(device_id: i32, stream: ?*anyopaque) callconv(.c) u64 {
     return workspace.get(device_id, stream).bytes;
+}
+
+export fn zig_set_profiling_buffer(device_id: i32, ptr: u64) callconv(.c) c_int {
+    profiling.set(device_id, ptr) catch |err| {
+        bind.setLastError(@errorName(err).ptr);
+        return -1;
+    };
+    return 0;
 }
 
 export fn zig_randn_cpu(

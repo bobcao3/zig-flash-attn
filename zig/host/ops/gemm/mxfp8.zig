@@ -3,6 +3,10 @@ const host = @import("host");
 const dt = host.device_table;
 const selection = @import("root.zig").selection;
 const gemmFp8PlanIsSplitK = @import("root.zig").gemmFp8PlanIsSplitK;
+const ScaleDescriptor = @import("root.zig").ScaleDescriptor;
+const validateScaleShapes = @import("root.zig").validateScaleShapes;
+const validateRuntimeScale = @import("root.zig").validateRuntimeScale;
+const validateOptionalBiasResidual = @import("root.zig").validateOptionalBiasResidual;
 const requireWorkspaceSlice = @import("root.zig").requireWorkspaceSlice;
 const prodLeadingDims = @import("root.zig").prodLeadingDims;
 const lastDim = @import("root.zig").lastDim;
@@ -171,6 +175,8 @@ pub const gemm_mxfp8 = struct {
     };
     pub fn plan(env: host.PlanEnv, p: Params) !?Exec {
         if (!p.a.dl.isCuda() or !p.b.dl.isCuda() or !p.out.dl.isCuda()) return error.ExpectedCudaTensor;
+        const dev_id = p.a.dl.device.device_id;
+        if (p.b.dl.device.device_id != dev_id or p.out.dl.device.device_id != dev_id) return error.DeviceMismatch;
         const dev = env.dev;
         const m = if (p.transpose_a) lastDim(p.a.dl) else prodLeadingDims(p.a.dl);
         const k = if (p.transpose_a) prodLeadingDims(p.a.dl) else lastDim(p.a.dl);
@@ -178,6 +184,12 @@ pub const gemm_mxfp8 = struct {
         const n = lastDim(p.out.dl);
         if (m == 0 or n == 0 or k == 0) return null;
         if ((p.low == null) != (p.up == null)) return error.MissingLowRank;
+        try validateRuntimeScale(dev_id, p.a_scale.dl);
+        try validateRuntimeScale(dev_id, p.b_scale.dl);
+        if (!p.a_scale.dl.isE8m0() or !p.b_scale.dl.isE8m0()) return error.InvalidScaleDtype;
+        const sa = try ScaleDescriptor.fromDL(p.a_scale.dl);
+        const sb = try ScaleDescriptor.fromDL(p.b_scale.dl);
+        try validateScaleShapes(.mxfp8, sa, sb, null, m, padded_n, k, p.transpose_a);
         const ws_slice = env.workspace;
         const choice = try select(dev, .{
             .format = .mxfp8,
@@ -192,6 +204,7 @@ pub const gemm_mxfp8 = struct {
             .fast = p.fast_accum,
             .budget = ws_slice.bytes,
         });
+        try validateOptionalBiasResidual(dev_id, p.bias, null, p.residual, m, n, choice.sm89_plan != null);
         const ws = try requireWorkspaceSlice(ws_slice, choice.total_workspace_bytes);
         if (choice.sm89_plan == null) try selection.validateStrides(choice, n, rowStrideElems(p.out.dl), residualStride(p.residual));
         return .{

@@ -19,7 +19,6 @@ const values_per_chunk = configurations.values_per_chunk;
 const HalfChunk = @Vector(2, u32);
 
 const Input = [*]addrspace(.global) const Chunk;
-const Output = [*]addrspace(.global) Chunk;
 const OptionalInput = [*]allowzero addrspace(.global) const Chunk;
 
 fn bytesOf(comptime element: Element) u32 {
@@ -46,12 +45,9 @@ pub fn Mapped(comptime options: Options, comptime size: Size, comptime row_map: 
         const quantized = configurations.isFp8(options.output);
         const scale_format: fp8.ScaleFormat =
             if (options.output == .fp8_blockwise_e8m0 or options.output == .fp8_rowwise_e8m0 or options.output == .mxfp8) .e8m0 else .f32;
-        const ScalePtr = switch (options.output) {
-            .bf16, .f32 => [*]allowzero addrspace(.global) u8,
-            .fp8_tensorwise => [*]addrspace(.global) const f32,
-            .fp8_rowwise, .fp8_blockwise => [*]addrspace(.global) f32,
-            .fp8_rowwise_e8m0, .fp8_blockwise_e8m0, .mxfp8 => [*]addrspace(.global) u8,
-        };
+        const DeviceAbi = configs.kernel_abi.DeviceParams(configs.norm.RmsNorm(options));
+        const Output = @FieldType(DeviceAbi, "y");
+        const ScalePtr = @FieldType(DeviceAbi, "y_scales");
         const weight_element: Element = if (options.weight == .f32) .f32 else .bf16;
         const residual_element: Element = if (options.residual == .f32) .f32 else .bf16;
         /// A work item with at most two chunks loads its values of `w` and `r` together with its
@@ -340,10 +336,10 @@ pub fn Mapped(comptime options: Options, comptime size: Size, comptime row_map: 
             const inv_rms = reciprocalRoot(options.x, need_post_barrier, position, loaded_x, width, epsilon);
             if (comptime need_post_barrier) {
                 const row_scale = y_scales + @as(u64, row) * y_scale_stride;
-                const codes = fp8Row(y, row, y_stride);
+                const codes = if (comptime quantized) fp8Row(y, row, y_stride) else undefined;
                 return quantizeRow(position, loaded_x, inv_rms, a, factors, codes, row_scale, row < rows);
             }
-            const codes = fp8Row(y, row, y_stride);
+            const codes = if (comptime quantized) fp8Row(y, row, y_stride) else undefined;
             if (comptime options.output == .mxfp8) {
                 const atoms = width / 128;
                 var buffered: [slots]u8 = undefined;
@@ -869,7 +865,6 @@ inline fn rowOf(comptime element: Element, base: anytype, row: u32, stride: u32)
     return base + @as(u64, row) * (stride / elements_per_chunk);
 }
 
-inline fn fp8Row(base: Output, row: u32, stride: u32) [*]addrspace(.global) fp8.Codes {
-    const codes: [*]addrspace(.global) fp8.Codes = @ptrCast(base);
-    return codes + @as(u64, row) * (stride / @sizeOf(fp8.Codes));
+inline fn fp8Row(base: [*]addrspace(.global) fp8.Codes, row: u32, stride: u32) [*]addrspace(.global) fp8.Codes {
+    return base + @as(u64, row) * (stride / @sizeOf(fp8.Codes));
 }

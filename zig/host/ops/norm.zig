@@ -3,7 +3,6 @@ const host = @import("host");
 const dt = host.device_table;
 const configs = @import("configs");
 const ops = configs.device_module;
-const kernel_abi = configs.kernel_abi;
 pub const selection = struct {
     const norm_config = configs.norm.rms_norm;
 
@@ -884,6 +883,7 @@ fn planRms(env: host.PlanEnv, p: RmsNormArgs) !?NormExec {
             const sc = p.fp8_scale_in orelse return error.MissingFp8Scale;
             try checkSameCudaDevice(dev_id, sc.dl);
             if (!sc.dl.isF32() or sc.dl.numel() != 1) return error.InvalidScaleShape;
+            if (sc.dl.data == null) return error.NullPointer;
             if (sc.dl.addr() % 4 != 0) return error.AlignmentRequired;
             y_scales_ptr = sc.dl.addr();
         },

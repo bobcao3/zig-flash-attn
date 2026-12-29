@@ -599,7 +599,9 @@ pub fn selectAttnBwd(
         if (!accepts(dev, m.launch, facts, Window.unbounded)) continue;
         if (m.launch.head_split != 0 and !headSplitPays(dev, m.launch, facts, window)) continue;
         if (max_workspace_bytes < std.math.maxInt(u64) and (m.launch.scheduler_metadata != 0 or m.launch.head_split != 0)) {
-            if (computeBwdWorkspace(dev, m.launch, facts, window, max_workspace_bytes).total_bytes > max_workspace_bytes) continue;
+            const ws = computeBwdWorkspace(dev, m.launch, facts, window, max_workspace_bytes);
+            if (ws.total_bytes > max_workspace_bytes) continue;
+            if (m.launch.head_split != 0 and m.launch.cluster_ctas <= 1 and !ws.use_dkv_accum) continue;
         }
         return @intCast(i);
     }
@@ -827,7 +829,7 @@ pub fn computeBwdWorkspace(
         0;
     const sched_bytes: u64 = if (has_sched) alignUp(@as(u64, sched_entries) * 8, workspace_align) else 0;
 
-    if (info.dq_block_m == 0 and head_splits > 1) {
+    if (info.dq_block_m == 0 and head_splits > 1 and (info.head_split == 0 or info.cluster_ctas > 1)) {
         const dkv_accum_total = alignUp(cursor + 2 * dk_half_elems * 4, workspace_align) + sched_bytes;
         if (dkv_accum_total > max_workspace_bytes) {
             head_splits = 1;

@@ -320,37 +320,37 @@ test "unaligned N%8!=0 falls back to tiled on SM89/SM90/SM120 and is rejected on
 }
 
 test "SmGen resource table models SM80-SM121 generations distinctly and accurately" {
-    const types = host.runtime.device_table;
-    try std.testing.expectEqual(@as(?types.SmGen, null), types.SmGen.fromSmArch(75));
-    try std.testing.expectEqual(@as(?types.SmGen, .sm80), types.SmGen.fromSmArch(80));
-    try std.testing.expectEqual(@as(?types.SmGen, .sm86), types.SmGen.fromSmArch(86));
-    try std.testing.expectEqual(@as(?types.SmGen, .sm86), types.SmGen.fromSmArch(87));
-    try std.testing.expectEqual(@as(?types.SmGen, .sm89), types.SmGen.fromSmArch(89));
-    try std.testing.expectEqual(@as(?types.SmGen, .sm90), types.SmGen.fromSmArch(90));
-    try std.testing.expectEqual(@as(?types.SmGen, .sm100), types.SmGen.fromSmArch(100));
-    try std.testing.expectEqual(@as(?types.SmGen, .sm100), types.SmGen.fromSmArch(103));
-    try std.testing.expectEqual(@as(?types.SmGen, .sm120), types.SmGen.fromSmArch(120));
-    try std.testing.expectEqual(@as(?types.SmGen, .sm120), types.SmGen.fromSmArch(121));
+    const dt = host.runtime.device_table;
+    try std.testing.expectEqual(@as(?dt.SmGen, null), dt.SmGen.fromSmArch(75));
+    try std.testing.expectEqual(@as(?dt.SmGen, .sm80), dt.SmGen.fromSmArch(80));
+    try std.testing.expectEqual(@as(?dt.SmGen, .sm86), dt.SmGen.fromSmArch(86));
+    try std.testing.expectEqual(@as(?dt.SmGen, .sm86), dt.SmGen.fromSmArch(87));
+    try std.testing.expectEqual(@as(?dt.SmGen, .sm89), dt.SmGen.fromSmArch(89));
+    try std.testing.expectEqual(@as(?dt.SmGen, .sm90), dt.SmGen.fromSmArch(90));
+    try std.testing.expectEqual(@as(?dt.SmGen, .sm100), dt.SmGen.fromSmArch(100));
+    try std.testing.expectEqual(@as(?dt.SmGen, .sm100), dt.SmGen.fromSmArch(103));
+    try std.testing.expectEqual(@as(?dt.SmGen, .sm120), dt.SmGen.fromSmArch(120));
+    try std.testing.expectEqual(@as(?dt.SmGen, .sm120), dt.SmGen.fromSmArch(121));
 
-    for (std.enums.values(types.SmGen)) |gen| {
+    for (std.enums.values(dt.SmGen)) |gen| {
         const res = gen.resources();
         try std.testing.expect(res.smem_per_sm > res.smem_optin);
         try std.testing.expectEqual(res.max_warps_per_sm * 32, res.max_threads_per_sm);
     }
 
     // Datacenter Blackwell (SM100/103) vs workstation Blackwell (SM120/121) must stay distinct.
-    const r100 = types.SmGen.sm100.resources();
-    const r120 = types.SmGen.sm120.resources();
+    const r100 = dt.SmGen.sm100.resources();
+    const r120 = dt.SmGen.sm120.resources();
     try std.testing.expectEqual(@as(u32, 64), r100.max_warps_per_sm);
     try std.testing.expectEqual(@as(u32, 48), r120.max_warps_per_sm);
     try std.testing.expect(r100.has_tcgen05 and r100.has_f32x2);
     try std.testing.expect(!r120.has_tcgen05 and !r120.has_f32x2);
-    try std.testing.expectEqual(types.MemClass.hbm, r100.mem_class);
-    try std.testing.expectEqual(types.MemClass.gddr, r120.mem_class);
+    try std.testing.expectEqual(dt.MemClass.hbm, r100.mem_class);
+    try std.testing.expectEqual(dt.MemClass.gddr, r120.mem_class);
     try std.testing.expectEqual(@as(u32, 8), r100.maxCtasForThreads(256));
     try std.testing.expectEqual(@as(u32, 6), r120.maxCtasForThreads(256));
-    try std.testing.expectEqual(@as(u32, 6), types.SmGen.sm89.resources().maxCtasForThreads(256));
-    try std.testing.expectEqual(@as(u32, 8), types.SmGen.sm90.resources().maxCtasForThreads(256));
+    try std.testing.expectEqual(@as(u32, 6), dt.SmGen.sm89.resources().maxCtasForThreads(256));
+    try std.testing.expectEqual(@as(u32, 8), dt.SmGen.sm90.resources().maxCtasForThreads(256));
 
     // DeviceInfo.synthetic derives distinct smem_per_sm / optin / L2 / TMA from SmGen.
     const d86 = DeviceInfo.synthetic(86, 82);
@@ -808,7 +808,7 @@ test "strict workspace-budget enforcement across SM80/SM89/SM90/SM100/SM120 GEMM
     try std.testing.expectEqual(@as(u64, 256), sm90_ws.total_bytes);
 }
 
-test "each device kernel has one typed slot, matching contract, and matching launch metadata" {
+test "each device kernel has one typed slot, matching host ABI, and matching launch metadata" {
     @setEvalBranchQuota(20_000_000);
     const ops_index = host.ops;
     std.testing.refAllDecls(ops_index);
@@ -832,6 +832,19 @@ test "each device kernel has one typed slot, matching contract, and matching lau
 }
 
 test "catalog.needs traverses family dependencies transitively" {
+    const SyntheticFamily = struct { name: []const u8, family_deps: []const []const u8 };
+    const synthetic = [_]SyntheticFamily{
+        .{ .name = "top", .family_deps = &.{"mid"} },
+        .{ .name = "mid", .family_deps = &.{"leaf"} },
+        .{ .name = "leaf", .family_deps = &.{} },
+        .{ .name = "unrelated", .family_deps = &.{} },
+    };
+    try std.testing.expect(configs.catalog.familyNeedsIn(synthetic, "top", "top"));
+    try std.testing.expect(configs.catalog.familyNeedsIn(synthetic, "top", "mid"));
+    try std.testing.expect(configs.catalog.familyNeedsIn(synthetic, "top", "leaf"));
+    try std.testing.expect(!configs.catalog.familyNeedsIn(synthetic, "top", "unrelated"));
+    try std.testing.expect(!configs.catalog.familyNeedsIn(synthetic, "mid", "top"));
+
     const gemm_op = configs.catalog.OpBuildInfo{ .name = "gemm_bf16", .family = "gemm" };
     const moe_op = configs.catalog.OpBuildInfo{ .name = "grouped_gemm_bf16", .family = "moe" };
     const act_op = configs.catalog.OpBuildInfo{ .name = "glu_quantize", .family = "activations" };
@@ -931,4 +944,124 @@ test "kernel_abi projects native Zig pointers and unifies polymorphic host slots
     const dual = @typeInfo(@FieldType(ka.DeviceParams(quant.QuantizeColumn(u32, true)), "row_codes")).pointer;
     try std.testing.expect(col_only.attrs.@"allowzero");
     try std.testing.expect(!dual.attrs.@"allowzero");
+
+    // FP8 RmsNorm.y declares 8-byte alignment (@Vector(2, u32)); BF16 declares 16-byte (@Vector(4, u32)).
+    try std.testing.expectEqual(@as(u64, 8), ka.pointerAlign(norm.RmsNorm(.{ .output = .fp8_rowwise }), "y"));
+    try std.testing.expectEqual(@as(u64, 16), ka.pointerAlign(norm.RmsNorm(.{ .output = .bf16 }), "y"));
+    try std.testing.expectEqual(@as(u64, 4), ka.pointerAlign(quant.QuantizeBlock(u8), "scales"));
+    try std.testing.expectEqual(@as(u64, 16), ka.pointerAlign(quant.QuantizeBlock(f32), "scales"));
+}
+
+test "Cycle 1 review regressions: head-split bwd budget, swizzled scale alignment, gemm scale shape, rms_norm null scale, CPU randn tvmFfi, profiling registry" {
+    const attn_sel = host.ops.attn.selection;
+    const dev80 = DeviceInfo.synthetic(80, 108);
+    const dev89 = DeviceInfo.synthetic(89, 142);
+    const dev90 = DeviceInfo.synthetic(90, 132);
+
+    // 1. Head-split backward tight workspace budget must reject non-2CTA head_split kernel instead of passing BF16 dk/dv to FP32 accum.
+    const facts = attn_sel.ShapeFacts.init(false, 1, 2048, 2048, 8, 2, 64, 0, 0);
+    const unbounded_idx = try attn_sel.selectAttnBwd(dev80, facts, attn_sel.Window.unbounded, std.math.maxInt(u64));
+    const unbounded_info = host.runtime.device_table.attn_modules[unbounded_idx].launch;
+    if (unbounded_info.head_split != 0 and unbounded_info.cluster_ctas <= 1) {
+        const full_ws = attn_sel.computeBwdWorkspace(dev80, unbounded_info, facts, attn_sel.Window.unbounded, std.math.maxInt(u64));
+        try std.testing.expect(full_ws.use_dkv_accum);
+        const tight_budget = full_ws.total_bytes - 1;
+        const fallback_idx = try attn_sel.selectAttnBwd(dev80, facts, attn_sel.Window.unbounded, tight_budget);
+        const fallback_info = host.runtime.device_table.attn_modules[fallback_idx].launch;
+        try std.testing.expect(fallback_info.head_split == 0 or fallback_info.cluster_ctas > 1);
+    }
+
+    // 2. quantize_fp8 swizzled_128x4 enforces 4B E8M0 and 16B F32 scale alignment.
+    var shape2 = [_]i64{ 128, 512 };
+    var strides2 = [_]i64{ 512, 1 };
+    var sc_shape = [_]i64{ 1, 1, 32, 16 };
+    var sc_strides = [_]i64{ 512, 512, 16, 1 };
+    const x_dl: tl.DLTensor = .{ .data = @ptrFromInt(0x10000), .device = .{ .device_type = tl.kDLCUDA, .device_id = 0 }, .ndim = 2, .dtype = .{ .code = tl.kDLBfloat, .bits = 16, .lanes = 1 }, .shape = &shape2, .strides = &strides2, .byte_offset = 0 };
+    const q_dl: tl.DLTensor = .{ .data = @ptrFromInt(0x20000), .device = .{ .device_type = tl.kDLCUDA, .device_id = 0 }, .ndim = 2, .dtype = .{ .code = tl.kDLFloat8_e4m3fn, .bits = 8, .lanes = 1 }, .shape = &shape2, .strides = &strides2, .byte_offset = 0 };
+    const bad_e8m0_sc: tl.DLTensor = .{ .data = @ptrFromInt(0x30002), .device = .{ .device_type = tl.kDLCUDA, .device_id = 0 }, .ndim = 4, .dtype = .{ .code = tl.kDLFloat8_e8m0fnu, .bits = 8, .lanes = 1 }, .shape = &sc_shape, .strides = &sc_strides, .byte_offset = 0 };
+    const bad_f32_sc: tl.DLTensor = .{ .data = @ptrFromInt(0x30004), .device = .{ .device_type = tl.kDLCUDA, .device_id = 0 }, .ndim = 4, .dtype = .{ .code = tl.kDLFloat, .bits = 32, .lanes = 1 }, .shape = &sc_shape, .strides = &sc_strides, .byte_offset = 0 };
+    const env89: host.runtime.context.PlanEnv = .{ .dev = dev89 };
+    try std.testing.expectError(error.AlignmentRequired, host.ops.quantize.quantize_fp8.plan(env89, .{
+        .x = .{ .dl = &x_dl },
+        .granularity = .block128,
+        .scale_layout = .swizzled_128x4,
+        .static_scale = null,
+        .q_out = .{ .dl = &q_dl },
+        .scale_out = .{ .dl = &bad_e8m0_sc },
+        .amax_scratch = null,
+    }));
+    try std.testing.expectError(error.AlignmentRequired, host.ops.quantize.quantize_fp8.plan(env89, .{
+        .x = .{ .dl = &x_dl },
+        .granularity = .block128,
+        .scale_layout = .swizzled_128x4,
+        .static_scale = null,
+        .q_out = .{ .dl = &q_dl },
+        .scale_out = .{ .dl = &bad_f32_sc },
+        .amax_scratch = null,
+    }));
+
+    // 3. gemm_fp8 rejects 4D block128 a_scale paired with under-sized 1-element b_scale on SM90 and SM89.
+    const tensor = HostEval.TensorDescriptor.init;
+    const bad_gemm_args: bind.OutputLayoutArgs(HostEval, host.ops.gemm.GemmFp8Params) = .{
+        .a = tensor(&.{ 128, 512 }, .fp8_e4m3),
+        .b = tensor(&.{ 256, 512 }, .fp8_e4m3),
+        .a_scale = tensor(&.{ 1, 1, 32, 16 }, .e8m0),
+        .b_scale = tensor(&.{1}, .e8m0),
+        .activation = .none,
+        .fast_accum = false,
+    };
+    try std.testing.expectError(error.InvalidScaleShape, bind.resolveHostOutputLayouts(host.ops.gemm.gemm_fp8, dev90, bad_gemm_args));
+    try std.testing.expectError(error.InvalidScaleShape, bind.resolveHostOutputLayouts(host.ops.gemm.gemm_fp8, dev89, bad_gemm_args));
+
+    // 4. rms_norm tensorwise rejects null fp8_scale_in.
+    var s1 = [_]i64{1};
+    var st1 = [_]i64{1};
+    const null_sc: tl.DLTensor = .{ .data = null, .device = .{ .device_type = tl.kDLCUDA, .device_id = 0 }, .ndim = 1, .dtype = .{ .code = tl.kDLFloat, .bits = 32, .lanes = 1 }, .shape = &s1, .strides = &st1, .byte_offset = 0 };
+    try std.testing.expectError(error.NullPointer, host.ops.norm.rms_norm.plan(env89, .{
+        .x = .{ .dl = &x_dl },
+        .weight = null,
+        .a = 1.0,
+        .eps = 1e-6,
+        .fp8_scaling = .tensorwise,
+        .fp8_scale_in = .{ .dl = &null_sc },
+        .out = .{ .dl = &q_dl },
+        .scales_out = null,
+    }));
+
+    // 5. BindOp("zfa", "randn", ...).tvmFfi executes CPU randn directly without touching CUDA stream or driver.
+    const RandnBind = bind.BindOp("zfa", "randn", host.ops.elementwise.randn);
+    var cpu_buf: [8]f32 = @splat(0.0);
+    var cpu_shape = [_]i64{8};
+    var cpu_strides = [_]i64{1};
+    var cpu_dl: tl.DLTensor = .{
+        .data = @ptrCast(&cpu_buf),
+        .device = .{ .device_type = tl.kDLCPU, .device_id = 0 },
+        .ndim = 1,
+        .dtype = .{ .code = tl.kDLFloat, .bits = 32, .lanes = 1 },
+        .shape = &cpu_shape,
+        .strides = &cpu_strides,
+        .byte_offset = 0,
+    };
+    var ffi_args = [_]bind.TVMFFIAny{
+        .{ .type_index = bind.kTVMFFIDLTensorPtr, .zero_padding = 0, .payload = .{ .v_ptr = &cpu_dl } },
+        .{ .type_index = bind.kTVMFFIInt, .zero_padding = 0, .payload = .{ .v_int64 = 12345 } },
+        .{ .type_index = bind.kTVMFFIFloat, .zero_padding = 0, .payload = .{ .v_float64 = 0.0 } },
+        .{ .type_index = bind.kTVMFFIFloat, .zero_padding = 0, .payload = .{ .v_float64 = 1.0 } },
+    };
+    var ffi_res: bind.TVMFFIAny = .{ .type_index = bind.kTVMFFINone, .zero_padding = 0, .payload = .{ .v_uint64 = 0 } };
+    try std.testing.expectEqual(@as(c_int, 0), RandnBind.tvmFfi(null, &ffi_args, ffi_args.len, &ffi_res));
+    var any_nonzero = false;
+    for (cpu_buf) |v| {
+        if (v != 0.0) any_nonzero = true;
+    }
+    try std.testing.expect(any_nonzero);
+
+    // 6. Caller-owned profiling buffer registry validates device and 16B alignment.
+    const prof = host.runtime.profiling;
+    try std.testing.expectError(error.InvalidDevice, prof.set(-1, 0x1000));
+    try std.testing.expectError(error.AlignmentRequired, prof.set(0, 0x1008));
+    try prof.set(0, 0x1000);
+    try std.testing.expectEqual(@as(u64, 0x1000), prof.get(0));
+    try prof.set(0, 0);
+    try std.testing.expectEqual(@as(u64, 0), prof.get(0));
 }

@@ -58,6 +58,104 @@ pub fn inferScaling(scale_a: ScaleDescriptor, scale_b: ScaleDescriptor, padded_n
     return .rowwise;
 }
 
+pub fn validateScaleShapes(
+    scaling: selection.GemmFp8Scaling,
+    sa: ScaleDescriptor,
+    sb: ScaleDescriptor,
+    up_scale: ?ScaleDescriptor,
+    m: u32,
+    padded_n: u32,
+    k: u32,
+    transpose_a: bool,
+) !void {
+    switch (scaling) {
+        .tensorwise => {
+            if (sa.numel() != 1 or sb.numel() != 1) return error.InvalidScaleShape;
+            if (up_scale) |us| if (us.numel() != 1) return error.InvalidScaleShape;
+        },
+        .rowwise => {
+            if (sa.numel() < m or (sa.ndim != 1 and sa.shape[sa.ndim - 1] != 1)) return error.InvalidScaleShape;
+            if (sb.numel() < padded_n or (sb.ndim != 1 and sb.shape[sb.ndim - 1] != 1)) return error.InvalidScaleShape;
+            if (up_scale) |us| {
+                if (us.numel() < padded_n or (us.ndim != 1 and us.shape[us.ndim - 1] != 1)) return error.InvalidScaleShape;
+            }
+        },
+        .block128 => {
+            const k_blocks = dt.ceilDiv(k, 128);
+            const n_blocks = dt.ceilDiv(padded_n, 128);
+            const m_atoms = dt.ceilDiv(m, 128);
+            const k_atoms = dt.ceilDiv(k, 512);
+            if (sa.is4DScaleAtom()) {
+                if (sa.shape[0] < m_atoms or sa.shape[1] < k_atoms) return error.InvalidScaleShape;
+            } else {
+                if (sa.ndim != 2 or sa.shape[0] < m or sa.shape[1] < k_blocks) return error.InvalidScaleShape;
+            }
+            if (sb.ndim != 2 or sb.shape[0] < n_blocks or sb.shape[1] < k_blocks) return error.InvalidScaleShape;
+            if (up_scale) |us| {
+                if (us.ndim != 2 or us.shape[0] < n_blocks or us.shape[1] < k_blocks) return error.InvalidScaleShape;
+            }
+        },
+        .mxfp8 => {
+            const m_atoms = dt.ceilDiv(m, 128);
+            const n_atoms = dt.ceilDiv(padded_n, 128);
+            const k_atoms = dt.ceilDiv(k, 128);
+            if (transpose_a) {
+                if (!sa.is4DScaleAtom() or sa.shape[0] < k_atoms or sa.shape[1] < m_atoms) return error.InvalidScaleShape;
+                if (!sb.is4DScaleAtom() or sb.shape[0] < k_atoms or sb.shape[1] < n_atoms) return error.InvalidScaleShape;
+            } else {
+                if (!sa.is4DScaleAtom() or sa.shape[0] < m_atoms or sa.shape[1] < k_atoms) return error.InvalidScaleShape;
+                if (!sb.is4DScaleAtom() or sb.shape[0] < n_atoms or sb.shape[1] < k_atoms) return error.InvalidScaleShape;
+            }
+            if (up_scale) |us| {
+                if (!us.is4DScaleAtom() or us.shape[0] < n_atoms or us.shape[1] < k_atoms) return error.InvalidScaleShape;
+            }
+        },
+    }
+}
+
+pub fn validateRuntimeScale(dev_id: i32, dl: *const host.DLTensor) !void {
+    if (!dl.isCuda()) return error.ExpectedCudaTensor;
+    if (dl.device.device_id != dev_id) return error.DeviceMismatch;
+    if (dl.data == null) return error.NullPointer;
+    const is_atom = dl.ndim == 4 and dl.dim(2) == 32 and dl.dim(3) == 16;
+    if (dl.isF32()) {
+        const align_bytes: u64 = if (is_atom) 16 else 4;
+        if (!dt.isAligned(dl.addr(), align_bytes)) return error.AlignmentRequired;
+    } else if (dl.isE8m0()) {
+        if (is_atom and !dt.isAligned(dl.addr(), 4)) return error.AlignmentRequired;
+    }
+}
+
+pub fn validateOptionalBiasResidual(
+    dev_id: i32,
+    bias: ?host.Tensor,
+    bias_up: ?host.Tensor,
+    residual: ?host.Tensor,
+    m: u32,
+    n: u32,
+    allow_f32_residual: bool,
+) !void {
+    inline for (.{ bias, bias_up }) |opt_b| {
+        if (opt_b) |b| {
+            if (!b.dl.isCuda()) return error.ExpectedCudaTensor;
+            if (b.dl.device.device_id != dev_id) return error.DeviceMismatch;
+            if (b.dl.data == null) return error.NullPointer;
+            if (!b.dl.isBf16()) return error.InvalidDtype;
+            if (!b.dl.isContiguous()) return error.ExpectedContiguous;
+            if (b.dl.numel() < n) return error.ShapeMismatch;
+            if (!dt.isAligned(b.dl.addr(), 2)) return error.AlignmentRequired;
+        }
+    }
+    if (residual) |r| {
+        if (!r.dl.isCuda()) return error.ExpectedCudaTensor;
+        if (r.dl.device.device_id != dev_id) return error.DeviceMismatch;
+        if (r.dl.data == null) return error.NullPointer;
+        if (!r.dl.isBf16() and !(allow_f32_residual and r.dl.isF32())) return error.InvalidDtype;
+        if (prodLeadingDims(r.dl) != m or lastDim(r.dl) < n) return error.ShapeMismatch;
+        if (!dt.isAligned(r.dl.addr(), 16)) return error.AlignmentRequired;
+    }
+}
+
 pub fn optAddr(t: ?host.Tensor) u64 {
     return if (t) |x| x.dl.addr() else 0;
 }

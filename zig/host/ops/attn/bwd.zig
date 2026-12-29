@@ -393,38 +393,12 @@ pub const attn_bwd = struct {
             );
         }
 
-        const p_lse2 = lse_log2_ptr;
-        const p_dpsum = dpsum_ptr;
-        const p_psum = pivot_sum_ptr;
-        const p_pkey = pivot_key_ptr;
-        const p_dqa = dq_accum_ptr;
         const p_dk = if (ws.use_dkv_accum) dkv_or_dk_fix_ptr else dk_dl.addr();
         const p_dv = if (ws.use_dkv_accum) dkv_or_dk_fix_ptr + ws.dk_half_elems * 4 else dv_dl.addr();
-        const p_cu_q = cu_q;
-        const p_cu_k = cu_k;
-        const p_sq = row_q;
-        const p_sk = row_k;
-        const p_qpk = qpk;
         const p_scale_log2: f32 = @floatCast(p.softmax_scale * std.math.log2e);
         const p_scale: f32 = @floatCast(p.softmax_scale);
-        const p_wl = wl;
-        const p_wr = wr;
         const dk_st = if (ws.use_dkv_accum) dka_st else tensorStrides3(dk_dl, varlen);
         const dv_st = if (ws.use_dkv_accum) dka_st else tensorStrides3(dv_dl, varlen);
-        const dk_b = dk_st.b;
-        const dk_r = dk_st.r;
-        const dk_h = dk_st.h;
-        const dv_b = dv_st.b;
-        const dv_r = dv_st.r;
-        const dv_h = dv_st.h;
-        const dqa_b = dqa_st.b;
-        const dqa_r = dqa_st.r;
-        const dqa_h = dqa_st.h;
-        const l_b = l_st.b;
-        const l_h = l_st.h;
-        const p_nb = batch;
-        const p_sm = sched_meta_ptr;
-        const p_l2 = dev.l2_cache_bytes;
 
         const num_qhead_splits: u32 = if (info.cluster_ctas == 0)
             selection.qheadSplits(dev, info, qpk, window, cluster_ctas * num_n_blocks * num_head_kv * grid_z)
@@ -450,14 +424,6 @@ pub const attn_bwd = struct {
 
             const dq_st = tensorStrides3(dq_dl, varlen);
             const k_st = tensorStrides3(k_dl, varlen);
-            const p_dq = dq_dl.addr();
-            const p_k = k_dl.addr();
-            const dq_b = dq_st.b;
-            const dq_r = dq_st.r;
-            const dq_h = dq_st.h;
-            const k_b = k_st.b;
-            const k_r = k_st.r;
-            const k_h = k_st.h;
 
             if (row_q > 0) {
                 const dq_blocks = if (varlen) selection.varlenBlocks(row_q, batch, info.dq_block_m) else dt.ceilDiv(row_q, info.dq_block_m);
@@ -471,31 +437,31 @@ pub const attn_bwd = struct {
                     .k_map = k_map,
                     .v_map = v_map,
                     .do_map = do_map,
-                    .lse_log2 = p_lse2,
-                    .dpsum = p_dpsum,
-                    .pivot_sum = p_psum,
-                    .pivot_key = p_pkey,
-                    .dq = p_dq,
-                    .k = p_k,
-                    .cu_seqlens_q = p_cu_q,
-                    .cu_seqlens_k = p_cu_k,
-                    .seqlen_q = p_sq,
-                    .seqlen_k = p_sk,
-                    .qhead_per_kvhead = p_qpk,
+                    .lse_log2 = lse_log2_ptr,
+                    .dpsum = dpsum_ptr,
+                    .pivot_sum = pivot_sum_ptr,
+                    .pivot_key = pivot_key_ptr,
+                    .dq = dq_dl.addr(),
+                    .k = k_dl.addr(),
+                    .cu_seqlens_q = cu_q,
+                    .cu_seqlens_k = cu_k,
+                    .seqlen_q = row_q,
+                    .seqlen_k = row_k,
+                    .qhead_per_kvhead = qpk,
                     .softmax_scale_log2 = p_scale_log2,
                     .softmax_scale = p_scale,
-                    .window_size_left = p_wl,
-                    .window_size_right = p_wr,
-                    .dq_batch_stride = dq_b,
-                    .dq_row_stride = dq_r,
-                    .dq_head_stride = dq_h,
-                    .k_batch_stride = k_b,
-                    .k_row_stride = k_r,
-                    .k_head_stride = k_h,
-                    .lse_batch_stride = l_b,
-                    .lse_head_stride = l_h,
-                    .num_batch = p_nb,
-                    .l2_bytes = p_l2,
+                    .window_size_left = wl,
+                    .window_size_right = wr,
+                    .dq_batch_stride = dq_st.b,
+                    .dq_row_stride = dq_st.r,
+                    .dq_head_stride = dq_st.h,
+                    .k_batch_stride = k_st.b,
+                    .k_row_stride = k_st.r,
+                    .k_head_stride = k_st.h,
+                    .lse_batch_stride = l_st.b,
+                    .lse_head_stride = l_st.h,
+                    .num_batch = batch,
+                    .l2_bytes = dev.l2_cache_bytes,
                 });
             }
 
@@ -510,35 +476,35 @@ pub const attn_bwd = struct {
                     .k_map = k_map,
                     .v_map = v_map,
                     .do_map = do_map,
-                    .lse_log2 = p_lse2,
-                    .dpsum = p_dpsum,
-                    .pivot_sum = p_psum,
-                    .pivot_key = p_pkey,
-                    .dq_accum = p_dqa,
+                    .lse_log2 = lse_log2_ptr,
+                    .dpsum = dpsum_ptr,
+                    .pivot_sum = pivot_sum_ptr,
+                    .pivot_key = pivot_key_ptr,
+                    .dq_accum = dq_accum_ptr,
                     .dk = p_dk,
                     .dv = p_dv,
-                    .cu_seqlens_q = p_cu_q,
-                    .cu_seqlens_k = p_cu_k,
-                    .seqlen_q = p_sq,
-                    .seqlen_k = p_sk,
-                    .qhead_per_kvhead = p_qpk,
+                    .cu_seqlens_q = cu_q,
+                    .cu_seqlens_k = cu_k,
+                    .seqlen_q = row_q,
+                    .seqlen_k = row_k,
+                    .qhead_per_kvhead = qpk,
                     .softmax_scale_log2 = p_scale_log2,
                     .softmax_scale = p_scale,
-                    .window_size_left = p_wl,
-                    .window_size_right = p_wr,
-                    .dk_batch_stride = dk_b,
-                    .dk_row_stride = dk_r,
-                    .dk_head_stride = dk_h,
-                    .dv_batch_stride = dv_b,
-                    .dv_row_stride = dv_r,
-                    .dv_head_stride = dv_h,
-                    .dq_accum_batch_stride = dqa_b,
-                    .dq_accum_row_stride = dqa_r,
-                    .dq_accum_head_stride = dqa_h,
-                    .lse_batch_stride = l_b,
-                    .lse_head_stride = l_h,
-                    .num_batch = p_nb,
-                    .l2_bytes = p_l2,
+                    .window_size_left = wl,
+                    .window_size_right = wr,
+                    .dk_batch_stride = dk_st.b,
+                    .dk_row_stride = dk_st.r,
+                    .dk_head_stride = dk_st.h,
+                    .dv_batch_stride = dv_st.b,
+                    .dv_row_stride = dv_st.r,
+                    .dv_head_stride = dv_st.h,
+                    .dq_accum_batch_stride = dqa_st.b,
+                    .dq_accum_row_stride = dqa_st.r,
+                    .dq_accum_head_stride = dqa_st.h,
+                    .lse_batch_stride = l_st.b,
+                    .lse_head_stride = l_st.h,
+                    .num_batch = batch,
+                    .l2_bytes = dev.l2_cache_bytes,
                 });
             }
             return; // SM100 hd256 skips postprocess, fix_dk, clear.
@@ -550,22 +516,6 @@ pub const attn_bwd = struct {
                 const k_st = tensorStrides3(k_dl, varlen);
                 const v_st = tensorStrides3(v_dl, varlen);
                 const do_st = tensorStrides3(do_dl, varlen);
-                const p_q = q_dl.addr();
-                const p_k = k_dl.addr();
-                const p_v = v_dl.addr();
-                const p_do = do_dl.addr();
-                const q_b = q_st.b;
-                const q_r = q_st.r;
-                const q_h = q_st.h;
-                const k_b = k_st.b;
-                const k_r = k_st.r;
-                const k_h = k_st.h;
-                const v_b = v_st.b;
-                const v_r = v_st.r;
-                const v_h = v_st.h;
-                const do_b = do_st.b;
-                const do_r = do_st.r;
-                const do_h = do_st.h;
 
                 try submit(ctx, mod_idx, .bwd, .{
                     .grid = .{ main_gx, main_gy, grid_z },
@@ -574,52 +524,52 @@ pub const attn_bwd = struct {
                     .shared_bytes = info.shared_bytes,
                     .pdl = pdl,
                 }, .{
-                    .q = p_q,
-                    .k = p_k,
-                    .v = p_v,
-                    .do = p_do,
-                    .lse_log2 = p_lse2,
-                    .dpsum = p_dpsum,
-                    .pivot_sum = p_psum,
-                    .pivot_key = p_pkey,
-                    .dq_accum = p_dqa,
+                    .q = q_dl.addr(),
+                    .k = k_dl.addr(),
+                    .v = v_dl.addr(),
+                    .do = do_dl.addr(),
+                    .lse_log2 = lse_log2_ptr,
+                    .dpsum = dpsum_ptr,
+                    .pivot_sum = pivot_sum_ptr,
+                    .pivot_key = pivot_key_ptr,
+                    .dq_accum = dq_accum_ptr,
                     .dk = p_dk,
                     .dv = p_dv,
-                    .cu_seqlens_q = p_cu_q,
-                    .cu_seqlens_k = p_cu_k,
-                    .seqlen_q = p_sq,
-                    .seqlen_k = p_sk,
-                    .qhead_per_kvhead = p_qpk,
+                    .cu_seqlens_q = cu_q,
+                    .cu_seqlens_k = cu_k,
+                    .seqlen_q = row_q,
+                    .seqlen_k = row_k,
+                    .qhead_per_kvhead = qpk,
                     .softmax_scale_log2 = p_scale_log2,
                     .softmax_scale = p_scale,
-                    .window_size_left = p_wl,
-                    .window_size_right = p_wr,
-                    .q_batch_stride = q_b,
-                    .q_row_stride = q_r,
-                    .q_head_stride = q_h,
-                    .k_batch_stride = k_b,
-                    .k_row_stride = k_r,
-                    .k_head_stride = k_h,
-                    .v_batch_stride = v_b,
-                    .v_row_stride = v_r,
-                    .v_head_stride = v_h,
-                    .do_batch_stride = do_b,
-                    .do_row_stride = do_r,
-                    .do_head_stride = do_h,
-                    .dk_batch_stride = dk_b,
-                    .dk_row_stride = dk_r,
-                    .dk_head_stride = dk_h,
-                    .dv_batch_stride = dv_b,
-                    .dv_row_stride = dv_r,
-                    .dv_head_stride = dv_h,
-                    .dq_accum_batch_stride = dqa_b,
-                    .dq_accum_row_stride = dqa_r,
-                    .dq_accum_head_stride = dqa_h,
-                    .lse_batch_stride = l_b,
-                    .lse_head_stride = l_h,
-                    .num_batch = p_nb,
-                    .scheduler_metadata = p_sm,
-                    .l2_bytes = p_l2,
+                    .window_size_left = wl,
+                    .window_size_right = wr,
+                    .q_batch_stride = q_st.b,
+                    .q_row_stride = q_st.r,
+                    .q_head_stride = q_st.h,
+                    .k_batch_stride = k_st.b,
+                    .k_row_stride = k_st.r,
+                    .k_head_stride = k_st.h,
+                    .v_batch_stride = v_st.b,
+                    .v_row_stride = v_st.r,
+                    .v_head_stride = v_st.h,
+                    .do_batch_stride = do_st.b,
+                    .do_row_stride = do_st.r,
+                    .do_head_stride = do_st.h,
+                    .dk_batch_stride = dk_st.b,
+                    .dk_row_stride = dk_st.r,
+                    .dk_head_stride = dk_st.h,
+                    .dv_batch_stride = dv_st.b,
+                    .dv_row_stride = dv_st.r,
+                    .dv_head_stride = dv_st.h,
+                    .dq_accum_batch_stride = dqa_st.b,
+                    .dq_accum_row_stride = dqa_st.r,
+                    .dq_accum_head_stride = dqa_st.h,
+                    .lse_batch_stride = l_st.b,
+                    .lse_head_stride = l_st.h,
+                    .num_batch = batch,
+                    .scheduler_metadata = sched_meta_ptr,
+                    .l2_bytes = dev.l2_cache_bytes,
                 });
             } else if (entry.source == .flash_bwd_sm120 and info.bulk_reduce == 0) {
                 const q_map = try encodeAttnMap(ctx, q_dl, varlen, info.box_columns, 1, info.block_m, info.swizzle_bytes);
@@ -644,36 +594,36 @@ pub const attn_bwd = struct {
                     .k_map = k_map,
                     .v_map = v_map,
                     .do_map = do_map,
-                    .lse_log2 = p_lse2,
-                    .dpsum = p_dpsum,
-                    .pivot_sum = p_psum,
-                    .pivot_key = p_pkey,
-                    .dq_accum = p_dqa,
+                    .lse_log2 = lse_log2_ptr,
+                    .dpsum = dpsum_ptr,
+                    .pivot_sum = pivot_sum_ptr,
+                    .pivot_key = pivot_key_ptr,
+                    .dq_accum = dq_accum_ptr,
                     .dk = p_dk,
                     .dv = p_dv,
-                    .cu_seqlens_q = p_cu_q,
-                    .cu_seqlens_k = p_cu_k,
-                    .seqlen_q = p_sq,
-                    .seqlen_k = p_sk,
-                    .qhead_per_kvhead = p_qpk,
+                    .cu_seqlens_q = cu_q,
+                    .cu_seqlens_k = cu_k,
+                    .seqlen_q = row_q,
+                    .seqlen_k = row_k,
+                    .qhead_per_kvhead = qpk,
                     .softmax_scale_log2 = p_scale_log2,
                     .softmax_scale = p_scale,
-                    .window_size_left = p_wl,
-                    .window_size_right = p_wr,
-                    .dk_batch_stride = dk_b,
-                    .dk_row_stride = dk_r,
-                    .dk_head_stride = dk_h,
-                    .dv_batch_stride = dv_b,
-                    .dv_row_stride = dv_r,
-                    .dv_head_stride = dv_h,
-                    .dq_accum_batch_stride = dqa_b,
-                    .dq_accum_row_stride = dqa_r,
-                    .dq_accum_head_stride = dqa_h,
-                    .lse_batch_stride = l_b,
-                    .lse_head_stride = l_h,
-                    .num_batch = p_nb,
-                    .scheduler_metadata = p_sm,
-                    .l2_bytes = p_l2,
+                    .window_size_left = wl,
+                    .window_size_right = wr,
+                    .dk_batch_stride = dk_st.b,
+                    .dk_row_stride = dk_st.r,
+                    .dk_head_stride = dk_st.h,
+                    .dv_batch_stride = dv_st.b,
+                    .dv_row_stride = dv_st.r,
+                    .dv_head_stride = dv_st.h,
+                    .dq_accum_batch_stride = dqa_st.b,
+                    .dq_accum_row_stride = dqa_st.r,
+                    .dq_accum_head_stride = dqa_st.h,
+                    .lse_batch_stride = l_st.b,
+                    .lse_head_stride = l_st.h,
+                    .num_batch = batch,
+                    .scheduler_metadata = sched_meta_ptr,
+                    .l2_bytes = dev.l2_cache_bytes,
                 });
             } else {
                 // bulk_reduce == 1 (SM120, SM90, SM100 1-CTA/2-CTA hd64..128)
@@ -724,34 +674,34 @@ pub const attn_bwd = struct {
                     .v_map = v_map,
                     .do_map = do_map,
                     .dq_accum_map = dqa_map,
-                    .lse_log2 = p_lse2,
-                    .dpsum = p_dpsum,
-                    .pivot_sum = p_psum,
-                    .pivot_key = p_pkey,
+                    .lse_log2 = lse_log2_ptr,
+                    .dpsum = dpsum_ptr,
+                    .pivot_sum = pivot_sum_ptr,
+                    .pivot_key = pivot_key_ptr,
                     .dk = p_dk,
                     .dv = p_dv,
-                    .cu_seqlens_q = p_cu_q,
-                    .cu_seqlens_k = p_cu_k,
-                    .seqlen_q = p_sq,
-                    .seqlen_k = p_sk,
-                    .qhead_per_kvhead = p_qpk,
+                    .cu_seqlens_q = cu_q,
+                    .cu_seqlens_k = cu_k,
+                    .seqlen_q = row_q,
+                    .seqlen_k = row_k,
+                    .qhead_per_kvhead = qpk,
                     .softmax_scale_log2 = p_scale_log2,
                     .softmax_scale = p_scale,
-                    .window_size_left = p_wl,
-                    .window_size_right = p_wr,
-                    .dk_batch_stride = dk_b,
-                    .dk_row_stride = dk_r,
-                    .dk_head_stride = dk_h,
-                    .dv_batch_stride = dv_b,
-                    .dv_row_stride = dv_r,
-                    .dv_head_stride = dv_h,
-                    .lse_batch_stride = l_b,
-                    .lse_head_stride = l_h,
-                    .num_batch = p_nb,
-                    .scheduler_metadata = p_sm,
+                    .window_size_left = wl,
+                    .window_size_right = wr,
+                    .dk_batch_stride = dk_st.b,
+                    .dk_row_stride = dk_st.r,
+                    .dk_head_stride = dk_st.h,
+                    .dv_batch_stride = dv_st.b,
+                    .dv_row_stride = dv_st.r,
+                    .dv_head_stride = dv_st.h,
+                    .lse_batch_stride = l_st.b,
+                    .lse_head_stride = l_st.h,
+                    .num_batch = batch,
+                    .scheduler_metadata = sched_meta_ptr,
                     .dk_map = dk_map,
                     .dv_map = dv_map,
-                    .l2_bytes = p_l2,
+                    .l2_bytes = dev.l2_cache_bytes,
                 });
             }
         }
@@ -760,6 +710,7 @@ pub const attn_bwd = struct {
         if (row_q > 0) {
             const post_gx = rowBlocks(row_q, batch, 16, varlen, ws.has_sched_meta);
             const zero_st: Strides3 = .{ .b = 0, .r = 0, .h = 0 };
+            const has_dk_accum = ws.use_dk_fix or ws.use_dkv_accum;
             try launchBwdPostprocess(
                 mod_idx,
                 dq_accum_ptr,
@@ -768,7 +719,7 @@ pub const attn_bwd = struct {
                 pivot_key_ptr,
                 q_dl.addr(),
                 k_dl.addr(),
-                if (ws.use_dk_fix) dkv_or_dk_fix_ptr else 0,
+                if (has_dk_accum) dkv_or_dk_fix_ptr else 0,
                 if (ws.use_dk_fix) dk_states_ptr else 0,
                 cu_q,
                 row_q,
@@ -778,7 +729,7 @@ pub const attn_bwd = struct {
                 tensorStrides3(dq_dl, varlen),
                 tensorStrides3(q_dl, varlen),
                 tensorStrides3(k_dl, varlen),
-                if (ws.use_dk_fix) dka_st else zero_st,
+                if (has_dk_accum) dka_st else zero_st,
                 l_st,
                 batch,
                 post_gx,
