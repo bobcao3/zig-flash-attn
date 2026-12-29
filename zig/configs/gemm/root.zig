@@ -3,7 +3,7 @@ const kernel_abi = @import("../kernel_abi.zig");
 pub const Reduce = struct {
     partials: [*]const @Vector(4, f32),
     y: [*]@Vector(2, u32),
-    bias: u64,
+    bias: [*]allowzero const @Vector(2, u32),
     residual: [*]allowzero const @Vector(2, u32),
     scale_a: [*]allowzero const f32,
     scale_w: [*]allowzero const f32,
@@ -17,11 +17,11 @@ pub const Reduce = struct {
 pub const Sm80Bf16 = struct {
     a: [*]const u16,
     b: [*]const u16,
-    out: u64,
-    bias: u64,
-    residual: u64,
-    partials: u64,
-    counters: u64,
+    out: [*]@Vector(4, u32),
+    bias: [*]allowzero const @Vector(4, u32),
+    residual: [*]allowzero const @Vector(4, u32),
+    partials: [*]allowzero @Vector(4, f32),
+    counters: [*]allowzero u32,
     a_stride: u32,
     b_stride: u32,
     out_stride: u32,
@@ -37,10 +37,10 @@ pub const Sm80Bf16 = struct {
 pub const Sm80F32 = struct {
     a: [*]const u16,
     b: [*]const u16,
-    out: u64,
-    bias: u64,
-    partials: u64,
-    counters: u64,
+    out: [*]@Vector(4, f32),
+    bias: [*]allowzero const @Vector(2, u32),
+    partials: [*]allowzero @Vector(4, f32),
+    counters: [*]allowzero u32,
     a_stride: u32,
     b_stride: u32,
     out_stride: u32,
@@ -56,12 +56,12 @@ pub const Sm80Gated = struct {
     a: [*]const u16,
     b: [*]const u16,
     b_up: [*]const u16,
-    out: u64,
-    bias: u64,
-    bias_up: u64,
-    residual: u64,
-    partials: u64,
-    counters: u64,
+    out: [*]@Vector(4, u32),
+    bias: [*]allowzero const @Vector(4, u32),
+    bias_up: [*]allowzero const @Vector(4, u32),
+    residual: [*]allowzero const @Vector(4, u32),
+    partials: [*]allowzero @Vector(4, f32),
+    counters: [*]allowzero u32,
     a_stride: u32,
     b_stride: u32,
     out_stride: u32,
@@ -218,71 +218,83 @@ pub const Sm89Qkv = struct {
     along_m: u32,
     dp_tiles: u32,
 };
-pub const Sm90Decode = struct {
-    w_map: kernel_abi.TensorMap,
-    a_map: kernel_abi.TensorMap,
-    y: [*]u16,
-    workspace: [*]allowzero f32,
-    s_a: u64,
-    s_w: u64,
-    bias: [*]allowzero const u16,
-    m: u32,
-    n: u32,
-    tiles: u32,
-    k_blocks: u32,
-    scale_blocks: u32,
-};
-pub const Sm90Store = struct {
-    a_map: kernel_abi.TensorMap,
-    b_map: kernel_abi.TensorMap,
-    y: [*]u32,
-    s_a: u64,
-    s_b: u64,
-    bias: [*]allowzero const u32,
-    m: u32,
-    width: u32,
-    k_blocks: u32,
-    scale_blocks: u32,
-    tiles_n: u32,
-    panel: u32,
-    by_columns: u32,
-};
-pub const Sm90Split = struct {
-    a_map: kernel_abi.TensorMap,
-    b_map: kernel_abi.TensorMap,
-    y: [*]u32,
-    s_a: u64,
-    s_b: u64,
-    partials: u64,
-    counters: u64,
-    m: u32,
-    width: u32,
-    k_blocks: u32,
-    scale_blocks: u32,
-    tiles_n: u32,
-    whole: u32,
-    splits: u32,
-    panel: u32,
-    by_columns: u32,
-};
-pub const Sm90Glu = struct {
-    a_map: kernel_abi.TensorMap,
-    b_map: kernel_abi.TensorMap,
-    codes: [*]u32,
-    h_scales: u64,
-    z: u64,
-    s_a: u64,
-    s_b: u64,
-    m: u32,
-    half: u32,
-    hidden: u32,
-    k_blocks: u32,
-    scale_blocks: u32,
-    gate_first: u32,
-    limit: f32,
-    panel: u32,
-    by_columns: u32,
-};
+pub fn Sm90Decode(comptime Scale: type, comptime block_scaled: bool) type {
+    return struct {
+        w_map: kernel_abi.TensorMap,
+        a_map: kernel_abi.TensorMap,
+        y: [*]u16,
+        workspace: [*]allowzero f32,
+        s_a: if (block_scaled) [*]align(16) const Scale else [*]const Scale,
+        s_w: [*]const Scale,
+        bias: [*]allowzero const u16,
+        m: u32,
+        n: u32,
+        tiles: u32,
+        k_blocks: u32,
+        scale_blocks: u32,
+    };
+}
+pub const Sm90DecodeHost = kernel_abi.HostArgs(Sm90Decode(f32, false));
+pub fn Sm90Store(comptime Scale: type, comptime block_scaled: bool) type {
+    return struct {
+        a_map: kernel_abi.TensorMap,
+        b_map: kernel_abi.TensorMap,
+        y: [*]u32,
+        s_a: if (block_scaled) [*]align(16) const Scale else [*]const Scale,
+        s_b: [*]const Scale,
+        bias: [*]allowzero const u32,
+        m: u32,
+        width: u32,
+        k_blocks: u32,
+        scale_blocks: u32,
+        tiles_n: u32,
+        panel: u32,
+        by_columns: u32,
+    };
+}
+pub const Sm90StoreHost = kernel_abi.HostArgs(Sm90Store(f32, false));
+pub fn Sm90Split(comptime Scale: type) type {
+    return struct {
+        a_map: kernel_abi.TensorMap,
+        b_map: kernel_abi.TensorMap,
+        y: [*]u32,
+        s_a: [*]align(16) const Scale,
+        s_b: [*]const Scale,
+        partials: [*]@Vector(4, f32),
+        counters: [*]u32,
+        m: u32,
+        width: u32,
+        k_blocks: u32,
+        scale_blocks: u32,
+        tiles_n: u32,
+        whole: u32,
+        splits: u32,
+        panel: u32,
+        by_columns: u32,
+    };
+}
+pub const Sm90SplitHost = kernel_abi.HostArgs(Sm90Split(f32));
+pub fn Sm90Glu(comptime Scale: type, comptime block_scaled: bool) type {
+    return struct {
+        a_map: kernel_abi.TensorMap,
+        b_map: kernel_abi.TensorMap,
+        codes: [*]u32,
+        h_scales: [*]Scale,
+        z: [*]allowzero align(16) u32,
+        s_a: if (block_scaled) [*]align(16) const Scale else [*]const Scale,
+        s_b: [*]const Scale,
+        m: u32,
+        half: u32,
+        hidden: u32,
+        k_blocks: u32,
+        scale_blocks: u32,
+        gate_first: u32,
+        limit: f32,
+        panel: u32,
+        by_columns: u32,
+    };
+}
+pub const Sm90GluHost = kernel_abi.HostArgs(Sm90Glu(f32, false));
 pub const Sm100Decode = struct {
     weight_map: kernel_abi.TensorMap,
     activation_map: kernel_abi.TensorMap,
@@ -386,98 +398,126 @@ pub const Sm100Qkv = struct {
     panel: u32,
     by_columns: u32,
 };
-pub const Sm120Decode = struct {
-    w_map: kernel_abi.TensorMap,
-    x_map: kernel_abi.TensorMap,
-    out: u64,
-    bias: u64,
-    residual: u64,
-    scale_x: u64,
-    scale_w: u64,
-    partials: u64,
-    m: u32,
-    n: u32,
-    padded_n: u32,
-    k: u32,
-    ctas: u32,
-};
-pub const Sm120Store = struct {
-    a_map: kernel_abi.TensorMap,
-    b_map: kernel_abi.TensorMap,
-    out: u64,
-    bias: u64,
-    residual: u64,
-    scale_a: u64,
-    scale_b: u64,
-    m: u32,
-    n: u32,
-    padded_n: u32,
-    k: u32,
-    panel: u32,
-    by_columns: u32,
-};
-pub const Sm120Split = struct {
-    a_map: kernel_abi.TensorMap,
-    b_map: kernel_abi.TensorMap,
-    out: u64,
-    bias: u64,
-    residual: u64,
-    scale_a: u64,
-    scale_b: u64,
-    m: u32,
-    n: u32,
-    padded_n: u32,
-    k: u32,
-    partials: u64,
-    splits: u32,
-    panel: u32,
-    by_columns: u32,
-};
+fn Sm120Scale(comptime recipe: gemm_fp8_sm120.Recipe) type {
+    return switch (recipe) {
+        .mxfp8 => u32,
+        .fp8_block128_e8m0 => u8,
+        .fp8_block128_f32, .fp8_rowwise => f32,
+    };
+}
+pub fn Sm120Decode(comptime recipe: gemm_fp8_sm120.Recipe) type {
+    const Scale = Sm120Scale(recipe);
+    return struct {
+        w_map: kernel_abi.TensorMap,
+        x_map: kernel_abi.TensorMap,
+        out: [*]u16,
+        bias: [*]allowzero const u16,
+        residual: [*]allowzero const u16,
+        scale_x: [*]const Scale,
+        scale_w: [*]const Scale,
+        partials: [*]allowzero f32,
+        m: u32,
+        n: u32,
+        padded_n: u32,
+        k: u32,
+        ctas: u32,
+    };
+}
+pub const Sm120DecodeHost = kernel_abi.HostArgs(Sm120Decode(.mxfp8));
+pub fn Sm120Store(comptime recipe: gemm_fp8_sm120.Recipe) type {
+    const Scale = Sm120Scale(recipe);
+    return struct {
+        a_map: kernel_abi.TensorMap,
+        b_map: kernel_abi.TensorMap,
+        out: [*]u32,
+        bias: [*]allowzero const u32,
+        residual: [*]allowzero const u32,
+        scale_a: [*]const Scale,
+        scale_b: [*]const Scale,
+        m: u32,
+        n: u32,
+        padded_n: u32,
+        k: u32,
+        panel: u32,
+        by_columns: u32,
+    };
+}
+pub const Sm120StoreHost = kernel_abi.HostArgs(Sm120Store(.mxfp8));
+pub fn Sm120Split(comptime recipe: gemm_fp8_sm120.Recipe) type {
+    const Scale = Sm120Scale(recipe);
+    return struct {
+        a_map: kernel_abi.TensorMap,
+        b_map: kernel_abi.TensorMap,
+        out: [*]u32,
+        bias: [*]allowzero const u32,
+        residual: [*]allowzero const u32,
+        scale_a: [*]const Scale,
+        scale_b: [*]const Scale,
+        m: u32,
+        n: u32,
+        padded_n: u32,
+        k: u32,
+        partials: [*]allowzero @Vector(2, f32),
+        splits: u32,
+        panel: u32,
+        by_columns: u32,
+    };
+}
+pub const Sm120SplitHost = kernel_abi.HostArgs(Sm120Split(.mxfp8));
 pub const Sm120LowRank = struct {
     a_map: kernel_abi.TensorMap,
     b_map: kernel_abi.TensorMap,
-    out: u64,
-    bias: u64,
-    residual: u64,
-    scale_a: u64,
-    scale_b: u64,
+    out: [*]u32,
+    bias: [*]allowzero const u32,
+    residual: [*]allowzero const u32,
+    scale_a: [*]const u32,
+    scale_b: [*]const u32,
     m: u32,
     n: u32,
     padded_n: u32,
     k: u32,
-    low: u64,
-    up: u64,
+    low: [*]const u32,
+    up: [*]const u32,
     rank: u32,
     panel: u32,
     by_columns: u32,
 };
-pub const Sm120Glu = struct {
-    a_map: kernel_abi.TensorMap,
-    b_map: kernel_abi.TensorMap,
-    codes: u64,
-    h_scales: u64,
-    z: u64,
-    scale_a: u64,
-    scale_b: u64,
-    m: u32,
-    half: u32,
-    hidden: u32,
-    k: u32,
-    gate_first: u32,
-    limit: f32,
-    panel: u32,
-    by_columns: u32,
-};
+pub fn Sm120Glu(comptime recipe: gemm_fp8_sm120.Recipe) type {
+    const Scale = Sm120Scale(recipe);
+    const HScale = switch (recipe) {
+        .mxfp8, .fp8_block128_e8m0 => u8,
+        .fp8_block128_f32, .fp8_rowwise => f32,
+    };
+    const Codes = if (recipe == .fp8_rowwise) [*]u32 else [*]@Vector(2, u32);
+    return struct {
+        a_map: kernel_abi.TensorMap,
+        b_map: kernel_abi.TensorMap,
+        codes: Codes,
+        h_scales: [*]HScale,
+        z: [*]allowzero u32,
+        scale_a: [*]const Scale,
+        scale_b: [*]const Scale,
+        m: u32,
+        half: u32,
+        hidden: u32,
+        k: u32,
+        gate_first: u32,
+        limit: f32,
+        panel: u32,
+        by_columns: u32,
+    };
+}
+pub const Sm120GluHost = kernel_abi.HostArgs(Sm120Glu(.mxfp8));
 pub const Sm120Qkv = struct {
     a_map: kernel_abi.TensorMap,
     b_map: kernel_abi.TensorMap,
-    q: u64,
-    kv: u64,
-    z: u64,
-    scale_a: u64,
-    scale_b: u64,
-    qk_scales: u64,
-    rope: u64,
+    q: [*]@Vector(4, u32),
+    kv: [*]@Vector(4, u32),
+    z: [*]allowzero @Vector(4, u32),
+    scale_a: [*]const u32,
+    scale_b: [*]const u32,
+    qk_scales: [*]const u16,
+    rope: [*]const @Vector(2, f32),
     scales_bf16: u32,
     m: u32,
     attn_dim: u32,

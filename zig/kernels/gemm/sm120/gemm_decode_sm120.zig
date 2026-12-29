@@ -368,12 +368,12 @@ pub fn Decode(comptime tokens: u32) type {
                     const ctas = args_wire.ctas;
 
                     const p: Problem = .{
-                        .out = out,
-                        .bias = bias,
-                        .residual = residual,
-                        .scale_x = scale_x,
-                        .scale_w = scale_w,
-                        .partials = partials,
+                        .out = @intFromPtr(out),
+                        .bias = @intFromPtr(bias),
+                        .residual = @intFromPtr(residual),
+                        .scale_x = @intFromPtr(scale_x),
+                        .scale_w = @intFromPtr(scale_w),
+                        .partials = @intFromPtr(partials),
                         .m = m,
                         .n = n,
                         .padded_n = padded_n,

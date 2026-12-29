@@ -188,10 +188,11 @@ pub fn FlashAttnBwdPostprocessConvertDq(comptime options: flash_bwd_preprocess.O
                 nvptx.griddepcontrol(.wait);
                 nvptx.griddepcontrol(.launch_dependents);
             }
+            const cu_seqlens_q_addr = @intFromPtr(cu_seqlens_q);
             const tile = flash_bwd_preprocess.rowTile(
                 postprocess_rows,
                 options.varlen_as_one_sequence,
-                cu_seqlens_q,
+                cu_seqlens_q_addr,
                 num_batch,
             ) orelse return;
             const batch = tile.batch;
@@ -199,23 +200,24 @@ pub fn FlashAttnBwdPostprocessConvertDq(comptime options: flash_bwd_preprocess.O
             const head = tile.head;
             const sequence = flash_bwd_preprocess.rowSequence(
                 options.varlen_as_one_sequence,
-                cu_seqlens_q,
+                cu_seqlens_q_addr,
                 num_batch,
                 seqlen_q,
                 batch,
             );
             const fragment_order = options.fragment_ordered_dq_accum;
-            const input: [*]addrspace(.global) const Accumulator = @ptrFromInt(dq_accum);
-            const output: [*]addrspace(.global) Chunk = @ptrFromInt(dq);
-            const keys: [*]allowzero addrspace(.global) const i32 = @ptrFromInt(pivot_key);
-            const sums: [*]allowzero addrspace(.global) const f32 = @ptrFromInt(pivot_sum);
-            const key_words: [*]allowzero addrspace(.global) const Chunk = @ptrFromInt(k);
-            const query_words: [*]allowzero addrspace(.global) const Chunk = @ptrFromInt(q);
-            const key_gradients: [*]allowzero addrspace(.global) f32 = @ptrFromInt(dk_accum);
-            const key_states: [*]allowzero addrspace(.global) u32 = @ptrFromInt(dk_states);
+            const input = dq_accum;
+            const output = dq;
+            const keys = pivot_key;
+            const sums = pivot_sum;
+            const key_words = k;
+            const query_words = q;
+            const key_gradients = dk_accum;
+            const key_states = dk_states;
             const kv_head = head / qhead_per_kvhead;
             const key_head_offset = kv_head * dk_accum_head_stride;
-            const scatters = pivot_sum != 0;
+            const scatters = @intFromPtr(pivot_sum) != 0;
+            const has_dk_states = @intFromPtr(dk_states) != 0;
             const tid = thread.id();
             const lse_base = batch * lse_batch_stride + head * lse_head_stride + sequence.offset_q;
 
@@ -232,7 +234,7 @@ pub fn FlashAttnBwdPostprocessConvertDq(comptime options: flash_bwd_preprocess.O
 
             const batch_offset = batch * dq_accum_batch_stride;
             const coalesced_fragment = fragment_order and
-                cu_seqlens_q == 0 and
+                cu_seqlens_q_addr == 0 and
                 dq_accum_row_stride == head_dim and
                 (seqlen_q % 8 == 0 or num_batch == 1) and
                 batch_offset % (8 * head_dim) == 0;
@@ -319,7 +321,7 @@ pub fn FlashAttnBwdPostprocessConvertDq(comptime options: flash_bwd_preprocess.O
                         const row_offset = batch_offset +
                             (if (fragment_order) flash_bwd_preprocess.accumulatorRow(
                                 options,
-                                cu_seqlens_q,
+                                cu_seqlens_q_addr,
                                 num_batch,
                                 sequence,
                                 batch,
@@ -371,7 +373,7 @@ pub fn FlashAttnBwdPostprocessConvertDq(comptime options: flash_bwd_preprocess.O
                 }
             }
 
-            if (dk_states != 0 and tid == 0) {
+            if (has_dk_states and tid == 0) {
                 const accum_rows_k = dk_accum_head_stride / head_dim;
                 const flag_idx = (accum_rows_k - 1) * row_chunks + (row_chunks - 1);
                 key_states[flag_idx] = 1;
@@ -402,7 +404,7 @@ pub fn FlashAttnBwdPostprocessConvertDq(comptime options: flash_bwd_preprocess.O
                     const key_row_offset =
                         batch * dk_accum_batch_stride + key_row * dk_accum_row_stride;
                     const flat_row = (key_row_offset + key_head_offset) / head_dim;
-                    if (dk_states != 0) {
+                    if (has_dk_states) {
                         const state: *addrspace(.global) u32 = @ptrCast(&key_states[flat_row * row_chunks + column]);
                         if (nvptx.atomCas(.gpu, .monotonic, state, 0, 1) == 0) {
                             addAccumulatorRow(
@@ -467,12 +469,12 @@ pub fn FlashAttnBwdFixDk(comptime options: flash_bwd_preprocess.Options) type {
             const dk_head_stride = args_wire.dk_head_stride;
 
             if (options.pdl) nvptx.griddepcontrol(.wait);
-            const states: [*]addrspace(.global) const u32 = @ptrFromInt(dk_states);
+            const states = dk_states;
             const flag_idx: u64 = (@as(u64, accumulator_rows) - 1) * row_chunks + (row_chunks - 1);
             if (states[flag_idx] == 0) return;
             if (options.pdl) nvptx.griddepcontrol(.launch_dependents);
-            const input: [*]addrspace(.global) const Accumulator = @ptrFromInt(dk_accum);
-            const output: [*]addrspace(.global) Chunk = @ptrFromInt(dk);
+            const input = dk_accum;
+            const output = dk;
             const stride = nvptx.nctaid(0) * auxiliary_threads;
             var item: u64 = @workGroupId(0) * auxiliary_threads + thread.id();
             const total: u64 = @as(u64, rows) * row_chunks;

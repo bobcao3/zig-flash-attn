@@ -275,18 +275,18 @@ pub fn QuantizeTensorwise(comptime element: Element) type {
             const amax = args_wire.amax;
 
             const chunks = width / 8;
-            const block = if (amax == 0) @workGroupId(0) else nvptx.nctaid(0) - 1 - @workGroupId(0);
+            const has_amax = @intFromPtr(amax) != 0;
+            const block = if (!has_amax) @workGroupId(0) else nvptx.nctaid(0) - 1 - @workGroupId(0);
             const i = block * threads + @workItemId(0);
             if (i >= rows * chunks) return;
             const row = i / chunks;
             const chunk = i % chunks;
             const first = @as(u64, row) * input_stride + chunk * 8;
             if (comptime arch.has_pdl) nvptx.griddepcontrol(.wait);
-            const value_scale = if (amax == 0)
+            const value_scale = if (!has_amax)
                 nvptx.cache.loadNonCoherent(.cache_all_levels, &scale[0])
             else dynamic: {
-                const bits: *addrspace(.global) const u32 = @ptrFromInt(amax);
-                const computed = fp8.scaleOf(.f32, @bitCast(bits.*));
+                const computed = fp8.scaleOf(.f32, @bitCast(amax[0]));
                 if (i == 0) scale[0] = computed;
                 break :dynamic computed;
             };

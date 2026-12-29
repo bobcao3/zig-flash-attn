@@ -114,8 +114,8 @@ pub fn Kernel(comptime variant: Variant) type {
 
             start(a_map, b_map, tiles_n, panel, by_columns, .{
                 .y = y,
-                .s_a = s_a,
-                .s_b = s_b,
+                .s_a = @intFromPtr(s_a),
+                .s_b = @intFromPtr(s_b),
                 .bias = bias,
                 .m = m,
                 .n = width,
@@ -144,15 +144,15 @@ pub fn Kernel(comptime variant: Variant) type {
 
             start(a_map, b_map, tiles_n, panel, by_columns, .{
                 .y = y,
-                .s_a = s_a,
-                .s_b = s_b,
+                .s_a = @intFromPtr(s_a),
+                .s_b = @intFromPtr(s_b),
                 .bias = @ptrFromInt(0),
                 .m = m,
                 .n = width,
                 .k_blocks = k_blocks,
                 .scale_blocks = scale_blocks,
-                .partials = partials,
-                .counters = counters,
+                .partials = @intFromPtr(partials),
+                .counters = @intFromPtr(counters),
                 .whole = whole,
                 .splits = splits,
             });
@@ -178,15 +178,15 @@ pub fn Kernel(comptime variant: Variant) type {
 
             start(a_map, b_map, half / (n / 2), panel, by_columns, .{
                 .y = codes,
-                .s_a = s_a,
-                .s_b = s_b,
+                .s_a = @intFromPtr(s_a),
+                .s_b = @intFromPtr(s_b),
                 .bias = @ptrFromInt(0),
                 .m = m,
                 .n = 2 * half,
                 .k_blocks = k_blocks,
                 .scale_blocks = scale_blocks,
-                .h_scales = h_scales,
-                .z = z,
+                .h_scales = @intFromPtr(h_scales),
+                .z = @intFromPtr(z),
                 .half = half,
                 .hidden = hidden,
                 .gate_first = gate_first != 0,

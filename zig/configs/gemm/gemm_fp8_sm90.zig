@@ -153,20 +153,24 @@ pub fn kernelName(comptime variant: Variant) []const u8 {
 
 const kernels = kernels: {
     var list: [variants.len]ops.KernelSpec = undefined;
-    for (variants, &list) |variant, *kernel| kernel.* = .{
-        .Key = Key(variant),
-        .block = .required,
-        .cluster = cluster_ctas,
-        .KernelAbi = if (variant.glu()) gemm.Sm90Glu else if (variant.split_tail) gemm.Sm90Split else gemm.Sm90Store,
-        .launch = .{
-            .threads = variant.threads(),
-            .shared_bytes = variant.sharedBytes(),
-            .tile_m = variant.tileM(),
-            .tile_n = variant.n,
-            .tile_k = k_block,
-            .stages = variant.stages,
-        },
-    };
+    for (variants, &list) |variant, *kernel| {
+        const Scale = if (variant.recipe == .fp8_block128_e8m0) u8 else f32;
+        const block_scaled = variant.blockScaled();
+        kernel.* = .{
+            .Key = Key(variant),
+            .block = .required,
+            .cluster = cluster_ctas,
+            .KernelAbi = if (variant.glu()) gemm.Sm90Glu(Scale, block_scaled) else if (variant.split_tail) gemm.Sm90Split(Scale) else gemm.Sm90Store(Scale, block_scaled),
+            .launch = .{
+                .threads = variant.threads(),
+                .shared_bytes = variant.sharedBytes(),
+                .tile_m = variant.tileM(),
+                .tile_n = variant.n,
+                .tile_k = k_block,
+                .stages = variant.stages,
+            },
+        };
+    }
     const final = list;
     break :kernels &final;
 };

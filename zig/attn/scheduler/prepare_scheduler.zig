@@ -57,13 +57,15 @@ pub fn PrepareScheduler(
             std.debug.assert(warps == nvptx.warp_size);
         }
 
-        fn sortedPosition(cu_seqlens_other: u64, first_batch: u32, num_batch: u32) u32 {
+        fn sortedPosition(
+            cu_seqlens_other: [*]allowzero addrspace(.global) const i32,
+            first_batch: u32,
+            num_batch: u32,
+        ) u32 {
             const valid = first_batch + thread.id() < num_batch;
-            const m_cu_seqlens_other: [*]addrspace(.global) const i32 =
-                @ptrFromInt(cu_seqlens_other);
             const length: u32 =
-                if (valid) @intCast(m_cu_seqlens_other[first_batch + thread.id() + 1] -
-                    m_cu_seqlens_other[first_batch + thread.id()]) else 0;
+                if (valid) @intCast(cu_seqlens_other[first_batch + thread.id() + 1] -
+                    cu_seqlens_other[first_batch + thread.id()]) else 0;
             const class = length_classes - 1 - lengthClass(length);
             var cleared = thread.id();
             while (cleared < class_warps.len) : (cleared += threads) class_warps[cleared] = 0;
@@ -108,8 +110,8 @@ pub fn PrepareScheduler(
             const num_block = args_wire.num_block;
 
             if (comptime hw_base.arch.has_pdl) nvptx.griddepcontrol(.launch_dependents);
-            const m_cu_seqlens: [*]addrspace(.global) const i32 = @ptrFromInt(cu_seqlens);
-            const table: [*]addrspace(.global) Entry = @ptrFromInt(scheduler_metadata);
+            const m_cu_seqlens = cu_seqlens;
+            const table = scheduler_metadata;
             const end_block = (@workGroupId(0) + 1) * threads;
             var entry: Entry = .{ num_batch, 0 };
             var first_block: u32 = 0;

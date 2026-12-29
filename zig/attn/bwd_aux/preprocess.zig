@@ -157,10 +157,11 @@ pub fn FlashAttnBwdPreprocess(comptime options: Options) type {
                 nvptx.griddepcontrol(.launch_dependents);
             }
             clearGridChunks(dk_states, dk_state_chunks);
+            const cu_seqlens_q_addr = @intFromPtr(cu_seqlens_q);
             const tile = rowTile(
                 preprocess_rows,
                 options.varlen_as_one_sequence,
-                cu_seqlens_q,
+                cu_seqlens_q_addr,
                 num_batch,
             ) orelse return;
             const batch = tile.batch;
@@ -168,7 +169,7 @@ pub fn FlashAttnBwdPreprocess(comptime options: Options) type {
             const head = tile.head;
             const sequence = rowSequence(
                 options.varlen_as_one_sequence,
-                cu_seqlens_q,
+                cu_seqlens_q_addr,
                 num_batch,
                 seqlen_q,
                 batch,
@@ -178,8 +179,8 @@ pub fn FlashAttnBwdPreprocess(comptime options: Options) type {
             const row = block * preprocess_rows + tid / preprocess_lanes;
             const valid = row < sequence.seqlen_q;
             const clamped = if (valid) row else 0;
-            const o_words: [*]addrspace(.global) const Chunk = @ptrFromInt(o);
-            const do_words: [*]addrspace(.global) const Chunk = @ptrFromInt(do);
+            const o_words = o;
+            const do_words = do;
             const o_base = (batch * o_batch_stride + (sequence.offset_q + clamped) * o_row_stride +
                 head * o_head_stride) / chunk_elements;
             const do_base = (batch * do_batch_stride + (sequence.offset_q + clamped) *
@@ -208,11 +209,11 @@ pub fn FlashAttnBwdPreprocess(comptime options: Options) type {
                 sum += nvptx.shflSync(.bfly, f32, sum, mask, clamp, .all);
             }
             if (valid) {
-                const lse_in: [*]addrspace(.global) const f32 = @ptrFromInt(lse);
-                const lse_out: [*]addrspace(.global) f32 = @ptrFromInt(lse_log2);
-                const sum_out: [*]addrspace(.global) f32 = @ptrFromInt(dpsum);
-                const pivot_sums: [*]addrspace(.global) f32 = @ptrFromInt(pivot_sum);
-                const pivot_keys: [*]addrspace(.global) i32 = @ptrFromInt(pivot_key);
+                const lse_in = lse;
+                const lse_out = lse_log2;
+                const sum_out = dpsum;
+                const pivot_sums = pivot_sum;
+                const pivot_keys = pivot_key;
                 if (elect.groupLeader(preprocess_lanes)) {
                     const value = lse_in[index];
                     lse_out[index] =
@@ -224,11 +225,11 @@ pub fn FlashAttnBwdPreprocess(comptime options: Options) type {
                 }
             }
             if (options.clear_dq_accum) {
-                const zeros: [*]addrspace(.global) Chunk = @ptrFromInt(dq_accum);
+                const zeros = dq_accum;
                 const head_offset = head * dq_accum_head_stride;
                 const batch_offset = batch * dq_accum_batch_stride;
                 const block_row = block * preprocess_rows;
-                const contiguous_clear = cu_seqlens_q == 0 and
+                const contiguous_clear = cu_seqlens_q_addr == 0 and
                     dq_accum_row_stride == options.head_dim and
                     (seqlen_q % 8 == 0 or num_batch == 1) and
                     batch_offset % (8 * options.head_dim) == 0;
@@ -246,7 +247,7 @@ pub fn FlashAttnBwdPreprocess(comptime options: Options) type {
                 } else if (valid) {
                     const row_offset = batch_offset +
                         (if (options.fragment_ordered_dq_accum)
-                            accumulatorRow(options, cu_seqlens_q, num_batch, sequence, batch, row)
+                            accumulatorRow(options, cu_seqlens_q_addr, num_batch, sequence, batch, row)
                         else
                             sequence.offset_q + row) * dq_accum_row_stride;
                     const accum_base = (row_offset + head_offset) / accumulator_elements;
@@ -265,8 +266,8 @@ pub fn FlashAttnBwdPreprocess(comptime options: Options) type {
     };
 }
 
-fn clearGridChunks(pointer: u64, chunks: u32) void {
-    const zeros: [*]addrspace(.global) Chunk = @ptrFromInt(pointer);
+fn clearGridChunks(zeros: [*]allowzero addrspace(.global) Chunk, chunks: u32) void {
+    if (chunks == 0) return;
     const blocks = nvptx.nctaid(0) * nvptx.nctaid(1) * nvptx.nctaid(2);
     const block = @workGroupId(0) +
         nvptx.nctaid(0) * (@workGroupId(1) + nvptx.nctaid(1) * @workGroupId(2));
@@ -275,10 +276,9 @@ fn clearGridChunks(pointer: u64, chunks: u32) void {
 }
 
 pub fn flashAttnBwdClear(args_wire: anytype) void {
-    const accumulator = args_wire.accumulator;
+    const zeros = args_wire.accumulator;
     const chunks = args_wire.chunks;
 
-    const zeros: [*]addrspace(.global) Chunk = @ptrFromInt(accumulator);
     const stride = nvptx.nctaid(0) * auxiliary_threads;
     var index = @workGroupId(0) * auxiliary_threads + thread.id();
     while (index < chunks) : (index += stride) zeros[index] = @splat(0);

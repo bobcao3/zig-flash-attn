@@ -186,14 +186,14 @@ fn recipeKernels(comptime recipe: Recipe) []const ops.KernelSpec {
         list = list ++ .{ops.KernelSpec{
             .Key = Key(recipe, tile),
             .block = .required,
-            .KernelAbi = gemm.Sm120Store,
+            .KernelAbi = gemm.Sm120Store(recipe),
             .launch = tile.launch(),
         }};
         if (hasSplit(tile)) {
             list = list ++ .{ops.KernelSpec{
                 .Key = splitKernelKey(recipe, tile),
                 .block = .required,
-                .KernelAbi = gemm.Sm120Split,
+                .KernelAbi = gemm.Sm120Split(recipe),
                 .launch = tile.launch(),
             }};
         }
@@ -218,7 +218,7 @@ fn recipeKernels(comptime recipe: Recipe) []const ops.KernelSpec {
                 list = list ++ .{ops.KernelSpec{
                     .Key = gluKernelKey(recipe, activation, tile),
                     .block = .required,
-                    .KernelAbi = gemm.Sm120Glu,
+                    .KernelAbi = gemm.Sm120Glu(recipe),
                     .launch = tile.launch(),
                 }};
             }

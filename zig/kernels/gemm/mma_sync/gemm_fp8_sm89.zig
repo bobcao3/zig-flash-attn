@@ -485,10 +485,10 @@ pub fn Gemm(
             const up = args_wire.up;
             const offsets = args_wire.offsets;
             const out = args_wire.out;
-            const sa = args_wire.sa;
-            const sg = args_wire.sg;
-            const su = args_wire.su;
-            const scales = args_wire.scales;
+            const sa = @intFromPtr(args_wire.sa);
+            const sg = @intFromPtr(args_wire.sg);
+            const su = @intFromPtr(args_wire.su);
+            const scales = @intFromPtr(args_wire.scales);
             const gate_stride = args_wire.gate_stride;
             const up_stride = args_wire.up_stride;
             const sg_stride = args_wire.sg_stride;
@@ -522,12 +522,12 @@ pub fn Gemm(
             p.b = .{ up + up_stride * e, gate + gate_stride * e };
             p.scales.b = .{ su + su_stride * e, sg + sg_stride * e };
             run(p, .init(p, p.tileCount(), 0, 0), .{
-                .out = @ptrFromInt(out),
+                .out = if (comptime kind == .store) out else undefined,
                 .out_stride = out_stride,
                 .bias = @splat(0),
                 .residual = 0,
                 .residual_stride = 0,
-                .glu = .{ .z_up = 0, .z_gate = 0, .z_stride = 0, .codes = out, .code_stride = out_stride, .scales = scales, .scale_spans = out_stride / 128, .hidden = hidden, .limit = limit },
+                .glu = .{ .z_up = 0, .z_gate = 0, .z_stride = 0, .codes = @intFromPtr(out), .code_stride = out_stride, .scales = scales, .scale_spans = out_stride / 128, .hidden = hidden, .limit = limit },
             }, false);
         }
 

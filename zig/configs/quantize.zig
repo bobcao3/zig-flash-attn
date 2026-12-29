@@ -20,7 +20,7 @@ pub const QuantizeTensor = struct {
     rows: u32,
     width: u32,
     scale: [*]f32,
-    amax: u64,
+    amax: [*]allowzero const u32,
 };
 pub const Amax = struct {
     input: [*]const @Vector(4, u32),

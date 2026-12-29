@@ -77,15 +77,15 @@ pub const GemmFp8Kernel = union(enum) {
     sm89_store: dt.Slots(configs.gemm.Sm89Store),
     sm89_gated: dt.Slots(configs.gemm.Sm89Gated),
     sm89_low_rank: dt.Slots(configs.gemm.Sm89LowRank),
-    sm90_decode: dt.Slots(configs.gemm.Sm90Decode),
-    sm90_store: dt.Slots(configs.gemm.Sm90Store),
-    sm90_split: dt.Slots(configs.gemm.Sm90Split),
+    sm90_decode: dt.Slots(configs.gemm.Sm90DecodeHost),
+    sm90_store: dt.Slots(configs.gemm.Sm90StoreHost),
+    sm90_split: dt.Slots(configs.gemm.Sm90SplitHost),
     sm100_decode: dt.Slots(configs.gemm.Sm100Decode),
     sm100_store: dt.Slots(configs.gemm.Sm100Store),
     sm100_low_rank: dt.Slots(configs.gemm.Sm100LowRank),
-    sm120_decode: dt.Slots(configs.gemm.Sm120Decode),
-    sm120_store: dt.Slots(configs.gemm.Sm120Store),
-    sm120_split: dt.Slots(configs.gemm.Sm120Split),
+    sm120_decode: dt.Slots(configs.gemm.Sm120DecodeHost),
+    sm120_store: dt.Slots(configs.gemm.Sm120StoreHost),
+    sm120_split: dt.Slots(configs.gemm.Sm120SplitHost),
     sm120_low_rank: dt.Slots(configs.gemm.Sm120LowRank),
 
     pub fn id(self: GemmFp8Kernel) u16 {
@@ -110,9 +110,9 @@ pub const GemmFp8Kernel = union(enum) {
 pub const ProjectionKernel = union(enum) {
     composed: GemmFp8Kernel,
     sm89_glu: dt.Slots(configs.gemm.Sm89Glu),
-    sm90_glu: dt.Slots(configs.gemm.Sm90Glu),
+    sm90_glu: dt.Slots(configs.gemm.Sm90GluHost),
     sm100_glu: dt.Slots(configs.gemm.Sm100Glu),
-    sm120_glu: dt.Slots(configs.gemm.Sm120Glu),
+    sm120_glu: dt.Slots(configs.gemm.Sm120GluHost),
     sm89_qkv: dt.Slots(configs.gemm.Sm89Qkv),
     sm100_qkv: dt.Slots(configs.gemm.Sm100Qkv),
     sm120_qkv: dt.Slots(configs.gemm.Sm120Qkv),
@@ -199,7 +199,7 @@ pub const GemmFp8Plan = struct {
     path: ArchPath,
     recipe: Fp8Format,
     kernel: GemmFp8Kernel,
-    tail_kernel: ?dt.Slots(configs.gemm.Sm120Store) = null, // sm120 square tail kernel if tail_bands > 0
+    tail_kernel: ?dt.Slots(configs.gemm.Sm120StoreHost) = null, // sm120 square tail kernel if tail_bands > 0
     reduce_kernel: ?dt.Slots(configs.gemm.Reduce) = null,
     tile_m: u32,
     tile_n: u32,
@@ -1236,7 +1236,7 @@ fn recipeToSm89Scaling(recipe: Fp8Format) GemmFp8Scaling {
     };
 }
 
-fn decodeSm90Kernel(recipe: Fp8Format, token_tile: u32, has_bias: bool) dt.Slots(configs.gemm.Sm90Decode) {
+fn decodeSm90Kernel(recipe: Fp8Format, token_tile: u32, has_bias: bool) dt.Slots(configs.gemm.Sm90DecodeHost) {
     const cfg = configs.gemm.gemm_decode_sm90;
     inline for (cfg.variants) |v| {
         if (recipe == @field(Fp8Format, @tagName(v.recipe)) and token_tile == v.tokens and has_bias == (v.epilogue == .bias))
@@ -1245,7 +1245,7 @@ fn decodeSm90Kernel(recipe: Fp8Format, token_tile: u32, has_bias: bool) dt.Slots
     unreachable;
 }
 
-fn gemmFp8Sm90StoreKernel(recipe: Fp8Format, has_bias: bool, fast_accum: bool) dt.Slots(configs.gemm.Sm90Store) {
+fn gemmFp8Sm90StoreKernel(recipe: Fp8Format, has_bias: bool, fast_accum: bool) dt.Slots(configs.gemm.Sm90StoreHost) {
     const cfg = configs.gemm.gemm_fp8_sm90;
     const want_ep: cfg.Epilogue = if (has_bias) .bias else .store;
     const want_promoted = !(recipe == .fp8_rowwise and !has_bias and fast_accum);
@@ -1259,7 +1259,7 @@ fn gemmFp8Sm90StoreKernel(recipe: Fp8Format, has_bias: bool, fast_accum: bool) d
     unreachable;
 }
 
-fn gemmFp8Sm90SplitKernel(recipe: Fp8Format) dt.Slots(configs.gemm.Sm90Split) {
+fn gemmFp8Sm90SplitKernel(recipe: Fp8Format) dt.Slots(configs.gemm.Sm90SplitHost) {
     const cfg = configs.gemm.gemm_fp8_sm90;
     inline for (cfg.variants) |v| {
         if (comptime v.split_tail) {
@@ -1294,7 +1294,7 @@ fn gemmFp8Sm100Kernel(recipe: Fp8Format, transpose_a: bool, has_low_rank: bool) 
     } };
 }
 
-fn decodeSm120Kernel(recipe: Fp8Format, token_tile: u32) dt.Slots(configs.gemm.Sm120Decode) {
+fn decodeSm120Kernel(recipe: Fp8Format, token_tile: u32) dt.Slots(configs.gemm.Sm120DecodeHost) {
     const cfg = configs.gemm.gemm_decode_sm120;
     inline for (cfg.token_tiles) |t| {
         if (t == token_tile) return switch (recipe) {
@@ -1312,14 +1312,14 @@ fn gemmFp8Sm120WideKernel(recipe: Fp8Format, has_low_rank: bool) GemmFp8Kernel {
     } };
 }
 
-fn gemmFp8Sm120SplitKernel(recipe: Fp8Format) dt.Slots(configs.gemm.Sm120Split) {
+fn gemmFp8Sm120SplitKernel(recipe: Fp8Format) dt.Slots(configs.gemm.Sm120SplitHost) {
     const cfg = configs.gemm.gemm_fp8_sm120;
     return switch (recipe) {
         inline else => |r| dt.slot(cfg.splitKernelKey(@field(cfg.Recipe, @tagName(r)), cfg.wide)),
     };
 }
 
-fn gemmFp8Sm120SquareStoreKernel(recipe: Fp8Format) dt.Slots(configs.gemm.Sm120Store) {
+fn gemmFp8Sm120SquareStoreKernel(recipe: Fp8Format) dt.Slots(configs.gemm.Sm120StoreHost) {
     const cfg = configs.gemm.gemm_fp8_sm120;
     return switch (recipe) {
         inline else => |r| dt.slot(cfg.Key(@field(cfg.Recipe, @tagName(r)), cfg.square)),
@@ -1765,7 +1765,7 @@ pub fn selectGemmFp8(
     }
 }
 
-fn gemmFp8Sm90GluKernel(recipe: Fp8Format, act: GluActivation) dt.Slots(configs.gemm.Sm90Glu) {
+fn gemmFp8Sm90GluKernel(recipe: Fp8Format, act: GluActivation) dt.Slots(configs.gemm.Sm90GluHost) {
     const cfg = configs.gemm.gemm_fp8_sm90;
     const ep: cfg.Epilogue = if (act == .swiglu) .swiglu else .geglu_tanh;
     inline for (cfg.variants) |v| {
@@ -1778,7 +1778,7 @@ fn gemmFp8Sm90GluKernel(recipe: Fp8Format, act: GluActivation) dt.Slots(configs.
     unreachable;
 }
 
-fn gemmFp8Sm120GluKernel(recipe: Fp8Format, act: GluActivation) dt.Slots(configs.gemm.Sm120Glu) {
+fn gemmFp8Sm120GluKernel(recipe: Fp8Format, act: GluActivation) dt.Slots(configs.gemm.Sm120GluHost) {
     const cfg = configs.gemm.gemm_fp8_sm120;
     const ep: cfg.Epilogue = if (act == .swiglu) .swiglu else .geglu_tanh;
     return switch (recipe) {

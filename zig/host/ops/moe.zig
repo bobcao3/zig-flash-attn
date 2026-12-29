@@ -417,7 +417,7 @@ fn Grouped(comptime mx: bool, comptime gated: bool) type {
         pub fn workCounts(p: Params) host.WorkCounts {
             return counts(p, p.out.dl.numel() * p.a.dl.dim(1) * (if (gated) @as(u64, 4) else 2), if (mx) .mxfp8_tensor_core else .bf16_tensor_core);
         }
-        pub const Exec = host.Launch(if (mx) configs.moe.GroupedMxfp8 else configs.moe.GroupedBf16);
+        pub const Exec = host.Launch(if (mx) configs.moe.GroupedMxfp8Host else configs.moe.GroupedBf16);
         pub fn plan(env: host.PlanEnv, p: Params) !?Exec {
             if (!p.a.dl.isCuda()) return error.ExpectedCudaTensor;
             const dev = env.dev;

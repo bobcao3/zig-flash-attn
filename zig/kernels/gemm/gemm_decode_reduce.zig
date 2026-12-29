@@ -31,7 +31,7 @@ pub fn Reduce(comptime recipe: Recipe, comptime epilogue: Epilogue) type {
         pub fn kernel(args_wire: anytype) void {
             const partials = args_wire.partials;
             const y = args_wire.y;
-            const bias_addr = args_wire.bias;
+            const bias = args_wire.bias;
             const residual = args_wire.residual;
             const scale_a = args_wire.scale_a;
             const scale_w = args_wire.scale_w;
@@ -98,9 +98,9 @@ pub fn Reduce(comptime recipe: Recipe, comptime epilogue: Epilogue) type {
             }
             // The residual entry also accepts a bias. Match the whole-tile
             // rounding order and keep the no-bias path free of global reads.
-            if (epilogue.addsBias(bias_addr)) {
-                const bias: [*]addrspace(.global) const @Vector(2, u32) = @ptrFromInt(bias_addr);
-                const bias_pair = nvptx.cache.loadNonCoherent(.cache_all_levels, &bias[column / columns_per_thread]);
+            if (epilogue.addsBias(@intFromPtr(bias))) {
+                const bias_nz: [*]addrspace(.global) const @Vector(2, u32) = @ptrCast(bias);
+                const bias_pair = nvptx.cache.loadNonCoherent(.cache_all_levels, &bias_nz[column / columns_per_thread]);
                 sum = addRounded(sum, unpack(bias_pair));
             }
             if (comptime hw_base.arch.has_pdl) nvptx.griddepcontrol(.launch_dependents);

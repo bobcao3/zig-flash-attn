@@ -235,8 +235,8 @@ pub fn transposeVisibility(args_wire: anytype) void {
     const block_row = block / words;
     const block_column = block % words;
     const lane = thread.lane();
-    const source: [*]addrspace(.global) const u32 = @ptrFromInt(visibility_bits);
-    const target: [*]addrspace(.global) u32 = @ptrFromInt(visibility_bits_t);
+    const source = visibility_bits;
+    const target = visibility_bits_t;
     const row = block_row * 32 + lane;
     const word = if (row < count) source[row * words + block_column] else 0;
     var transposed: u32 = 0;
@@ -634,11 +634,12 @@ pub fn TableKernel(comptime block_rows: []const u32, comptime summarize: bool) t
             const packing = args_wire.packing;
 
             if (comptime hw_base.arch.has_pdl) nvptx.griddepcontrol(.launch_dependents);
+            const workspace_addr = @intFromPtr(workspace);
             const sequences: Sequences = .{
-                .cu_seqlens_q = @ptrFromInt(cu_seqlens_q),
-                .cu_seqlens_k = @ptrFromInt(cu_seqlens_k),
-                .cu_visible_k = @ptrFromInt(cu_visible_k),
-                .visibility_bits = visibility_bits,
+                .cu_seqlens_q = cu_seqlens_q,
+                .cu_seqlens_k = cu_seqlens_k,
+                .cu_visible_k = cu_visible_k,
+                .visibility_bits = @intFromPtr(visibility_bits),
                 .count = count,
                 .packing = packing,
                 .sorts_by_group = block_rows.len == 1,
@@ -647,28 +648,30 @@ pub fn TableKernel(comptime block_rows: []const u32, comptime summarize: bool) t
                 const sequence = (@workGroupId(0) - 1) * table_threads + thread.id();
                 if (sequence >= count) return;
                 const windows: Windows = .{
-                    .sizes = window_sizes,
+                    .sizes = @intFromPtr(window_sizes),
                     .scalar = .{ .left = window_size_left, .right = window_size_right },
                 };
-                const targets: [*]addrspace(.global) SequenceRecord = @ptrFromInt(sequence_records);
+                const targets: [*]addrspace(.global) SequenceRecord = @ptrCast(@alignCast(sequence_records));
                 const record: SequenceRecord = .init(sequences, windows, sequence);
                 TableBuilder.storeWords(SequenceRecord, &targets[sequence], record);
                 return;
             }
-            const counters: [*]addrspace(.global) u32 = @ptrFromInt(split_counters);
-            var counter = thread.id();
-            while (counter < split_counter_count) : (counter += table_threads) {
-                counters[counter] = 0;
+            if (split_counter_count > 0) {
+                const counters = split_counters;
+                var counter = thread.id();
+                while (counter < split_counter_count) : (counter += table_threads) {
+                    counters[counter] = 0;
+                }
             }
             const own: TableBuilder.SortedSequence = .load(sequences, thread.id(), summarize);
-            const order = Workspace.order(workspace, capacity);
+            const order = Workspace.order(workspace_addr, capacity);
             TableBuilder.countClasses(&shared, sequences, own);
             TableBuilder.orderSequences(&shared, sequences, own, order);
             TableBuilder.placeBlocks(
                 &shared,
                 sequences,
                 order,
-                workspace,
+                workspace_addr,
                 capacity,
                 block_rows,
                 summarize,
@@ -686,13 +689,9 @@ pub fn countVisibleTokens(args_wire: anytype) void {
     const cu_visible_q = args_wire.cu_visible_q;
     const count = args_wire.count;
 
-    const lengths: [2][*]addrspace(.global) const i32 = .{
-        @ptrFromInt(cu_seqlens_k), @ptrFromInt(cu_seqlens_q),
-    };
-    const bits: [2]u64 = .{ visibility_bits, visibility_bits_t };
-    const outputs: [2][*]addrspace(.global) i32 = .{
-        @ptrFromInt(cu_visible_k), @ptrFromInt(cu_visible_q),
-    };
+    const lengths: [2][*]addrspace(.global) const i32 = .{ cu_seqlens_k, cu_seqlens_q };
+    const bits: [2]u64 = .{ @intFromPtr(visibility_bits), @intFromPtr(visibility_bits_t) };
+    const outputs: [2][*]addrspace(.global) i32 = .{ cu_visible_k, cu_visible_q };
     if (thread.id() == 0) inline for (outputs) |output| {
         output[0] = 0;
     };

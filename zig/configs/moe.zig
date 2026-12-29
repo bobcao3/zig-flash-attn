@@ -1,11 +1,12 @@
 const ops = @import("device_module.zig");
+const kernel_abi = @import("kernel_abi.zig");
 const std = @import("std");
 pub const GroupedBf16 = struct {
     a: [*]const u16,
     gate: [*]const u16,
     up: [*]const u16,
     offsets: [*]const u32,
-    out: u64,
+    out: [*]@Vector(4, u32),
     gate_stride: u64,
     up_stride: u64,
     a_stride: u32,
@@ -16,30 +17,33 @@ pub const GroupedBf16 = struct {
     k: u32,
     limit: f32,
 };
-pub const GroupedMxfp8 = struct {
-    a: [*]const u8,
-    gate: [*]const u8,
-    up: [*]const u8,
-    offsets: [*]const u32,
-    out: u64,
-    sa: u64,
-    sg: u64,
-    su: u64,
-    scales: u64,
-    gate_stride: u64,
-    up_stride: u64,
-    sg_stride: u64,
-    su_stride: u64,
-    a_stride: u32,
-    b_stride: u32,
-    out_stride: u32,
-    experts: u32,
-    m: u32,
-    n: u32,
-    k: u32,
-    hidden: u32,
-    limit: f32,
-};
+pub fn GroupedMxfp8(comptime gated: bool) type {
+    return struct {
+        a: [*]const u8,
+        gate: [*]const u8,
+        up: [*]const u8,
+        offsets: [*]const u32,
+        out: if (gated) [*]align(16) u8 else [*]@Vector(4, u32),
+        sa: [*]align(16) const u8,
+        sg: [*]align(16) const u8,
+        su: [*]align(16) const u8,
+        scales: if (gated) [*]align(16) u8 else [*]allowzero align(16) u8,
+        gate_stride: u64,
+        up_stride: u64,
+        sg_stride: u64,
+        su_stride: u64,
+        a_stride: u32,
+        b_stride: u32,
+        out_stride: u32,
+        experts: u32,
+        m: u32,
+        n: u32,
+        k: u32,
+        hidden: u32,
+        limit: f32,
+    };
+}
+pub const GroupedMxfp8Host = kernel_abi.HostArgs(GroupedMxfp8(false));
 pub const SelectExperts = struct {
     logits: [*]const f32,
     bias: [*]allowzero const f32,
@@ -232,7 +236,8 @@ pub const moe = struct {
                 .combine_tokens_bf16 => CombineTokensBf16,
                 .dispatch_tokens_mxfp8 => DispatchTokensMxfp8,
                 .grouped_gemm_bf16, .grouped_gemm_bf16_gated => GroupedBf16,
-                .grouped_gemm_mxfp8, .grouped_gemm_mxfp8_glu_quantize => GroupedMxfp8,
+                .grouped_gemm_mxfp8 => GroupedMxfp8(false),
+                .grouped_gemm_mxfp8_glu_quantize => GroupedMxfp8(true),
             };
         }
         pub fn arch(comptime s: Spec) u32 {

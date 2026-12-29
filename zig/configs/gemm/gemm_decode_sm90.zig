@@ -103,10 +103,11 @@ fn specKernels(comptime spec: ModuleSpec) []const ops.KernelSpec {
             .epilogue = spec.epilogue,
             .tokens = tokens,
         };
+        const Scale = if (variant.recipe == .fp8_block128_e8m0) u8 else f32;
         kernel.* = .{
             .Key = Key(variant),
             .block = .required,
-            .KernelAbi = gemm.Sm90Decode,
+            .KernelAbi = gemm.Sm90Decode(Scale, variant.blockScaled()),
             .launch = .{
                 .threads = threads,
                 .shared_bytes = variant.sharedBytes(),

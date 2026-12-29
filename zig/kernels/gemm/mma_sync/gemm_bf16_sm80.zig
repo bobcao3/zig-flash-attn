@@ -116,14 +116,14 @@ pub fn Entry(comptime kind: Kind, comptime Body: type) type {
                     .by_columns = by_columns,
                     .splits = splits,
                     .dp_tiles = dp_tiles,
-                    .partials = partials,
-                    .counters = counters,
+                    .partials = @intFromPtr(partials),
+                    .counters = @intFromPtr(counters),
                 },
                 .{
-                    .out = out,
-                    .bias_up = bias,
-                    .bias_gate = bias,
-                    .residual = residual,
+                    .out = @intFromPtr(out),
+                    .bias_up = @intFromPtr(bias),
+                    .bias_gate = @intFromPtr(bias),
+                    .residual = @intFromPtr(residual),
                     .out_stride = out_stride,
                     .residual_stride = residual_stride,
                 },
@@ -159,10 +159,10 @@ pub fn Entry(comptime kind: Kind, comptime Body: type) type {
                     .by_columns = by_columns,
                     .splits = splits,
                     .dp_tiles = dp_tiles,
-                    .partials = partials,
-                    .counters = counters,
+                    .partials = @intFromPtr(partials),
+                    .counters = @intFromPtr(counters),
                 },
-                .{ .out = out, .bias_up = bias, .bias_gate = bias, .out_stride = out_stride },
+                .{ .out = @intFromPtr(out), .bias_up = @intFromPtr(bias), .bias_gate = @intFromPtr(bias), .out_stride = out_stride },
             );
         }
 
@@ -205,14 +205,14 @@ pub fn Entry(comptime kind: Kind, comptime Body: type) type {
                     .by_columns = by_columns,
                     .splits = splits,
                     .dp_tiles = dp_tiles,
-                    .partials = partials,
-                    .counters = counters,
+                    .partials = @intFromPtr(partials),
+                    .counters = @intFromPtr(counters),
                 },
                 .{
-                    .out = out,
-                    .bias_up = up_bias,
-                    .bias_gate = gate_bias,
-                    .residual = residual,
+                    .out = @intFromPtr(out),
+                    .bias_up = @intFromPtr(up_bias),
+                    .bias_gate = @intFromPtr(gate_bias),
+                    .residual = @intFromPtr(residual),
                     .out_stride = out_stride,
                     .residual_stride = residual_stride,
                 },
@@ -331,7 +331,7 @@ pub fn TileBody(comptime kind: Kind, comptime activation: Activation, comptime t
             const seg_end = offsets[e + 1];
             const m_offset = start + (t - segments.firstTileOrdinal(offsets, e)) * 128;
             if (m_offset >= seg_end) return;
-            tileLoop(.{ .a = a, .b_gate = gate + e * gate_stride, .b_up = up + e * up_stride, .a_stride = a_stride, .b_stride = b_stride }, .{ .m = seg_end, .columns = n, .k = k, .panel = 1, .by_columns = 0, .splits = 1, .dp_tiles = 0, .partials = 0, .counters = 0 }, .{ .out = out, .out_stride = out_stride, .bias_up = 0, .bias_gate = 0, .limit = limit }, m_offset);
+            tileLoop(.{ .a = a, .b_gate = gate + e * gate_stride, .b_up = up + e * up_stride, .a_stride = a_stride, .b_stride = b_stride }, .{ .m = seg_end, .columns = n, .k = k, .panel = 1, .by_columns = 0, .splits = 1, .dp_tiles = 0, .partials = 0, .counters = 0 }, .{ .out = @intFromPtr(out), .out_stride = out_stride, .bias_up = 0, .bias_gate = 0, .limit = limit }, m_offset);
         }
         pub inline fn run(operands: Operands, problem: Problem, output: Output) void {
             tileLoop(operands, problem, output, 0);

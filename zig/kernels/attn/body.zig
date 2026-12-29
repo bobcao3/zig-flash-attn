@@ -63,14 +63,45 @@ pub fn Body(comptime inst: cfg.attn.Instance, comptime role: cfg.attn.AttnKernel
     const Kernel = Main(inst, role);
     const Params = if (persistent) common.Params else if (role == .fwd) attn.ForwardParams else attn.BackwardParams;
     const Args = if (!persistent) Kernel.Args else if (source.arch() == 80) common.Args else attn.inter_seq.tma_args.Args;
+    const map_bindings = .{
+        .{ "q_map", "q" },
+        .{ "k_map", "k" },
+        .{ "v_map", "v" },
+        .{ "o_map", "o" },
+        .{ "do_map", "do" },
+        .{ "dq_accum_map", "dq_accum" },
+        .{ "dk_map", "dk" },
+        .{ "dv_map", "dv" },
+    };
     return struct {
+        fn mapArgName(comptime field_name: []const u8) []const u8 {
+            inline for (map_bindings) |pair| {
+                if (std.mem.eql(u8, pair[0], field_name)) return pair[1];
+            }
+            @compileError("unmapped TensorMap field in attention kernel ABI: " ++ field_name);
+        }
+
         pub inline fn run(values: anytype) void {
             var params: Params = .{};
             var args: Args = undefined;
             inline for (@typeInfo(@TypeOf(values)).@"struct".field_names) |name| {
-                if (comptime std.mem.endsWith(u8, name, "_map")) {
-                    @field(args, name[0 .. name.len - 4]) = @field(values, name);
-                } else if (@hasField(Params, name)) @field(params, name) = @field(values, name) else @field(args, name) = @field(values, name);
+                const value = @field(values, name);
+                const ValueType = @TypeOf(value);
+                if (comptime ValueType == *const cfg.kernel_abi.TensorMap) {
+                    @field(args, mapArgName(name)) = value;
+                } else if (@hasField(Params, name)) {
+                    if (comptime @typeInfo(ValueType) == .pointer and @FieldType(Params, name) == u64) {
+                        @field(params, name) = @intFromPtr(value);
+                    } else {
+                        @field(params, name) = value;
+                    }
+                } else {
+                    if (comptime @typeInfo(ValueType) == .pointer and @FieldType(Args, name) == u64) {
+                        @field(args, name) = @intFromPtr(value);
+                    } else {
+                        @field(args, name) = value;
+                    }
+                }
             }
             switch (comptime source) {
                 .flash_fwd_sm80, .flash_fwd_sm120 => {

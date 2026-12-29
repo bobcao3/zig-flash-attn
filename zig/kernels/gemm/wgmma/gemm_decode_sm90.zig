@@ -77,8 +77,8 @@ pub fn Kernel(comptime variant: Variant) type {
             const problem: Problem = .{
                 .y = y,
                 .workspace = workspace,
-                .s_a = s_a,
-                .s_w = s_w,
+                .s_a = @intFromPtr(s_a),
+                .s_w = @intFromPtr(s_w),
                 .bias = bias,
                 .m = m,
                 .n = n,
