@@ -4,7 +4,7 @@ Eager callers, compiled PyTorch graphs, and direct TVM FFI clients use the same 
 
 ## Registration
 
-[The catalog](../zig/configs/catalog.zig) connects each family to its device modules, host source, case source, and family dependencies. Its operator array fixes ABI order. The generated `ops_index.zig` imports family modules. [root.zig](../zig/host/root.zig) resolves names against that index and exposes `all_ops` for tests and `bindings` for the shared library and Python generator. The additional two-view GLU binding follows the 30 tested operators. The generated `cases_index.zig` selects each family's `<op>_cases` using the same metadata.
+[The catalog](../zig/configs/catalog.zig) connects each family to its device modules, host source, case source, and family dependencies. Its operator array fixes ABI order. The generated `ops_index.zig` imports family modules. [root.zig](../zig/host/root.zig) resolves names against that index and exposes `all_ops` for tests and `bindings` for the shared library and Python generator. The additional two-view GLU binding follows the 34 tested operators. The generated `cases_index.zig` selects each family's `<op>_cases` using the same metadata.
 
 | Location | Responsibility |
 | --- | --- |
@@ -19,7 +19,7 @@ Eager callers, compiled PyTorch graphs, and direct TVM FFI clients use the same 
 | [runtime/profiling.zig](../zig/host/runtime/profiling.zig) | Caller-owned profiling capture buffer registry for `-Dprofiling=true` builds |
 | [ops/](../zig/host/ops/) | Family selectors, operator specs, and unit tests |
 
-The build gives each family a module root with `configs`, `host`, and the imports in `family_deps`. Relative imports cannot traverse into runtime internals. Elementwise, normalization, quantization, activations, and MoE each occupy a single file. GEMM and attention use subdirectories with a root for shared helpers, a selection file, and operator files.
+The build gives each family a module root with `configs`, `host`, and the imports in `family_deps`. Relative imports cannot traverse into runtime internals. Elementwise, normalization, quantization, activations, and MoE each occupy a single file. GEMM, attention, and convolution use subdirectories with a root for shared helpers, selection logic, and operator files.
 
 ## Canonical terminology
 

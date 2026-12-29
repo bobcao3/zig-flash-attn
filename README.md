@@ -2,7 +2,7 @@
 
 `zigfa` is a library of pure-Zig NVIDIA GPU kernels compiled to cubins with the self-hosted Zig NVPTX backend. One pure-Zig shared library, `libzigfa.so`, drives all kernels. It links only against `libc` and loads `libcuda.so.1` and `libtorch.so` dynamically at runtime.
 
-The 30 operators share one Zig host runtime with three entry points.
+The 34 operators share one Zig host runtime with three entry points.
 
 - Apache TVM FFI through `__tvm_ffi_<op>` for framework-agnostic callers.
 - PyTorch Stable C ABI through `torch.ops.zfa.zfa_<op>` for eager execution and `torch.compile`.
@@ -25,7 +25,7 @@ Source builds require the following tools:
 
 ## Operators
 
-`zigfa` exports 30 operators across seven families in [`zig/configs/catalog.zig`](zig/configs/catalog.zig). All public Python wrappers live in [`src/zigfa/__init__.py`](src/zigfa/__init__.py) and pass plain `torch.Tensor` values.
+`zigfa` exports 34 operators across eight families in [`zig/configs/catalog.zig`](zig/configs/catalog.zig). All public Python wrappers live in [`src/zigfa/__init__.py`](src/zigfa/__init__.py) and pass plain `torch.Tensor` values.
 
 ### FlashAttention
 
@@ -135,6 +135,14 @@ The activations family implements standalone GLU activations with quantization a
 - `glu_quantize_fp8` and `glu_quantize_mxfp8`
 - `glu_bwd` and `glu_quantize_mxfp8_bwd`
 
+### Convolution and pixel shuffle
+
+The convolution family implements variable-size packed 2D convolutions (`1x1` and `3x3`) with ONNX DCR sub-pixel-major layouts, optional skip concatenation, fused SiLU, deterministic split-M weight gradients, and standalone DCR pixel shuffle and unshuffle with full autograd support. It exposes `PackedGrids`, `ConvLayout`, and three functions in [`src/zigfa/conv.py`](src/zigfa/conv.py):
+
+- `conv2d_varlen` (backed by `conv2d_varlen` forward and `conv2d_varlen_bwd` backward)
+- `pixel_shuffle_varlen`
+- `pixel_unshuffle_varlen`
+
 ### Elementwise
 
 The elementwise family implements linear combination and bit-exact CPU and GPU keyed Gaussian generation. It exposes two functions in [`src/zigfa/elementwise.py`](src/zigfa/elementwise.py):
@@ -197,7 +205,7 @@ You can invoke [`build.zig`](build.zig) directly without Python packaging. The b
 | `all` | Build all kernels, `libzigfa.so`, and generated Python output allocators. |
 | `host` | Build `libzigfa.so` and generate `src/zigfa/_output_allocators.py`. |
 | `attn` | Build only the FlashAttention kernels and manifests. |
-| `ops` | Build only the GEMM, MoE, normalization, quantization, GLU, and elementwise kernels. |
+| `ops` | Build only the GEMM, MoE, normalization, quantization, GLU, convolution, and elementwise kernels. |
 | `test-host` | Run CPU layout, multi-architecture workspace bound, negative compile-error, and TUI unit tests without a GPU. |
 | `test` | Run cached GPU accuracy verification with warm 1-process-per-GPU reference generation. |
 | `test-torch` | Run warm 1-process-per-GPU PyTorch eager, `cpp_wrapper`, and AOTInductor checks. |

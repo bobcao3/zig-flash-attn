@@ -400,6 +400,9 @@ pub fn build(b: *std.Build) void {
             if (fam_matched or (has_compositions and !std.mem.eql(u8, f.name, "attn") and !std.mem.eql(u8, f.name, "elementwise"))) {
                 torch_run.addFileInput(b.path("src/zigfa/" ++ f.name ++ ".py"));
             }
+            if (fam_matched) {
+                torch_run.addFileInput(b.path("tests/torch/reference/" ++ f.name ++ ".py"));
+            }
         }
         if (has_compositions) {
             torch_run.addFileInput(b.path("tests/torch/compositions.py"));

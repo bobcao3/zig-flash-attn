@@ -1,0 +1,92 @@
+const ops = @import("../device_module.zig");
+const kernel_abi = @import("../kernel_abi.zig");
+
+pub const ConvLayout = enum(i64) {
+    rows = 0,
+    space_to_depth = 1,
+    depth_to_space = 2,
+};
+
+pub const ConvActivation = enum(i64) {
+    none = 0,
+    silu = 1,
+};
+
+pub fn PixelShuffleVarlen(comptime Elem: type) type {
+    return struct {
+        a: [*]const Elem,
+        out: [*]Elem,
+        image_sizes: [*]const u32,
+        num_images: u32,
+        r: u32,
+        c_fine: u32,
+        uniform_width: u32,
+        total_elems: u64,
+    };
+}
+pub const PixelShuffleVarlenHost = kernel_abi.HostArgs(PixelShuffleVarlen(u16));
+
+pub const Conv2dVarlen = struct {
+    a: [*]const u16,
+    weight: [*]const u16,
+    skip: [*]allowzero const u16,
+    out: [*]u16,
+    pre_act: [*]allowzero u16,
+    image_sizes: [*]const u32,
+    num_images: u32,
+    total_tiles: u32,
+    c_a_seen: u32,
+    c_b: u32,
+    c_out: u32,
+    a_r: u32,
+    out_r: u32,
+    uniform_h: u32,
+    uniform_w: u32,
+    panel: u32,
+    by_columns: u32,
+};
+
+pub const Conv2dVarlenWeightPackBwd = struct {
+    weight: [*]align(4) const u16,
+    packed_out: [*]align(4) u16,
+    c_out: u32,
+    c_in: u32,
+};
+
+pub const Conv2dVarlenGradWeight = struct {
+    grad_out: [*]align(16) const u16,
+    a: [*]align(16) const u16,
+    skip: [*]allowzero align(16) const u16,
+    partials_or_out: [*]align(16) u8,
+    image_sizes: [*]const u32,
+    num_images: u32,
+    total_tiles: u32,
+    c_a_seen: u32,
+    c_b: u32,
+    c_out: u32,
+    a_r: u32,
+    out_r: u32,
+    uniform_h: u32,
+    uniform_w: u32,
+    splits: u32,
+};
+
+pub const Conv2dVarlenGradWeightReduce = struct {
+    partials: [*]align(16) const f32,
+    grad_weight: [*]align(8) u16,
+    splits: u32,
+    numel: u32,
+};
+
+const act = ops.DeviceImport{ .name = "activations", .path = "zig/kernels/activations/root.zig", .imports = &.{ops.hw} };
+pub const package = ops.DeviceImport{
+    .name = "conv",
+    .path = "zig/kernels/conv/root.zig",
+    .imports = &.{ ops.hw, act },
+};
+
+pub const pixel_shuffle_varlen = @import("pixel_shuffle_varlen.zig");
+pub const conv2d_varlen = @import("conv2d_varlen.zig");
+pub const conv2d_varlen_bwd = @import("conv2d_varlen_bwd.zig");
+
+pub const modules: []const ops.DeviceModule = pixel_shuffle_varlen.modules ++ conv2d_varlen.modules ++ conv2d_varlen_bwd.modules;

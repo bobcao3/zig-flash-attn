@@ -325,6 +325,7 @@ pub fn countMutOutputs(comptime Params: type) usize {
 }
 
 pub fn OutputLayoutArgs(comptime Evaluator: type, comptime Params: type) type {
+    @setEvalBranchQuota(10_000);
     const s_info = @typeInfo(Params).@"struct";
     const N = s_info.field_names.len;
     var names: [N][]const u8 = undefined;

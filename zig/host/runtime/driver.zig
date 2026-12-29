@@ -15,6 +15,7 @@ pub const CUfunction = ?*anyopaque;
 pub const CUstream = ?*anyopaque;
 
 pub const CUDA_SUCCESS: CUresult = 0;
+pub const CUDA_ERROR_INVALID_CONTEXT: CUresult = 201;
 
 // CUdevice_attribute constants (cuda.h)
 pub const CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT: i32 = 16;
@@ -254,6 +255,7 @@ pub fn launch(
             params,
             null,
         );
+        if (rc == CUDA_ERROR_INVALID_CONTEXT) return error.CudaInvalidContext;
         if (rc != CUDA_SUCCESS) return error.CudaLaunchFailed;
         return;
     }
@@ -288,19 +290,24 @@ pub fn launch(
         .num_attrs = n_attrs,
     };
     const rc = launch_ex(&ex_cfg, func, params, null);
+    if (rc == CUDA_ERROR_INVALID_CONTEXT) return error.CudaInvalidContext;
     if (rc != CUDA_SUCCESS) return error.CudaLaunchFailed;
 }
 
 pub fn memsetD32Async(dst: u64, val: u32, count: usize, stream: CUstream) !void {
     if (count == 0) return;
     const drv = try get();
-    if (drv.cuMemsetD32Async(dst, val, count, stream) != CUDA_SUCCESS) return error.CudaMemsetFailed;
+    const rc = drv.cuMemsetD32Async(dst, val, count, stream);
+    if (rc == CUDA_ERROR_INVALID_CONTEXT) return error.CudaInvalidContext;
+    if (rc != CUDA_SUCCESS) return error.CudaMemsetFailed;
 }
 
 pub fn memsetD8Async(dst: u64, val: u8, count: usize, stream: CUstream) !void {
     if (count == 0) return;
     const drv = try get();
-    if (drv.cuMemsetD8Async(dst, val, count, stream) != CUDA_SUCCESS) return error.CudaMemsetFailed;
+    const rc = drv.cuMemsetD8Async(dst, val, count, stream);
+    if (rc == CUDA_ERROR_INVALID_CONTEXT) return error.CudaInvalidContext;
+    if (rc != CUDA_SUCCESS) return error.CudaMemsetFailed;
 }
 
 pub fn occupancyMaxActiveBlocks(func: CUfunction, block_size: u32, dynamic_smem: usize) u32 {

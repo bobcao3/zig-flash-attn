@@ -424,6 +424,25 @@ test "pdl host parity across all op selectors" {
         const a = try elem.selectAxpby(dev, .bf16, 1 << 20, true, true, false, false, false);
         try std.testing.expectEqual(expect_pdl, a.launch.pdl);
 
+        // Conv pixel shuffle / unshuffle (uniform + varlen, vec8 + scalar)
+        const shuf_sel = host.ops.conv.shuffle;
+        for ([_]shuf_sel.Direction{ .to_fine, .to_coarse }) |dir| {
+            for ([_]u32{ 0, 128 }) |uw| {
+                const p_vec = try shuf_sel.selectPixelShuffle(dev, dir, 8, 3, uw, 128 * 128 * 192, 0x1000, 0x2000);
+                try std.testing.expectEqual(expect_pdl, p_vec.launch.pdl);
+                const p_sca = try shuf_sel.selectPixelShuffle(dev, dir, 2, 3, uw, 32 * 32 * 12, 0x1000, 0x2000);
+                try std.testing.expectEqual(expect_pdl, p_sca.launch.pdl);
+            }
+        }
+
+        // Conv2d forward and backward
+        const c2d_fwd = try host.ops.conv.conv2d.selectConv2d(dev, 3, .space_to_depth, .rows, .silu, true, false, 8192, 64, 1152, 1024);
+        try std.testing.expectEqual(expect_pdl, c2d_fwd.launch.pdl);
+        const c2d_bwd = try host.ops.conv.conv2d_bwd.selectBackward(dev, 3, .space_to_depth, .rows, 1152, 1024, 64);
+        try std.testing.expectEqual(expect_pdl, c2d_bwd.weight_pack.launch.pdl);
+        try std.testing.expectEqual(expect_pdl, c2d_bwd.grad_weight.launch.pdl);
+        if (c2d_bwd.reduce) |red| try std.testing.expectEqual(expect_pdl, red.launch.pdl);
+
         // RMSNorm BF16
         const n_bf16 = try norm.selectRmsNorm(dev, opts_bf16, 1024, 4096);
         try std.testing.expectEqual(expect_pdl, n_bf16.launch.pdl);
@@ -811,7 +830,7 @@ test "strict workspace-budget enforcement across SM80/SM89/SM90/SM100/SM120 GEMM
 }
 
 test "each device kernel has one typed slot, matching host ABI, and matching launch metadata" {
-    @setEvalBranchQuota(20_000_000);
+    @setEvalBranchQuota(80_000_000);
     const ops_index = host.ops;
     std.testing.refAllDecls(ops_index);
     const dm = configs.device_module;
@@ -1272,4 +1291,11 @@ test "host boundary regressions: head-split bwd budget, swizzled scale alignment
         .z_out = null,
         .workspace = null,
     }));
+}
+
+test "conv family registered op indices remain stable" {
+    try std.testing.expectEqual(@as(u32, 30), host.findIndex("pixel_shuffle_varlen"));
+    try std.testing.expectEqual(@as(u32, 31), host.findIndex("pixel_unshuffle_varlen"));
+    try std.testing.expectEqual(@as(u32, 32), host.findIndex("conv2d_varlen"));
+    try std.testing.expectEqual(@as(u32, 33), host.findIndex("conv2d_varlen_bwd"));
 }

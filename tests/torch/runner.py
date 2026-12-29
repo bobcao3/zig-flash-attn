@@ -103,6 +103,16 @@ _ENUM_NAME_TO_INT: dict[str, dict[str, int]] = {
         "gelu_tanh": 2,
         "gelu": 3,
     },
+    "a_layout": {
+        "rows": 0,
+        "space_to_depth": 1,
+        "depth_to_space": 2,
+    },
+    "out_layout": {
+        "rows": 0,
+        "space_to_depth": 1,
+        "depth_to_space": 2,
+    },
 }
 
 _INT_TO_GRANULARITY = {v: k for k, v in _ENUM_NAME_TO_INT["granularity"].items()}
@@ -701,7 +711,7 @@ def build_case_inputs(
         )
 
         if init_kind == "offsets":
-            tensor = torch.tensor(init_params["values"], dtype=dt, device=dev)
+            tensor = torch.tensor(init_params["values"], dtype=dt, device=dev).reshape(shape)
         elif init_kind == "routing":
             cfg = init_params["routing"]
             if not maps:
@@ -877,6 +887,7 @@ _FAMILY_REF_DEPS: dict[str, tuple[str, ...]] = {
     "activations": ("quantize",),
     "gemm": ("norm", "quantize", "activations"),
     "moe": ("quantize", "activations"),
+    "conv": (),
 }
 
 
@@ -1362,6 +1373,123 @@ def _invoke_public_op(
         return zigfa.rms_norm_varlen_quantize_fp8(**args,
             granularity="rowwise" if code in (2, 6) else "block128",
             scale_dtype=torch.uint8 if code in (4, 6) else torch.float32)
+
+    if op_name == "pixel_shuffle_varlen":
+        a = inputs["a"]
+        image_sizes = inputs["image_sizes"]
+        r = int(inputs["block_size"])
+        uw = int(inputs["uniform_width"])
+        grids = zigfa.PackedGrids.from_symbolic(image_sizes, a.shape[0], 0, 0, uw)
+        return (zigfa.pixel_shuffle_varlen(a, grids, r),)
+
+    if op_name == "pixel_unshuffle_varlen":
+        a = inputs["a"]
+        image_sizes = inputs["image_sizes"]
+        r = int(inputs["block_size"])
+        uw = int(inputs["uniform_width"])
+        grids = zigfa.PackedGrids.from_symbolic(image_sizes, a.shape[0] // (r * r), 0, 0, uw)
+        return (zigfa.pixel_unshuffle_varlen(a, grids, r),)
+
+    if op_name == "conv2d_varlen":
+        a = inputs["a"]
+        weight = inputs["weight"]
+        skip = inputs["skip"]
+        image_sizes = inputs["image_sizes"]
+        kernel = int(inputs["kernel"])
+        a_layout = int(inputs["a_layout"])
+        a_r = int(inputs["a_block_size"])
+        out_layout = int(inputs["out_layout"])
+        out_r = int(inputs["out_block_size"])
+        act = "silu" if int(inputs["activation"]) == 1 else "none"
+        uh = int(inputs["uniform_h"])
+        uw = int(inputs["uniform_w"])
+        want_pre = _is_requested_output(out_specs, "pre_act")
+        if a_layout == 1:
+            pixels = a.shape[0] * (a_r * a_r)
+        elif a_layout == 2:
+            pixels = a.shape[0] // (a_r * a_r)
+        else:
+            pixels = a.shape[0]
+        if for_aoti or torch.compiler.is_compiling():
+            n_imgs = image_sizes.shape[0]
+            if uh > 0 and uw > 0:
+                tile_count = n_imgs * ((uh * uw + 127) // 128)
+            else:
+                tile_count = pixels // 128 + n_imgs
+            grids = zigfa.PackedGrids.from_symbolic(image_sizes, pixels, tile_count, uh, uw)
+        else:
+            sizes_cpu = [(int(h), int(w)) for h, w in image_sizes.detach().cpu().tolist()]
+            replayable = uh == 0 and uw == 0 and int(inputs["tile_count"]) == int(pixels) // 128 + len(sizes_cpu)
+            grids = zigfa.PackedGrids(image_sizes, sizes_cpu, replayable=replayable)
+        res = zigfa.conv2d_varlen(
+            a,
+            weight,
+            grids,
+            kernel=kernel,
+            a_layout=a_layout,
+            a_block_size=a_r,
+            skip=skip,
+            out_layout=out_layout,
+            out_block_size=out_r,
+            activation=act,
+            return_pre_act=want_pre,
+        )
+        return res if isinstance(res, tuple) else (res,)
+
+    if op_name == "conv2d_varlen_bwd":
+        from zigfa._output_allocators import allocate_conv2d_varlen_bwd_outputs
+
+        grad_out = inputs["grad_out"]
+        a = inputs["a"]
+        skip = inputs["skip"]
+        weight = inputs["weight"]
+        image_sizes = inputs["image_sizes"]
+        kernel = int(inputs["kernel"])
+        a_layout = int(inputs["a_layout"])
+        a_block_size = int(inputs["a_block_size"])
+        out_layout = int(inputs["out_layout"])
+        out_block_size = int(inputs["out_block_size"])
+        pixels = int(inputs["pixels"])
+        tile_count = int(inputs["tile_count"])
+        uniform_h = int(inputs["uniform_h"])
+        uniform_w = int(inputs["uniform_w"])
+        grad_a, grad_skip, grad_weight, ws = allocate_conv2d_varlen_bwd_outputs(
+            grad_out,
+            a,
+            weight,
+            image_sizes,
+            skip=skip,
+            kernel=kernel,
+            a_layout=a_layout,
+            a_block_size=a_block_size,
+            out_layout=out_layout,
+            out_block_size=out_block_size,
+            pixels=pixels,
+            tile_count=tile_count,
+            uniform_h=uniform_h,
+            uniform_w=uniform_w,
+        )
+        torch.ops.zfa.zfa_conv2d_varlen_bwd.default(
+            grad_out,
+            a,
+            skip,
+            weight,
+            image_sizes,
+            kernel,
+            a_layout,
+            a_block_size,
+            out_layout,
+            out_block_size,
+            pixels,
+            tile_count,
+            uniform_h,
+            uniform_w,
+            grad_a,
+            grad_skip,
+            grad_weight,
+            ws,
+        )
+        return (grad_a, grad_skip, grad_weight) if skip is not None else (grad_a, grad_weight)
 
     if op_name == "rms_norm":
         scaling = int(inputs["fp8_scaling"])
@@ -2245,7 +2373,7 @@ def _bindings_op_cache_key(
                 _REPO_ROOT / "tests" / "torch" / "reference" / "moe.py",
             ]
         )
-    if check_accuracy:
+    if check_accuracy or family == "conv":
         deps.extend(_ref_family_files(family))
 
     seen: set[Path] = set()
@@ -2430,6 +2558,12 @@ def _run_single_op_bindings(
                 from .compositions import check_norm
 
                 check_norm(zigfa)
+            if op_name in ("pixel_shuffle_varlen", "pixel_unshuffle_varlen"):
+                _check_pixel_shuffle_autograd(zigfa)
+            if op_name == "conv2d_varlen":
+                _check_conv2d_replayable_cuda_graph(zigfa)
+            if op_name == "conv2d_varlen_bwd":
+                _check_conv2d_autograd_parity(zigfa)
         except Exception as exc:
             summary["passed"] = False
             summary["error"] = f"compositions({op_name}): {type(exc).__name__}: {exc}"
@@ -2733,6 +2867,154 @@ def run_test_bindings(
 # ============================================================================
 # Subcommand 3: bench-baselines (PyTorch baselines -> compare JSONL)
 # ============================================================================
+
+
+def _check_pixel_shuffle_autograd(zigfa: Any) -> None:
+    """Verify bitwise autograd round-trip for `pixel_shuffle_varlen` and `pixel_unshuffle_varlen`."""
+    for sizes_list, r_val, cf_val in (
+        ([(16, 24), (16, 24)], 2, 3),
+        ([(32, 32), (16, 32), (24, 16), (8, 8)], 2, 64),
+        ([(16, 16)], 4, 16),
+    ):
+        sizes_dev = torch.tensor(sizes_list, dtype=torch.int32, device="cuda")
+        grids = zigfa.PackedGrids(sizes_dev, sizes_list)
+        m_coarse = grids.pixels
+        a_coarse = torch.randn((m_coarse, cf_val * r_val * r_val), dtype=torch.bfloat16, device="cuda", requires_grad=True)
+        y_fine = zigfa.pixel_shuffle_varlen(a_coarse, grids, r_val)
+        g_fine = torch.randn_like(y_fine)
+        (g_coarse,) = torch.autograd.grad(y_fine, a_coarse, g_fine)
+        expected_g_coarse = zigfa.pixel_unshuffle_varlen(g_fine, grids, r_val)
+        if not torch.equal(g_coarse.view(torch.uint16), expected_g_coarse.view(torch.uint16)):
+            raise AssertionError(f"autograd round-trip mismatch in pixel_shuffle_varlen ({sizes_list}, r={r_val}, cf={cf_val})")
+
+        a_fine = torch.randn((m_coarse * r_val * r_val, cf_val), dtype=torch.bfloat16, device="cuda", requires_grad=True)
+        y_coarse = zigfa.pixel_unshuffle_varlen(a_fine, grids, r_val)
+        g_c = torch.randn_like(y_coarse)
+        (g_f,) = torch.autograd.grad(y_coarse, a_fine, g_c)
+        expected_g_f = zigfa.pixel_shuffle_varlen(g_c, grids, r_val)
+        if not torch.equal(g_f.view(torch.uint16), expected_g_f.view(torch.uint16)):
+            raise AssertionError(f"autograd round-trip mismatch in pixel_unshuffle_varlen ({sizes_list}, r={r_val}, cf={cf_val})")
+
+
+def _check_conv2d_replayable_cuda_graph(zigfa: Any) -> None:
+    """Verify `PackedGrids(..., replayable=True)` CUDA-graph replay with mutated `image_sizes`."""
+    from .reference.conv import ref_conv2d_varlen
+
+    torch.manual_seed(42)
+    sizes_init = [(16, 16), (12, 16), (8, 8)]
+    sizes_buf = torch.tensor(sizes_init, dtype=torch.int32, device="cuda")
+    grids = zigfa.PackedGrids(sizes_buf, sizes_init, replayable=True)
+    assert grids.uniform_h == 0 and grids.uniform_w == 0
+    assert grids.tile_count == 512 // 128 + 3
+
+    a_buf = torch.randn((512 // 4, 32 * 4), dtype=torch.bfloat16, device="cuda") * 0.25
+    skip_buf = torch.randn((512, 32), dtype=torch.bfloat16, device="cuda") * 0.25
+    w_buf = torch.randn((64, 64, 3, 3), dtype=torch.bfloat16, device="cuda") * 0.05
+    out_buf = torch.empty((512, 64), dtype=torch.bfloat16, device="cuda")
+    pre_buf = torch.empty((512, 64), dtype=torch.bfloat16, device="cuda")
+
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        zigfa.conv2d_varlen(
+            a_buf, w_buf, grids,
+            kernel=3, a_layout=zigfa.LAYOUT_SPACE_TO_DEPTH, a_block_size=2,
+            skip=skip_buf, out_layout=zigfa.LAYOUT_ROWS, out_block_size=1,
+            activation="silu", out=out_buf, pre_act=pre_buf,
+        )
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            zigfa.conv2d_varlen(
+                a_buf, w_buf, grids,
+                kernel=3, a_layout=zigfa.LAYOUT_SPACE_TO_DEPTH, a_block_size=2,
+                skip=skip_buf, out_layout=zigfa.LAYOUT_ROWS, out_block_size=1,
+                activation="silu", out=out_buf, pre_act=pre_buf,
+            )
+    torch.cuda.current_stream().wait_stream(stream)
+
+    for variant_sizes in (
+        [(16, 16), (12, 16), (8, 8)],
+        [(8, 32), (16, 12), (8, 8)],
+        [(24, 16), (8, 8), (8, 8)],
+    ):
+        sizes_buf.copy_(torch.tensor(variant_sizes, dtype=torch.int32, device="cuda"))
+        a_buf.copy_(torch.randn_like(a_buf) * 0.25)
+        skip_buf.copy_(torch.randn_like(skip_buf) * 0.25)
+        graph.replay()
+        torch.cuda.synchronize()
+        ref = ref_conv2d_varlen(
+            a_buf, w_buf, skip_buf, sizes_buf,
+            kernel=3, a_layout=1, a_block_size=2, out_layout=0, out_block_size=1,
+            activation=1, pixels=512, tile_count=grids.tile_count,
+            uniform_h=0, uniform_w=0, out_specs={"out": {}, "pre_act": {}},
+        )
+        _outputs_match((out_buf, pre_buf), (ref["out"], ref["pre_act"]), f"conv2d_replayable({variant_sizes})")
+
+
+def _check_conv2d_autograd_parity(zigfa: Any) -> None:
+    """Verify end-to-end `conv2d_varlen` autograd (`grad_a`, `grad_skip`, `grad_weight`, narrow D2S fallback, reproducibility)."""
+    from .reference.conv import _pack_image, _unpack_image
+
+    torch.manual_seed(7)
+    configs = (
+        ("to16_silu", [(32, 32), (32, 32)], 3, 1, 2, 64, 64, 0, 1, 128, "silu"),
+        ("to8_d2s_narrow", [(16, 16), (16, 16)], 3, 1, 2, 64, 64, 2, 8, 192, "none"),
+        ("varlen_s2d_skip", [(32, 32), (16, 32), (24, 16), (8, 8)], 3, 1, 2, 64, 64, 0, 1, 128, "silu"),
+        ("varlen_k1_rows", [(32, 32), (16, 32), (24, 16), (8, 8)], 1, 0, 1, 64, 0, 0, 1, 64, "none"),
+    )
+    for tag, sizes, k, a_lay, a_r, c_a_seen, c_b, out_lay, out_r, c_out, act in configs:
+        sizes_dev = torch.tensor(sizes, dtype=torch.int32, device="cuda")
+        grids = zigfa.PackedGrids(sizes_dev, sizes)
+        px = grids.pixels
+        a_rows = px // (a_r * a_r) if a_lay == 1 else (px * a_r * a_r if a_lay == 2 else px)
+        a_cols = c_a_seen * (a_r * a_r) if a_lay == 1 else (c_a_seen // (a_r * a_r) if a_lay == 2 else c_a_seen)
+        a0 = (torch.randn((a_rows, a_cols), dtype=torch.bfloat16, device="cuda") * 0.125).requires_grad_(True)
+        w0 = (torch.randn((c_out, c_a_seen + c_b, k, k), dtype=torch.bfloat16, device="cuda") * 0.125).requires_grad_(True)
+        s0 = (torch.randn((px, c_b), dtype=torch.bfloat16, device="cuda") * 0.125).requires_grad_(True) if c_b > 0 else None
+
+        y = zigfa.conv2d_varlen(
+            a0, w0, grids, kernel=k, a_layout=a_lay, a_block_size=a_r,
+            skip=s0, out_layout=out_lay, out_block_size=out_r, activation=act,
+        )
+        dy = torch.randn_like(y) * 0.125
+        grads = torch.autograd.grad(y, (a0, w0, s0) if s0 is not None else (a0, w0), dy)
+        ga, gw = grads[0], grads[1]
+        gs = grads[2] if s0 is not None else None
+
+        # Second run to assert bitwise-identical `grad_weight`
+        y2 = zigfa.conv2d_varlen(
+            a0, w0, grids, kernel=k, a_layout=a_lay, a_block_size=a_r,
+            skip=s0, out_layout=out_lay, out_block_size=out_r, activation=act,
+        )
+        gw2 = torch.autograd.grad(y2, (w0,), dy)[0]
+        if not torch.equal(gw.view(torch.uint16), gw2.view(torch.uint16)):
+            raise AssertionError(f"non-deterministic grad_weight on {tag}")
+
+        # FP32 F.conv2d reference
+        a_ref = a0.detach().float().requires_grad_(True)
+        w_ref = w0.detach().float().requires_grad_(True)
+        s_ref = s0.detach().float().requires_grad_(True) if s0 is not None else None
+        out_parts = []
+        r0 = a_off = 0
+        for h, w_i in sizes:
+            xa = _unpack_image(a_ref, a_off, h, w_i, a_lay, a_r)
+            if s_ref is not None:
+                xb = _unpack_image(s_ref, r0, h, w_i, 0, 1)
+                xin = torch.cat([xa, xb], dim=1)
+            else:
+                xin = xa
+            oy = F.conv2d(xin, w_ref, padding=k // 2)
+            if act == "silu":
+                oy = F.silu(oy)
+            out_parts.append(_pack_image(oy, out_lay, out_r))
+            r0 += h * w_i
+            a_off += (h * w_i) // (a_r * a_r) if a_lay == 1 else (h * w_i * a_r * a_r if a_lay == 2 else h * w_i)
+        y_ref = torch.cat(out_parts, dim=0)
+        ref_grads = torch.autograd.grad(y_ref, (a_ref, w_ref, s_ref) if s_ref is not None else (a_ref, w_ref), dy.float())
+        torch.testing.assert_close(ga.float(), ref_grads[0], atol=2e-2, rtol=2e-2, msg=f"grad_a {tag}")
+        torch.testing.assert_close(gw.float(), ref_grads[1], atol=5e-2, rtol=3e-2, msg=f"grad_weight {tag}")
+        if gs is not None:
+            torch.testing.assert_close(gs.float(), ref_grads[2], atol=2e-2, rtol=2e-2, msg=f"grad_skip {tag}")
 
 
 def _make_baseline_fn(

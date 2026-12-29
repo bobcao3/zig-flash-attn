@@ -13,6 +13,16 @@ from .attn import (
     flash_attn_varlen_kvpacked_func,
     prepare_inter_sequence_metadata,
 )
+from .conv import (
+    ConvLayout,
+    LAYOUT_DEPTH_TO_SPACE,
+    LAYOUT_ROWS,
+    LAYOUT_SPACE_TO_DEPTH,
+    PackedGrids,
+    conv2d_varlen,
+    pixel_shuffle_varlen,
+    pixel_unshuffle_varlen,
+)
 from .elementwise import axpby, randn
 from .gemm import (
     gemm_bf16,
@@ -74,9 +84,15 @@ from .quantize import (
 )
 
 __all__ = [
+    "ConvLayout",
     "InterSequenceMetadata",
+    "LAYOUT_DEPTH_TO_SPACE",
+    "LAYOUT_ROWS",
+    "LAYOUT_SPACE_TO_DEPTH",
+    "PackedGrids",
     "allocate_workspace",
     "axpby",
+    "conv2d_varlen",
     "flash_attn_func",
     "flash_attn_inter_sequence_func",
     "flash_attn_inter_sequence_kvpacked_func",
@@ -124,6 +140,8 @@ __all__ = [
     "routed_mlp_bf16",
     "routed_mlp_mxfp8",
     "prepare_inter_sequence_metadata",
+    "pixel_shuffle_varlen",
+    "pixel_unshuffle_varlen",
     "qk_rms_norm_rope",
     "quantize_fp8",
     "quantize_mxfp8",

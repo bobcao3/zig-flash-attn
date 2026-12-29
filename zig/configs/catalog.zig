@@ -36,6 +36,10 @@ pub const registered_ops = [_]OpBuildInfo{
     .{ .name = "rms_norm_varlen", .family = "norm" },
     .{ .name = "select_experts", .family = "moe" },
     .{ .name = "sort_routing", .family = "moe" },
+    .{ .name = "pixel_shuffle_varlen", .family = "conv" },
+    .{ .name = "pixel_unshuffle_varlen", .family = "conv" },
+    .{ .name = "conv2d_varlen", .family = "conv" },
+    .{ .name = "conv2d_varlen_bwd", .family = "conv" },
 };
 
 /// The two-view projection shares the GLU case set but has its own binding.
@@ -56,6 +60,7 @@ pub fn configFor(comptime name: []const u8) type {
     if (std.mem.eql(u8, name, "activations")) return @import("activations.zig");
     if (std.mem.eql(u8, name, "gemm")) return @import("gemm/root.zig");
     if (std.mem.eql(u8, name, "attn")) return @import("attn/root.zig");
+    if (std.mem.eql(u8, name, "conv")) return @import("conv/root.zig");
     @compileError("missing family " ++ name);
 }
 pub fn operator(comptime source: type, comptime name: []const u8) type {
@@ -73,6 +78,7 @@ pub const families = [_]Family{
     family("activations", "zig/host/ops/activations.zig", @import("activations.zig"), &.{"quantize"}),
     family("gemm", "zig/host/ops/gemm/root.zig", @import("gemm/root.zig"), &.{ "norm", "quantize", "activations" }),
     family("attn", "zig/host/ops/attn/root.zig", @import("attn/root.zig"), &.{}),
+    family("conv", "zig/host/ops/conv/root.zig", @import("conv/root.zig"), &.{"gemm"}),
 };
 pub const modules: []const device_module.DeviceModule = blk: {
     @setEvalBranchQuota(30_000_000);

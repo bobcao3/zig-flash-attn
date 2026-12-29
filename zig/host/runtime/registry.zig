@@ -114,6 +114,18 @@ fn ensurePrimaryCtx(cache: *DeviceCache, drv: *const driver.Driver, device_id: i
     return ctx;
 }
 
+/// Returns the cached primary CUDA context for `device_id`, retaining it at most once.
+/// Used as a retry fallback when a PyTorch autograd worker thread invokes a CUDA driver
+/// entry point before binding a primary context.
+pub fn primaryContext(device_id: i32) !driver.CUcontext {
+    if (device_id < 0 or device_id >= device.max_devices) return error.InvalidDevice;
+    const cache = &caches[@intCast(device_id)];
+    lockSpin(&cache.mu);
+    defer unlockSpin(&cache.mu);
+    const drv = try driver.get();
+    return ensurePrimaryCtx(cache, drv, device_id);
+}
+
 fn loadModuleFile(drv: *const driver.Driver, module_entry: dt.DeviceModuleEntry) !driver.CUmodule {
     const dir = try getCubinDir();
     var path_buf: [max_path_len]u8 = undefined;

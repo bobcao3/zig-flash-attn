@@ -764,6 +764,98 @@ def allocate_sort_routing_outputs(expert_ids, combine_weights, *, bias_rows=None
         raise ValueError(f"Invalid pad_align for sort_routing: {pad_align}")
 
 
+def allocate_pixel_shuffle_varlen_outputs(a, image_sizes, *, block_size=0, uniform_width=0, out=None):
+    _t0 = (block_size * block_size)
+    if out is None:
+        out = torch.empty(((a.shape[0] * _t0), _checked_div(a.shape[1], _t0)), dtype=torch.bfloat16, device=a.device)
+    return (out,)
+
+
+def allocate_pixel_unshuffle_varlen_outputs(a, image_sizes, *, block_size=0, uniform_width=0, out=None):
+    _t0 = (block_size * block_size)
+    if out is None:
+        out = torch.empty((_checked_div(a.shape[0], _t0), (a.shape[1] * _t0)), dtype=torch.bfloat16, device=a.device)
+    return (out,)
+
+
+def allocate_conv2d_varlen_outputs(a, weight, image_sizes, *, skip=None, kernel=0, a_layout=0, a_block_size=0, out_layout=0, out_block_size=0, activation=0, pixels=0, tile_count=0, uniform_h=0, uniform_w=0, out=None, pre_act=None, return_pre_act=False):
+    if out_layout == 0:
+        if return_pre_act or pre_act is not None:
+            if out is None:
+                out = torch.empty((pixels, weight.shape[0]), dtype=torch.bfloat16, device=a.device)
+            if pre_act is None:
+                pre_act = torch.empty((pixels, weight.shape[0]), dtype=torch.bfloat16, device=a.device)
+            return (out, pre_act)
+        else:
+            if out is None:
+                out = torch.empty((pixels, weight.shape[0]), dtype=torch.bfloat16, device=a.device)
+            return (out, None)
+    elif out_layout == 1:
+        if return_pre_act or pre_act is not None:
+            _t0 = (out_block_size * out_block_size)
+            _t1 = (weight.shape[0] * _t0)
+            if out is None:
+                out = torch.empty((_checked_div(pixels, _t0), _t1), dtype=torch.bfloat16, device=a.device)
+            if pre_act is None:
+                pre_act = torch.empty((_checked_div(pixels, _t0), _t1), dtype=torch.bfloat16, device=a.device)
+            return (out, pre_act)
+        else:
+            _t0 = (out_block_size * out_block_size)
+            if out is None:
+                out = torch.empty((_checked_div(pixels, _t0), (weight.shape[0] * _t0)), dtype=torch.bfloat16, device=a.device)
+            return (out, None)
+    elif out_layout == 2:
+        if return_pre_act or pre_act is not None:
+            _t0 = (out_block_size * out_block_size)
+            _t1 = (pixels * _t0)
+            if out is None:
+                out = torch.empty((_t1, _checked_div(weight.shape[0], _t0)), dtype=torch.bfloat16, device=a.device)
+            if pre_act is None:
+                pre_act = torch.empty((_t1, _checked_div(weight.shape[0], _t0)), dtype=torch.bfloat16, device=a.device)
+            return (out, pre_act)
+        else:
+            _t0 = (out_block_size * out_block_size)
+            if out is None:
+                out = torch.empty(((pixels * _t0), _checked_div(weight.shape[0], _t0)), dtype=torch.bfloat16, device=a.device)
+            return (out, None)
+    raise ValueError(f"Invalid out_layout for conv2d_varlen: {out_layout}")
+
+
+def allocate_conv2d_varlen_bwd_outputs(grad_out, a, weight, image_sizes, *, skip=None, kernel=0, a_layout=0, a_block_size=0, out_layout=0, out_block_size=0, pixels=0, tile_count=0, uniform_h=0, uniform_w=0, grad_a=None, grad_skip=None, grad_weight=None, workspace=None):
+    if skip is None:
+        if grad_a is None:
+            grad_a = torch.empty(a.shape, dtype=torch.bfloat16, device=a.device)
+        if grad_weight is None:
+            grad_weight = torch.empty(weight.shape, dtype=torch.bfloat16, device=weight.device)
+        if workspace is None:
+            _dev_id = 0 if grad_out.device.index is None else grad_out.device.index
+            if not _is_compiling():
+                _ws_bytes = _ops.query_ws_bytes(33, _dev_id, _ops.dtype_id(grad_out.dtype), grad_out.ndim, *grad_out.shape, _ops.dtype_id(a.dtype), a.ndim, *a.shape, *_opt_tensor_flat(skip), _ops.dtype_id(weight.dtype), weight.ndim, *weight.shape, _ops.dtype_id(image_sizes.dtype), image_sizes.ndim, *image_sizes.shape, int(kernel), int(a_layout), int(a_block_size), int(out_layout), int(out_block_size), int(pixels), int(tile_count), int(uniform_h), int(uniform_w), 0, 0, 0, 0)
+            else:
+                _w0 = ((weight.shape[0] * weight.shape[1]) * (kernel * kernel))
+                _ws_bytes = (((((_w0 * 2) + 255) // 256) * 256) + ((16 * _w0) * 4))
+            if _is_compiling() or _ws_bytes > 0:
+                workspace = torch.empty((_ws_bytes,), dtype=torch.uint8, device=grad_out.device)
+        return (grad_a, None, grad_weight, workspace)
+    else:
+        if grad_a is None:
+            grad_a = torch.empty(a.shape, dtype=torch.bfloat16, device=a.device)
+        if grad_skip is None:
+            grad_skip = torch.empty(skip.shape, dtype=torch.bfloat16, device=skip.device)
+        if grad_weight is None:
+            grad_weight = torch.empty(weight.shape, dtype=torch.bfloat16, device=weight.device)
+        if workspace is None:
+            _dev_id = 0 if grad_out.device.index is None else grad_out.device.index
+            if not _is_compiling():
+                _ws_bytes = _ops.query_ws_bytes(33, _dev_id, _ops.dtype_id(grad_out.dtype), grad_out.ndim, *grad_out.shape, _ops.dtype_id(a.dtype), a.ndim, *a.shape, *_opt_tensor_flat(skip), _ops.dtype_id(weight.dtype), weight.ndim, *weight.shape, _ops.dtype_id(image_sizes.dtype), image_sizes.ndim, *image_sizes.shape, int(kernel), int(a_layout), int(a_block_size), int(out_layout), int(out_block_size), int(pixels), int(tile_count), int(uniform_h), int(uniform_w), 0, 2, 0, 0, 0, 0)
+            else:
+                _w0 = ((weight.shape[0] * weight.shape[1]) * (kernel * kernel))
+                _ws_bytes = (((((_w0 * 2) + 255) // 256) * 256) + ((16 * _w0) * 4))
+            if _is_compiling() or _ws_bytes > 0:
+                workspace = torch.empty((_ws_bytes,), dtype=torch.uint8, device=grad_out.device)
+        return (grad_a, grad_skip, grad_weight, workspace)
+
+
 def allocate_gemm_glu_quantize_views_outputs(a, w1, w_up, a_scale, w1_scale, up_scale, *, format=0, activation=0, gate_first=False, hidden=0, fast_accum=False, h_out=None, h_scale_out=None, z_out=None, return_z_out=False, workspace=None):
     if format == 0:
         if return_z_out or z_out is not None:

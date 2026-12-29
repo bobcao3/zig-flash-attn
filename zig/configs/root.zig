@@ -21,6 +21,7 @@ pub const norm = @import("norm.zig");
 pub const quantize = @import("quantize.zig");
 pub const activations = @import("activations.zig");
 pub const gemm = @import("gemm/root.zig");
+pub const conv = @import("conv/root.zig");
 
 pub const warps_per_warp_group = swizzle.warps_per_warp_group;
 pub const registers_per_cta = swizzle.registers_per_cta;

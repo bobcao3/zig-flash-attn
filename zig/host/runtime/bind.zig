@@ -947,7 +947,8 @@ pub fn BindOp(comptime ns: [:0]const u8, comptime name: [:0]const u8, comptime O
                     .opt_tensor => "Tensor?",
                     .mut_tensor => "Tensor(" ++ &[_]u8{alias_char} ++ "!)",
                     .opt_mut_tensor => "Tensor(" ++ &[_]u8{alias_char} ++ "!)?",
-                    .int, .int_enum => "int",
+                    .int => if (field_types[i] == layout.Dim) "SymInt" else "int",
+                    .int_enum => "int",
                     .float => "float",
                     .bool => "bool",
                 };

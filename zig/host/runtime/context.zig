@@ -23,15 +23,51 @@ pub const Context = *const opaque {
         return profiling.get(ctx.device().device_id);
     }
     pub fn launch(ctx: Context, k: anytype, config: dt.LaunchConfig, args: cfg.device_module.HostArgsOf(@TypeOf(k))) !void {
-        const func: driver.Function(@TypeOf(args)) = .{ .raw = try registry.getFunction(ctx.device().device_id, @backingInt(k), config.shared_bytes) };
-        try func.launch(config, ctx.state().stream, args);
+        const dev_id = ctx.device().device_id;
+        const func: driver.Function(@TypeOf(args)) = .{ .raw = try registry.getFunction(dev_id, @backingInt(k), config.shared_bytes) };
+        func.launch(config, ctx.state().stream, args) catch |err| switch (err) {
+            error.CudaInvalidContext => {
+                // PyTorch autograd worker threads may invoke backward kernels before binding a CUDA
+                // primary context; push the cached device primary context for the retry launch.
+                const drv = try driver.get();
+                const primary = try registry.primaryContext(dev_id);
+                if (drv.cuCtxPushCurrent(primary) != driver.CUDA_SUCCESS) return err;
+                var popped: driver.CUcontext = null;
+                defer _ = drv.cuCtxPopCurrent(&popped);
+                try func.launch(config, ctx.state().stream, args);
+            },
+            else => return err,
+        };
     }
     pub fn occupancy(ctx: Context, k: dt.AttnFwdSlot, threads: u32, smem: u32) !u32 {
         const func = try registry.getFunction(ctx.device().device_id, @backingInt(k), smem);
         return driver.occupancyMaxActiveBlocks(func, threads, smem);
     }
     pub fn memsetD32(ctx: Context, addr: u64, value: u32, n: usize) !void {
-        try driver.memsetD32Async(addr, value, n, ctx.state().stream);
+        driver.memsetD32Async(addr, value, n, ctx.state().stream) catch |err| switch (err) {
+            error.CudaInvalidContext => {
+                const drv = try driver.get();
+                const primary = try registry.primaryContext(ctx.device().device_id);
+                if (drv.cuCtxPushCurrent(primary) != driver.CUDA_SUCCESS) return err;
+                var popped: driver.CUcontext = null;
+                defer _ = drv.cuCtxPopCurrent(&popped);
+                try driver.memsetD32Async(addr, value, n, ctx.state().stream);
+            },
+            else => return err,
+        };
+    }
+    pub fn memsetD8(ctx: Context, addr: u64, value: u8, n: usize) !void {
+        driver.memsetD8Async(addr, value, n, ctx.state().stream) catch |err| switch (err) {
+            error.CudaInvalidContext => {
+                const drv = try driver.get();
+                const primary = try registry.primaryContext(ctx.device().device_id);
+                if (drv.cuCtxPushCurrent(primary) != driver.CUDA_SUCCESS) return err;
+                var popped: driver.CUcontext = null;
+                defer _ = drv.cuCtxPopCurrent(&popped);
+                try driver.memsetD8Async(addr, value, n, ctx.state().stream);
+            },
+            else => return err,
+        };
     }
     pub fn call(ctx: Context, comptime Op: type, p: Op.Params) !void {
         return bind.invokeOnContext(Op, p, ctx.state());

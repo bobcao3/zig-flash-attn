@@ -17,7 +17,7 @@ pub fn validate(comptime P: type) void {
     };
     if (info.field_names.len > max_arguments) @compileError("too many kernel parameters");
     for (info.field_names, info.field_types) |name, T| {
-        for ([_][]const u8{ "activation", "epilogue", "glu_activation", "scale_format", "score_mode" }) |bad| {
+        for ([_][]const u8{ "activation", "epilogue", "glu_activation", "scale_format", "score_mode", "a_layout", "out_layout", "kernel" }) |bad| {
             if (std.mem.eql(u8, name, bad)) @compileError("runtime specialization field: " ++ name);
         }
         switch (@typeInfo(T)) {

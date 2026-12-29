@@ -16,7 +16,7 @@ Build one pure-Zig shared library (`libzigfa.so`) with `zig build`, linking only
 
 ## Single source of truth with `BindOp`
 
-Add the op to [the catalog](../zig/configs/catalog.zig) and declare its struct in `zig/host/ops/`. The generated family index supplies the struct to [root.zig](../zig/host/root.zig). The first 30 entries have standalone test cases. The two-view GEMM binding follows them in ABI order and shares the public GLU test coverage.
+Add the op to [the catalog](../zig/configs/catalog.zig) and declare its struct in `zig/host/ops/`. The generated family index supplies the struct to [root.zig](../zig/host/root.zig). The first 34 entries have standalone test cases. The two-view GEMM binding follows them in ABI order and shares the public GLU test coverage.
 
 Every struct supplies `Params`, `Exec`, `layouts`, `plan` and `run`. A `Workspace` policy supplies exact and symbolic sizes when scratch is needed. Omit `workCounts` for zero-FLOP ops with ordinary tensor traffic. The default counts reads and writes and excludes workspace.
 
@@ -65,7 +65,7 @@ At runtime, all calls converge on the same launcher:
 | `?Tensor` | `Tensor?` | `?*const AtenTensorHandle` (`null` or `ptr.*`) | Unwrap `sivp: ?*StableIValue = @ptrFromInt(stack[i])`. When non-null, read `ath = @ptrFromInt(sivp.*)`, free `sivp` with `torch_delete_stable_ivalue`, and delete `ath` with `aoti_torch_delete_tensor_object`. |
 | `?MutTensor` | `Tensor(b!)?` | `?*const AtenTensorHandle` (`null` or `ptr.*`) | Same unwrap and cleanup as `?Tensor`. |
 | `i64` | `int` | `i64` (`int64_t`) | `@bitCast(stack[i])` as `i64`. |
-| `host.Dim` | `int` | `i64` (`int64_t`) | `@bitCast(stack[i])` as `i64` wrapped in `host.Dim` (keeps symbolic extent in allocator emission). |
+| `host.Dim` | `SymInt` | `i64` (`int64_t`) | `@bitCast(stack[i])` as `i64` wrapped in `host.Dim` (keeps symbolic extent in allocator emission). |
 | `enum(i64)` | `int` | `i64` (`int64_t`) | Validated against closed enum tags before converting from `i64`. |
 | `f64` | `float` | `f64` (`double`) | `@bitCast(stack[i])` as `f64`. |
 | `bool` | `bool` | `i32` (`int32_t`, `0` or `1`) | `stack[i] != 0`. |
@@ -79,7 +79,7 @@ At runtime, all calls converge on the same launcher:
 
 ## Python API and autograd rules
 
-- Allocate every output tensor and workspace buffer through the generated `allocate_<op>_outputs(...)` helper in `src/zigfa/_output_allocators.py`, then call `torch.ops.zfa.zfa_<op>.default(...)`. Do not hand-write `torch.empty*`, workspace sizing formulas, or symbolic fallbacks in `src/zigfa/{elementwise,norm,quantize,activations,gemm,moe,attn}.py`. Under `torch.compile` and AOTInductor, Inductor lowers `torch.empty` to `empty_strided_cuda` or `aoti_torch_empty_strided` (bypassing `c10::Dispatcher`), reinplaces the mutating op, and reuses dead buffers across op sequences via `std::move`.
+- Allocate every output tensor and workspace buffer through the generated `allocate_<op>_outputs(...)` helper in `src/zigfa/_output_allocators.py`, then call `torch.ops.zfa.zfa_<op>.default(...)`. Do not hand-write `torch.empty*`, workspace sizing formulas, or symbolic fallbacks in `src/zigfa/{elementwise,norm,quantize,activations,gemm,moe,attn,conv}.py`. Under `torch.compile` and AOTInductor, Inductor lowers `torch.empty` to `empty_strided_cuda` or `aoti_torch_empty_strided` (bypassing `c10::Dispatcher`), reinplaces the mutating op, and reuses dead buffers across op sequences via `std::move`.
 - Expose a plain Python function for inference-only ops.
 - Wrap forward and backward in one `torch.autograd.Function` for differentiable ops.
 - Allocate optional outputs only when requested by a static `bool` flag (such as `return_lse=True`) or required for backward (`torch.is_grad_enabled()` and any input has `requires_grad=True`). Provide `@typing.overload` signatures for `Literal[False]` and `Literal[True]`.
