@@ -35,7 +35,7 @@ Use one name for each concept across configs, kernels, host runtime, and docs:
 | `DeviceParams` | `zig/configs/kernel_abi.zig` | NVPTX kernel parameter struct with pointers projected into `addrspace(.global)` |
 | `Slots` | `zig/host/runtime/device_table.zig` | Exhaustive enum of global kernel IDs sharing one `HostArgs` layout |
 | `AttnFwdSlot` | `zig/host/runtime/device_table.zig` | Typed kernel ID for FlashAttention forward occupancy queries |
-| `host.tma` | `zig/host/runtime/tma.zig` | TMA tensor-map constants and encoders exported on the `host` module |
+| `host.tma` | `zig/host/runtime/tma.zig` | Pure TMA tensor-map descriptor constants exported on the `host` module (driver-backed encoders live on `host.Context`) |
 | `-Dprofiling=` | `build.zig` | Build option enabling warp-zone profiling in FlashAttention forward cubins and `libzigfa.so` |
 
 ## Device modules and kernel ABIs
@@ -48,7 +48,7 @@ The host calls `device_table.slot(Key)` to obtain a member of `device_table.Slot
 
 ## Executing an operator
 
-1. `BindOp` decodes `Params`, resolves the device, and obtains the stream workspace once. A CPU tensor is accepted only for operators declaring `supports_cpu`. The CPU random generator uses the same seed derivation and conversions as the GPU implementation.
+1. `BindOp` decodes `Params`, resolves the device, and obtains the stream workspace once. A CPU tensor is accepted only for operators declaring `runCpu`. The CPU random generator uses the same seed derivation and conversions as the GPU implementation.
 2. `layouts(eval, args)` describes shapes, dtypes, optional outputs, and strides. The Python emitter uses symbolic extents. Full CPU evaluation answers allocation and workspace queries. Live execution uses `.validate_outputs_only` to validate caller buffers and skip device workspace computation. Attention output rows may be padded when the last axis is contiguous.
 3. `plan(env, p)` uses concrete tensors, a `DeviceInfo`, and a workspace address and byte count. It checks feasibility before scoring candidates. It returns an `Exec`, a typed error, or `null` for a no-op. Empty routing can still require a clear operation. Planning performs no CUDA I/O.
 4. `run(ctx, p, exec)` submits work on the caller's stream. Context methods launch a kernel, initialize scratch, encode tensor maps, query occupancy, read the caller-owned profiling buffer (`ctx.profilingBuf()`), and invoke another op. Live occupancy can refine forward attention schedules. The same selection code handles synthetic and live inputs.

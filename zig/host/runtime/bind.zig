@@ -246,14 +246,7 @@ fn resolveOpWorkspace(
     const d = dev orelse return .{};
     const ws_opt: ?MutTensor = p.workspace;
     if (explicit_only) {
-        if (ws_opt) |w| {
-            if (!w.dl.isCuda()) return error.ExpectedCudaTensor;
-            if (w.dl.device.device_id != d.device_id) return error.DeviceMismatch;
-            const nbytes = w.dl.nbytes();
-            if (nbytes == 0) return .{};
-            if (w.dl.data == null) return error.NullPointer;
-            return .{ .ptr = w.dl.addr(), .bytes = nbytes };
-        }
+        if (ws_opt) |w| return try @import("workspace.zig").validateExplicit(d.device_id, w);
         return .{};
     }
     if (ws_opt != null) return try @import("workspace.zig").resolve(d.device_id, stream, ws_opt);

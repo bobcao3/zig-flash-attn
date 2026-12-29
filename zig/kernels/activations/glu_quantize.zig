@@ -165,7 +165,7 @@ pub fn BlockGlu(
                         const q0 = fp8_swizzled.packE8m0Quad(pass_scales[0], 4);
                         const q1 = fp8_swizzled.packE8m0Quad(pass_scales[1], 4);
                         if ((lane & 15) != 0) return;
-                        const scales_u32: [*]addrspace(.global) u32 = @ptrCast(@alignCast(scales));
+                        const scales_u32: [*]addrspace(.global) u32 = @ptrCast(scales);
                         const base_block = warp_col / 32 + lane / 4;
                         nvptx.cache.store(.{ .operator = .cache_streaming }, &scales_u32[fp8_swizzled.atomIndex(row, base_block, atoms_per_row) / 4], q0);
                         nvptx.cache.store(.{ .operator = .cache_streaming }, &scales_u32[fp8_swizzled.atomIndex(row, base_block + 8, atoms_per_row) / 4], q1);
@@ -177,11 +177,11 @@ pub fn BlockGlu(
                         if (lane != 0) return;
                         const offset = fp8_swizzled.atomIndex(row, warp_col / block, atoms_per_row);
                         if (format == .e8m0) {
-                            const scales_u32: [*]addrspace(.global) u32 = @ptrCast(@alignCast(scales));
+                            const scales_u32: [*]addrspace(.global) u32 = @ptrCast(scales);
                             const word = s0_32 | (b1_32 << 8) | (s1_32 << 16) | (b3_32 << 24);
                             nvptx.cache.store(.{ .operator = .cache_streaming }, &scales_u32[offset / 4], word);
                         } else {
-                            const quads: [*]addrspace(.global) @Vector(4, f32) = @ptrCast(@alignCast(scales));
+                            const quads: [*]addrspace(.global) @Vector(4, f32) = @ptrCast(scales);
                             nvptx.cache.store(.{ .operator = .cache_streaming }, &quads[offset / 4], .{
                                 pass_scales[0], @bitCast(b1_32), pass_scales[1], @bitCast(b3_32),
                             });

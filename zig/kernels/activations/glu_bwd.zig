@@ -144,7 +144,7 @@ pub fn GluBackward(comptime activation: Activation) type {
 
         inline fn writeRow8(
             dz_row_v2: [*]addrspace(.global) Codes8,
-            dz_row_scales: [*]addrspace(.global) u8,
+            dz_row_scales: [*]align(4) addrspace(.global) u8,
             first_chunk: Chunk,
             second_chunk: Chunk,
             row: u32,
@@ -171,13 +171,13 @@ pub fn GluBackward(comptime activation: Activation) type {
             if (dz_aligned) {
                 if ((lane % 16) == 0) {
                     const atoms_per_row = width / atom_rows;
-                    const dz_row_scales_u32: [*]addrspace(.global) u32 = @ptrCast(@alignCast(dz_row_scales));
+                    const dz_row_scales_u32: [*]addrspace(.global) u32 = @ptrCast(dz_row_scales);
                     nvptx.cache.store(.{ .operator = .cache_streaming }, &dz_row_scales_u32[fp8_swizzled.atomIndex(row, col / 32, atoms_per_row) / 4], fs0123);
                     nvptx.cache.store(.{ .operator = .cache_streaming }, &dz_row_scales_u32[fp8_swizzled.atomIndex(row, (hidden + col) / 32, atoms_per_row) / 4], ss0123);
                 }
             } else if ((lane % 8) == 0) {
                 const atoms_per_row = width / atom_rows;
-                const dz_row_scales_u16: [*]addrspace(.global) u16 = @ptrCast(@alignCast(dz_row_scales));
+                const dz_row_scales_u16: [*]addrspace(.global) u16 = @ptrCast(dz_row_scales);
                 nvptx.cache.store(.{ .operator = .cache_streaming }, &dz_row_scales_u16[fp8_swizzled.atomIndex(row, col / 32, atoms_per_row) / 2], @as(u16, @truncate(fs0123)));
                 nvptx.cache.store(.{ .operator = .cache_streaming }, &dz_row_scales_u16[fp8_swizzled.atomIndex(row, (hidden + col) / 32, atoms_per_row) / 2], @as(u16, @truncate(ss0123)));
             }
@@ -221,7 +221,7 @@ pub fn GluBackward(comptime activation: Activation) type {
                 if (dz_aligned) {
                     if (c16 == 0 and col_base < hidden) {
                         const atoms_per_row = width / atom_rows;
-                        const dz_row_scales_u32: [*]addrspace(.global) u32 = @ptrCast(@alignCast(dz_row_scales));
+                        const dz_row_scales_u32: [*]addrspace(.global) u32 = @ptrCast(dz_row_scales);
                         nvptx.cache.store(.{ .operator = .cache_streaming }, &dz_row_scales_u32[fp8_swizzled.atomIndex(row, col_base / 32, atoms_per_row) / 4], 0x7f7f_7f7f);
                         nvptx.cache.store(.{ .operator = .cache_streaming }, &dz_row_scales_u32[fp8_swizzled.atomIndex(row, (hidden + col_base) / 32, atoms_per_row) / 4], 0x7f7f_7f7f);
                     }
@@ -229,7 +229,7 @@ pub fn GluBackward(comptime activation: Activation) type {
                     const half_col = col_base + (c16 / 4) * 64;
                     if (half_col < hidden) {
                         const atoms_per_row = width / atom_rows;
-                        const dz_row_scales_u16: [*]addrspace(.global) u16 = @ptrCast(@alignCast(dz_row_scales));
+                        const dz_row_scales_u16: [*]addrspace(.global) u16 = @ptrCast(dz_row_scales);
                         nvptx.cache.store(.{ .operator = .cache_streaming }, &dz_row_scales_u16[fp8_swizzled.atomIndex(row, half_col / 32, atoms_per_row) / 2], @as(u16, 0x7f7f));
                         nvptx.cache.store(.{ .operator = .cache_streaming }, &dz_row_scales_u16[fp8_swizzled.atomIndex(row, (hidden + half_col) / 32, atoms_per_row) / 2], @as(u16, 0x7f7f));
                     }
@@ -257,8 +257,8 @@ pub fn GluBackward(comptime activation: Activation) type {
                 return;
             }
 
-            const dh_v4: [*]addrspace(.global) const Chunk = @ptrCast(@alignCast(dh));
-            const z_v4: [*]addrspace(.global) const Chunk = @ptrCast(@alignCast(z));
+            const dh_v4 = dh;
+            const z_v4 = z;
             const is_gate_first = gate_first != 0;
             // Ada (sm < 90): striped 8+8 cols/lane for 128B contiguous LDG.E.NA.ENL2.128.
             // Hopper (sm_90a): contiguous 16 cols/lane with L1::evict_first + STG.E.EF.128 (0 spills).
@@ -404,7 +404,7 @@ pub fn GluBackward(comptime activation: Activation) type {
             if (comptime !striped) {
                 const col = col_base + c16 * 16;
                 const inside_col = col < hidden;
-                const dz_row_v4: [*]addrspace(.global) Chunk = @ptrCast(@alignCast(dz_row_codes));
+                const dz_row_v4 = dz_row_codes;
                 const first_amax = fp8.maxNanOverLanes(fp8.amaxOfTwoBf16Chunks(f_pair[0], f_pair[1]), 2);
                 const second_amax = fp8.maxNanOverLanes(fp8.amaxOfTwoBf16Chunks(s_pair[0], s_pair[1]), 2);
                 const f_sc: Scaling = .init(first_amax);
@@ -423,20 +423,20 @@ pub fn GluBackward(comptime activation: Activation) type {
                 if (dz_aligned) {
                     if (c16 == 0 and inside_col) {
                         const atoms_per_row = width / atom_rows;
-                        const dz_row_scales_u32: [*]addrspace(.global) u32 = @ptrCast(@alignCast(dz_row_scales));
+                        const dz_row_scales_u32: [*]addrspace(.global) u32 = @ptrCast(dz_row_scales);
                         nvptx.cache.store(.{ .operator = .cache_streaming }, &dz_row_scales_u32[fp8_swizzled.atomIndex(row, col / 32, atoms_per_row) / 4], fs0123);
                         nvptx.cache.store(.{ .operator = .cache_streaming }, &dz_row_scales_u32[fp8_swizzled.atomIndex(row, (hidden + col) / 32, atoms_per_row) / 4], ss0123);
                     }
                 } else if ((c16 & 3) == 0 and inside_col) {
                     const atoms_per_row = width / atom_rows;
-                    const dz_row_scales_u16: [*]addrspace(.global) u16 = @ptrCast(@alignCast(dz_row_scales));
+                    const dz_row_scales_u16: [*]addrspace(.global) u16 = @ptrCast(dz_row_scales);
                     nvptx.cache.store(.{ .operator = .cache_streaming }, &dz_row_scales_u16[fp8_swizzled.atomIndex(row, col / 32, atoms_per_row) / 2], @as(u16, @truncate(fs0123)));
                     nvptx.cache.store(.{ .operator = .cache_streaming }, &dz_row_scales_u16[fp8_swizzled.atomIndex(row, (hidden + col) / 32, atoms_per_row) / 2], @as(u16, @truncate(ss0123)));
                 }
             } else {
                 const col0 = col_base + c16 * 8;
                 const col1 = col0 + 64;
-                const dz_row_v2: [*]addrspace(.global) Codes8 = @ptrCast(@alignCast(dz_row_codes));
+                const dz_row_v2: [*]addrspace(.global) Codes8 = @ptrCast(dz_row_codes);
                 const f_sc0: Scaling = .init(fp8.maxNanOverLanes(fp8.amaxOfBf16(f_pair[0]), 4));
                 const f_sc1: Scaling = .init(fp8.maxNanOverLanes(fp8.amaxOfBf16(f_pair[1]), 4));
                 const s_sc0: Scaling = .init(fp8.maxNanOverLanes(fp8.amaxOfBf16(s_pair[0]), 4));
@@ -463,12 +463,12 @@ pub fn GluBackward(comptime activation: Activation) type {
                     const atoms_per_row = width / atom_rows;
                     if (dz_aligned) {
                         if (col_base < hidden) {
-                            const dz_row_scales_u32: [*]addrspace(.global) u32 = @ptrCast(@alignCast(dz_row_scales));
+                            const dz_row_scales_u32: [*]addrspace(.global) u32 = @ptrCast(dz_row_scales);
                             nvptx.cache.store(.{ .operator = .cache_streaming }, &dz_row_scales_u32[fp8_swizzled.atomIndex(row, col_base / 32, atoms_per_row) / 4], fs0 | (fs1 << 8) | (fs2 << 16) | (fs3 << 24));
                             nvptx.cache.store(.{ .operator = .cache_streaming }, &dz_row_scales_u32[fp8_swizzled.atomIndex(row, (hidden + col_base) / 32, atoms_per_row) / 4], ss0 | (ss1 << 8) | (ss2 << 16) | (ss3 << 24));
                         }
                     } else {
-                        const dz_row_scales_u16: [*]addrspace(.global) u16 = @ptrCast(@alignCast(dz_row_scales));
+                        const dz_row_scales_u16: [*]addrspace(.global) u16 = @ptrCast(dz_row_scales);
                         if (col_base < hidden) {
                             nvptx.cache.store(.{ .operator = .cache_streaming }, &dz_row_scales_u16[fp8_swizzled.atomIndex(row, col_base / 32, atoms_per_row) / 2], @as(u16, @truncate(fs0 | (fs1 << 8))));
                             nvptx.cache.store(.{ .operator = .cache_streaming }, &dz_row_scales_u16[fp8_swizzled.atomIndex(row, (hidden + col_base) / 32, atoms_per_row) / 2], @as(u16, @truncate(ss0 | (ss1 << 8))));
@@ -489,8 +489,8 @@ pub fn GluBackward(comptime activation: Activation) type {
                 if (comptime !striped) {
                     const col = col_base + c16 * 16;
                     const inside_col = col < hidden;
-                    const h_codes_v4: [*]addrspace(.global) Chunk = @ptrCast(@alignCast(h_codes));
-                    const dz_col_v4: [*]addrspace(.global) Chunk = @ptrCast(@alignCast(dz_column_codes));
+                    const h_codes_v4 = h_codes;
+                    const dz_col_v4 = dz_column_codes;
                     if (bf16.mixed_fma) {
                         const hc0 = fp8_swizzled.quantizeBf16ChunkPerLane(h_pair[0], smem_col_factor_bf16[0][0][c16]);
                         const hc1 = fp8_swizzled.quantizeBf16ChunkPerLane(h_pair[1], smem_col_factor_bf16[0][1][c16 ^ 4]);
@@ -521,8 +521,8 @@ pub fn GluBackward(comptime activation: Activation) type {
                 } else {
                     const col0 = col_base + c16 * 8;
                     const col1 = col0 + 64;
-                    const h_codes_v2: [*]addrspace(.global) Codes8 = @ptrCast(@alignCast(h_codes));
-                    const dz_col_v2: [*]addrspace(.global) Codes8 = @ptrCast(@alignCast(dz_column_codes));
+                    const h_codes_v2: [*]addrspace(.global) Codes8 = @ptrCast(h_codes);
+                    const dz_col_v2: [*]addrspace(.global) Codes8 = @ptrCast(dz_column_codes);
                     const hc0 = fp8_swizzled.scaledCodesPerLane8(bf16.unpackChunk(h_pair[0]), smem_col_factor[0][0][c16], smem_col_factor[0][1][c16 ^ 4]);
                     const hc1 = fp8_swizzled.scaledCodesPerLane8(bf16.unpackChunk(h_pair[1]), smem_col_factor[0][2][c16], smem_col_factor[0][3][c16 ^ 4]);
                     const h_idx0 = (@as(u64, row) * padded + col0) / 8;
@@ -553,9 +553,9 @@ pub fn GluBackward(comptime activation: Activation) type {
             const dh = args_wire.dh;
             const z = args_wire.z;
             const dz = args_wire.dz;
-            const dz_row_codes: ?[*]addrspace(.global) u16 = if (@intFromPtr(args_wire.dz_q) == 0) null else @ptrFromInt(@intFromPtr(args_wire.dz_q));
-            const dz_row_scales: ?[*]addrspace(.global) u8 = if (@intFromPtr(args_wire.s_dz) == 0) null else @ptrFromInt(@intFromPtr(args_wire.s_dz));
-            const h: ?[*]addrspace(.global) u32 = if (@intFromPtr(args_wire.h) == 0) null else @ptrFromInt(@intFromPtr(args_wire.h));
+            const dz_row_codes: ?[*]addrspace(.global) Codes8 = if (@intFromPtr(args_wire.dz_q) == 0) null else @ptrCast(args_wire.dz_q);
+            const dz_row_scales: ?[*]align(4) addrspace(.global) u8 = if (@intFromPtr(args_wire.s_dz) == 0) null else @ptrCast(args_wire.s_dz);
+            const h: ?[*]addrspace(.global) Chunk = if (@intFromPtr(args_wire.h) == 0) null else @ptrCast(args_wire.h);
             const rows = args_wire.rows;
             const hidden = args_wire.hidden;
             const gate_first = args_wire.gate_first;
@@ -576,20 +576,18 @@ pub fn GluBackward(comptime activation: Activation) type {
             var h_c: Chunk = undefined;
             if (comptime arch.has_pdl) nvptx.griddepcontrol(.wait);
             if (row < rows) {
-                const dh_v4: [*]addrspace(.global) const Chunk = @ptrCast(@alignCast(dh));
-                const z_v4: [*]addrspace(.global) const Chunk = @ptrCast(@alignCast(z));
                 const z_base = (@as(u64, row) * width + col) / 8;
                 const dh_c, const lo_c, const hi_c = if (comptime arch.prefer_l2_evict_first) blk: {
                     const evict_first = nvptx.cache.createpolicy(.evict_first, null, 1.0);
                     break :blk .{
-                        nvptx.cache.loadWithPolicy(.{ .l1_eviction_priority = .no_allocate }, &dh_v4[(@as(u64, row) * hidden + col) / 8], evict_first),
-                        nvptx.cache.loadWithPolicy(.{ .l1_eviction_priority = .no_allocate }, &z_v4[z_base], evict_first),
-                        nvptx.cache.loadWithPolicy(.{ .l1_eviction_priority = .no_allocate }, &z_v4[z_base + chunks_per_row], evict_first),
+                        nvptx.cache.loadWithPolicy(.{ .l1_eviction_priority = .no_allocate }, &dh[(@as(u64, row) * hidden + col) / 8], evict_first),
+                        nvptx.cache.loadWithPolicy(.{ .l1_eviction_priority = .no_allocate }, &z[z_base], evict_first),
+                        nvptx.cache.loadWithPolicy(.{ .l1_eviction_priority = .no_allocate }, &z[z_base + chunks_per_row], evict_first),
                     };
                 } else .{
-                    nvptx.cache.load(.{ .l1_eviction_priority = .no_allocate }, &dh_v4[(@as(u64, row) * hidden + col) / 8]),
-                    nvptx.cache.load(.{ .l1_eviction_priority = .no_allocate }, &z_v4[z_base]),
-                    nvptx.cache.load(.{ .l1_eviction_priority = .no_allocate }, &z_v4[z_base + chunks_per_row]),
+                    nvptx.cache.load(.{ .l1_eviction_priority = .no_allocate }, &dh[(@as(u64, row) * hidden + col) / 8]),
+                    nvptx.cache.load(.{ .l1_eviction_priority = .no_allocate }, &z[z_base]),
+                    nvptx.cache.load(.{ .l1_eviction_priority = .no_allocate }, &z[z_base + chunks_per_row]),
                 };
                 const res = compute8(dh_c, lo_c, hi_c, gate_first != 0, limit);
                 f_c = res.first;
@@ -598,18 +596,15 @@ pub fn GluBackward(comptime activation: Activation) type {
             }
             if (comptime arch.has_pdl) nvptx.griddepcontrol(.launch_dependents);
             if (row < rows) {
-                const dz_v4: [*]addrspace(.global) Chunk = @ptrCast(@alignCast(dz));
                 const z_base = (@as(u64, row) * width + col) / 8;
-                nvptx.cache.store(.{ .operator = .cache_streaming }, &dz_v4[z_base], f_c);
-                nvptx.cache.store(.{ .operator = .cache_streaming }, &dz_v4[z_base + chunks_per_row], s_c);
+                nvptx.cache.store(.{ .operator = .cache_streaming }, &dz[z_base], f_c);
+                nvptx.cache.store(.{ .operator = .cache_streaming }, &dz[z_base + chunks_per_row], s_c);
                 if (h) |h_words| {
-                    const h_v4: [*]addrspace(.global) Chunk = @ptrCast(@alignCast(h_words));
-                    nvptx.cache.store(.{ .operator = .cache_streaming }, &h_v4[(@as(u64, row) * hidden + col) / 8], h_c);
+                    nvptx.cache.store(.{ .operator = .cache_streaming }, &h_words[(@as(u64, row) * hidden + col) / 8], h_c);
                 }
             }
             if (dz_row_codes) |codes| {
-                const dz_row_v2: [*]addrspace(.global) Codes8 = @ptrCast(@alignCast(codes));
-                writeRow8(dz_row_v2, dz_row_scales.?, f_c, s_c, row, rows, col, lane, hidden, width, dz_aligned);
+                writeRow8(codes, dz_row_scales.?, f_c, s_c, row, rows, col, lane, hidden, width, dz_aligned);
             }
         }
     };

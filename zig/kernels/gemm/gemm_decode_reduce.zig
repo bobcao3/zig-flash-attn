@@ -81,7 +81,7 @@ pub fn Reduce(comptime recipe: Recipe, comptime epilogue: Epilogue) type {
                 }
             }
             if (recipe == .fp8_rowwise) {
-                const scale_w_quads: [*]addrspace(.global) const Quad = @ptrCast(@alignCast(scale_w));
+                const scale_w_quads: [*]addrspace(.global) const Quad = @ptrCast(scale_w);
                 const scale_a_nz: [*]addrspace(.global) const f32 = @ptrCast(scale_a);
                 const column_scales = nvptx.cache.loadNonCoherent(.cache_all_levels, &scale_w_quads[column / columns_per_thread]);
                 const row_scale = nvptx.cache.loadNonCoherent(.cache_all_levels, &scale_a_nz[row]);

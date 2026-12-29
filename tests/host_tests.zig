@@ -1056,4 +1056,220 @@ test "host boundary regressions: head-split bwd budget, swizzled scale alignment
     try std.testing.expectEqual(@as(u64, 0x1000), prof.get(0));
     try prof.set(0, 0);
     try std.testing.expectEqual(@as(u64, 0), prof.get(0));
+
+    // Explicit workspace contiguity and 16-byte alignment validation.
+    var ws_shape = [_]i64{ 4, 64 };
+    var ws_strided = [_]i64{ 128, 1 };
+    var ws_contig = [_]i64{ 64, 1 };
+    const strided_ws: tl.DLTensor = .{ .data = @ptrFromInt(0x40000), .device = .{ .device_type = tl.kDLCUDA, .device_id = 0 }, .ndim = 2, .dtype = .{ .code = tl.kDLUInt, .bits = 8, .lanes = 1 }, .shape = &ws_shape, .strides = &ws_strided, .byte_offset = 0 };
+    const unaligned_ws: tl.DLTensor = .{ .data = @ptrFromInt(0x40008), .device = .{ .device_type = tl.kDLCUDA, .device_id = 0 }, .ndim = 2, .dtype = .{ .code = tl.kDLUInt, .bits = 8, .lanes = 1 }, .shape = &ws_shape, .strides = &ws_contig, .byte_offset = 0 };
+    const good_ws: tl.DLTensor = .{ .data = @ptrFromInt(0x40000), .device = .{ .device_type = tl.kDLCUDA, .device_id = 0 }, .ndim = 2, .dtype = .{ .code = tl.kDLUInt, .bits = 8, .lanes = 1 }, .shape = &ws_shape, .strides = &ws_contig, .byte_offset = 0 };
+    try std.testing.expectError(error.ExpectedContiguous, host.runtime.workspace.validateExplicit(0, .{ .dl = &strided_ws }));
+    try std.testing.expectError(error.AlignmentRequired, host.runtime.workspace.validateExplicit(0, .{ .dl = &unaligned_ws }));
+    try std.testing.expectEqual(@as(u64, 0x40000), (try host.runtime.workspace.validateExplicit(0, .{ .dl = &good_ws })).ptr);
+
+    // quantize_fp8 tile128 swizzled e8m0 only needs 1-byte alignment (QuantizeTile), not 4-byte QuantizeBlock alignment.
+    var tile_sc_shape = [_]i64{ 1, 4 };
+    var tile_sc_strides = [_]i64{ 4, 1 };
+    const tile_e8m0_sc: tl.DLTensor = .{ .data = @ptrFromInt(0x30001), .device = .{ .device_type = tl.kDLCUDA, .device_id = 0 }, .ndim = 2, .dtype = .{ .code = tl.kDLFloat8_e8m0fnu, .bits = 8, .lanes = 1 }, .shape = &tile_sc_shape, .strides = &tile_sc_strides, .byte_offset = 0 };
+    try std.testing.expect((try host.ops.quantize.quantize_fp8.plan(env89, .{
+        .x = .{ .dl = &x_dl },
+        .granularity = .tile128,
+        .scale_layout = .swizzled_128x4,
+        .static_scale = null,
+        .q_out = .{ .dl = &q_dl },
+        .scale_out = .{ .dl = &tile_e8m0_sc },
+        .amax_scratch = null,
+    })) != null);
+
+    // glu_quantize rejects strided rowwise scales and misaligned outputs.
+    var glu_z_shape = [_]i64{ 128, 1024 };
+    var glu_z_strides = [_]i64{ 1024, 1 };
+    var glu_h_shape = [_]i64{ 128, 512 };
+    var glu_h_strides = [_]i64{ 512, 1 };
+    var row_sc_shape = [_]i64{ 128, 1 };
+    var row_sc_strided = [_]i64{ 2, 1 };
+    var row_sc_contig = [_]i64{ 1, 1 };
+    const glu_z_dl: tl.DLTensor = .{ .data = @ptrFromInt(0x50000), .device = .{ .device_type = tl.kDLCUDA, .device_id = 0 }, .ndim = 2, .dtype = .{ .code = tl.kDLBfloat, .bits = 16, .lanes = 1 }, .shape = &glu_z_shape, .strides = &glu_z_strides, .byte_offset = 0 };
+    const glu_h_dl: tl.DLTensor = .{ .data = @ptrFromInt(0x60000), .device = .{ .device_type = tl.kDLCUDA, .device_id = 0 }, .ndim = 2, .dtype = .{ .code = tl.kDLFloat8_e4m3fn, .bits = 8, .lanes = 1 }, .shape = &glu_h_shape, .strides = &glu_h_strides, .byte_offset = 0 };
+    const glu_h_unaligned: tl.DLTensor = .{ .data = @ptrFromInt(0x60008), .device = .{ .device_type = tl.kDLCUDA, .device_id = 0 }, .ndim = 2, .dtype = .{ .code = tl.kDLFloat8_e4m3fn, .bits = 8, .lanes = 1 }, .shape = &glu_h_shape, .strides = &glu_h_strides, .byte_offset = 0 };
+    const glu_sc_strided: tl.DLTensor = .{ .data = @ptrFromInt(0x70000), .device = .{ .device_type = tl.kDLCUDA, .device_id = 0 }, .ndim = 2, .dtype = .{ .code = tl.kDLFloat, .bits = 32, .lanes = 1 }, .shape = &row_sc_shape, .strides = &row_sc_strided, .byte_offset = 0 };
+    const glu_sc_good: tl.DLTensor = .{ .data = @ptrFromInt(0x70000), .device = .{ .device_type = tl.kDLCUDA, .device_id = 0 }, .ndim = 2, .dtype = .{ .code = tl.kDLFloat, .bits = 32, .lanes = 1 }, .shape = &row_sc_shape, .strides = &row_sc_contig, .byte_offset = 0 };
+    try std.testing.expectError(error.ExpectedContiguous, host.ops.activations.glu_quantize.plan(env89, .{
+        .z = .{ .dl = &glu_z_dl },
+        .format = .fp8_rowwise,
+        .activation = .swiglu,
+        .gate_first = true,
+        .clamp_limit = 0.0,
+        .hidden = @fromBackingInt(512),
+        .h_out = .{ .dl = &glu_h_dl },
+        .h_scale_out = .{ .dl = &glu_sc_strided },
+        .workspace = null,
+    }));
+    try std.testing.expectError(error.AlignmentRequired, host.ops.activations.glu_quantize.plan(env89, .{
+        .z = .{ .dl = &glu_z_dl },
+        .format = .fp8_rowwise,
+        .activation = .swiglu,
+        .gate_first = true,
+        .clamp_limit = 0.0,
+        .hidden = @fromBackingInt(512),
+        .h_out = .{ .dl = &glu_h_unaligned },
+        .h_scale_out = .{ .dl = &glu_sc_good },
+        .workspace = null,
+    }));
+    try std.testing.expectError(error.AlignmentRequired, host.ops.activations.glu_quantize.plan(env89, .{
+        .z = .{ .dl = &glu_z_dl },
+        .format = .fp8_block128_f32,
+        .activation = .swiglu,
+        .gate_first = true,
+        .clamp_limit = 0.0,
+        .hidden = @fromBackingInt(512),
+        .h_out = .{ .dl = &glu_h_dl },
+        .h_scale_out = .{ .dl = &bad_f32_sc },
+        .workspace = null,
+    }));
+
+    // glu_bwd rejects misaligned dz.
+    const dh_dl: tl.DLTensor = .{ .data = @ptrFromInt(0x80000), .device = .{ .device_type = tl.kDLCUDA, .device_id = 0 }, .ndim = 2, .dtype = .{ .code = tl.kDLBfloat, .bits = 16, .lanes = 1 }, .shape = &glu_h_shape, .strides = &glu_h_strides, .byte_offset = 0 };
+    const bad_dz_dl: tl.DLTensor = .{ .data = @ptrFromInt(0x90004), .device = .{ .device_type = tl.kDLCUDA, .device_id = 0 }, .ndim = 2, .dtype = .{ .code = tl.kDLBfloat, .bits = 16, .lanes = 1 }, .shape = &glu_z_shape, .strides = &glu_z_strides, .byte_offset = 0 };
+    try std.testing.expectError(error.AlignmentRequired, host.ops.activations.glu_bwd.plan(env89, .{
+        .dh = .{ .dl = &dh_dl },
+        .z = .{ .dl = &glu_z_dl },
+        .activation = .swiglu,
+        .gate_first = true,
+        .clamp_limit = 0.0,
+        .dz = .{ .dl = &bad_dz_dl },
+        .out_dz_fp8 = null,
+        .out_dz_scale = null,
+        .out_h = null,
+    }));
+
+    // gemm_bf16 rejects misaligned bias (8B for 16B Sm80Bf16) and non-packed 3D [4, 1, 512] strides.
+    var bf_b_shape = [_]i64{ 512, 512 };
+    var bf_b_strides = [_]i64{ 512, 1 };
+    var bf_bias_shape = [_]i64{512};
+    var bf_bias_strides = [_]i64{1};
+    const bf_b_dl: tl.DLTensor = .{ .data = @ptrFromInt(0xa0000), .device = .{ .device_type = tl.kDLCUDA, .device_id = 0 }, .ndim = 2, .dtype = .{ .code = tl.kDLBfloat, .bits = 16, .lanes = 1 }, .shape = &bf_b_shape, .strides = &bf_b_strides, .byte_offset = 0 };
+    const bf_out_dl: tl.DLTensor = .{ .data = @ptrFromInt(0xb0000), .device = .{ .device_type = tl.kDLCUDA, .device_id = 0 }, .ndim = 2, .dtype = .{ .code = tl.kDLBfloat, .bits = 16, .lanes = 1 }, .shape = &shape2, .strides = &strides2, .byte_offset = 0 };
+    const bf_bad_bias: tl.DLTensor = .{ .data = @ptrFromInt(0xc0008), .device = .{ .device_type = tl.kDLCUDA, .device_id = 0 }, .ndim = 1, .dtype = .{ .code = tl.kDLBfloat, .bits = 16, .lanes = 1 }, .shape = &bf_bias_shape, .strides = &bf_bias_strides, .byte_offset = 0 };
+    const env80: host.runtime.context.PlanEnv = .{ .dev = dev80 };
+    try std.testing.expectError(error.AlignmentRequired, host.ops.gemm.gemm_bf16.plan(env80, .{
+        .a = .{ .dl = &x_dl },
+        .b = .{ .dl = &bf_b_dl },
+        .b_up = null,
+        .bias = .{ .dl = &bf_bad_bias },
+        .bias_up = null,
+        .residual = null,
+        .activation = .none,
+        .out = .{ .dl = &bf_out_dl },
+        .workspace = null,
+    }));
+    var bf_3d_shape = [_]i64{ 4, 1, 512 };
+    var bf_3d_bad_strides = [_]i64{ 512, 1, 1 };
+    var bf_3d_good_strides = [_]i64{ 512, 512, 1 };
+    const bf_3d_bad_a: tl.DLTensor = .{ .data = @ptrFromInt(0xa4000), .device = .{ .device_type = tl.kDLCUDA, .device_id = 0 }, .ndim = 3, .dtype = .{ .code = tl.kDLBfloat, .bits = 16, .lanes = 1 }, .shape = &bf_3d_shape, .strides = &bf_3d_bad_strides, .byte_offset = 0 };
+    const bf_3d_out: tl.DLTensor = .{ .data = @ptrFromInt(0xb4000), .device = .{ .device_type = tl.kDLCUDA, .device_id = 0 }, .ndim = 3, .dtype = .{ .code = tl.kDLBfloat, .bits = 16, .lanes = 1 }, .shape = &bf_3d_shape, .strides = &bf_3d_good_strides, .byte_offset = 0 };
+    try std.testing.expectError(error.InvalidStride, host.ops.gemm.gemm_bf16.plan(env80, .{
+        .a = .{ .dl = &bf_3d_bad_a },
+        .b = .{ .dl = &bf_b_dl },
+        .b_up = null,
+        .bias = null,
+        .bias_up = null,
+        .residual = null,
+        .activation = .none,
+        .out = .{ .dl = &bf_3d_out },
+        .workspace = null,
+    }));
+    try std.testing.expectEqual(@as(u64, 16), configs.kernel_abi.pointerAlign(configs.gemm.Sm90Glu(f32, false), "codes"));
+
+    // GEMM runtime scale validation requires 16-byte alignment for 4D E8M0 scale atoms,
+    // while 2D E8M0 block128 b_scale permits 1-byte alignment on SM89/SM90/SM120 and 4-byte on SM100.
+    const bad_e8m0_atom4: tl.DLTensor = .{ .data = @ptrFromInt(0x30004), .device = .{ .device_type = tl.kDLCUDA, .device_id = 0 }, .ndim = 4, .dtype = .{ .code = tl.kDLFloat8_e8m0fnu, .bits = 8, .lanes = 1 }, .shape = &sc_shape, .strides = &sc_strides, .byte_offset = 0 };
+    try std.testing.expectError(error.AlignmentRequired, host.ops.gemm.validateRuntimeScale(0, &bad_e8m0_atom4));
+    const sm89_e8m0_plan = try host.ops.gemm.selection.selectGemmFp8Sm89(dev89, .block128_e8m0, .store, .none, false, true, 128, 256, 512, 0);
+    try std.testing.expectEqual(@as(u64, 1), host.ops.gemm.requiredBScaleAlign(host.ops.gemm.selection.fromSm89(sm89_e8m0_plan, .fp8_block128_e8m0, false)));
+    const dev100 = DeviceInfo.synthetic(100, 148);
+    const sm100_e8m0_plan = try host.ops.gemm.selection.selectGemmFp8(dev100, .fp8_block128_e8m0, 128, 256, 256, 512, false, false, false, false, false, 0);
+    try std.testing.expectEqual(@as(u64, 4), host.ops.gemm.requiredBScaleAlign(sm100_e8m0_plan));
+
+    // Null input pointers are rejected even though @intFromPtr(null) == 0 is aligned.
+    const null_glu_z: tl.DLTensor = .{ .data = null, .device = .{ .device_type = tl.kDLCUDA, .device_id = 0 }, .ndim = 2, .dtype = .{ .code = tl.kDLBfloat, .bits = 16, .lanes = 1 }, .shape = &glu_z_shape, .strides = &glu_z_strides, .byte_offset = 0 };
+    try std.testing.expectError(error.NullPointer, host.ops.activations.glu_quantize.plan(env89, .{
+        .z = .{ .dl = &null_glu_z },
+        .format = .fp8_rowwise,
+        .activation = .swiglu,
+        .gate_first = true,
+        .clamp_limit = 0.0,
+        .hidden = @fromBackingInt(512),
+        .h_out = .{ .dl = &glu_h_dl },
+        .h_scale_out = .{ .dl = &glu_sc_good },
+        .workspace = null,
+    }));
+
+    // qk_rms_norm_rope rejects 2-byte aligned f32 qk_scales and 8-byte aligned z.
+    var qk_z_shape = [_]i64{ 16, 384 };
+    var qk_z_strides = [_]i64{ 384, 1 };
+    var qk_q_shape = [_]i64{ 16, 128 };
+    var qk_q_strides = [_]i64{ 128, 1 };
+    var qk_kv_shape = [_]i64{ 16, 256 };
+    var qk_kv_strides = [_]i64{ 256, 1 };
+    var qk_rope_shape = [_]i64{ 16, 128 };
+    var qk_rope_strides = [_]i64{ 128, 1 };
+    const qk_z_dl: tl.DLTensor = .{ .data = @ptrFromInt(0xd0000), .device = .{ .device_type = tl.kDLCUDA, .device_id = 0 }, .ndim = 2, .dtype = .{ .code = tl.kDLBfloat, .bits = 16, .lanes = 1 }, .shape = &qk_z_shape, .strides = &qk_z_strides, .byte_offset = 0 };
+    const qk_bad_z_dl: tl.DLTensor = .{ .data = @ptrFromInt(0xd0008), .device = .{ .device_type = tl.kDLCUDA, .device_id = 0 }, .ndim = 2, .dtype = .{ .code = tl.kDLBfloat, .bits = 16, .lanes = 1 }, .shape = &qk_z_shape, .strides = &qk_z_strides, .byte_offset = 0 };
+    const qk_q_dl: tl.DLTensor = .{ .data = @ptrFromInt(0xe0000), .device = .{ .device_type = tl.kDLCUDA, .device_id = 0 }, .ndim = 2, .dtype = .{ .code = tl.kDLBfloat, .bits = 16, .lanes = 1 }, .shape = &qk_q_shape, .strides = &qk_q_strides, .byte_offset = 0 };
+    const qk_kv_dl: tl.DLTensor = .{ .data = @ptrFromInt(0xf0000), .device = .{ .device_type = tl.kDLCUDA, .device_id = 0 }, .ndim = 2, .dtype = .{ .code = tl.kDLBfloat, .bits = 16, .lanes = 1 }, .shape = &qk_kv_shape, .strides = &qk_kv_strides, .byte_offset = 0 };
+    const qk_rope_dl: tl.DLTensor = .{ .data = @ptrFromInt(0x100000), .device = .{ .device_type = tl.kDLCUDA, .device_id = 0 }, .ndim = 2, .dtype = .{ .code = tl.kDLFloat, .bits = 32, .lanes = 1 }, .shape = &qk_rope_shape, .strides = &qk_rope_strides, .byte_offset = 0 };
+    const qk_bad_sc: tl.DLTensor = .{ .data = @ptrFromInt(0x110002), .device = .{ .device_type = tl.kDLCUDA, .device_id = 0 }, .ndim = 1, .dtype = .{ .code = tl.kDLFloat, .bits = 32, .lanes = 1 }, .shape = &s1, .strides = &st1, .byte_offset = 0 };
+    const qk_good_sc: tl.DLTensor = .{ .data = @ptrFromInt(0x110000), .device = .{ .device_type = tl.kDLCUDA, .device_id = 0 }, .ndim = 1, .dtype = .{ .code = tl.kDLFloat, .bits = 32, .lanes = 1 }, .shape = &s1, .strides = &st1, .byte_offset = 0 };
+    try std.testing.expectError(error.AlignmentRequired, host.ops.norm.qk_rms_norm_rope.plan(env89, .{
+        .z = .{ .dl = &qk_z_dl },
+        .qk_scales = .{ .dl = &qk_bad_sc },
+        .rope = .{ .dl = &qk_rope_dl },
+        .eps = 1e-6,
+        .head_dim = 128,
+        .q_out = .{ .dl = &qk_q_dl },
+        .kv_out = .{ .dl = &qk_kv_dl },
+    }));
+    try std.testing.expectError(error.UnalignedInput, host.ops.norm.qk_rms_norm_rope.plan(env89, .{
+        .z = .{ .dl = &qk_bad_z_dl },
+        .qk_scales = .{ .dl = &qk_good_sc },
+        .rope = .{ .dl = &qk_rope_dl },
+        .eps = 1e-6,
+        .head_dim = 128,
+        .q_out = .{ .dl = &qk_q_dl },
+        .kv_out = .{ .dl = &qk_kv_dl },
+    }));
+
+    // Composed gemm_glu_quantize on SM100 enforces requiredBScaleAlign (16B for fp8_rowwise w1_scale).
+    var fp8_a_shape = [_]i64{ 128, 512 };
+    var fp8_a_strides = [_]i64{ 512, 1 };
+    var fp8_w1_shape = [_]i64{ 512, 512 };
+    var fp8_w1_strides = [_]i64{ 512, 1 };
+    var fp8_h_shape = [_]i64{ 128, 256 };
+    var fp8_h_strides = [_]i64{ 256, 1 };
+    var fp8_as_shape = [_]i64{ 128, 1 };
+    var fp8_ws_shape = [_]i64{ 512, 1 };
+    const fp8_a_dl: tl.DLTensor = .{ .data = @ptrFromInt(0x120000), .device = .{ .device_type = tl.kDLCUDA, .device_id = 0 }, .ndim = 2, .dtype = .{ .code = tl.kDLFloat8_e4m3fn, .bits = 8, .lanes = 1 }, .shape = &fp8_a_shape, .strides = &fp8_a_strides, .byte_offset = 0 };
+    const fp8_w1_dl: tl.DLTensor = .{ .data = @ptrFromInt(0x130000), .device = .{ .device_type = tl.kDLCUDA, .device_id = 0 }, .ndim = 2, .dtype = .{ .code = tl.kDLFloat8_e4m3fn, .bits = 8, .lanes = 1 }, .shape = &fp8_w1_shape, .strides = &fp8_w1_strides, .byte_offset = 0 };
+    const fp8_as_dl: tl.DLTensor = .{ .data = @ptrFromInt(0x140000), .device = .{ .device_type = tl.kDLCUDA, .device_id = 0 }, .ndim = 2, .dtype = .{ .code = tl.kDLFloat, .bits = 32, .lanes = 1 }, .shape = &fp8_as_shape, .strides = &row_sc_contig, .byte_offset = 0 };
+    const fp8_bad_ws_dl: tl.DLTensor = .{ .data = @ptrFromInt(0x150004), .device = .{ .device_type = tl.kDLCUDA, .device_id = 0 }, .ndim = 2, .dtype = .{ .code = tl.kDLFloat, .bits = 32, .lanes = 1 }, .shape = &fp8_ws_shape, .strides = &row_sc_contig, .byte_offset = 0 };
+    const fp8_h_dl: tl.DLTensor = .{ .data = @ptrFromInt(0x160000), .device = .{ .device_type = tl.kDLCUDA, .device_id = 0 }, .ndim = 2, .dtype = .{ .code = tl.kDLFloat8_e4m3fn, .bits = 8, .lanes = 1 }, .shape = &fp8_h_shape, .strides = &fp8_h_strides, .byte_offset = 0 };
+    const env100: host.runtime.context.PlanEnv = .{ .dev = dev100, .workspace = .{ .ptr = 0x200000, .bytes = 16 * 1024 * 1024 } };
+    try std.testing.expectError(error.AlignmentRequired, host.ops.gemm.gemm_glu_quantize.plan(env100, .{
+        .a = .{ .dl = &fp8_a_dl },
+        .w1 = .{ .dl = &fp8_w1_dl },
+        .a_scale = .{ .dl = &fp8_as_dl },
+        .w1_scale = .{ .dl = &fp8_bad_ws_dl },
+        .format = .fp8_rowwise,
+        .activation = .swiglu,
+        .gate_first = true,
+        .clamp_limit = 0.0,
+        .hidden = @fromBackingInt(256),
+        .fast_accum = false,
+        .h_out = .{ .dl = &fp8_h_dl },
+        .h_scale_out = .{ .dl = &glu_sc_good },
+        .z_out = null,
+        .workspace = null,
+    }));
 }

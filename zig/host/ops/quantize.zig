@@ -482,8 +482,10 @@ pub const quantize_fp8 = struct {
             if (!dt.isAligned(sc_dl.addr(), 4)) return error.AlignmentRequired;
         } else if (granularity == .block128 or granularity == .tile128) {
             const sc_dl = (p.scale_out orelse return error.MissingScalesOut).dl;
-            const sc_align: u64 = if (scale_layout == .swizzled_128x4)
+            const sc_align: u64 = if (granularity == .block128 and scale_layout == .swizzled_128x4)
                 (if (e8m0) configs.kernel_abi.pointerAlign(configs.quantize.QuantizeBlock(u8), "scales") else configs.kernel_abi.pointerAlign(configs.quantize.QuantizeBlock(f32), "scales"))
+            else if (granularity == .tile128)
+                (if (e8m0) configs.kernel_abi.pointerAlign(configs.quantize.QuantizeTile(u8), "scales") else configs.kernel_abi.pointerAlign(configs.quantize.QuantizeTile(f32), "scales"))
             else
                 (if (e8m0) 1 else 4);
             if (!dt.isAligned(sc_dl.addr(), sc_align)) return error.AlignmentRequired;

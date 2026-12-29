@@ -6,6 +6,7 @@ const gemmFp8PlanIsSplitK = @import("root.zig").gemmFp8PlanIsSplitK;
 const ScaleDescriptor = @import("root.zig").ScaleDescriptor;
 const validateScaleShapes = @import("root.zig").validateScaleShapes;
 const validateRuntimeScale = @import("root.zig").validateRuntimeScale;
+const requiredBiasAlign = @import("root.zig").requiredBiasAlign;
 const validateOptionalBiasResidual = @import("root.zig").validateOptionalBiasResidual;
 const requireWorkspaceSlice = @import("root.zig").requireWorkspaceSlice;
 const prodLeadingDims = @import("root.zig").prodLeadingDims;
@@ -183,6 +184,10 @@ pub const gemm_mxfp8 = struct {
         const padded_n = if (p.transpose_a) lastDim(p.b.dl) else prodLeadingDims(p.b.dl);
         const n = lastDim(p.out.dl);
         if (m == 0 or n == 0 or k == 0) return null;
+        if (p.a.dl.data == null or p.b.dl.data == null or p.out.dl.data == null) return error.NullPointer;
+        if (!dt.isAligned(p.a.dl.addr(), 16) or !dt.isAligned(p.b.dl.addr(), 16) or !dt.isAligned(p.out.dl.addr(), 16)) {
+            return error.AlignmentRequired;
+        }
         if ((p.low == null) != (p.up == null)) return error.MissingLowRank;
         try validateRuntimeScale(dev_id, p.a_scale.dl);
         try validateRuntimeScale(dev_id, p.b_scale.dl);
@@ -204,7 +209,17 @@ pub const gemm_mxfp8 = struct {
             .fast = p.fast_accum,
             .budget = ws_slice.bytes,
         });
-        try validateOptionalBiasResidual(dev_id, p.bias, null, p.residual, m, n, choice.sm89_plan != null);
+        try validateOptionalBiasResidual(dev_id, p.bias, null, p.residual, m, n, choice.sm89_plan != null, requiredBiasAlign(choice));
+        if (p.low) |low| {
+            const up = p.up.?;
+            const lr_align: u64 = if (choice.sm89_plan == null and choice.kernel == .sm100_low_rank) 16 else 4;
+            inline for (.{ low.dl, up.dl }) |dl| {
+                if (!dl.isCuda()) return error.ExpectedCudaTensor;
+                if (dl.device.device_id != dev_id) return error.DeviceMismatch;
+                if (dl.data == null) return error.NullPointer;
+                if (!dt.isAligned(dl.addr(), lr_align)) return error.AlignmentRequired;
+            }
+        }
         const ws = try requireWorkspaceSlice(ws_slice, choice.total_workspace_bytes);
         if (choice.sm89_plan == null) try selection.validateStrides(choice, n, rowStrideElems(p.out.dl), residualStride(p.residual));
         return .{

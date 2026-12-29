@@ -107,7 +107,7 @@ At runtime, all calls converge on the same launcher:
 
 ### From a catalog entry to a call
 
-[cdylib.zig](../zig/host/cdylib.zig) instantiates `BindOp("zfa", entry.name, entry.Op)` and triggers deferred `@export` calls (`exportAll`) for every entry in `host.bindings`, avoiding premature C-symbol export during host test imports. [runtime/bind.zig](../zig/host/runtime/bind.zig) implements decoding, validation, launch, and registration. [runtime/layout.zig](../zig/host/runtime/layout.zig) defines `DLTensor`, output descriptors, and the host evaluator.
+[cdylib.zig](../zig/host/cdylib.zig) instantiates `BindOp("zfa", entry.name, entry.Op)` and triggers deferred `@export` calls (`exportSymbols()`) for every entry in `host.bindings`, avoiding premature C-symbol export during host test imports. [runtime/bind.zig](../zig/host/runtime/bind.zig) implements decoding, validation, launch, and registration. [runtime/layout.zig](../zig/host/runtime/layout.zig) defines `DLTensor`, output descriptors, and the host evaluator.
 
 The generated allocator and the live validation pass both call the same layout function. The live pass checks every non-workspace output before planning. It skips device workspace selection, leaving the plan free to choose a schedule that fits the actual stream workspace. CPU-capable `randn` accepts a CPU output without a CUDA device lookup. See [elementwise.zig](../zig/host/ops/elementwise.zig) for a small operator and [fwd.zig](../zig/host/ops/attn/fwd.zig) for an operator with device-dependent workspace.
 

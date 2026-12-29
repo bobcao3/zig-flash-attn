@@ -374,7 +374,9 @@ pub const glu_quantize = struct {
         if (hidden_i64 <= 0) return error.InvalidHidden;
         const hidden: u64 = @intCast(hidden_i64);
         if (rows == 0) return null;
-        if (!dt.isAligned(z.addr(), 16)) return error.UnalignedInput;
+        if (z.data == null) return error.NullPointer;
+        if (!dt.isAligned(z.addr(), configs.kernel_abi.pointerAlign(configs.activations.GluRowQuant, "z"))) return error.UnalignedInput;
+        try validateGluOutputs(format, p.h_out, p.h_scale_out);
 
         const dev = env.dev;
         const ws_slice = env.workspace;
@@ -414,8 +416,20 @@ pub const glu_quantize = struct {
         const half = z_gate.dim(1);
         if (z_up.dim(0) != rows or z_up.dim(1) != half) return error.ShapeMismatch;
         const hi_bytes = std.math.sub(u64, z_up.addr(), z_gate.addr()) catch return error.InvalidStride;
-        if (hi_bytes % 2 != 0) return error.UnalignedInput;
+        if (hi_bytes % 16 != 0) return error.UnalignedInput;
         try compose(z_gate, rows, half, half, hi_bytes / 2, p.format, p.activation, true, p.clamp_limit, @backingInt(p.hidden), p.h_out, p.h_scale_out, p.workspace, ctx, true);
+    }
+    fn validateGluOutputs(format: selection.Fp8Format, h_out: host.MutTensor, h_scale_out: host.MutTensor) !void {
+        const ka = configs.kernel_abi;
+        if (h_out.dl.data == null or h_scale_out.dl.data == null) return error.NullPointer;
+        if (!dt.isAligned(h_out.dl.addr(), ka.pointerAlign(configs.activations.GluRowQuant, "codes"))) return error.AlignmentRequired;
+        if (format == .fp8_rowwise and !h_scale_out.dl.isContiguous()) return error.ExpectedContiguous;
+        const sc_align: u64 = switch (format) {
+            .mxfp8, .fp8_block128_e8m0 => ka.pointerAlign(configs.activations.GluBlock(u8), "scales"),
+            .fp8_block128_f32 => ka.pointerAlign(configs.activations.GluBlock(f32), "scales"),
+            .fp8_rowwise => ka.pointerAlign(configs.activations.GluRowQuant, "scales"),
+        };
+        if (!dt.isAligned(h_scale_out.dl.addr(), sc_align)) return error.AlignmentRequired;
     }
     fn compose(
         z: *const host.DLTensor,
@@ -438,10 +452,20 @@ pub const glu_quantize = struct {
         if (hidden_i64 <= 0) return error.InvalidHidden;
         const hidden: u64 = @intCast(hidden_i64);
         if (rows == 0) return;
-        if (!dt.isAligned(z.addr(), 16)) return error.UnalignedInput;
+        if (z.data == null) return error.NullPointer;
+        if (!dt.isAligned(z.addr(), configs.kernel_abi.pointerAlign(configs.activations.GluRowQuant, "z"))) return error.UnalignedInput;
+        try validateGluOutputs(format, h_out, h_scale_out);
 
         const dev = ctx.device();
-        const ws_slice: host.WorkspaceSlice = if (ws_opt) |w| .{ .ptr = w.dl.addr(), .bytes = w.dl.nbytes() } else .{};
+        const ws_slice: host.WorkspaceSlice = if (ws_opt) |w| blk: {
+            if (!w.dl.isCuda()) return error.ExpectedCudaTensor;
+            if (w.dl.device.device_id != dev.device_id) return error.DeviceMismatch;
+            if (!w.dl.isContiguous()) return error.ExpectedContiguous;
+            if (w.dl.nbytes() == 0) break :blk .{};
+            if (w.dl.data == null) return error.NullPointer;
+            if (!dt.isAligned(w.dl.addr(), 16)) return error.AlignmentRequired;
+            break :blk .{ .ptr = w.dl.addr(), .bytes = w.dl.nbytes() };
+        } else .{};
         const choice = try select(dev, .{ .format = format, .activation = act, .rows = rows, .padded = padded, .hidden = hidden, .budget = ws_slice.bytes });
         try submit(choice, ws_slice, z, rows, padded, row_stride_elems, hi_offset_elems, format, act, gate_first, clamp_limit, hidden_i64, h_out, h_scale_out, ctx, zero_pad);
     }
@@ -597,6 +621,24 @@ pub const glu_bwd = struct {
         if (rows == 0 or hidden == 0) return null;
         if (z.dim(0) != rows or z.dim(1) != 2 * hidden) return error.ShapeMismatch;
         if ((p.out_dz_fp8 == null) != (p.out_dz_scale == null)) return error.InvalidOptionalDzQuantize;
+        const ka = configs.kernel_abi;
+        const Abi = configs.activations.GluBackward;
+        if (dh.data == null or z.data == null or p.dz.dl.data == null) return error.NullPointer;
+        if (!dt.isAligned(dh.addr(), ka.pointerAlign(Abi, "dh"))) return error.UnalignedInput;
+        if (!dt.isAligned(z.addr(), ka.pointerAlign(Abi, "z"))) return error.UnalignedInput;
+        if (!dt.isAligned(p.dz.dl.addr(), ka.pointerAlign(Abi, "dz"))) return error.AlignmentRequired;
+        if (p.out_dz_fp8) |t| {
+            if (t.dl.data == null) return error.NullPointer;
+            if (!dt.isAligned(t.dl.addr(), ka.pointerAlign(Abi, "dz_q"))) return error.AlignmentRequired;
+        }
+        if (p.out_dz_scale) |t| {
+            if (t.dl.data == null) return error.NullPointer;
+            if (!dt.isAligned(t.dl.addr(), ka.pointerAlign(Abi, "s_dz"))) return error.AlignmentRequired;
+        }
+        if (p.out_h) |t| {
+            if (t.dl.data == null) return error.NullPointer;
+            if (!dt.isAligned(t.dl.addr(), ka.pointerAlign(Abi, "h"))) return error.AlignmentRequired;
+        }
 
         const dev = env.dev;
         const choice = try selection.selectGluBwd(dev, .bf16, act, rows, hidden);
@@ -675,6 +717,19 @@ pub const glu_quantize_mxfp8_bwd = struct {
         const hidden = dh.dim(1);
         if (rows == 0 or hidden == 0) return null;
         if (z.dim(0) != rows or z.dim(1) != 2 * hidden) return error.ShapeMismatch;
+        const ka = configs.kernel_abi;
+        const Abi = configs.activations.GluOperands;
+        if (dh.data == null or z.data == null or p.dz_row.dl.data == null or p.dz_row_scale.dl.data == null or
+            p.dz_col.dl.data == null or p.dz_col_scale.dl.data == null or p.h_col.dl.data == null or p.h_col_scale.dl.data == null)
+        {
+            return error.NullPointer;
+        }
+        if (!dt.isAligned(dh.addr(), ka.pointerAlign(Abi, "dh"))) return error.UnalignedInput;
+        if (!dt.isAligned(z.addr(), ka.pointerAlign(Abi, "z"))) return error.UnalignedInput;
+        if (!dt.isAligned(p.dz_row.dl.addr(), ka.pointerAlign(Abi, "dz_rw"))) return error.AlignmentRequired;
+        if (!dt.isAligned(p.dz_row_scale.dl.addr(), ka.pointerAlign(Abi, "s_dz_rw"))) return error.AlignmentRequired;
+        if (!dt.isAligned(p.dz_col.dl.addr(), ka.pointerAlign(Abi, "dz_cw"))) return error.AlignmentRequired;
+        if (!dt.isAligned(p.h_col.dl.addr(), ka.pointerAlign(Abi, "h_cw"))) return error.AlignmentRequired;
 
         const dev = env.dev;
         const choice = try selection.selectGluBwd(dev, .mxfp8_operands, act, rows, hidden);

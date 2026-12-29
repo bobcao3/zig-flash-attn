@@ -723,11 +723,23 @@ pub fn Kernel(comptime variant: Variant) type {
             column: u32,
             comptime first_step: u32,
         ) [4][2]@Vector(2, f32) {
-            const s_b: [*]addrspace(.global) const @Vector(2, f32) = @ptrFromInt(problem.s_b);
             var loaded: [4][2]@Vector(2, f32) = undefined;
-            inline for (&loaded, 0..) |*pairs, within| {
-                const lo_column = column + 8 * (first_step + @as(u32, within));
-                pairs.* = .{ s_b[lo_column / 2], s_b[(problem.half + lo_column) / 2] };
+            if ((problem.s_b & 7) == 0) {
+                const s_b: [*]addrspace(.global) const @Vector(2, f32) = @ptrFromInt(problem.s_b);
+                inline for (&loaded, 0..) |*pairs, within| {
+                    const lo_column = column + 8 * (first_step + @as(u32, within));
+                    pairs.* = .{ s_b[lo_column / 2], s_b[(problem.half + lo_column) / 2] };
+                }
+            } else {
+                const s_b: [*]addrspace(.global) const f32 = @ptrFromInt(problem.s_b);
+                inline for (&loaded, 0..) |*pairs, within| {
+                    const lo_column = column + 8 * (first_step + @as(u32, within));
+                    const hi_column = problem.half + lo_column;
+                    pairs.* = .{
+                        .{ s_b[lo_column], s_b[lo_column + 1] },
+                        .{ s_b[hi_column], s_b[hi_column + 1] },
+                    };
+                }
             }
             return loaded;
         }

@@ -65,7 +65,6 @@ const FnCuInit = *const fn (u32) callconv(.c) CUresult;
 const FnCuDeviceGetAttribute = *const fn (*i32, i32, CUdevice) callconv(.c) CUresult;
 const FnCuDeviceGetName = *const fn ([*]u8, i32, CUdevice) callconv(.c) CUresult;
 const FnCuDevicePrimaryCtxRetain = *const fn (*CUcontext, CUdevice) callconv(.c) CUresult;
-const FnCuDevicePrimaryCtxRelease = *const fn (CUdevice) callconv(.c) CUresult;
 const FnCuCtxPushCurrent = *const fn (CUcontext) callconv(.c) CUresult;
 const FnCuCtxPopCurrent = *const fn (*CUcontext) callconv(.c) CUresult;
 const FnCuModuleLoad = *const fn (*CUmodule, [*:0]const u8) callconv(.c) CUresult;

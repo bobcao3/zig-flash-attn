@@ -136,16 +136,21 @@ pub fn resetDevice(device_id: i32) void {
     slot.streams = @splat(.{});
 }
 
+/// Validates an explicitly passed workspace `MutTensor` for `(device_id)`:
+/// CUDA resident, matching device, contiguous, non-null when non-empty, and 16-byte aligned.
+pub fn validateExplicit(device_id: i32, w: tl.MutTensor) !Slice {
+    if (!w.dl.isCuda()) return error.ExpectedCudaTensor;
+    if (w.dl.device.device_id != device_id) return error.DeviceMismatch;
+    if (!w.dl.isContiguous()) return error.ExpectedContiguous;
+    const nbytes = w.dl.nbytes();
+    if (nbytes == 0) return .{};
+    if (w.dl.data == null) return error.NullPointer;
+    return try validateSlice(w.dl.addr(), nbytes);
+}
+
 /// Resolves the workspace available to a kernel launch: an explicitly passed `MutTensor`
 /// overrides the host-configured workspace; otherwise uses `get(device_id, stream)`.
 pub fn resolve(device_id: i32, stream: driver.CUstream, explicit: ?tl.MutTensor) !Slice {
-    if (explicit) |w| {
-        if (!w.dl.isCuda()) return error.ExpectedCudaTensor;
-        if (w.dl.device.device_id != device_id) return error.DeviceMismatch;
-        const nbytes = w.dl.nbytes();
-        if (nbytes == 0) return .{};
-        if (w.dl.data == null) return error.NullPointer;
-        return .{ .ptr = w.dl.addr(), .bytes = nbytes };
-    }
+    if (explicit) |w| return validateExplicit(device_id, w);
     return get(device_id, stream);
 }

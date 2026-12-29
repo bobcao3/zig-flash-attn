@@ -1,14 +1,29 @@
 const dt = host.device_table;
 const std = @import("std");
 const host = @import("host");
+const configs = @import("configs");
 const selection = @import("root.zig").selection;
 const optAddr = @import("root.zig").optAddr;
 const requireWorkspaceSlice = @import("root.zig").requireWorkspaceSlice;
+const validateOptionalBiasResidual = @import("root.zig").validateOptionalBiasResidual;
 const prodLeadingDims = @import("root.zig").prodLeadingDims;
 const lastDim = @import("root.zig").lastDim;
 const rowStrideElems = @import("root.zig").rowStrideElems;
 const offset = @import("root.zig").offset;
 const residualStride = @import("root.zig").residualStride;
+
+fn hasPackedLeadingDims(dl: *const host.DLTensor) bool {
+    if (dl.ndim <= 2) return true;
+    const ndim: usize = @intCast(dl.ndim);
+    var expected = dl.stride(ndim - 2);
+    var i: usize = ndim - 2;
+    while (i > 0) {
+        i -= 1;
+        expected = std.math.mul(u64, expected, dl.dim(i + 1)) catch return false;
+        if (dl.dim(i) > 1 and dl.stride(i) != expected) return false;
+    }
+    return true;
+}
 
 pub const GemmBf16Params = struct {
     a: host.Tensor,
@@ -171,22 +186,65 @@ pub const gemm_bf16 = struct {
     };
     pub fn plan(env: host.PlanEnv, p: Params) !?Exec {
         if (!p.a.dl.isCuda() or !p.b.dl.isCuda() or !p.out.dl.isCuda()) return error.ExpectedCudaTensor;
+        if (p.a.dl.ndim < 2 or p.b.dl.ndim != 2 or p.out.dl.ndim < 2) return error.InvalidRank;
+        const dev_id = p.a.dl.device.device_id;
+        if (p.b.dl.device.device_id != dev_id or p.out.dl.device.device_id != dev_id) return error.DeviceMismatch;
+        if (p.b_up) |bu| {
+            if (!bu.dl.isCuda()) return error.ExpectedCudaTensor;
+            if (bu.dl.ndim != 2) return error.InvalidRank;
+            if (bu.dl.device.device_id != dev_id) return error.DeviceMismatch;
+        }
         const dev = env.dev;
         const m_u64 = blk: {
-            if (p.a.dl.ndim < 2) break :blk @as(u64, 1);
             var rows: u64 = 1;
             const lead: usize = @intCast(p.a.dl.ndim - 1);
             for (0..lead) |i| rows = std.math.mul(u64, rows, p.a.dl.dim(i)) catch return error.InvalidShape;
             break :blk rows;
         };
-        const k_u64: u64 = if (p.a.dl.ndim == 0) 0 else p.a.dl.dim(@intCast(p.a.dl.ndim - 1));
-        const n_u64: u64 = if (p.out.dl.ndim == 0) 0 else p.out.dl.dim(@intCast(p.out.dl.ndim - 1));
+        const k_u64: u64 = p.a.dl.dim(@intCast(p.a.dl.ndim - 1));
+        const n_u64: u64 = p.out.dl.dim(@intCast(p.out.dl.ndim - 1));
         if (m_u64 == 0 or n_u64 == 0 or k_u64 == 0) return null;
         const m = try dt.toU32(m_u64);
         const k = try dt.toU32(k_u64);
         const n = try dt.toU32(n_u64);
 
         const kind: selection.GemmKind = if (p.b_up != null) .gated else if (p.out.dl.isF32()) .store_f32 else .store_bf16;
+        if (p.a.dl.data == null or p.b.dl.data == null) return error.NullPointer;
+        if (!dt.isAligned(p.a.dl.addr(), 16) or !dt.isAligned(p.b.dl.addr(), 16)) return error.AlignmentRequired;
+        if (p.a.dl.stride(@intCast(p.a.dl.ndim - 1)) != 1 or p.b.dl.stride(1) != 1) return error.InvalidStride;
+        if (m > 1) {
+            if (!hasPackedLeadingDims(p.a.dl)) return error.InvalidStride;
+            if (rowStrideElems(p.a.dl) < k or rowStrideElems(p.a.dl) % 8 != 0) return error.InvalidStride;
+        }
+        if (n > 1 and (rowStrideElems(p.b.dl) < k or rowStrideElems(p.b.dl) % 8 != 0)) return error.InvalidStride;
+        if (p.b_up) |bu| {
+            if (bu.dl.data == null) return error.NullPointer;
+            if (!dt.isAligned(bu.dl.addr(), 16)) return error.AlignmentRequired;
+            if (bu.dl.stride(1) != 1) return error.InvalidStride;
+            if (n > 1 and (rowStrideElems(bu.dl) < k or rowStrideElems(bu.dl) % 8 != 0)) return error.InvalidStride;
+            if (n > 1 and rowStrideElems(bu.dl) != rowStrideElems(p.b.dl)) return error.InvalidStride;
+        }
+        if (p.out.dl.data == null) return error.NullPointer;
+        if (!dt.isAligned(p.out.dl.addr(), 16)) return error.AlignmentRequired;
+        if (p.out.dl.stride(@intCast(p.out.dl.ndim - 1)) != 1) return error.InvalidStride;
+        const out_stride_align: u32 = if (kind == .store_f32) 4 else 8;
+        if (m > 1) {
+            if (!hasPackedLeadingDims(p.out.dl)) return error.InvalidStride;
+            if (rowStrideElems(p.out.dl) < n or rowStrideElems(p.out.dl) % out_stride_align != 0) return error.InvalidStride;
+        }
+        const bias_align: u64 = switch (kind) {
+            .store_bf16 => configs.kernel_abi.pointerAlign(configs.gemm.Sm80Bf16, "bias"),
+            .store_f32 => configs.kernel_abi.pointerAlign(configs.gemm.Sm80F32, "bias"),
+            .gated => configs.kernel_abi.pointerAlign(configs.gemm.Sm80Gated, "bias"),
+        };
+        try validateOptionalBiasResidual(dev_id, p.bias, p.bias_up, p.residual, m, n, false, bias_align);
+        if (p.residual) |r| {
+            if (m > 1) {
+                if (r.dl.ndim >= 2 and !hasPackedLeadingDims(r.dl)) return error.InvalidStride;
+                if (rowStrideElems(r.dl) < n or rowStrideElems(r.dl) % 8 != 0) return error.InvalidStride;
+            }
+        }
+
         const ws_slice = env.workspace;
         const choice = select(dev, .{
             .kind = kind,

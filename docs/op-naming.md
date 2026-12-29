@@ -72,7 +72,7 @@ Every non-attention operator name is strictly verb-first and suffix-composed. Do
 | Direction modifier suffix | *(omitted)* | Forward pass |
 | Direction modifier suffix | `_bwd` | Backward pass (applied uniformly to any op, e.g. `glu_bwd`, `glu_quantize_mxfp8_bwd`) |
 | Accumulation modifier suffix | *(omitted)* | Default full-precision accumulation |
-| Accumulation modifier suffix | `_fast_accum` | High-throughput reduced-intermediate accumulation (e.g. `QMMA.16832.F16` + in-register E4M3 exponent preshift -> FP32 two-level promotion on `sm_89` for 2x consumer RTX 4090 Tensor Core rate, or fast FP22/F16 intermediate accumulation where applicable) |
+| Accumulation modifier suffix | `_fast_accum` | High-throughput reduced-intermediate accumulation (e.g. `QMMA.16832.F16` + in-register E4M3 exponent preshift -> FP32 two-level promotion on `sm_89` for 2x consumer `sm_89` Tensor Core rate, or fast FP22/F16 intermediate accumulation where applicable) |
 | Scale granularity (`granularity`) | `"tensorwise"` | One scalar scale per tensor |
 | Scale granularity (`granularity`) | `"rowwise"` | One scale per row (`[..., 1]`) |
 | Scale granularity (`granularity`) | `"block128"` | One scale per `1x128` activation block |

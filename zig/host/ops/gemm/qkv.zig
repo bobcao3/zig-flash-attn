@@ -1,8 +1,12 @@
 const std = @import("std");
 const host = @import("host");
+const configs = @import("configs");
 const dt = host.device_table;
 const selection = @import("root.zig").selection;
 const gemmFp8PlanIsSplitK = @import("root.zig").gemmFp8PlanIsSplitK;
+const ScaleDescriptor = @import("root.zig").ScaleDescriptor;
+const validateScaleShapes = @import("root.zig").validateScaleShapes;
+const validateRuntimeScale = @import("root.zig").validateRuntimeScale;
 const optMutAddr = @import("root.zig").optMutAddr;
 const requireWorkspaceSlice = @import("root.zig").requireWorkspaceSlice;
 const prodLeadingDims = @import("root.zig").prodLeadingDims;
@@ -162,16 +166,54 @@ pub const gemm_mxfp8_qk_rms_norm_rope = struct {
         width: u32,
     };
     pub fn plan(env: host.PlanEnv, p: Params) !?Exec {
-        if (!p.a.dl.isCuda() or !p.b.dl.isCuda() or !p.q_out.dl.isCuda() or !p.kv_out.dl.isCuda()) return error.ExpectedCudaTensor;
+        if (!p.a.dl.isCuda() or !p.b.dl.isCuda() or !p.q_out.dl.isCuda() or !p.kv_out.dl.isCuda() or !p.qk_scales.dl.isCuda() or !p.rope.dl.isCuda()) {
+            return error.ExpectedCudaTensor;
+        }
+        const dev_id = p.a.dl.device.device_id;
+        if (p.b.dl.device.device_id != dev_id or p.q_out.dl.device.device_id != dev_id or p.kv_out.dl.device.device_id != dev_id or
+            p.qk_scales.dl.device.device_id != dev_id or p.rope.dl.device.device_id != dev_id)
+        {
+            return error.DeviceMismatch;
+        }
+        if (p.z_out) |zo| {
+            if (!zo.dl.isCuda()) return error.ExpectedCudaTensor;
+            if (zo.dl.device.device_id != dev_id) return error.DeviceMismatch;
+        }
         const dev = env.dev;
         const m = try dt.toU32(host.layout.leadingAxisProductDL(p.a.dl));
         const k = try dt.toU32(host.layout.lastAxisDL(p.a.dl));
         const dim = try dt.toU32(host.layout.lastAxisDL(p.q_out.dl));
         if (m == 0 or dim == 0 or k == 0) return null;
+        if (p.a.dl.data == null or p.b.dl.data == null or p.q_out.dl.data == null or p.kv_out.dl.data == null or
+            p.qk_scales.dl.data == null or p.rope.dl.data == null)
+        {
+            return error.NullPointer;
+        }
+        if (!dt.isAligned(p.a.dl.addr(), 16) or !dt.isAligned(p.b.dl.addr(), 16)) return error.AlignmentRequired;
+        if (p.z_out) |zo| if (zo.dl.data == null) return error.NullPointer;
         if (p.head_dim <= 0) return error.UnsupportedHeadDim;
         const head_dim = try dt.toU32(@intCast(p.head_dim));
         if (!p.rope.dl.isContiguous() or !p.qk_scales.dl.isContiguous()) return error.ExpectedContiguous;
         if (dim % head_dim != 0 or p.qk_scales.dl.numel() != dim / head_dim) return error.InvalidScaleCount;
+        try validateRuntimeScale(dev_id, p.a_scale.dl);
+        try validateRuntimeScale(dev_id, p.b_scale.dl);
+        if (!p.a_scale.dl.isE8m0() or !p.b_scale.dl.isE8m0()) return error.InvalidScaleDtype;
+        if (!p.a_scale.dl.isContiguous() or !p.b_scale.dl.isContiguous()) return error.ExpectedContiguous;
+        const sa = try ScaleDescriptor.fromDL(p.a_scale.dl);
+        const sb = try ScaleDescriptor.fromDL(p.b_scale.dl);
+        try validateScaleShapes(.mxfp8, sa, sb, null, m, 3 * dim, k, false);
+        const ka = configs.kernel_abi;
+        if (!dt.isAligned(p.q_out.dl.addr(), ka.pointerAlign(configs.gemm.Sm89Qkv, "q"))) return error.AlignmentRequired;
+        if (!dt.isAligned(p.kv_out.dl.addr(), ka.pointerAlign(configs.gemm.Sm89Qkv, "kv"))) return error.AlignmentRequired;
+        if (p.z_out) |zo| if (!dt.isAligned(zo.dl.addr(), ka.pointerAlign(configs.gemm.Sm89Qkv, "z"))) return error.AlignmentRequired;
+        if (!dt.isAligned(p.rope.dl.addr(), ka.pointerAlign(configs.gemm.Sm89Qkv, "rope"))) return error.AlignmentRequired;
+        const qk_scale_align: u64 = if (p.qk_scales.dl.isBf16())
+            ka.pointerAlign(configs.gemm.Sm89Qkv, "qk_scales")
+        else if (p.qk_scales.dl.isF32())
+            @alignOf(f32)
+        else
+            return error.UnsupportedScaleDtype;
+        if (!dt.isAligned(p.qk_scales.dl.addr(), qk_scale_align)) return error.AlignmentRequired;
         const width = try @import("norm").selection.ropeWidth(p.rope.dl.numel(), m, head_dim);
         const ws_slice = env.workspace;
         const choice = try select(dev, .{

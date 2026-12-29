@@ -1,8 +1,11 @@
 const std = @import("std");
 const host = @import("host");
+const configs = @import("configs");
 const dt = host.device_table;
 const selection = @import("root.zig").selection;
 const gemmFp8PlanIsSplitK = @import("root.zig").gemmFp8PlanIsSplitK;
+const validateRuntimeScale = @import("root.zig").validateRuntimeScale;
+const requiredBScaleAlign = @import("root.zig").requiredBScaleAlign;
 const optMutAddr = @import("root.zig").optMutAddr;
 const requireWorkspaceSlice = @import("root.zig").requireWorkspaceSlice;
 const prodLeadingDims = @import("root.zig").prodLeadingDims;
@@ -224,15 +227,21 @@ fn GluProjection(comptime views: bool) type {
             hidden: u32,
         };
         pub fn plan(env: host.PlanEnv, p: Params) !?Exec {
-            if (!p.a.dl.isCuda() or !p.w1.dl.isCuda() or !p.h_out.dl.isCuda()) return error.ExpectedCudaTensor;
+            if (!p.a.dl.isCuda() or !p.w1.dl.isCuda() or !p.h_out.dl.isCuda() or !p.h_scale_out.dl.isCuda()) return error.ExpectedCudaTensor;
+            const dev_id = p.a.dl.device.device_id;
+            if (p.w1.dl.device.device_id != dev_id or p.h_out.dl.device.device_id != dev_id or p.h_scale_out.dl.device.device_id != dev_id) {
+                return error.DeviceMismatch;
+            }
             const dev = env.dev;
             const m = try dt.toU32(host.layout.leadingAxisProductDL(p.a.dl));
             const k = try dt.toU32(host.layout.lastAxisDL(p.a.dl));
             const half = try dt.toU32(host.layout.leadingAxisProductDL(p.w1.dl) / (if (views) @as(u32, 1) else 2));
-            try validateGluScale(p.a_scale, p.format, p.a.dl.dim(0), k, true);
-            try validateGluScale(p.w1_scale, p.format, p.w1.dl.dim(0), k, false);
+            try validateGluScale(dev_id, p.a_scale, p.format, p.a.dl.dim(0), k, true);
+            try validateGluScale(dev_id, p.w1_scale, p.format, p.w1.dl.dim(0), k, false);
             if (views) {
                 if (p.z_out != null or !p.gate_first) return error.UnsupportedOptions;
+                if (!p.w_up.dl.isCuda()) return error.ExpectedCudaTensor;
+                if (p.w_up.dl.device.device_id != dev_id) return error.DeviceMismatch;
                 inline for (.{ p.a, p.w1, p.w_up }) |t| {
                     if (t.dl.numel() != 0) {
                         if (t.dl.stride(1) != 1 or (t.dl.dim(0) > 1 and t.dl.stride(0) < k) or (t.dl.dim(0) > 1 and t.dl.stride(0) % 16 != 0) or t.dl.addr() % 16 != 0) return error.InvalidStride;
@@ -241,11 +250,18 @@ fn GluProjection(comptime views: bool) type {
                 }
                 if (p.w1.dl.dim(0) > 1 and p.w1.dl.stride(0) != p.w_up.dl.stride(0)) return error.InvalidStride;
                 if (p.w1_scale.dl.numel() != p.up_scale.dl.numel()) return error.InvalidScaleShape;
-                try validateGluScale(p.up_scale, p.format, p.w_up.dl.dim(0), k, false);
+                try validateGluScale(dev_id, p.up_scale, p.format, p.w_up.dl.dim(0), k, false);
             }
             if (@backingInt(p.hidden) <= 0) return error.InvalidHidden;
             const hidden = try dt.toU32(@intCast(@backingInt(p.hidden)));
             if (m == 0 or half == 0 or k == 0) return null;
+            if (p.a.dl.data == null or p.w1.dl.data == null or p.h_out.dl.data == null or p.h_scale_out.dl.data == null) return error.NullPointer;
+            if (!dt.isAligned(p.a.dl.addr(), 16) or !dt.isAligned(p.w1.dl.addr(), 16)) return error.AlignmentRequired;
+            if (views) {
+                if (p.w_up.dl.data == null) return error.NullPointer;
+                if (!dt.isAligned(p.w_up.dl.addr(), 16)) return error.AlignmentRequired;
+            }
+            if (p.format == .fp8_rowwise and !p.h_scale_out.dl.isContiguous()) return error.ExpectedContiguous;
 
             const ws_slice = env.workspace;
             const choice = try select(dev, .{
@@ -260,6 +276,53 @@ fn GluProjection(comptime views: bool) type {
                 .views_flag = views,
                 .budget = ws_slice.bytes,
             });
+            if (choice.mm_plan) |mm| {
+                const b_align = requiredBScaleAlign(mm);
+                if (!dt.isAligned(p.w1_scale.dl.addr(), b_align)) return error.AlignmentRequired;
+                if (views and !dt.isAligned(p.up_scale.dl.addr(), b_align)) return error.AlignmentRequired;
+            }
+            const ka = configs.kernel_abi;
+            const h_out_align: u64 = if (choice.h_bytes != 0)
+                ka.pointerAlign(configs.quantize.QuantizeRow, "codes")
+            else switch (choice.kernel) {
+                .composed => ka.pointerAlign(configs.activations.GluRowQuant, "codes"),
+                .sm89_glu => if (p.format == .fp8_rowwise)
+                    ka.pointerAlign(configs.gemm.Sm89Glu(.rowwise), "codes")
+                else
+                    ka.pointerAlign(configs.gemm.Sm89Glu(.mxfp8), "codes"),
+                .sm90_glu => ka.pointerAlign(configs.gemm.Sm90Glu(f32, false), "codes"),
+                .sm100_glu => ka.pointerAlign(configs.gemm.Sm100Glu, "codes"),
+                .sm120_glu => if (p.format == .fp8_rowwise)
+                    ka.pointerAlign(configs.gemm.Sm120Glu(.fp8_rowwise), "codes")
+                else
+                    ka.pointerAlign(configs.gemm.Sm120Glu(.mxfp8), "codes"),
+                .sm89_qkv, .sm100_qkv, .sm120_qkv => unreachable,
+            };
+            if (!dt.isAligned(p.h_out.dl.addr(), h_out_align)) return error.AlignmentRequired;
+            const h_scale_align: u64 = switch (choice.kernel) {
+                .composed => switch (p.format) {
+                    .mxfp8, .fp8_block128_e8m0 => ka.pointerAlign(configs.activations.GluBlock(u8), "scales"),
+                    .fp8_block128_f32 => ka.pointerAlign(configs.activations.GluBlock(f32), "scales"),
+                    .fp8_rowwise => ka.pointerAlign(configs.activations.GluRowQuant, "scales"),
+                },
+                .sm100_glu => ka.pointerAlign(configs.gemm.Sm100Glu, "h_scales"),
+                else => if (p.format == .fp8_rowwise or p.format == .fp8_block128_f32) @alignOf(f32) else 1,
+            };
+            if (!dt.isAligned(p.h_scale_out.dl.addr(), h_scale_align)) return error.AlignmentRequired;
+            if (p.z_out) |zo| {
+                if (!zo.dl.isCuda()) return error.ExpectedCudaTensor;
+                if (zo.dl.device.device_id != dev_id) return error.DeviceMismatch;
+                if (zo.dl.data == null) return error.NullPointer;
+                const z_align: u64 = switch (choice.kernel) {
+                    .sm89_glu => ka.pointerAlign(configs.gemm.Sm89Glu(.mxfp8), "z_gate"),
+                    .sm90_glu => ka.pointerAlign(configs.gemm.Sm90Glu(f32, false), "z"),
+                    .sm100_glu => ka.pointerAlign(configs.gemm.Sm100Glu, "z"),
+                    .sm120_glu => ka.pointerAlign(configs.gemm.Sm120Glu(.mxfp8), "z"),
+                    .composed => 16,
+                    .sm89_qkv, .sm100_qkv, .sm120_qkv => unreachable,
+                };
+                if (!dt.isAligned(zo.dl.addr(), z_align)) return error.AlignmentRequired;
+            }
             const ws = try requireWorkspaceSlice(ws_slice, choice.total_workspace_bytes);
             return .{
                 .choice = choice,
@@ -384,7 +447,7 @@ fn GluProjection(comptime views: bool) type {
                     const wu_scale = if (views) scaleRowsCols(p.up_scale, k, block, false) else w;
 
                     const b2 = if (views) p.w_up.dl.addr() else b + @as(u64, half) * k;
-                    const sb2 = if (views) p.up_scale.dl.addr() else sb + p.w1_scale.dl.nbytes() / 2;
+                    const sb2 = if (views) p.up_scale.dl.addr() else if (p.w1_scale.dl.numel() == 1) sb else sb + p.w1_scale.dl.nbytes() / 2;
                     const spans = if (p.format == .mxfp8) hidden / 128 else dt.ceilDiv(hidden, 512);
                     try ctx.launch(kern, choice.launch, .{
                         .a = a,
@@ -504,15 +567,17 @@ fn GluProjection(comptime views: bool) type {
     };
 }
 
-fn validateGluScale(s: host.Tensor, format: selection.Fp8Format, rows: u64, k: u64, input: bool) !void {
+fn validateGluScale(dev_id: i32, s: host.Tensor, format: selection.Fp8Format, rows: u64, k: u64, input: bool) !void {
     const dl = s.dl;
     if (!dl.isCuda()) return error.ExpectedCudaTensor;
+    if (dl.device.device_id != dev_id) return error.DeviceMismatch;
     if (format == .mxfp8 or format == .fp8_block128_e8m0) {
         if (!dl.isE8m0()) return error.InvalidScaleDtype;
     } else if (!dl.isF32()) {
         return error.InvalidScaleDtype;
     }
     if (rows == 0 or k == 0) return;
+    try validateRuntimeScale(dev_id, dl);
     if (format == .fp8_rowwise) {
         if (!dl.isContiguous()) return error.InvalidStride;
         if (dl.numel() == 1) return;

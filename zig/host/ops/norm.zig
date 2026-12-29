@@ -1062,6 +1062,16 @@ pub const qk_rms_norm_rope = struct {
             return error.UnsupportedScaleDtype;
 
         const rope_width = try selection.ropeWidth(rope.numel(), rows, head_dim_u);
+        const ka = configs.kernel_abi;
+        if (z.data == null or p.q_out.dl.data == null or p.kv_out.dl.data == null or rope.data == null or qk_scales.data == null) {
+            return error.NullPointer;
+        }
+        if (!dt.isAligned(z.addr(), ka.pointerAlign(configs.norm.QkRope, "z"))) return error.UnalignedInput;
+        if (!dt.isAligned(p.q_out.dl.addr(), ka.pointerAlign(configs.norm.QkRope, "q"))) return error.AlignmentRequired;
+        if (!dt.isAligned(p.kv_out.dl.addr(), ka.pointerAlign(configs.norm.QkRope, "kv"))) return error.AlignmentRequired;
+        if (!dt.isAligned(rope.addr(), ka.pointerAlign(configs.norm.QkRope, "rope"))) return error.AlignmentRequired;
+        const qk_scale_align: u64 = if (scales_bf16 != 0) ka.pointerAlign(configs.norm.QkRope, "qk_scales") else @alignOf(f32);
+        if (!dt.isAligned(qk_scales.addr(), qk_scale_align)) return error.AlignmentRequired;
 
         const dev = env.dev;
         const choice = try selection.selectQkRmsNormRope(dev, p.head_dim, rows, attn_dim);

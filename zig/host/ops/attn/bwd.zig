@@ -352,8 +352,9 @@ pub const attn_bwd = struct {
         const l_st = lseStrides(lse_dl, varlen);
         const pdl = info.pdl != 0;
 
+        const use_dk_fix = ws.use_dk_fix and row_k > 0;
         // 1. Optional clear for head-split dkv_accum
-        if (ws.use_dkv_accum) {
+        if (ws.use_dkv_accum and row_k > 0) {
             const clear_chunks: u32 = @intCast(ws.dk_half_elems / 2);
             try launchBwdClear(mod_idx, dkv_or_dk_fix_ptr, clear_chunks, ctx);
         }
@@ -366,8 +367,8 @@ pub const attn_bwd = struct {
         // 3. Preprocess
         if (row_q > 0) {
             const pre_gx = rowBlocks(row_q, batch, 32, varlen, ws.has_sched_meta);
-            const pre_dks = if (ws.use_dk_fix) dk_states_ptr else 0;
-            const pre_dksc: u32 = if (ws.use_dk_fix) @intCast(ws.dk_state_chunks) else 0;
+            const pre_dks = if (use_dk_fix) dk_states_ptr else 0;
+            const pre_dksc: u32 = if (use_dk_fix) @intCast(ws.dk_state_chunks) else 0;
             try launchBwdPreprocess(
                 mod_idx,
                 o_dl,
@@ -411,16 +412,22 @@ pub const attn_bwd = struct {
         // 4. Main backward kernel(s)
         if (info.dq_block_m != 0) {
             // SM100 hd256 split: flash_attn_bwd_dq FIRST, then flash_attn_bwd (dKdV).
-            const q_map = try encodeAttnMap(ctx, q_dl, varlen, info.box_columns, 1, info.block_m, info.swizzle_bytes);
             const k_map = if (row_k > 0)
                 try encodeAttnMap(ctx, k_dl, varlen, info.box_columns, 1, info.block_n, info.swizzle_bytes)
             else
-                q_map;
+                try encodeAttnMap(ctx, q_dl, varlen, info.box_columns, 1, info.block_m, info.swizzle_bytes);
             const v_map = if (row_k > 0)
                 try encodeAttnMap(ctx, v_dl, varlen, info.box_columns, 1, info.block_n, info.swizzle_bytes)
             else
-                q_map;
-            const do_map = try encodeAttnMap(ctx, do_dl, varlen, info.box_columns, 1, info.block_m, info.swizzle_bytes);
+                k_map;
+            const q_map = if (row_q > 0)
+                try encodeAttnMap(ctx, q_dl, varlen, info.box_columns, 1, info.block_m, info.swizzle_bytes)
+            else
+                k_map;
+            const do_map = if (row_q > 0)
+                try encodeAttnMap(ctx, do_dl, varlen, info.box_columns, 1, info.block_m, info.swizzle_bytes)
+            else
+                k_map;
 
             const dq_st = tensorStrides3(dq_dl, varlen);
             const k_st = tensorStrides3(k_dl, varlen);
@@ -572,16 +579,22 @@ pub const attn_bwd = struct {
                     .l2_bytes = dev.l2_cache_bytes,
                 });
             } else if (entry.source == .flash_bwd_sm120 and info.bulk_reduce == 0) {
-                const q_map = try encodeAttnMap(ctx, q_dl, varlen, info.box_columns, 1, info.block_m, info.swizzle_bytes);
                 const k_map = if (row_k > 0)
                     try encodeAttnMap(ctx, k_dl, varlen, info.box_columns, 1, info.block_n, info.swizzle_bytes)
                 else
-                    q_map;
+                    try encodeAttnMap(ctx, q_dl, varlen, info.box_columns, 1, info.block_m, info.swizzle_bytes);
                 const v_map = if (row_k > 0)
                     try encodeAttnMap(ctx, v_dl, varlen, info.box_columns, 1, info.block_n, info.swizzle_bytes)
                 else
-                    q_map;
-                const do_map = try encodeAttnMap(ctx, do_dl, varlen, info.box_columns, 1, info.block_m, info.swizzle_bytes);
+                    k_map;
+                const q_map = if (row_q > 0)
+                    try encodeAttnMap(ctx, q_dl, varlen, info.box_columns, 1, info.block_m, info.swizzle_bytes)
+                else
+                    k_map;
+                const do_map = if (row_q > 0)
+                    try encodeAttnMap(ctx, do_dl, varlen, info.box_columns, 1, info.block_m, info.swizzle_bytes)
+                else
+                    k_map;
 
                 try submit(ctx, mod_idx, .bwd, .{
                     .grid = .{ main_gx, main_gy, grid_z },
@@ -710,7 +723,7 @@ pub const attn_bwd = struct {
         if (row_q > 0) {
             const post_gx = rowBlocks(row_q, batch, 16, varlen, ws.has_sched_meta);
             const zero_st: Strides3 = .{ .b = 0, .r = 0, .h = 0 };
-            const has_dk_accum = ws.use_dk_fix or ws.use_dkv_accum;
+            const has_dk_accum = (ws.use_dk_fix or ws.use_dkv_accum) and row_k > 0;
             try launchBwdPostprocess(
                 mod_idx,
                 dq_accum_ptr,
@@ -720,7 +733,7 @@ pub const attn_bwd = struct {
                 q_dl.addr(),
                 k_dl.addr(),
                 if (has_dk_accum) dkv_or_dk_fix_ptr else 0,
-                if (ws.use_dk_fix) dk_states_ptr else 0,
+                if (use_dk_fix) dk_states_ptr else 0,
                 cu_q,
                 row_q,
                 qpk,
@@ -741,7 +754,7 @@ pub const attn_bwd = struct {
         }
 
         // 6. Optional dK/dV postprocess for head_split OR fix_dk
-        if (ws.use_dkv_accum) {
+        if (ws.use_dkv_accum and row_k > 0) {
             const kv_gx = dt.ceilDiv(row_k, 16);
             const zero_st: Strides3 = .{ .b = 0, .r = 0, .h = 0 };
             const zero_lse: LseStrides = .{ .b = 0, .h = 0 };
@@ -801,7 +814,7 @@ pub const attn_bwd = struct {
                 pdl,
                 ctx,
             );
-        } else if (ws.use_dk_fix) {
+        } else if (use_dk_fix and row_q > 0) {
             const batch_rows: u32 = if (varlen) @intCast(ws.accum_rows_k) else row_k;
             try launchBwdFixDk(
                 mod_idx,

@@ -630,7 +630,7 @@ const Terms = struct {
 /// The GLU kernels write the FP8 codes and E8M0 scales of `h`, and the BF16 `Z` when `z` is not 0.
 const Glu = struct {
     codes: [*]addrspace(.global) Chunk,
-    scales: [*]addrspace(.global) u16,
+    scales: [*]addrspace(.global) u32,
     z: [*]allowzero addrspace(.global) Chunk,
     hidden: u32,
     gate_first: bool,
@@ -644,7 +644,7 @@ const Qkv = struct {
     kv: [*]addrspace(.global) Chunk,
     z: [*]allowzero addrspace(.global) Chunk,
     qk_scales: [*]addrspace(.global) const u16,
-    rope: [*]addrspace(.global) const @Vector(2, f32),
+    rope: [*]addrspace(.global) const f32,
     attn_dim: u32,
     rope_width: u32,
     scales_bf16: bool,
@@ -995,10 +995,9 @@ inline fn drainGlu(
                 scales_lo = scales;
             } else if (row < std.mem.alignForward(u32, sizes.rows, half)) {
                 const byte = fp8_swizzled.atomIndex(row, (tile.n * half) / 32, sizes.b_blocks);
-                const scales_u32: [*]addrspace(.global) u32 = @ptrCast(@alignCast(glu.scales));
                 const word = @as(u32, scales_lo[0]) | (@as(u32, scales_lo[1]) << 8) |
                     (@as(u32, scales[0]) << 16) | (@as(u32, scales[1]) << 24);
-                nvptx.cache.store(.{ .operator = .cache_streaming }, &scales_u32[byte / 4], word);
+                nvptx.cache.store(.{ .operator = .cache_streaming }, &glu.scales[byte / 4], word);
             }
         }
     }

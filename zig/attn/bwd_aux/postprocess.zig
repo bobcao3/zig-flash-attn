@@ -378,6 +378,7 @@ pub fn FlashAttnBwdPostprocessConvertDq(comptime options: flash_bwd_preprocess.O
                 const flag_idx = (accum_rows_k - 1) * row_chunks + (row_chunks - 1);
                 key_states[flag_idx] = 1;
             }
+            if (@intFromPtr(key_gradients) == 0) return;
             const key_gradients_nz: [*]addrspace(.global) f32 = @ptrCast(key_gradients);
             var item: u32 = tid;
             while (item < postprocess_rows * row_chunks) : (item += auxiliary_threads) {

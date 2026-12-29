@@ -37,7 +37,7 @@ const mma_options: nvptx.matrix.MmaOptions = .{
 };
 
 /// `mma.sync.aligned.m16n8k32.row.col.f16.e4m3.e4m3.f16` (PTX ISA 9.7.16.5.14, requires PTX 8.7+).
-/// Runs at full 2x Tensor Core throughput on consumer `sm_89` (RTX 4090) and halves partial
+/// Runs at full 2x Tensor Core throughput on consumer `sm_89` and halves partial
 /// accumulator register pressure (`2` regs vs `4` regs per `16x8` fragment).
 const mma_f16_options: nvptx.matrix.MmaOptions = .{
     .shape = .m16n8k32,
@@ -476,7 +476,7 @@ pub fn Gemm(
         /// Assumes that the stream-K tile count times (work groups + 1) is below 2^32. Stream-K
         /// tiles need `2 * tile_m * tile_n` FP32 values of workspace per work group and a zero
         /// `u32` counter per tile from `data_parallel_tiles` on. A zero `bias` or `residual`
-        /// address adds nothing. Bits 0 and 1 of `e8m0` mark E8M0 scales of A and B.
+        /// address adds nothing.
         pub fn groupedKernel(args_wire: anytype) void {
             const a = args_wire.a;
             const gate = args_wire.gate;

@@ -7,6 +7,8 @@ const ScaleDescriptor = @import("root.zig").ScaleDescriptor;
 const inferScaling = @import("root.zig").inferScaling;
 const validateScaleShapes = @import("root.zig").validateScaleShapes;
 const validateRuntimeScale = @import("root.zig").validateRuntimeScale;
+const requiredBiasAlign = @import("root.zig").requiredBiasAlign;
+const requiredBScaleAlign = @import("root.zig").requiredBScaleAlign;
 const validateOptionalBiasResidual = @import("root.zig").validateOptionalBiasResidual;
 const requireWorkspaceSlice = @import("root.zig").requireWorkspaceSlice;
 const prodLeadingDims = @import("root.zig").prodLeadingDims;
@@ -216,6 +218,16 @@ pub const gemm_fp8 = struct {
         const k = lastDim(p.a.dl);
         const n = lastDim(p.out.dl);
         if (m == 0 or n == 0 or k == 0) return null;
+        if (p.a.dl.data == null or p.b.dl.data == null or p.out.dl.data == null) return error.NullPointer;
+        if (!dt.isAligned(p.a.dl.addr(), 16) or !dt.isAligned(p.b.dl.addr(), 16) or !dt.isAligned(p.out.dl.addr(), 16)) {
+            return error.AlignmentRequired;
+        }
+        if (p.b_up) |bu| {
+            if (!bu.dl.isCuda()) return error.ExpectedCudaTensor;
+            if (bu.dl.device.device_id != dev_id) return error.DeviceMismatch;
+            if (bu.dl.data == null) return error.NullPointer;
+            if (!dt.isAligned(bu.dl.addr(), 16)) return error.AlignmentRequired;
+        }
         try validateRuntimeScale(dev_id, p.a_scale.dl);
         try validateRuntimeScale(dev_id, p.b_scale.dl);
         if (p.up_scale) |us| try validateRuntimeScale(dev_id, us.dl);
@@ -237,7 +249,8 @@ pub const gemm_fp8 = struct {
             .k = k,
             .budget = ws_slice.bytes,
         });
-        try validateOptionalBiasResidual(dev_id, p.bias, p.bias_up, p.residual, m, n, choice.recipe == .mxfp8 and choice.sm89_plan != null);
+        try validateOptionalBiasResidual(dev_id, p.bias, p.bias_up, p.residual, m, n, choice.recipe == .mxfp8 and choice.sm89_plan != null, requiredBiasAlign(choice));
+        if (!dt.isAligned(p.b_scale.dl.addr(), requiredBScaleAlign(choice))) return error.AlignmentRequired;
         const ws = try requireWorkspaceSlice(ws_slice, choice.total_workspace_bytes);
         if (choice.sm89_plan == null) try selection.validateStrides(choice, n, rowStrideElems(p.out.dl), residualStride(p.residual));
         return .{

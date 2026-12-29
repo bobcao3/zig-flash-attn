@@ -121,8 +121,63 @@ pub fn validateRuntimeScale(dev_id: i32, dl: *const host.DLTensor) !void {
         const align_bytes: u64 = if (is_atom) 16 else 4;
         if (!dt.isAligned(dl.addr(), align_bytes)) return error.AlignmentRequired;
     } else if (dl.isE8m0()) {
-        if (is_atom and !dt.isAligned(dl.addr(), 4)) return error.AlignmentRequired;
+        if (is_atom and !dt.isAligned(dl.addr(), kernel_abi.pointerAlign(configs.gemm.Sm90Store(u8, true), "s_a"))) return error.AlignmentRequired;
     }
+}
+
+pub fn requiredBiasAlign(choice: selection.GemmFp8Plan) u64 {
+    if (choice.sm89_plan) |sp| {
+        if (sp.low_rank_kernel != null) return kernel_abi.pointerAlign(configs.gemm.Sm89LowRank, "bias");
+        return switch (sp.kernel) {
+            .gated => kernel_abi.pointerAlign(configs.gemm.Sm89Gated(.rowwise), "bias_gate"),
+            .store => if (sp.scaling == .mxfp8)
+                kernel_abi.pointerAlign(configs.gemm.Sm89Store(.mxfp8), "bias")
+            else
+                kernel_abi.pointerAlign(configs.gemm.Sm89Store(.rowwise), "bias"),
+            .glu, .qkv => 4,
+        };
+    }
+    return switch (choice.kernel) {
+        .sm89_store, .sm89_gated, .sm89_low_rank => 4,
+        .sm90_decode => if (choice.reduce_kernel != null)
+            kernel_abi.pointerAlign(configs.gemm.Reduce, "bias")
+        else
+            kernel_abi.pointerAlign(configs.gemm.Sm90Decode(f32, false), "bias"),
+        .sm90_store, .sm90_split => kernel_abi.pointerAlign(configs.gemm.Sm90Store(f32, false), "bias"),
+        .sm100_decode => if (choice.reduce_kernel != null)
+            kernel_abi.pointerAlign(configs.gemm.Reduce, "bias")
+        else
+            kernel_abi.pointerAlign(configs.gemm.Sm100Decode, "bias"),
+        .sm100_store => kernel_abi.pointerAlign(configs.gemm.Sm100Store, "bias"),
+        .sm100_low_rank => kernel_abi.pointerAlign(configs.gemm.Sm100LowRank, "bias"),
+        .sm120_decode => if (choice.reduce_kernel != null)
+            kernel_abi.pointerAlign(configs.gemm.Reduce, "bias")
+        else
+            kernel_abi.pointerAlign(configs.gemm.Sm120Decode(.mxfp8), "bias"),
+        .sm120_store, .sm120_split, .sm120_low_rank => kernel_abi.pointerAlign(configs.gemm.Sm120Store(.mxfp8), "bias"),
+    };
+}
+
+pub fn requiredBScaleAlign(choice: selection.GemmFp8Plan) u64 {
+    return switch (choice.recipe) {
+        .fp8_rowwise => if (choice.sm89_plan != null)
+            4
+        else if (choice.reduce_kernel != null)
+            kernel_abi.pointerAlign(configs.gemm.Reduce, "scale_w")
+        else switch (choice.kernel) {
+            .sm100_store => kernel_abi.pointerAlign(configs.gemm.Sm100Store, "column_scales"),
+            else => 4,
+        },
+        .fp8_block128_f32 => 4,
+        .fp8_block128_e8m0 => if (choice.sm89_plan != null)
+            1
+        else switch (choice.kernel) {
+            .sm100_store => kernel_abi.pointerAlign(configs.gemm.Sm100Store, "weight_scales"),
+            .sm100_decode => kernel_abi.pointerAlign(configs.gemm.Sm100Decode, "weight_words"),
+            else => 1,
+        },
+        .mxfp8 => 16,
+    };
 }
 
 pub fn validateOptionalBiasResidual(
@@ -133,6 +188,7 @@ pub fn validateOptionalBiasResidual(
     m: u32,
     n: u32,
     allow_f32_residual: bool,
+    bias_align: u64,
 ) !void {
     inline for (.{ bias, bias_up }) |opt_b| {
         if (opt_b) |b| {
@@ -142,7 +198,7 @@ pub fn validateOptionalBiasResidual(
             if (!b.dl.isBf16()) return error.InvalidDtype;
             if (!b.dl.isContiguous()) return error.ExpectedContiguous;
             if (b.dl.numel() < n) return error.ShapeMismatch;
-            if (!dt.isAligned(b.dl.addr(), 2)) return error.AlignmentRequired;
+            if (!dt.isAligned(b.dl.addr(), bias_align)) return error.AlignmentRequired;
         }
     }
     if (residual) |r| {
@@ -151,6 +207,7 @@ pub fn validateOptionalBiasResidual(
         if (r.dl.data == null) return error.NullPointer;
         if (!r.dl.isBf16() and !(allow_f32_residual and r.dl.isF32())) return error.InvalidDtype;
         if (prodLeadingDims(r.dl) != m or lastDim(r.dl) < n) return error.ShapeMismatch;
+        if (r.dl.ndim > 0 and r.dl.stride(@intCast(r.dl.ndim - 1)) != 1) return error.InvalidStride;
         if (!dt.isAligned(r.dl.addr(), 16)) return error.AlignmentRequired;
     }
 }
