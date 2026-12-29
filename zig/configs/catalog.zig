@@ -49,7 +49,13 @@ pub const Family = struct {
     config: type,
 };
 pub fn configFor(comptime name: []const u8) type {
-    for (families) |f| if (std.mem.eql(u8, f.name, name)) return f.config;
+    if (std.mem.eql(u8, name, "moe")) return @import("moe.zig");
+    if (std.mem.eql(u8, name, "elementwise")) return @import("elementwise.zig");
+    if (std.mem.eql(u8, name, "norm")) return @import("norm.zig");
+    if (std.mem.eql(u8, name, "quantize")) return @import("quantize.zig");
+    if (std.mem.eql(u8, name, "activations")) return @import("activations.zig");
+    if (std.mem.eql(u8, name, "gemm")) return @import("gemm/root.zig");
+    if (std.mem.eql(u8, name, "attn")) return @import("attn/root.zig");
     @compileError("missing family " ++ name);
 }
 pub fn operator(comptime source: type, comptime name: []const u8) type {

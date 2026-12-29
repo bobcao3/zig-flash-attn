@@ -9,10 +9,35 @@ const catalog = configurations.catalog;
 const OpBuildInfo = catalog.OpBuildInfo;
 const registered_ops = catalog.registered_ops;
 
-fn referenceInputs(b: *std.Build, run: *std.Build.Step.Run, op: OpBuildInfo, allocators: std.Build.LazyPath) void {
+const MatchedOp = struct {
+    op: OpBuildInfo,
+    cases_json: std.Build.LazyPath,
+    op_cubins_wf: *std.Build.Step.WriteFile,
+    torch_cubins_wf: *std.Build.Step.WriteFile,
+    case_filter: ?[]const u8,
+};
+
+fn batchReferenceInputs(
+    b: *std.Build,
+    run: *std.Build.Step.Run,
+    matched: []const MatchedOp,
+    allocators: std.Build.LazyPath,
+) void {
     run.addFileInput(allocators);
-    for ([_][]const u8{ "tests/torch/runner.py", "tests/torch/__main__.py", "tests/torch/reference/_common.py", "src/zigfa/_ops.py", "src/zigfa/quantize.py", "src/zigfa/elementwise.py" }) |path| run.addFileInput(b.path(path));
-    inline for (catalog.families) |f| if (catalog.needs(op, f.name)) run.addFileInput(b.path("tests/torch/reference/" ++ f.name ++ ".py"));
+    for ([_][]const u8{
+        "tests/torch/runner.py",
+        "tests/torch/__main__.py",
+        "tests/torch/reference/_common.py",
+        "src/zigfa/_ops.py",
+        "src/zigfa/quantize.py",
+        "src/zigfa/elementwise.py",
+    }) |path| run.addFileInput(b.path(path));
+    inline for (catalog.families) |f| {
+        const needed = for (matched) |m| {
+            if (catalog.needs(m.op, f.name)) break true;
+        } else false;
+        if (needed) run.addFileInput(b.path("tests/torch/reference/" ++ f.name ++ ".py"));
+    }
 }
 
 const CubinEntry = struct {
@@ -159,26 +184,39 @@ pub fn build(b: *std.Build) void {
     // Query GPU hardware/driver stamp once for cache invalidation on GPU/driver switches
     const gpu_stamp = queryGpuStamp(b);
 
-    // Shared helper cubin directory for PyTorch reference generation (randn + quantize cubins only)
+    // Local GPU steps (`test`, `test-torch`, `bench`) target only the local GPU SM when `-Dsm`
+    // is omitted, while `all`, `ops`, `attn`, and `test-bundle` remain full-matrix.
+    var local_cubins: std.ArrayList(CubinEntry) = .empty;
+    const local_sm = if (targets == null) localSmTarget(gpu_stamp) else null;
+    if (local_sm) |sm| {
+        collectLocalCubins(b, optimize, profile, ptxas, fatbinary, sm, &local_cubins);
+    }
+    const test_cubins: []const CubinEntry = if (local_sm != null) local_cubins.items else cubins.items;
+    const test_sol_cubin: ?std.Build.LazyPath = if (local_sm) |sm|
+        buildSolCubinLocal(b, optimize, ptxas, fatbinary, sm)
+    else
+        sol_cubin;
+
+    // Shared helper cubin directory for local PyTorch reference generation (randn + quantize cubins only)
     const refgen_cubins_wf = b.addWriteFiles();
-    for (cubins.items) |entry| {
+    for (test_cubins) |entry| {
         if (std.mem.eql(u8, entry.name, "randn_sm80") or std.mem.eql(u8, entry.family, "quantize")) {
             _ = refgen_cubins_wf.addCopyFile(entry.cubin, b.fmt("{s}.cubin", .{entry.name}));
         }
     }
 
-    // All cubins directory (including sol_bw.cubin) for bench and bundle
+    // All local-target cubins directory (including sol_bw.cubin) for bench and fallback verify
     const all_cubins_wf = b.addWriteFiles();
-    for (cubins.items) |entry| {
+    for (test_cubins) |entry| {
         _ = all_cubins_wf.addCopyFile(entry.cubin, b.fmt("{s}.cubin", .{entry.name}));
     }
-    if (sol_cubin) |sc| {
+    if (test_sol_cubin) |sc| {
         _ = all_cubins_wf.addCopyFile(sc, "sol_bw.cubin");
     }
 
-    // Per-op cached `test`, `test-torch`, and `test-bundle` DAGs
+    // Cached `test`, `test-torch`, and `test-bundle` DAGs
     const test_step = b.step("test", "Run per-op cached GPU accuracy verification with Kit.zig TUI summary");
-    const test_torch_step = b.step("test-torch", "Run per-op cached PyTorch eager, cpp_wrapper, and AOTInductor checks");
+    const test_torch_step = b.step("test-torch", "Run warm 1-process-per-GPU PyTorch eager, cpp_wrapper, and AOTInductor checks");
     const bench_step = b.step("bench", "Run live SoL calibration and cold-L2 GPU benchmarks with Kit.zig TUI");
     const bundle_step = b.step("test-bundle", "Package self-contained zig-out/test-bundle/ for remote GPU testing");
 
@@ -187,13 +225,12 @@ pub fn build(b: *std.Build) void {
     report_cmd.addArgs(&.{ "report-tests", b.fmt("--fresh-since={d}", .{build_start_ns}), "--results" });
     report_cmd.stdio = .inherit;
     report_cmd.has_side_effects = true;
-    var matched_ops: usize = 0;
     const case_owner = if (filter) |f| blk: {
         for (registered_ops) |op| if (matchesFilter(f, op.name, op.family)) break :blk null;
         break :blk catalog.owner(f);
     } else null;
 
-    // Bundle staging
+    // Bundle staging (always uses full-matrix `cubins` / `sol_cubin` unless `-Dsm` was set)
     const bundle_bin = b.addInstallFile(gpu_runner_exe.getEmittedBin(), "test-bundle/bin/gpu_runner");
     const bundle_lib = b.addInstallFile(host_artifacts.lib.getEmittedBin(), "test-bundle/lib/libzigfa.so");
     bundle_step.dependOn(&bundle_bin.step);
@@ -211,101 +248,161 @@ pub fn build(b: *std.Build) void {
         bundle_step.dependOn(&b.addInstallFile(sc, "test-bundle/cubin/sol_bw.cubin").step);
     }
 
+    var matched_cases: std.ArrayList(MatchedOp) = .empty;
+    var non_attn_cubins_wf: ?*std.Build.Step.WriteFile = null;
+    var has_compositions = false;
+
     for (registered_ops) |op| {
         const op_matches_filter = matchesFilter(filter, op.name, op.family) or std.mem.eql(u8, case_owner orelse "", op.name);
+        if (!op_matches_filter) continue;
 
         // Step 1: dump_json --op=X -> X.cases.json (cached)
         const dump_run = b.addRunArtifact(dump_json_exe);
         dump_run.addArg(b.fmt("--op={s}", .{op.name}));
         const cases_json = dump_run.addOutputFileArg2(b.fmt("{s}.cases.json", .{op.name}), .{ .prefix = "--out=" });
 
-        // Step 2: python -m tests.torch generate-refs -> X.refs/ (cached per op)
-        const ref_run = b.addSystemCommand(&.{ python, "-m", "tests.torch", "generate-refs" });
-        ref_run.addFileArg2(cases_json, .{ .prefix = "--cases=" });
-        const refs_dir = ref_run.addOutputDirectoryArg2(b.fmt("{s}.refs", .{op.name}), .{ .prefix = "--out-dir=" });
-        ref_run.addFileArg2(host_artifacts.lib.getEmittedBin(), .{ .prefix = "--lib=" });
-        ref_run.addDirectoryArg2(refgen_cubins_wf.getDirectory(), .{ .prefix = "--cubins=" });
-        ref_run.addArg("--lock-file=.zig-cache/gpu.lock");
-        referenceInputs(b, ref_run, op, host_artifacts.allocators_py);
-
-        // Bundle reference generation (honors -Dbundle-bitwise-hashes-only)
-        if (op_matches_filter) {
-            const bundle_ref_dir = if (bundle_hashes_only) blk: {
-                const bref = b.addSystemCommand(&.{ python, "-m", "tests.torch", "generate-refs", "--bitwise-hashes-only" });
-                bref.addFileArg2(cases_json, .{ .prefix = "--cases=" });
-                const bdir = bref.addOutputDirectoryArg2(b.fmt("{s}.bundle.refs", .{op.name}), .{ .prefix = "--out-dir=" });
-                bref.addFileArg2(host_artifacts.lib.getEmittedBin(), .{ .prefix = "--lib=" });
-                bref.addDirectoryArg2(refgen_cubins_wf.getDirectory(), .{ .prefix = "--cubins=" });
-                bref.addArg("--lock-file=.zig-cache/gpu.lock");
-                referenceInputs(b, bref, op, host_artifacts.allocators_py);
-                break :blk bdir;
-            } else refs_dir;
-            bundle_step.dependOn(&b.addInstallDirectory(.{
-                .source_dir = bundle_ref_dir,
-                .install_dir = .prefix,
-                .install_subdir = "test-bundle/refs",
-            }).step);
-        }
-
-        if (!op_matches_filter) continue;
-        matched_ops += 1;
-
-        // Per-op minimal cubin directory so editing one kernel only invalidates its ops!
+        // Per-op minimal cubin directory so editing one kernel only invalidates its ops.
         const op_cubins_wf = b.addWriteFiles();
-        for (cubins.items) |entry| {
+        for (test_cubins) |entry| {
             if (opNeedsCubin(op, entry)) {
                 _ = op_cubins_wf.addCopyFile(entry.cubin, b.fmt("{s}.cubin", .{entry.name}));
             }
         }
 
-        // Step 3: gpu_runner verify --op=X -> X.result.json (cached per op unless -Dforce)
-        const gpu_run = b.addRunArtifact(gpu_runner_exe);
-        gpu_run.addArgs(&.{ "verify", b.fmt("--op={s}", .{op.name}), b.fmt("--gpu-stamp={s}", .{gpu_stamp}), "--lock-file=.zig-cache/gpu.lock" });
-        gpu_run.addDirectoryArg2(op_cubins_wf.getDirectory(), .{ .prefix = "--cubins=" });
-        gpu_run.addDirectoryArg2(refs_dir, .{ .prefix = "--refs=" });
-        gpu_run.addFileInput(cases_json);
-        if (!matchesFilter(filter, op.name, op.family)) gpu_run.addArg(b.fmt("--filter={s}", .{filter.?}));
-        const result_json = gpu_run.addOutputFileArg2(b.fmt("{s}.result.json", .{op.name}), .{ .prefix = "--out-result=" });
-        if (force) gpu_run.has_side_effects = true;
+        const is_composition = std.mem.eql(u8, op.name, "combine_tokens_bf16") or std.mem.eql(u8, op.name, "rms_norm_varlen");
+        const op_torch_cubins = if (is_composition) blk: {
+            has_compositions = true;
+            if (non_attn_cubins_wf == null) {
+                const wf = b.addWriteFiles();
+                for (test_cubins) |entry| {
+                    if (entry.is_attn) continue;
+                    _ = wf.addCopyFile(entry.cubin, b.fmt("{s}.cubin", .{entry.name}));
+                }
+                non_attn_cubins_wf = wf;
+            }
+            break :blk non_attn_cubins_wf.?;
+        } else op_cubins_wf;
 
-        report_cmd.addFileArg(result_json);
+        matched_cases.append(b.allocator, .{
+            .op = op,
+            .cases_json = cases_json,
+            .op_cubins_wf = op_cubins_wf,
+            .torch_cubins_wf = op_torch_cubins,
+            .case_filter = if (!matchesFilter(filter, op.name, op.family)) filter else null,
+        }) catch @panic("OOM");
+    }
 
-        // Per-op cached PyTorch binding test (eager + dynamic cpp_wrapper + grouped AOTInductor)
+    if (matched_cases.items.len > 0) {
+        // Step 2: ONE warm 1-process-per-GPU PyTorch `generate-refs` invocation for all matched ops,
+        // backed by persistent per-case caching in `.zig-cache/torch-refs`.
+        const ref_run = b.addSystemCommand(&.{ python, "-m", "tests.torch", "generate-refs" });
+        for (matched_cases.items) |m| {
+            ref_run.addFileArg2(m.cases_json, .{ .prefix = "--cases=" });
+        }
+        if (matched_cases.items.len == 1) {
+            if (matched_cases.items[0].case_filter) |cf| {
+                ref_run.addArg(b.fmt("--filter={s}", .{cf}));
+            }
+        }
+        const refs_dir = ref_run.addOutputDirectoryArg2("matched.refs", .{ .prefix = "--out-dir=" });
+        ref_run.addArg("--cache-dir=.zig-cache/torch-refs");
+        ref_run.addFileArg2(host_artifacts.lib.getEmittedBin(), .{ .prefix = "--lib=" });
+        ref_run.addDirectoryArg2(refgen_cubins_wf.getDirectory(), .{ .prefix = "--cubins=" });
+        ref_run.addArg("--lock-file=.zig-cache/gpu.lock");
+        batchReferenceInputs(b, ref_run, matched_cases.items, host_artifacts.allocators_py);
+
+        // Bundle reference generation (honors -Dbundle-bitwise-hashes-only in ONE warm batch)
+        const bundle_ref_dir = if (bundle_hashes_only) blk: {
+            const bref = b.addSystemCommand(&.{ python, "-m", "tests.torch", "generate-refs", "--bitwise-hashes-only" });
+            for (matched_cases.items) |m| {
+                bref.addFileArg2(m.cases_json, .{ .prefix = "--cases=" });
+            }
+            if (matched_cases.items.len == 1) {
+                if (matched_cases.items[0].case_filter) |cf| {
+                    bref.addArg(b.fmt("--filter={s}", .{cf}));
+                }
+            }
+            const bdir = bref.addOutputDirectoryArg2("bundle.refs", .{ .prefix = "--out-dir=" });
+            bref.addArg("--cache-dir=.zig-cache/torch-refs");
+            bref.addFileArg2(host_artifacts.lib.getEmittedBin(), .{ .prefix = "--lib=" });
+            bref.addDirectoryArg2(refgen_cubins_wf.getDirectory(), .{ .prefix = "--cubins=" });
+            bref.addArg("--lock-file=.zig-cache/gpu.lock");
+            batchReferenceInputs(b, bref, matched_cases.items, host_artifacts.allocators_py);
+            break :blk bdir;
+        } else refs_dir;
+        bundle_step.dependOn(&b.addInstallDirectory(.{
+            .source_dir = bundle_ref_dir,
+            .install_dir = .prefix,
+            .install_subdir = "test-bundle/refs",
+        }).step);
+
+        // Step 3: per-op cached `gpu_runner verify --op=X -> X.result.json`
+        for (matched_cases.items) |m| {
+            const gpu_run = b.addRunArtifact(gpu_runner_exe);
+            gpu_run.addArgs(&.{ "verify", b.fmt("--op={s}", .{m.op.name}), b.fmt("--gpu-stamp={s}", .{gpu_stamp}), "--lock-file=.zig-cache/gpu.lock" });
+            gpu_run.addDirectoryArg2(m.op_cubins_wf.getDirectory(), .{ .prefix = "--cubins=" });
+            gpu_run.addDirectoryArg2(refs_dir, .{ .prefix = "--refs=" });
+            gpu_run.addFileInput(m.cases_json);
+            if (m.case_filter) |cf| gpu_run.addArg(b.fmt("--filter={s}", .{cf}));
+            const result_json = gpu_run.addOutputFileArg2(b.fmt("{s}.result.json", .{m.op.name}), .{ .prefix = "--out-result=" });
+            if (force) gpu_run.has_side_effects = true;
+            report_cmd.addFileArg(result_json);
+        }
+        test_step.dependOn(&report_cmd.step);
+
+        // ONE warm 1-process-per-GPU PyTorch `test-bindings` batch for all matched ops,
+        // backed by per-op persistent caching in `.zig-cache/torch-bindings`.
+        const torch_cubins_wf = b.addWriteFiles();
+        for (test_cubins) |entry| {
+            const needed = (has_compositions and !entry.is_attn) or for (matched_cases.items) |m| {
+                if (opNeedsCubin(m.op, entry)) break true;
+            } else false;
+            if (needed) {
+                _ = torch_cubins_wf.addCopyFile(entry.cubin, b.fmt("{s}.cubin", .{entry.name}));
+            }
+        }
+
         const torch_run = b.addSystemCommand(&.{ python, "-m", "tests.torch", "test-bindings" });
-        torch_run.addArg(b.fmt("--op={s}", .{op.name}));
-        if (!matchesFilter(filter, op.name, op.family)) torch_run.addArg(b.fmt("--filter={s}", .{filter.?}));
+        for (matched_cases.items) |m| {
+            torch_run.addArg(b.fmt("--op={s}", .{m.op.name}));
+            torch_run.addFileArg2(m.cases_json, .{ .prefix = "--cases=" });
+            torch_run.addDirectoryArg2(m.torch_cubins_wf.getDirectory(), .{ .prefix = "--op-cubins=" });
+        }
+        if (matched_cases.items.len == 1) {
+            if (matched_cases.items[0].case_filter) |cf| {
+                torch_run.addArg(b.fmt("--filter={s}", .{cf}));
+            }
+        }
         torch_run.addArg(b.fmt("--gpu-stamp={s}", .{gpu_stamp}));
         torch_run.addArg("--lock-file=.zig-cache/gpu.lock");
-        torch_run.addFileArg2(cases_json, .{ .prefix = "--cases=" });
+        torch_run.addArg("--cache-dir=.zig-cache/torch-bindings");
+        if (force) torch_run.addArg("--force");
         torch_run.addFileArg2(host_artifacts.lib.getEmittedBin(), .{ .prefix = "--lib=" });
-        const compositions = std.mem.eql(u8, op.name, "combine_tokens_bf16") or std.mem.eql(u8, op.name, "rms_norm_varlen");
-        const torch_cubins = if (compositions) blk: {
-            const wf = b.addWriteFiles();
-            for (cubins.items) |entry| {
-                if (entry.is_attn) continue;
-                _ = wf.addCopyFile(entry.cubin, b.fmt("{s}.cubin", .{entry.name}));
-            }
-            for ([_][]const u8{ "moe", "gemm", "quantize", "activations" }) |family| torch_run.addFileInput(b.path(b.fmt("src/zigfa/{s}.py", .{family})));
-            torch_run.addFileInput(b.path("tests/torch/compositions.py"));
-            torch_run.addFileInput(b.path("tests/torch/reference/quantize.py"));
-            torch_run.addFileInput(b.path("tests/torch/reference/moe.py"));
-            break :blk wf;
-        } else op_cubins_wf;
-        torch_run.addDirectoryArg2(torch_cubins.getDirectory(), .{ .prefix = "--cubins=" });
-        const torch_out = torch_run.addOutputFileArg2(b.fmt("{s}.torch.json", .{op.name}), .{ .prefix = "--out=" });
+        torch_run.addDirectoryArg2(torch_cubins_wf.getDirectory(), .{ .prefix = "--cubins=" });
+        const torch_out = torch_run.addOutputFileArg2("matched.torch.json", .{ .prefix = "--out=" });
         _ = torch_out;
         torch_run.addFileInput(host_artifacts.allocators_py);
         torch_run.addFileInput(b.path("src/zigfa/_ops.py"));
         torch_run.addFileInput(b.path("src/zigfa/__init__.py"));
-        torch_run.addFileInput(b.path(b.fmt("src/zigfa/{s}.py", .{op.family})));
         torch_run.addFileInput(b.path("tests/torch/runner.py"));
         torch_run.addFileInput(b.path("tests/torch/__main__.py"));
+        inline for (catalog.families) |f| {
+            const fam_matched = for (matched_cases.items) |m| {
+                if (std.mem.eql(u8, m.op.family, f.name)) break true;
+            } else false;
+            if (fam_matched or (has_compositions and !std.mem.eql(u8, f.name, "attn") and !std.mem.eql(u8, f.name, "elementwise"))) {
+                torch_run.addFileInput(b.path("src/zigfa/" ++ f.name ++ ".py"));
+            }
+        }
+        if (has_compositions) {
+            torch_run.addFileInput(b.path("tests/torch/compositions.py"));
+            torch_run.addFileInput(b.path("tests/torch/reference/_common.py"));
+            torch_run.addFileInput(b.path("tests/torch/reference/quantize.py"));
+            torch_run.addFileInput(b.path("tests/torch/reference/activations.py"));
+            torch_run.addFileInput(b.path("tests/torch/reference/moe.py"));
+        }
         if (force) torch_run.has_side_effects = true;
         test_torch_step.dependOn(&torch_run.step);
-    }
-
-    if (matched_ops > 0) {
-        test_step.dependOn(&report_cmd.step);
     } else if (filter) |f| {
         var f_hash_bytes: [Sha256.digest_length]u8 = undefined;
         Sha256.hash(f, &f_hash_bytes, .{});
@@ -318,6 +415,7 @@ pub fn build(b: *std.Build) void {
         const filtered_ref_run = b.addSystemCommand(&.{ python, "-m", "tests.torch", "generate-refs" });
         filtered_ref_run.addFileArg2(all_cases_json, .{ .prefix = "--cases=" });
         const filtered_refs_dir = filtered_ref_run.addOutputDirectoryArg2(b.fmt("filter-{s}.refs", .{&f_hash}), .{ .prefix = "--out-dir=" });
+        filtered_ref_run.addArg("--cache-dir=.zig-cache/torch-refs");
         filtered_ref_run.addFileArg2(host_artifacts.lib.getEmittedBin(), .{ .prefix = "--lib=" });
         filtered_ref_run.addDirectoryArg2(refgen_cubins_wf.getDirectory(), .{ .prefix = "--cubins=" });
         filtered_ref_run.addArg(b.fmt("--filter={s}", .{f}));
@@ -379,6 +477,123 @@ fn matchesFilter(filter: ?[]const u8, op_name: []const u8, family: []const u8) b
 
 fn opNeedsCubin(op: OpBuildInfo, entry: CubinEntry) bool {
     return std.mem.eql(u8, entry.name, "randn_sm80") or catalog.needs(op, entry.family);
+}
+
+fn localSmTarget(gpu_stamp: []const u8) ?[]const u8 {
+    var parts = std.mem.splitScalar(u8, gpu_stamp, '|');
+    _ = parts.next() orelse return null;
+    const cap = std.mem.trim(u8, parts.next() orelse return null, " \t\r\n");
+    if (std.mem.eql(u8, cap, "8.0")) return "sm_80";
+    if (std.mem.eql(u8, cap, "8.6")) return "sm_86";
+    if (std.mem.eql(u8, cap, "8.9")) return "sm_89";
+    if (std.mem.eql(u8, cap, "9.0")) return "sm_90a";
+    if (std.mem.eql(u8, cap, "10.0")) return "sm_100f";
+    if (std.mem.eql(u8, cap, "12.0")) return "sm_120f";
+    return null;
+}
+
+fn collectLocalCubins(
+    b: *std.Build,
+    optimize: std.lang.Optimize,
+    profile: bool,
+    ptxas: []const u8,
+    fatbinary: []const u8,
+    local_sm: []const u8,
+    out: *std.ArrayList(CubinEntry),
+) void {
+    @setEvalBranchQuota(40_000_000);
+    const filter = [_][]const u8{local_sm};
+    inline for (catalog.modules) |module| {
+        if (comptime module.attention) |inst| {
+            var matched = false;
+            for (comptime cubinTargets(inst.source)) |target| {
+                if (selected(&filter, target)) {
+                    matched = true;
+                    break;
+                }
+            }
+            if (matched) {
+                const ptx = devicePtx(b, module, optimize, ptxTarget(inst.source), profile);
+                const pack = b.addSystemCommand(&.{ fatbinary, "-64" });
+                const cubin = pack.addOutputFileArg2(b.fmt("{s}.local.cubin", .{module.name}), .{ .prefix = "--create=" });
+                const assemble = b.addSystemCommand(&.{ ptxas, b.fmt("-arch={s}", .{local_sm}) });
+                assemble.addFileArg2(ptx, .{});
+                assemble.addArg("-o");
+                const image = assemble.addOutputFileArg2(b.fmt("{s}.{s}.cubin", .{ module.name, local_sm }), .{});
+                pack.addFileArg2(image, .{ .prefix = b.fmt("--image3=kind=elf,sm={s},file=", .{
+                    ops.targetSmSuffix(local_sm),
+                }) });
+                out.append(b.allocator, .{
+                    .name = module.name,
+                    .cubin = cubin,
+                    .is_attn = true,
+                }) catch @panic("OOM");
+            }
+        } else {
+            const module_targets = selectedOpsTargets(b, module, &filter);
+            if (module_targets.len > 0) {
+                const cpu = ops.ptxCpu(module, local_sm);
+                const ptx = devicePtx(b, module, optimize, cpu, false);
+                const pack = opsPack(b, fatbinary, false);
+                const cubin = pack.addOutputFileArg2(b.fmt("{s}.local.cubin", .{module.name}), .{ .prefix = "--create=" });
+                const assemble = b.addSystemCommand(&.{ ptxas, b.fmt("-arch={s}", .{local_sm}) });
+                assemble.addFileArg2(ptx, .{});
+                assemble.addArg("-o");
+                const image = assemble.addOutputFileArg2(b.fmt("{s}.{s}.cubin", .{ module.name, local_sm }), .{});
+                pack.addFileArg2(image, .{ .prefix = b.fmt("--image3=kind=elf,sm={s},file=", .{
+                    ops.targetSmSuffix(local_sm),
+                }) });
+                out.append(b.allocator, .{
+                    .name = module.name,
+                    .cubin = cubin,
+                    .family = comptime familyOf(module),
+                }) catch @panic("OOM");
+            }
+        }
+    }
+}
+
+fn buildSolCubinLocal(
+    b: *std.Build,
+    optimize: std.lang.Optimize,
+    ptxas: []const u8,
+    fatbinary: []const u8,
+    local_sm: []const u8,
+) ?std.Build.LazyPath {
+    const filter = [_][]const u8{local_sm};
+    var matched = false;
+    for (solCubinTargets()) |target| {
+        if (selected(&filter, target)) {
+            matched = true;
+            break;
+        }
+    }
+    if (!matched) return null;
+    const device_target = b.resolveTargetQuery(std.Target.Query.parse(.{
+        .arch_os_abi = "nvptx64-cuda",
+        .cpu_features = "sm_80+ptx90",
+    }) catch @panic("invalid target"));
+    const sol_mod = b.createModule(.{
+        .root_source_file = b.path("tests/sol_kernels.zig"),
+        .target = device_target,
+        .optimize = optimize,
+    });
+    const kernel = b.addExecutable(.{
+        .name = "sol_bw_local",
+        .use_llvm = false,
+        .root_module = sol_mod,
+    });
+    const ptx = kernel.getEmittedBin();
+    const pack = opsPack(b, fatbinary, false);
+    const cubin = pack.addOutputFileArg2("sol_bw.local.cubin", .{ .prefix = "--create=" });
+    const assemble = b.addSystemCommand(&.{ ptxas, b.fmt("-arch={s}", .{local_sm}) });
+    assemble.addFileArg2(ptx, .{});
+    assemble.addArg("-o");
+    const image = assemble.addOutputFileArg2(b.fmt("sol_bw.{s}.cubin", .{local_sm}), .{});
+    pack.addFileArg2(image, .{ .prefix = b.fmt("--image3=kind=elf,sm={s},file=", .{
+        ops.targetSmSuffix(local_sm),
+    }) });
+    return cubin;
 }
 
 fn queryGpuStamp(b: *std.Build) []const u8 {

@@ -8,7 +8,7 @@ Run these commands from the repository root:
 
 - Pure-CPU invariants and AST lints without a GPU or Python use `zig build test-host`.
 - Single-target kernel iteration uses `zig build ops -Dsm=<target>` or `zig build attn -Dsm=<target>`. Omit `-Dsm` to assemble all default targets.
-- GPU accuracy and PyTorch binding verification use `zig build test -Dfilter=<op_or_family>` and `zig build test-torch -Dfilter=<op_or_family>`. Pass `-Dpython=<path>` when PyTorch is not in `python3`, and pass `-Dforce` to bypass cached GPU results.
+- GPU accuracy and PyTorch binding verification use `zig build test -Dfilter=<op_or_family>` and `zig build test-torch -Dfilter=<op_or_family>`. When `-Dsm` is omitted, `test`, `test-torch`, and `bench` auto-target the local GPU SM from `nvidia-smi` while `zig build`, `ops`, `attn`, `all`, and `test-bundle` remain full-matrix. Pass `-Dpython=<path>` when PyTorch is not in `python3`, and pass `-Dforce` to bypass cached GPU results.
 - After rebuilding the local self-hosted `zig` compiler in `../zig` without changing its commit version string, set fresh `ZIG_GLOBAL_CACHE_DIR` and `ZIG_LOCAL_CACHE_DIR` so Zig does not reuse stale PTX or cubins.
 
 ## Triggers
@@ -35,13 +35,13 @@ Define `<op>_cases` in `tests/cases/<family>.zig` as `KernelCase(Op.Params)` ent
 
 **Shared deterministic inputs.** Both [tests/gpu_runner.zig](tests/gpu_runner.zig) and [tests/torch/runner.py](tests/torch/runner.py) reconstruct bit-identical inputs from the same `KernelCase` spec. They call `zigfa.randn`, which uses `Philox4x32-10` with bit-exact CPU and GPU output, keyed by length-prefixed SHA-256 `randnKey(op, case_id, field, seed_epoch)` from [tests/hash_keys.zig](tests/hash_keys.zig). Quantized FP8 and MXFP8 input pairs quantize one parent tensor per `parent_id` with `zigfa.quantize_*` using `refgen_cubins_wf`, which stages only `randn_sm80` and quantize cubins so edits to other kernels never invalidate references.
 
-**Three-stage cached DAG.** For each matched operator, [build.zig](build.zig) runs three cached stages:
+**Three-stage cached DAG.** [build.zig](build.zig) runs three cached stages:
 
 1. `dump_json --op=<op>` serializes `tests/cases/<family>.zig` to `<op>.cases.json` and computes `ref_cache_key` as `SHA256(op, case_id, canonical_inputs_outputs_json, "v1")`.
-2. `python -m tests.torch generate-refs` executes `tests.torch.reference.<family>.ref_<op>` and writes `<out-dir>/<ref_cache_key>/meta.json` plus `<field>.bin` tensors. `build.zig` tracks each family's reference Python files, `libzigfa.so`, and `refgen_cubins_wf` as inputs so Zig caches references per operator. Under `zig build test-bundle -Dbundle-bitwise-hashes-only`, `.bitwise` outputs store only their SHA-256 digests in `meta.json`.
+2. A single warm `python -m tests.torch generate-refs` batch (one process on single-GPU hosts, or sharded one worker per visible GPU on multi-GPU hosts) executes `tests.torch.reference.<family>.ref_<op>` and writes `<out-dir>/<ref_cache_key>/meta.json` plus `<field>.bin` tensors, backed by persistent per-case caching in `.zig-cache/torch-refs`. `build.zig` tracks matched reference Python files, `libzigfa.so`, and `refgen_cubins_wf` as inputs. Under `zig build test-bundle -Dbundle-bitwise-hashes-only`, `.bitwise` outputs store only their SHA-256 digests in `meta.json`.
 3. `gpu_runner verify --op=<op>` runs `__tvm_ffi_<op>` against a minimal per-operator cubin set (`op_cubins_wf` built by `opNeedsCubin`), compares outputs in [tests/ref_compare.zig](tests/ref_compare.zig) using the SHA-256 fast path for `.bitwise` outputs or `.bin` data for ULP and `atol` or `rtol` tolerances, and writes `<op>.result.json` for `gpu_runner report-tests`.
 
-**Invalidation, locking, and bundles.** `build.zig` folds `nvidia-smi` output (`gpu_stamp`) into Stage 3 and `test-torch` arguments so GPU or driver changes invalidate cached results. Concurrent CUDA steps serialize on `.zig-cache/gpu.lock` with `flock`. `zig build test-bundle` packages `gpu_runner`, `libzigfa.so`, cubins, and generated references into `zig-out/test-bundle/` for remote GPU runs without Python.
+**Warm PyTorch execution, invalidation, and bundles.** All PyTorch entrypoints (`generate-refs`, `test-bindings` in `zig build test-torch`, and `bench-baselines`) follow the warm 1-process-per-GPU model to avoid repeated Python, CUDA, and Inductor pool startup while keeping per-case and per-operator caches in `.zig-cache/torch-refs` and `.zig-cache/torch-bindings`. `build.zig` folds `nvidia-smi` output (`gpu_stamp`) into Stage 3 and `test-torch` arguments so GPU or driver changes invalidate cached results. Concurrent CUDA steps serialize on `.zig-cache/gpu.lock` with `flock`. `zig build test-bundle` packages `gpu_runner`, `libzigfa.so`, full-matrix cubins, and generated references into `zig-out/test-bundle/` for remote GPU runs without Python.
 
 ## Rule table
 

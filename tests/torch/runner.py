@@ -11,10 +11,13 @@ import json
 import math
 import os
 import re
+import shutil
 import statistics
 import struct
+import subprocess
 import sys
 import tempfile
+import time
 import traceback
 import zipfile
 from pathlib import Path
@@ -864,36 +867,357 @@ def _call_ref_fn(
     return results
 
 
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+
+_FAMILY_REF_DEPS: dict[str, tuple[str, ...]] = {
+    "elementwise": (),
+    "quantize": (),
+    "attn": (),
+    "norm": ("quantize",),
+    "activations": ("quantize",),
+    "gemm": ("norm", "quantize", "activations"),
+    "moe": ("quantize", "activations"),
+}
+
+
+def _resolve_libzigfa_path() -> Path | None:
+    env_path = os.environ.get("ZIGFA_LIB_PATH")
+    if env_path:
+        p = Path(env_path)
+        return p if p.exists() else None
+    default_path = _REPO_ROOT / "zig-out" / "lib" / "libzigfa.so"
+    return default_path if default_path.exists() else None
+
+
+def _file_sha256(path: Path | None, memo: dict[Path, str]) -> str:
+    if path is None:
+        return "none"
+    resolved = path.resolve()
+    cached = memo.get(resolved)
+    if cached is not None:
+        return cached
+    if not resolved.is_file():
+        memo[resolved] = "missing"
+        return "missing"
+    h = hashlib.sha256()
+    with open(resolved, "rb") as f:
+        while True:
+            chunk = f.read(1024 * 1024)
+            if not chunk:
+                break
+            h.update(chunk)
+    digest = h.hexdigest()
+    memo[resolved] = digest
+    return digest
+
+
+def _dir_sha256(
+    dir_path: Path | None,
+    file_memo: dict[Path, str],
+    dir_memo: dict[tuple[Path, str], str],
+    *,
+    suffix: str = ".cubin",
+) -> str:
+    if dir_path is None:
+        return "none"
+    resolved = dir_path.resolve()
+    key = (resolved, suffix)
+    cached = dir_memo.get(key)
+    if cached is not None:
+        return cached
+    if not resolved.is_dir():
+        dir_memo[key] = "missing"
+        return "missing"
+    h = hashlib.sha256()
+    for entry in sorted(resolved.iterdir(), key=lambda p: p.name):
+        if entry.is_file() and (not suffix or entry.name.endswith(suffix)):
+            h.update(entry.name.encode("utf-8"))
+            h.update(b"\0")
+            h.update(_file_sha256(entry, file_memo).encode("ascii"))
+            h.update(b"\n")
+    digest = h.hexdigest()
+    dir_memo[key] = digest
+    return digest
+
+
+def _atomic_link_or_copy(src: Path, dst: Path) -> None:
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = dst.parent / f".{dst.name}.{os.getpid()}.{time.monotonic_ns()}.tmp"
+    try:
+        try:
+            os.link(src, tmp_path)
+        except OSError:
+            shutil.copy2(src, tmp_path)
+        os.replace(tmp_path, dst)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            tmp_path.unlink()
+        raise
+
+
+def _visible_gpu_ids() -> list[str]:
+    if not torch.cuda.is_available():
+        return []
+    count = torch.cuda.device_count()
+    if count <= 0:
+        return []
+    raw = os.environ.get("CUDA_VISIBLE_DEVICES")
+    if raw is not None:
+        ids = [tok.strip() for tok in raw.split(",") if tok.strip()]
+        if ids:
+            return ids[:count]
+    return [str(i) for i in range(count)]
+
+
+def _default_gpu_stamp() -> str:
+    if not torch.cuda.is_available():
+        return "no-gpu"
+    name = torch.cuda.get_device_name(0)
+    major, minor = torch.cuda.get_device_capability(0)
+    return f"{name}|{major}.{minor}|cuda-{torch.version.cuda or 'unknown'}"
+
+
+def _load_cases_payloads(cases_path: str | list[str]) -> list[dict[str, Any]]:
+    paths = [cases_path] if isinstance(cases_path, str) else list(cases_path)
+    blocks: list[dict[str, Any]] = []
+    for p in paths:
+        blocks.extend(_load_cases_payload(p))
+    return blocks
+
+
+def _ref_family_files(family: str) -> list[Path]:
+    ref_dir = _REPO_ROOT / "tests" / "torch" / "reference"
+    files = [ref_dir / "_common.py"]
+    if family in _FAMILY_REF_DEPS:
+        for name in (family, *_FAMILY_REF_DEPS[family]):
+            files.append(ref_dir / f"{name}.py")
+    else:
+        files.extend(sorted(ref_dir.glob("*.py")))
+    return files
+
+
+def _ref_family_digest(
+    family: str,
+    bitwise_hashes_only: bool,
+    cubins_dir: str | None,
+    file_memo: dict[Path, str],
+    dir_memo: dict[tuple[Path, str], str],
+    family_memo: dict[str, str],
+) -> str:
+    cached = family_memo.get(family)
+    if cached is not None:
+        return cached
+    h = hashlib.sha256()
+    h.update(b"refs-v1\n")
+    h.update(f"bitwise={int(bitwise_hashes_only)}\n".encode("ascii"))
+    h.update(f"family={family}\n".encode("utf-8"))
+    deps = [
+        _REPO_ROOT / "tests" / "torch" / "runner.py",
+        _REPO_ROOT / "tests" / "torch" / "__main__.py",
+        _REPO_ROOT / "src" / "zigfa" / "_ops.py",
+        _REPO_ROOT / "src" / "zigfa" / "quantize.py",
+        _REPO_ROOT / "src" / "zigfa" / "elementwise.py",
+        _REPO_ROOT / "src" / "zigfa" / "_output_allocators.py",
+        *_ref_family_files(family),
+    ]
+    for path in deps:
+        h.update(str(path.relative_to(_REPO_ROOT)).encode("utf-8"))
+        h.update(b"=")
+        h.update(_file_sha256(path, file_memo).encode("ascii"))
+        h.update(b"\n")
+    h.update(b"lib=")
+    h.update(_file_sha256(_resolve_libzigfa_path(), file_memo).encode("ascii"))
+    h.update(b"\ncubins=")
+    h.update(_dir_sha256(Path(cubins_dir) if cubins_dir else None, file_memo, dir_memo).encode("ascii"))
+    h.update(b"\n")
+    digest = h.hexdigest()
+    family_memo[family] = digest
+    return digest
+
+
+def _try_restore_cached_ref(cache_entry_dir: Path, dst_case_dir: Path) -> bool:
+    meta_path = cache_entry_dir / "meta.json"
+    if not meta_path.is_file():
+        return False
+    try:
+        with open(meta_path, "r", encoding="utf-8") as f:
+            meta = json.load(f)
+        outputs = meta.get("outputs")
+        if not isinstance(outputs, dict):
+            return False
+        bins: list[Path] = []
+        for field_name, info in outputs.items():
+            if isinstance(info, dict) and info.get("has_bin", True):
+                bin_path = cache_entry_dir / f"{field_name}.bin"
+                if not bin_path.is_file():
+                    return False
+                bins.append(bin_path)
+    except (OSError, ValueError, TypeError):
+        return False
+
+    dst_case_dir.mkdir(parents=True, exist_ok=True)
+    for bin_path in bins:
+        _atomic_link_or_copy(bin_path, dst_case_dir / bin_path.name)
+    _atomic_link_or_copy(meta_path, dst_case_dir / "meta.json")
+    return True
+
+
+def _run_sharded_ref_workers(
+    pending_blocks: list[dict[str, Any]],
+    gpu_ids: list[str],
+    *,
+    out_dir: str,
+    bitwise_hashes_only: bool,
+    lock_file: str | None,
+    cubins_dir: str | None,
+    cache_dir: str | None,
+    force: bool,
+) -> int:
+    num_workers = min(len(gpu_ids), len(pending_blocks))
+    # Balance shards by case count (greedy largest-block-first).
+    shards: list[list[dict[str, Any]]] = [[] for _ in range(num_workers)]
+    shard_loads = [0] * num_workers
+    for block in sorted(pending_blocks, key=lambda b: len(b.get("cases", [])), reverse=True):
+        idx = min(range(num_workers), key=lambda i: shard_loads[i])
+        shards[idx].append(block)
+        shard_loads[idx] += len(block.get("cases", []))
+
+    procs: list[tuple[str, subprocess.Popen[bytes]]] = []
+    with _make_temp_dir(prefix="zigfa_ref_shards_") as td:
+        for idx, shard_blocks in enumerate(shards):
+            if not shard_blocks:
+                continue
+            shard_json = Path(td) / f"shard_{idx}.cases.json"
+            _atomic_write_json(shard_json, shard_blocks)
+            cmd = [
+                sys.executable,
+                "-m",
+                "tests.torch",
+                "generate-refs",
+                f"--cases={shard_json}",
+                f"--out-dir={out_dir}",
+                "--worker",
+            ]
+            if bitwise_hashes_only:
+                cmd.append("--bitwise-hashes-only")
+            if cache_dir:
+                cmd.append(f"--cache-dir={cache_dir}")
+            if cubins_dir:
+                cmd.append(f"--cubins={cubins_dir}")
+            if lock_file:
+                cmd.append(f"--lock-file={lock_file}.gpu{idx}")
+            if force:
+                cmd.append("--force")
+            env = dict(os.environ)
+            env["CUDA_VISIBLE_DEVICES"] = gpu_ids[idx]
+            procs.append((gpu_ids[idx], subprocess.Popen(cmd, env=env)))
+
+        rc = 0
+        for gpu_id, proc in procs:
+            code = proc.wait()
+            if code != 0:
+                print(f"generate-refs worker on GPU {gpu_id} failed with exit code {code}", file=sys.stderr)
+                rc = code
+    return rc
+
+
 def run_generate_refs(
     *,
-    cases_path: str,
+    cases_path: str | list[str],
     out_dir: str,
     bitwise_hashes_only: bool = False,
     lock_file: str | None = None,
     cubins_dir: str | None = None,
     case_filter: str | None = None,
+    cache_dir: str | None = None,
+    force: bool = False,
+    worker: bool = False,
 ) -> int:
+    t0 = time.monotonic()
     configure_cubin_dir(cubins_dir)
-    op_blocks = _load_cases_payload(cases_path)
+    op_blocks = _load_cases_payloads(cases_path)
     out_root = Path(out_dir)
     out_root.mkdir(parents=True, exist_ok=True)
+    cache_root = Path(cache_dir) if cache_dir else None
+    if cache_root is not None:
+        cache_root.mkdir(parents=True, exist_ok=True)
 
-    needs_cuda = any(block["op"] != "randn" for block in op_blocks) and torch.cuda.is_available()
+    file_memo: dict[Path, str] = {}
+    dir_memo: dict[tuple[Path, str], str] = {}
+    family_memo: dict[str, str] = {}
+
+    cached_hits = 0
+    pending_blocks: list[dict[str, Any]] = []
+    entry_hashes: dict[tuple[str, str], str] = {}
+
+    for block in op_blocks:
+        op_name = str(block["op"])
+        family = str(block["family"])
+        fam_digest = (
+            _ref_family_digest(family, bitwise_hashes_only, cubins_dir, file_memo, dir_memo, family_memo)
+            if cache_root is not None
+            else ""
+        )
+        pending_cases: list[dict[str, Any]] = []
+        for case in block.get("cases", []):
+            case_id = str(case["id"])
+            if case_filter and case_filter not in case_id and case_filter not in op_name:
+                continue
+            cache_key = str(case["ref_cache_key"])
+            if cache_root is not None:
+                h = hashlib.sha256()
+                h.update(fam_digest.encode("ascii"))
+                h.update(b"\0")
+                h.update(cache_key.encode("utf-8"))
+                h.update(b"\0")
+                h.update(json.dumps(case, sort_keys=True, separators=(",", ":")).encode("utf-8"))
+                entry_hash = h.hexdigest()
+                entry_hashes[(op_name, cache_key)] = entry_hash
+                if not force and _try_restore_cached_ref(cache_root / entry_hash, out_root / cache_key):
+                    cached_hits += 1
+                    continue
+            pending_cases.append(case)
+        if pending_cases:
+            pending_blocks.append({"op": op_name, "family": family, "cases": pending_cases})
+
+    if not pending_blocks:
+        elapsed = time.monotonic() - t0
+        print(f"generate-refs: 0 generated, {cached_hits} cached in {elapsed:.2f}s -> {out_dir}")
+        return 0
+
+    needs_cuda = any(block["op"] != "randn" for block in pending_blocks) and torch.cuda.is_available()
+    gpu_ids = _visible_gpu_ids() if needs_cuda else []
+    if not worker and len(gpu_ids) > 1 and len(pending_blocks) > 1:
+        rc = _run_sharded_ref_workers(
+            pending_blocks,
+            gpu_ids,
+            out_dir=out_dir,
+            bitwise_hashes_only=bitwise_hashes_only,
+            lock_file=lock_file,
+            cubins_dir=cubins_dir,
+            cache_dir=cache_dir,
+            force=force,
+        )
+        if rc == 0:
+            elapsed = time.monotonic() - t0
+            total_gen = sum(len(b["cases"]) for b in pending_blocks)
+            print(
+                f"generate-refs: {total_gen} generated across {min(len(gpu_ids), len(pending_blocks))} GPU(s), "
+                f"{cached_hits} cached in {elapsed:.2f}s -> {out_dir}"
+            )
+        return rc
+
     lock_ctx = gpu_lock(lock_file) if needs_cuda else contextlib.nullcontext()
-
     generated = 0
     with lock_ctx, torch.no_grad():
-        for block in op_blocks:
+        for block in pending_blocks:
             op_name = str(block["op"])
             family = str(block["family"])
             ref_mod = importlib.import_module(f"tests.torch.reference.{family}")
             ref_fn = getattr(ref_mod, f"ref_{op_name}")
 
-            for case in block.get("cases", []):
+            for case in block["cases"]:
                 case_id = str(case["id"])
-                if case_filter and case_filter not in case_id and case_filter not in op_name:
-                    continue
-
                 cache_key = str(case["ref_cache_key"])
                 out_specs = _normalize_out_specs(case.get("outputs"))
                 tolerances = case.get("tolerances") or {}
@@ -905,6 +1229,10 @@ def run_generate_refs(
 
                 case_dir = out_root / cache_key
                 case_dir.mkdir(parents=True, exist_ok=True)
+                entry_hash = entry_hashes.get((op_name, cache_key))
+                cache_entry_dir = (cache_root / entry_hash) if (cache_root is not None and entry_hash) else None
+                if cache_entry_dir is not None:
+                    cache_entry_dir.mkdir(parents=True, exist_ok=True)
 
                 meta_outputs: dict[str, dict[str, Any]] = {}
                 for field_name, tensor in ref_outputs.items():
@@ -913,7 +1241,12 @@ def run_generate_refs(
                     sha_hex = hashlib.sha256(raw_bytes).hexdigest()
                     skip_bin = bitwise_hashes_only and _is_strictly_bitwise_tolerance(tolerances.get(field_name))
                     if not skip_bin:
-                        _atomic_write_bytes(case_dir / f"{field_name}.bin", raw_bytes)
+                        if cache_entry_dir is not None:
+                            cache_bin = cache_entry_dir / f"{field_name}.bin"
+                            _atomic_write_bytes(cache_bin, raw_bytes)
+                            _atomic_link_or_copy(cache_bin, case_dir / f"{field_name}.bin")
+                        else:
+                            _atomic_write_bytes(case_dir / f"{field_name}.bin", raw_bytes)
                     meta_outputs[field_name] = {
                         "sha256": sha_hex,
                         "allocation_shape": case["schema"][field_name]["shape"],
@@ -929,13 +1262,22 @@ def run_generate_refs(
                     "ref_cache_key": cache_key,
                     "outputs": meta_outputs,
                 }
-                _atomic_write_json(case_dir / "meta.json", meta_payload)
+                if cache_entry_dir is not None:
+                    cache_meta = cache_entry_dir / "meta.json"
+                    _atomic_write_json(cache_meta, meta_payload)
+                    _atomic_link_or_copy(cache_meta, case_dir / "meta.json")
+                else:
+                    _atomic_write_json(case_dir / "meta.json", meta_payload)
                 generated += 1
 
                 # Free GPU tensors promptly between large cases.
                 del inputs, ref_outputs
 
-    print(f"generate-refs: wrote {generated} case(s) to {out_dir}")
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+
+    elapsed = time.monotonic() - t0
+    print(f"generate-refs: {generated} generated, {cached_hits} cached in {elapsed:.2f}s -> {out_dir}")
     return 0
 
 
@@ -1864,204 +2206,66 @@ def _run_grouped_aoti_check(
     }
 
 
-def run_test_bindings(
+def _bindings_op_cache_key(
     *,
     op_name: str,
-    cases_path: str,
-    out_path: str | None = None,
-    cubins_dir: str | None = None,
-    lock_file: str | None = None,
-    gpu_stamp: str | None = None,
-    case_filter: str | None = None,
-    check_accuracy: bool = False,
-) -> int:
-    configure_cubin_dir(cubins_dir)
-    op_blocks = _load_cases_payload(cases_path)
-    block = next((b for b in op_blocks if str(b["op"]) == op_name), None)
-    if block is None:
-        raise ValueError(f"Op {op_name!r} not found in {cases_path!r}")
-    family = str(block["family"])
-
-    ref_fn = None
-    if check_accuracy:
-        ref_mod = importlib.import_module(f"tests.torch.reference.{family}")
-        ref_fn = getattr(ref_mod, f"ref_{op_name}")
-
-    all_cases = [
-        c for c in block.get("cases", [])
-        if not case_filter or case_filter in str(c["id"]) or case_filter in op_name
+    family: str,
+    all_cases: list[dict[str, Any]],
+    op_cubins_dir: str | None,
+    gpu_stamp: str,
+    case_filter: str | None,
+    check_accuracy: bool,
+    file_memo: dict[Path, str],
+    dir_memo: dict[tuple[Path, str], str],
+) -> str:
+    h = hashlib.sha256()
+    h.update(b"bindings-v1\n")
+    h.update(f"op={op_name}\nfamily={family}\n".encode("utf-8"))
+    h.update(f"gpu={gpu_stamp}\nfilter={case_filter or ''}\nacc={int(check_accuracy)}\n".encode("utf-8"))
+    h.update(f"torch={torch.__version__}|cuda={torch.version.cuda or ''}\n".encode("utf-8"))
+    h.update(json.dumps(all_cases, sort_keys=True, separators=(",", ":")).encode("utf-8"))
+    h.update(b"\n")
+    deps: list[Path] = [
+        _REPO_ROOT / "src" / "zigfa" / "_output_allocators.py",
+        _REPO_ROOT / "src" / "zigfa" / "_ops.py",
+        _REPO_ROOT / "src" / "zigfa" / "__init__.py",
+        _REPO_ROOT / "src" / "zigfa" / f"{family}.py",
+        _REPO_ROOT / "tests" / "torch" / "runner.py",
+        _REPO_ROOT / "tests" / "torch" / "__main__.py",
     ]
+    if op_name in ("combine_tokens_bf16", "rms_norm_varlen"):
+        for extra_fam in ("moe", "gemm", "quantize", "activations", "norm"):
+            deps.append(_REPO_ROOT / "src" / "zigfa" / f"{extra_fam}.py")
+        deps.extend(
+            [
+                _REPO_ROOT / "tests" / "torch" / "compositions.py",
+                _REPO_ROOT / "tests" / "torch" / "reference" / "_common.py",
+                _REPO_ROOT / "tests" / "torch" / "reference" / "quantize.py",
+                _REPO_ROOT / "tests" / "torch" / "reference" / "activations.py",
+                _REPO_ROOT / "tests" / "torch" / "reference" / "moe.py",
+            ]
+        )
+    if check_accuracy:
+        deps.extend(_ref_family_files(family))
 
-    for c in all_cases:
-        c["family"] = family
-    summary: dict[str, Any] = {
-        "op": op_name,
-        "family": family,
-        "gpu_stamp": gpu_stamp,
-        "sm_arch": None,
-        "eager": [],
-        "compile": [],
-        "aoti": [],
-        "passed": True,
-    }
+    seen: set[Path] = set()
+    for path in deps:
+        if path in seen:
+            continue
+        seen.add(path)
+        h.update(str(path.relative_to(_REPO_ROOT)).encode("utf-8"))
+        h.update(b"=")
+        h.update(_file_sha256(path, file_memo).encode("ascii"))
+        h.update(b"\n")
+    h.update(b"lib=")
+    h.update(_file_sha256(_resolve_libzigfa_path(), file_memo).encode("ascii"))
+    h.update(b"\ncubins=")
+    h.update(_dir_sha256(Path(op_cubins_dir) if op_cubins_dir else None, file_memo, dir_memo).encode("ascii"))
+    h.update(b"\n")
+    return h.hexdigest()
 
-    with gpu_lock(lock_file):
-        sm_arch = _cuda_sm_arch()
-        summary["sm_arch"] = sm_arch
-        if sm_arch is None:
-            summary["passed"] = False
-            summary["error"] = "CUDA device unavailable"
-            if out_path:
-                _atomic_write_json(Path(out_path), summary)
-            print(f"test-bindings({op_name}): FAIL (CUDA unavailable)", file=sys.stderr)
-            return 1
 
-        zigfa = _import_zigfa()
-        if zigfa.workspace_bytes() != 0:
-            raise AssertionError(f"default zigfa.workspace_bytes() must be 0, got {zigfa.workspace_bytes()}")
-        eligible: list[dict[str, Any]] = []
-        for case in all_cases:
-            min_sm = int(case.get("min_sm_arch", 80))
-            max_sm = int(case.get("max_sm_arch", 999))
-            if sm_arch < min_sm or sm_arch > max_sm:
-                summary["eager"].append(
-                    {"case_id": str(case["id"]), "status": "skipped", "reason": f"sm_{sm_arch} outside [{min_sm},{max_sm}]"}
-                )
-            else:
-                eligible.append(case)
-
-        compile_ids = {str(c["id"]) for c in _select_compile_cases(eligible)}
-
-        def _may_require_ws_at_zero(op: str, inp: dict[str, Any], ospecs: dict[str, dict[str, Any]]) -> bool:
-            if op == "gemm_glu_quantize":
-                return True
-            if op == "gemm_mxfp8_qk_rms_norm_rope":
-                return not _is_requested_output(ospecs, "z_out")
-            if op == "glu_quantize":
-                return int(inp.get("format", 0)) == 3
-            if op == "attn_fwd":
-                return sm_arch == 90
-            return False
-
-        try:
-            # 1. Eager (+ representative torch.compile(fullgraph=True, dynamic=True, cpp_wrapper=True)).
-            for case in eligible:
-                case_id = str(case["id"])
-                out_specs = _normalize_out_specs(case.get("outputs"))
-                is_cpu_case = op_name == "randn" and bool((out_specs.get("out") or {}).get("is_cpu", False))
-                exec_dev = "cpu" if is_cpu_case else "cuda"
-                try:
-                    zigfa.set_workspace(None)
-                    inputs = build_case_inputs(op_name, case, device=exec_dev)
-
-                    # First verify strict 0-byte workspace behavior.
-                    ws0_outputs: tuple[Tensor, ...] | None = None
-                    try:
-                        ws0_outputs = _defined(_invoke_public_op(zigfa, op_name, inputs, out_specs), case)
-                        _check_outputs_finite(op_name, ws0_outputs, case)
-                    except RuntimeError as ws0_exc:
-                        if not (_may_require_ws_at_zero(op_name, inputs, out_specs) and "WorkspaceRequired" in str(ws0_exc)):
-                            raise
-
-                    # Next verify with explicit 32 MiB cuBLAS-style workspace.
-                    if not is_cpu_case:
-                        zigfa.allocate_workspace(32 * 1024 * 1024)
-                    eager_outputs = _defined(_invoke_public_op(zigfa, op_name, inputs, out_specs), case)
-                    _check_outputs_finite(op_name, eager_outputs, case)
-                    if ws0_outputs is not None:
-                        _ws_outputs_match(ws0_outputs, eager_outputs, case, f"ws0_vs_ws32m({op_name}/{case_id})")
-
-                    if check_accuracy and ref_fn is not None and op_name not in ("attn_bwd", "inter_seq_attn_bwd"):
-                        with torch.no_grad():
-                            ref_dict = _call_ref_fn(ref_fn, inputs, out_specs, case["schema"])
-                            ref_tensors = tuple(ref_dict[k] for k in case["schema"])
-                        _outputs_match(eager_outputs, ref_tensors, f"accuracy({op_name}/{case_id})")
-
-                    summary["eager"].append(
-                        {
-                            "case_id": case_id,
-                            "status": "passed",
-                            "shapes": [list(t.shape) for t in eager_outputs],
-                            "dtypes": [str(t.dtype) for t in eager_outputs],
-                        }
-                    )
-
-                    if case_id in compile_ids and not is_cpu_case:
-                        try:
-                            if family in ("moe", "norm"):
-                                stream = torch.cuda.Stream()
-                                stream.wait_stream(torch.cuda.current_stream())
-                                with torch.cuda.stream(stream):
-                                    warm = _invoke_public_op(zigfa, op_name, inputs, out_specs)
-                                    graph = torch.cuda.CUDAGraph()
-                                    with torch.cuda.graph(graph, stream=stream):
-                                        captured = _invoke_public_op(zigfa, op_name, inputs, out_specs)
-                                    graph.replay()
-                                torch.cuda.current_stream().wait_stream(stream)
-                                _outputs_match(_defined(warm, case), eager_outputs, f"stream({case_id})")
-                                _outputs_match(_defined(captured, case), eager_outputs, f"graph({case_id})")
-                            _run_compile_check(zigfa, op_name, case, inputs, out_specs, eager_outputs)
-                            if ws0_outputs is not None:
-                                zigfa.set_workspace(None)
-                                _run_compile_check(zigfa, op_name, case, inputs, out_specs, ws0_outputs)
-                            summary["compile"].append({"case_id": case_id, "status": "passed"})
-                        except Exception as exc:
-                            summary["passed"] = False
-                            summary["compile"].append(
-                                {"case_id": case_id, "status": "failed", "error": f"{type(exc).__name__}: {exc}"}
-                            )
-                            print(f"  FAIL compile {op_name}/{case_id}: {exc}", file=sys.stderr)
-                            traceback.print_exc(file=sys.stderr)
-                except Exception as exc:
-                    summary["passed"] = False
-                    summary["eager"].append(
-                        {"case_id": case_id, "status": "failed", "error": f"{type(exc).__name__}: {exc}"}
-                    )
-                    print(f"  FAIL eager {op_name}/{case_id}: {exc}", file=sys.stderr)
-                    traceback.print_exc(file=sys.stderr)
-                finally:
-                    if torch.cuda.is_available():
-                        torch.cuda.synchronize()
-
-            zigfa.allocate_workspace(32 * 1024 * 1024)
-            if op_name == "combine_tokens_bf16":
-                from .compositions import check_moe
-
-                check_moe(zigfa, _routing, _cuda_sm_arch() >= 89)
-            if op_name == "rms_norm_varlen" and _cuda_sm_arch() >= 89:
-                from .compositions import check_norm
-
-                check_norm(zigfa)
-
-            # 2. Grouped AOTInductor (`torch.export` + `aoti_compile_and_package` + `aoti_load_package`).
-            groups: dict[str, list[dict[str, Any]]] = {}
-            for case in eligible:
-                grp = case.get("dynamic_group")
-                if grp:
-                    groups.setdefault(str(grp), []).append(case)
-
-            for grp_name, grp_cases in groups.items():
-                if len(grp_cases) < 2:
-                    continue
-                try:
-                    res = _run_grouped_aoti_check(zigfa, op_name, grp_name, grp_cases)
-                    summary["aoti"].append(res)
-                except Exception as exc:
-                    summary["passed"] = False
-                    summary["aoti"].append(
-                        {"group": grp_name, "status": "failed", "error": f"{type(exc).__name__}: {exc}"}
-                    )
-                    print(f"  FAIL aoti {op_name}/{grp_name}: {exc}", file=sys.stderr)
-                    traceback.print_exc(file=sys.stderr)
-                finally:
-                    if torch.cuda.is_available():
-                        torch.cuda.synchronize()
-        finally:
-            zigfa.set_workspace(None)
-
-    if out_path:
-        _atomic_write_json(Path(out_path), summary)
-
+def _print_op_binding_summary(op_name: str, summary: dict[str, Any], *, cached: bool = False) -> None:
     n_eager_pass = sum(1 for r in summary["eager"] if r["status"] == "passed")
     n_eager_skip = sum(1 for r in summary["eager"] if r["status"] == "skipped")
     n_eager_fail = sum(1 for r in summary["eager"] if r["status"] == "failed")
@@ -2070,14 +2274,460 @@ def run_test_bindings(
     n_aoti_pass = sum(1 for r in summary["aoti"] if r["status"] == "passed")
     n_aoti_fail = sum(1 for r in summary["aoti"] if r["status"] == "failed")
 
-    status_tag = "PASS" if summary["passed"] else "FAIL"
+    status_tag = "CACHED" if cached else ("PASS" if summary["passed"] else "FAIL")
     print(
         f"test-bindings({op_name}): {status_tag} "
         f"[eager: {n_eager_pass} pass/{n_eager_skip} skip/{n_eager_fail} fail | "
         f"compile: {n_comp_pass} pass/{n_comp_fail} fail | "
-        f"aoti: {n_aoti_pass} pass/{n_aoti_fail} fail]"
+        f"aoti: {n_aoti_pass} pass/{n_aoti_fail} fail]",
+        flush=True,
     )
-    return 0 if summary["passed"] else 1
+
+
+def _run_single_op_bindings(
+    *,
+    zigfa: Any,
+    sm_arch: int,
+    op_name: str,
+    family: str,
+    all_cases: list[dict[str, Any]],
+    gpu_stamp: str | None,
+    check_accuracy: bool,
+) -> dict[str, Any]:
+    ref_fn = None
+    if check_accuracy:
+        ref_mod = importlib.import_module(f"tests.torch.reference.{family}")
+        ref_fn = getattr(ref_mod, f"ref_{op_name}")
+
+    for c in all_cases:
+        c["family"] = family
+
+    summary: dict[str, Any] = {
+        "op": op_name,
+        "family": family,
+        "gpu_stamp": gpu_stamp,
+        "sm_arch": sm_arch,
+        "eager": [],
+        "compile": [],
+        "aoti": [],
+        "passed": True,
+    }
+
+    if zigfa.workspace_bytes() != 0:
+        raise AssertionError(f"default zigfa.workspace_bytes() must be 0, got {zigfa.workspace_bytes()}")
+
+    eligible: list[dict[str, Any]] = []
+    for case in all_cases:
+        min_sm = int(case.get("min_sm_arch", 80))
+        max_sm = int(case.get("max_sm_arch", 999))
+        if sm_arch < min_sm or sm_arch > max_sm:
+            summary["eager"].append(
+                {"case_id": str(case["id"]), "status": "skipped", "reason": f"sm_{sm_arch} outside [{min_sm},{max_sm}]"}
+            )
+        else:
+            eligible.append(case)
+
+    compile_ids = {str(c["id"]) for c in _select_compile_cases(eligible)}
+
+    def _may_require_ws_at_zero(op: str, inp: dict[str, Any], ospecs: dict[str, dict[str, Any]]) -> bool:
+        if op == "gemm_glu_quantize":
+            return True
+        if op == "gemm_mxfp8_qk_rms_norm_rope":
+            return not _is_requested_output(ospecs, "z_out")
+        if op == "glu_quantize":
+            return int(inp.get("format", 0)) == 3
+        if op == "attn_fwd":
+            return sm_arch == 90
+        return False
+
+    try:
+        # 1. Eager (+ representative torch.compile(fullgraph=True, dynamic=True, cpp_wrapper=True)).
+        for case in eligible:
+            case_id = str(case["id"])
+            out_specs = _normalize_out_specs(case.get("outputs"))
+            is_cpu_case = op_name == "randn" and bool((out_specs.get("out") or {}).get("is_cpu", False))
+            exec_dev = "cpu" if is_cpu_case else "cuda"
+            try:
+                zigfa.set_workspace(None)
+                inputs = build_case_inputs(op_name, case, device=exec_dev)
+
+                # First verify strict 0-byte workspace behavior.
+                ws0_outputs: tuple[Tensor, ...] | None = None
+                try:
+                    ws0_outputs = _defined(_invoke_public_op(zigfa, op_name, inputs, out_specs), case)
+                    _check_outputs_finite(op_name, ws0_outputs, case)
+                except RuntimeError as ws0_exc:
+                    if not (_may_require_ws_at_zero(op_name, inputs, out_specs) and "WorkspaceRequired" in str(ws0_exc)):
+                        raise
+
+                # Next verify with explicit 32 MiB cuBLAS-style workspace.
+                if not is_cpu_case:
+                    zigfa.allocate_workspace(32 * 1024 * 1024)
+                eager_outputs = _defined(_invoke_public_op(zigfa, op_name, inputs, out_specs), case)
+                _check_outputs_finite(op_name, eager_outputs, case)
+                if ws0_outputs is not None:
+                    _ws_outputs_match(ws0_outputs, eager_outputs, case, f"ws0_vs_ws32m({op_name}/{case_id})")
+
+                if check_accuracy and ref_fn is not None and op_name not in ("attn_bwd", "inter_seq_attn_bwd"):
+                    with torch.no_grad():
+                        ref_dict = _call_ref_fn(ref_fn, inputs, out_specs, case["schema"])
+                        ref_tensors = tuple(ref_dict[k] for k in case["schema"])
+                    _outputs_match(eager_outputs, ref_tensors, f"accuracy({op_name}/{case_id})")
+
+                summary["eager"].append(
+                    {
+                        "case_id": case_id,
+                        "status": "passed",
+                        "shapes": [list(t.shape) for t in eager_outputs],
+                        "dtypes": [str(t.dtype) for t in eager_outputs],
+                    }
+                )
+
+                if case_id in compile_ids and not is_cpu_case:
+                    try:
+                        if family in ("moe", "norm"):
+                            stream = torch.cuda.Stream()
+                            stream.wait_stream(torch.cuda.current_stream())
+                            with torch.cuda.stream(stream):
+                                warm = _invoke_public_op(zigfa, op_name, inputs, out_specs)
+                                graph = torch.cuda.CUDAGraph()
+                                with torch.cuda.graph(graph, stream=stream):
+                                    captured = _invoke_public_op(zigfa, op_name, inputs, out_specs)
+                                graph.replay()
+                            torch.cuda.current_stream().wait_stream(stream)
+                            _outputs_match(_defined(warm, case), eager_outputs, f"stream({case_id})")
+                            _outputs_match(_defined(captured, case), eager_outputs, f"graph({case_id})")
+                        _run_compile_check(zigfa, op_name, case, inputs, out_specs, eager_outputs)
+                        if ws0_outputs is not None:
+                            zigfa.set_workspace(None)
+                            _run_compile_check(zigfa, op_name, case, inputs, out_specs, ws0_outputs)
+                        summary["compile"].append({"case_id": case_id, "status": "passed"})
+                    except Exception as exc:
+                        summary["passed"] = False
+                        summary["compile"].append(
+                            {"case_id": case_id, "status": "failed", "error": f"{type(exc).__name__}: {exc}"}
+                        )
+                        print(f"  FAIL compile {op_name}/{case_id}: {exc}", file=sys.stderr, flush=True)
+                        traceback.print_exc(file=sys.stderr)
+            except Exception as exc:
+                summary["passed"] = False
+                summary["eager"].append(
+                    {"case_id": case_id, "status": "failed", "error": f"{type(exc).__name__}: {exc}"}
+                )
+                print(f"  FAIL eager {op_name}/{case_id}: {exc}", file=sys.stderr, flush=True)
+                traceback.print_exc(file=sys.stderr)
+            finally:
+                if torch.cuda.is_available():
+                    torch.cuda.synchronize()
+
+        zigfa.allocate_workspace(32 * 1024 * 1024)
+        try:
+            if op_name == "combine_tokens_bf16":
+                from .compositions import check_moe
+
+                check_moe(zigfa, _routing, sm_arch >= 89)
+            if op_name == "rms_norm_varlen" and sm_arch >= 89:
+                from .compositions import check_norm
+
+                check_norm(zigfa)
+        except Exception as exc:
+            summary["passed"] = False
+            summary["error"] = f"compositions({op_name}): {type(exc).__name__}: {exc}"
+            print(f"  FAIL compositions {op_name}: {exc}", file=sys.stderr, flush=True)
+            traceback.print_exc(file=sys.stderr)
+
+        # 2. Grouped AOTInductor (`torch.export` + `aoti_compile_and_package` + `aoti_load_package`).
+        groups: dict[str, list[dict[str, Any]]] = {}
+        for case in eligible:
+            grp = case.get("dynamic_group")
+            if grp:
+                groups.setdefault(str(grp), []).append(case)
+
+        for grp_name, grp_cases in groups.items():
+            if len(grp_cases) < 2:
+                continue
+            try:
+                res = _run_grouped_aoti_check(zigfa, op_name, grp_name, grp_cases)
+                summary["aoti"].append(res)
+            except Exception as exc:
+                summary["passed"] = False
+                summary["aoti"].append(
+                    {"group": grp_name, "status": "failed", "error": f"{type(exc).__name__}: {exc}"}
+                )
+                print(f"  FAIL aoti {op_name}/{grp_name}: {exc}", file=sys.stderr, flush=True)
+                traceback.print_exc(file=sys.stderr)
+            finally:
+                if torch.cuda.is_available():
+                    torch.cuda.synchronize()
+    finally:
+        zigfa.set_workspace(None)
+
+    return summary
+
+
+def _run_sharded_binding_workers(
+    pending_items: list[dict[str, Any]],
+    gpu_ids: list[str],
+    *,
+    cubins_dir: str | None,
+    lock_file: str | None,
+    gpu_stamp: str | None,
+    case_filter: str | None,
+    check_accuracy: bool,
+    cache_dir: str | None,
+    force: bool,
+) -> tuple[dict[str, dict[str, Any]], bool]:
+    num_workers = min(len(gpu_ids), len(pending_items))
+    shards: list[list[dict[str, Any]]] = [[] for _ in range(num_workers)]
+    for idx, item in enumerate(pending_items):
+        shards[idx % num_workers].append(item)
+
+    results_by_op: dict[str, dict[str, Any]] = {}
+    all_ok = True
+    with _make_temp_dir(prefix="zigfa_torch_shards_") as td:
+        procs: list[tuple[str, Path, subprocess.Popen[bytes]]] = []
+        for idx, shard_items in enumerate(shards):
+            if not shard_items:
+                continue
+            shard_out = Path(td) / f"worker_{idx}.json"
+            cmd = [sys.executable, "-m", "tests.torch", "test-bindings", "--worker", f"--out={shard_out}"]
+            for item in shard_items:
+                cmd.append(f"--op={item['op_name']}")
+                cmd.append(f"--cases={item['cases_path']}")
+                if item["op_cubins_dir"]:
+                    cmd.append(f"--op-cubins={item['op_cubins_dir']}")
+            if cubins_dir:
+                cmd.append(f"--cubins={cubins_dir}")
+            if lock_file:
+                cmd.append(f"--lock-file={lock_file}.gpu{idx}")
+            if gpu_stamp:
+                cmd.append(f"--gpu-stamp={gpu_stamp}")
+            if case_filter:
+                cmd.append(f"--filter={case_filter}")
+            if check_accuracy:
+                cmd.append("--check-accuracy")
+            if cache_dir:
+                cmd.append(f"--cache-dir={cache_dir}")
+            if force:
+                cmd.append("--force")
+            env = dict(os.environ)
+            env["CUDA_VISIBLE_DEVICES"] = gpu_ids[idx]
+            procs.append((gpu_ids[idx], shard_out, subprocess.Popen(cmd, env=env)))
+
+        for gpu_id, shard_out, proc in procs:
+            code = proc.wait()
+            if code != 0:
+                all_ok = False
+                print(f"test-bindings worker on GPU {gpu_id} exited with {code}", file=sys.stderr, flush=True)
+            if shard_out.is_file():
+                with open(shard_out, "r", encoding="utf-8") as f:
+                    payload = json.load(f)
+                if isinstance(payload, dict) and "ops" in payload and isinstance(payload["ops"], list):
+                    for s in payload["ops"]:
+                        results_by_op[str(s["op"])] = s
+                elif isinstance(payload, dict) and "op" in payload:
+                    results_by_op[str(payload["op"])] = payload
+    return results_by_op, all_ok
+
+
+def run_test_bindings(
+    *,
+    op_name: str | list[str],
+    cases_path: str | list[str],
+    out_path: str | None = None,
+    cubins_dir: str | None = None,
+    op_cubins_dirs: list[str] | None = None,
+    lock_file: str | None = None,
+    gpu_stamp: str | None = None,
+    case_filter: str | None = None,
+    check_accuracy: bool = False,
+    cache_dir: str | None = None,
+    force: bool = False,
+    worker: bool = False,
+) -> int:
+    t0 = time.monotonic()
+    configure_cubin_dir(cubins_dir)
+
+    op_names = [op_name] if isinstance(op_name, str) else list(op_name)
+    cases_paths = [cases_path] if isinstance(cases_path, str) else list(cases_path)
+    if len(cases_paths) == 1 and len(op_names) > 1:
+        cases_paths = cases_paths * len(op_names)
+    elif len(cases_paths) != len(op_names):
+        raise ValueError(f"--cases count ({len(cases_paths)}) must be 1 or match --op count ({len(op_names)})")
+
+    if op_cubins_dirs is None:
+        resolved_op_cubins: list[str | None] = [cubins_dir] * len(op_names)
+    elif len(op_cubins_dirs) == len(op_names):
+        resolved_op_cubins = list(op_cubins_dirs)
+    else:
+        raise ValueError(
+            f"--op-cubins count ({len(op_cubins_dirs)}) must match --op count ({len(op_names)})"
+        )
+
+    loaded_files: dict[str, list[dict[str, Any]]] = {}
+    items: list[dict[str, Any]] = []
+    for name, cpath, op_cdir in zip(op_names, cases_paths, resolved_op_cubins):
+        blocks = loaded_files.get(cpath)
+        if blocks is None:
+            blocks = _load_cases_payload(cpath)
+            loaded_files[cpath] = blocks
+        block = next((b for b in blocks if str(b["op"]) == name), None)
+        if block is None:
+            raise ValueError(f"Op {name!r} not found in {cpath!r}")
+        family = str(block["family"])
+        all_cases = [
+            c for c in block.get("cases", [])
+            if not case_filter or case_filter in str(c["id"]) or case_filter in name
+        ]
+        items.append(
+            {
+                "op_name": name,
+                "family": family,
+                "cases_path": cpath,
+                "op_cubins_dir": op_cdir,
+                "all_cases": all_cases,
+            }
+        )
+
+    cache_root = Path(cache_dir) if cache_dir else None
+    if cache_root is not None:
+        cache_root.mkdir(parents=True, exist_ok=True)
+    effective_stamp = gpu_stamp or _default_gpu_stamp()
+
+    file_memo: dict[Path, str] = {}
+    dir_memo: dict[tuple[Path, str], str] = {}
+    results_by_op: dict[str, dict[str, Any]] = {}
+    pending_items: list[dict[str, Any]] = []
+    n_cached = 0
+
+    for item in items:
+        cache_key = None
+        if cache_root is not None:
+            cache_key = _bindings_op_cache_key(
+                op_name=item["op_name"],
+                family=item["family"],
+                all_cases=item["all_cases"],
+                op_cubins_dir=item["op_cubins_dir"],
+                gpu_stamp=effective_stamp,
+                case_filter=case_filter,
+                check_accuracy=check_accuracy,
+                file_memo=file_memo,
+                dir_memo=dir_memo,
+            )
+            item["cache_key"] = cache_key
+            cache_file = cache_root / f"{cache_key}.json"
+            if not force and cache_file.is_file():
+                try:
+                    with open(cache_file, "r", encoding="utf-8") as f:
+                        cached_summary = json.load(f)
+                    if isinstance(cached_summary, dict) and cached_summary.get("passed") is True:
+                        results_by_op[item["op_name"]] = cached_summary
+                        n_cached += 1
+                        _print_op_binding_summary(item["op_name"], cached_summary, cached=True)
+                        continue
+                except (OSError, ValueError):
+                    pass
+        pending_items.append(item)
+
+    workers_ok = True
+    if pending_items:
+        gpu_ids = _visible_gpu_ids()
+        if not worker and len(gpu_ids) > 1 and len(pending_items) > 1:
+            worker_results, workers_ok = _run_sharded_binding_workers(
+                pending_items,
+                gpu_ids,
+                cubins_dir=cubins_dir,
+                lock_file=lock_file,
+                gpu_stamp=gpu_stamp,
+                case_filter=case_filter,
+                check_accuracy=check_accuracy,
+                cache_dir=cache_dir,
+                force=force,
+            )
+            results_by_op.update(worker_results)
+        else:
+            with gpu_lock(lock_file):
+                sm_arch = _cuda_sm_arch()
+                if sm_arch is None:
+                    for item in pending_items:
+                        summary = {
+                            "op": item["op_name"],
+                            "family": item["family"],
+                            "gpu_stamp": gpu_stamp,
+                            "sm_arch": None,
+                            "eager": [],
+                            "compile": [],
+                            "aoti": [],
+                            "passed": False,
+                            "error": "CUDA device unavailable",
+                        }
+                        results_by_op[item["op_name"]] = summary
+                        print(f"test-bindings({item['op_name']}): FAIL (CUDA unavailable)", file=sys.stderr, flush=True)
+                    workers_ok = False
+                else:
+                    zigfa = _import_zigfa()
+                    for item in pending_items:
+                        summary = _run_single_op_bindings(
+                            zigfa=zigfa,
+                            sm_arch=sm_arch,
+                            op_name=item["op_name"],
+                            family=item["family"],
+                            all_cases=item["all_cases"],
+                            gpu_stamp=gpu_stamp,
+                            check_accuracy=check_accuracy,
+                        )
+                        results_by_op[item["op_name"]] = summary
+                        if summary["passed"] and cache_root is not None and item.get("cache_key"):
+                            _atomic_write_json(cache_root / f"{item['cache_key']}.json", summary)
+                        _print_op_binding_summary(item["op_name"], summary, cached=False)
+                        torch._dynamo.reset()
+                        if torch.cuda.is_available():
+                            torch.cuda.synchronize()
+                            torch.cuda.empty_cache()
+
+    ordered_summaries: list[dict[str, Any]] = []
+    for item in items:
+        s = results_by_op.get(item["op_name"])
+        if s is None:
+            s = {
+                "op": item["op_name"],
+                "family": item["family"],
+                "gpu_stamp": gpu_stamp,
+                "sm_arch": None,
+                "eager": [],
+                "compile": [],
+                "aoti": [],
+                "passed": False,
+                "error": "missing worker summary",
+            }
+        ordered_summaries.append(s)
+
+    all_passed = workers_ok and all(bool(s.get("passed")) for s in ordered_summaries)
+
+    if out_path:
+        if len(ordered_summaries) == 1:
+            _atomic_write_json(Path(out_path), ordered_summaries[0])
+        else:
+            _atomic_write_json(
+                Path(out_path),
+                {
+                    "gpu_stamp": gpu_stamp,
+                    "passed": all_passed,
+                    "ops": ordered_summaries,
+                },
+            )
+
+    if len(ordered_summaries) > 1:
+        elapsed = time.monotonic() - t0
+        n_pass = sum(1 for s in ordered_summaries if s.get("passed"))
+        n_fail = len(ordered_summaries) - n_pass
+        print(
+            f"test-bindings batch: {n_pass}/{len(ordered_summaries)} passed "
+            f"({n_cached} cached, {len(pending_items)} ran, {n_fail} failed) in {elapsed:.1f}s",
+            flush=True,
+        )
+
+    return 0 if all_passed else 1
 
 
 # ============================================================================
