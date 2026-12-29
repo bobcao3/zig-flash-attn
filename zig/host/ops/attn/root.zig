@@ -1,7 +1,6 @@
 const std = @import("std");
 const host = @import("host");
-const types = host.device_table;
-const bind = host.layout;
+const dt = host.device_table;
 const configs = @import("configs");
 const ops = configs.device_module;
 const kernel_abi = configs.kernel_abi;
@@ -20,14 +19,14 @@ pub const InterSeqAttnBwdParams = @import("inter_seq.zig").InterSeqAttnBwdParams
 pub const Strides3 = struct { b: u64, r: u64, h: u64 };
 pub const LseStrides = struct { b: u64, h: u64 };
 
-pub fn tensorStrides3(dl: *const bind.DLTensor, varlen: bool) Strides3 {
+pub fn tensorStrides3(dl: *const host.DLTensor, varlen: bool) Strides3 {
     if (varlen) {
         return .{ .b = 0, .r = dl.stride(0), .h = dl.stride(1) };
     }
     return .{ .b = dl.stride(0), .r = dl.stride(1), .h = dl.stride(2) };
 }
 
-pub fn lseStrides(dl: *const bind.DLTensor, varlen: bool) LseStrides {
+pub fn lseStrides(dl: *const host.DLTensor, varlen: bool) LseStrides {
     if (varlen) {
         return .{ .b = 0, .h = dl.stride(0) };
     }
@@ -44,7 +43,7 @@ pub fn accumStrides(batch_seq: u32, accum_rows: u64, head_dim: u32, varlen: bool
 
 pub fn encodeAttnMap(
     ctx: host.Context,
-    dl: *const bind.DLTensor,
+    dl: *const host.DLTensor,
     varlen: bool,
     box_cols: u32,
     box_heads: u32,
@@ -74,13 +73,13 @@ pub fn encodeAttnMap(
 }
 
 pub fn rowBlocks(rows: u32, batch: u32, blk: u32, varlen: bool, sched_meta: bool) u32 {
-    if (!varlen or sched_meta) return types.ceilDiv(rows, blk);
+    if (!varlen or sched_meta) return dt.ceilDiv(rows, blk);
     return selection.varlenBlocks(rows, batch, blk);
 }
 
 pub fn launchPrepareVarlen(
     mod_idx: u16,
-    comptime kind: types.AttnKernelKind,
+    comptime kind: dt.AttnKernelKind,
     table_ptr: u64,
     cu_seqlens_ptr: u64,
     cu_seqlens_other_ptr: u64,
@@ -90,22 +89,17 @@ pub fn launchPrepareVarlen(
 ) !void {
     if (num_block == 0) return;
 
-    const p_table = table_ptr;
-    const p_cu = cu_seqlens_ptr;
-    const p_other = cu_seqlens_other_ptr;
-    const p_nb = num_batch;
-    const p_nblk = num_block;
-    const cfg: types.LaunchConfig = .{
-        .grid = .{ types.ceilDiv(num_block, 1024), 1, 1 },
+    const cfg: dt.LaunchConfig = .{
+        .grid = .{ dt.ceilDiv(num_block, 1024), 1, 1 },
         .block = .{ 1024, 1, 1 },
         .pdl = false,
     };
     try submit(ctx, mod_idx, kind, cfg, .{
-        .scheduler_metadata = p_table,
-        .cu_seqlens = p_cu,
-        .cu_seqlens_other = p_other,
-        .num_batch = p_nb,
-        .num_block = p_nblk,
+        .scheduler_metadata = table_ptr,
+        .cu_seqlens = cu_seqlens_ptr,
+        .cu_seqlens_other = cu_seqlens_other_ptr,
+        .num_batch = num_batch,
+        .num_block = num_block,
     });
 }
 
@@ -117,22 +111,20 @@ pub fn launchBwdClear(
 ) !void {
     if (chunks == 0) return;
 
-    const p_acc = accum_ptr;
-    const p_chunks = chunks;
     try submit(ctx, mod_idx, .bwd_clear, .{
         .grid = .{ 512, 1, 1 },
         .block = .{ 256, 1, 1 },
     }, .{
-        .accumulator = p_acc,
-        .chunks = p_chunks,
+        .accumulator = accum_ptr,
+        .chunks = chunks,
     });
 }
 
 pub fn launchBwdPreprocess(
     mod_idx: u16,
-    out_dl: *const bind.DLTensor,
-    dout_dl: *const bind.DLTensor,
-    lse_dl: *const bind.DLTensor,
+    out_dl: *const host.DLTensor,
+    dout_dl: *const host.DLTensor,
+    lse_dl: *const host.DLTensor,
     lse_log2_ptr: u64,
     dpsum_ptr: u64,
     pivot_sum_ptr: u64,
@@ -151,63 +143,39 @@ pub fn launchBwdPreprocess(
     pdl: bool,
     ctx: host.Context,
 ) !void {
-    const p_o = out_dl.addr();
-    const p_do = dout_dl.addr();
-    const p_lse = lse_dl.addr();
-    const p_lse2 = lse_log2_ptr;
-    const p_dpsum = dpsum_ptr;
-    const p_psum = pivot_sum_ptr;
-    const p_pkey = pivot_key_ptr;
-    const p_dqa = dq_accum_ptr;
-    const p_cu_q = cu_q_ptr;
-    const p_sq = seqlen_q;
     const o_st = tensorStrides3(out_dl, varlen);
     const do_st = tensorStrides3(dout_dl, varlen);
     const l_st = lseStrides(lse_dl, varlen);
-    const o_b = o_st.b;
-    const o_r = o_st.r;
-    const o_h = o_st.h;
-    const do_b = do_st.b;
-    const do_r = do_st.r;
-    const do_h = do_st.h;
-    const l_b = l_st.b;
-    const l_h = l_st.h;
-    const dqa_b = dq_accum_st.b;
-    const dqa_r = dq_accum_st.r;
-    const dqa_h = dq_accum_st.h;
-    const p_nb = num_batch;
-    const p_dks = dk_states_ptr;
-    const p_dksc = dk_state_chunks;
 
     try submit(ctx, mod_idx, .bwd_preprocess, .{
         .grid = .{ grid_x, num_head, grid_z },
         .block = .{ 256, 1, 1 },
         .pdl = pdl,
     }, .{
-        .o = p_o,
-        .do = p_do,
-        .lse = p_lse,
-        .lse_log2 = p_lse2,
-        .dpsum = p_dpsum,
-        .pivot_sum = p_psum,
-        .pivot_key = p_pkey,
-        .dq_accum = p_dqa,
-        .cu_seqlens_q = p_cu_q,
-        .seqlen_q = p_sq,
-        .o_batch_stride = o_b,
-        .o_row_stride = o_r,
-        .o_head_stride = o_h,
-        .do_batch_stride = do_b,
-        .do_row_stride = do_r,
-        .do_head_stride = do_h,
-        .lse_batch_stride = l_b,
-        .lse_head_stride = l_h,
-        .dq_accum_batch_stride = dqa_b,
-        .dq_accum_row_stride = dqa_r,
-        .dq_accum_head_stride = dqa_h,
-        .num_batch = p_nb,
-        .dk_states = p_dks,
-        .dk_state_chunks = p_dksc,
+        .o = out_dl.addr(),
+        .do = dout_dl.addr(),
+        .lse = lse_dl.addr(),
+        .lse_log2 = lse_log2_ptr,
+        .dpsum = dpsum_ptr,
+        .pivot_sum = pivot_sum_ptr,
+        .pivot_key = pivot_key_ptr,
+        .dq_accum = dq_accum_ptr,
+        .cu_seqlens_q = cu_q_ptr,
+        .seqlen_q = seqlen_q,
+        .o_batch_stride = o_st.b,
+        .o_row_stride = o_st.r,
+        .o_head_stride = o_st.h,
+        .do_batch_stride = do_st.b,
+        .do_row_stride = do_st.r,
+        .do_head_stride = do_st.h,
+        .lse_batch_stride = l_st.b,
+        .lse_head_stride = l_st.h,
+        .dq_accum_batch_stride = dq_accum_st.b,
+        .dq_accum_row_stride = dq_accum_st.r,
+        .dq_accum_head_stride = dq_accum_st.h,
+        .num_batch = num_batch,
+        .dk_states = dk_states_ptr,
+        .dk_state_chunks = dk_state_chunks,
     });
 }
 
@@ -238,72 +206,41 @@ pub fn launchBwdPostprocess(
     pdl: bool,
     ctx: host.Context,
 ) !void {
-    const p_dqa = dq_accum_ptr;
-    const p_dq = dq_ptr;
-    const p_psum = pivot_sum_ptr;
-    const p_pkey = pivot_key_ptr;
-    const p_q = q_ptr;
-    const p_k = k_ptr;
-    const p_dka = dk_accum_ptr;
-    const p_dks = dk_states_ptr;
-    const p_cu_q = cu_q_ptr;
-    const p_sq = seqlen_q;
-    const p_qpk = qhead_per_kvhead;
-    const p_scale = softmax_scale;
-    const dqa_b = dqa_st.b;
-    const dqa_r = dqa_st.r;
-    const dqa_h = dqa_st.h;
-    const dq_b = dq_st.b;
-    const dq_r = dq_st.r;
-    const dq_h = dq_st.h;
-    const q_b = q_st.b;
-    const q_r = q_st.r;
-    const q_h = q_st.h;
-    const k_b = k_st.b;
-    const k_r = k_st.r;
-    const k_h = k_st.h;
-    const dka_b = dka_st.b;
-    const dka_r = dka_st.r;
-    const dka_h = dka_st.h;
-    const l_b = l_st.b;
-    const l_h = l_st.h;
-    const p_nb = num_batch;
-
     try submit(ctx, mod_idx, .bwd_postprocess, .{
         .grid = .{ grid_x, grid_y, grid_z },
         .block = .{ 256, 1, 1 },
         .pdl = pdl,
     }, .{
-        .dq_accum = p_dqa,
-        .dq = p_dq,
-        .pivot_sum = p_psum,
-        .pivot_key = p_pkey,
-        .q = p_q,
-        .k = p_k,
-        .dk_accum = p_dka,
-        .dk_states = p_dks,
-        .cu_seqlens_q = p_cu_q,
-        .seqlen_q = p_sq,
-        .qhead_per_kvhead = p_qpk,
-        .softmax_scale = p_scale,
-        .dq_accum_batch_stride = dqa_b,
-        .dq_accum_row_stride = dqa_r,
-        .dq_accum_head_stride = dqa_h,
-        .dq_batch_stride = dq_b,
-        .dq_row_stride = dq_r,
-        .dq_head_stride = dq_h,
-        .q_batch_stride = q_b,
-        .q_row_stride = q_r,
-        .q_head_stride = q_h,
-        .k_batch_stride = k_b,
-        .k_row_stride = k_r,
-        .k_head_stride = k_h,
-        .dk_accum_batch_stride = dka_b,
-        .dk_accum_row_stride = dka_r,
-        .dk_accum_head_stride = dka_h,
-        .lse_batch_stride = l_b,
-        .lse_head_stride = l_h,
-        .num_batch = p_nb,
+        .dq_accum = dq_accum_ptr,
+        .dq = dq_ptr,
+        .pivot_sum = pivot_sum_ptr,
+        .pivot_key = pivot_key_ptr,
+        .q = q_ptr,
+        .k = k_ptr,
+        .dk_accum = dk_accum_ptr,
+        .dk_states = dk_states_ptr,
+        .cu_seqlens_q = cu_q_ptr,
+        .seqlen_q = seqlen_q,
+        .qhead_per_kvhead = qhead_per_kvhead,
+        .softmax_scale = softmax_scale,
+        .dq_accum_batch_stride = dqa_st.b,
+        .dq_accum_row_stride = dqa_st.r,
+        .dq_accum_head_stride = dqa_st.h,
+        .dq_batch_stride = dq_st.b,
+        .dq_row_stride = dq_st.r,
+        .dq_head_stride = dq_st.h,
+        .q_batch_stride = q_st.b,
+        .q_row_stride = q_st.r,
+        .q_head_stride = q_st.h,
+        .k_batch_stride = k_st.b,
+        .k_row_stride = k_st.r,
+        .k_head_stride = k_st.h,
+        .dk_accum_batch_stride = dka_st.b,
+        .dk_accum_row_stride = dka_st.r,
+        .dk_accum_head_stride = dka_st.h,
+        .lse_batch_stride = l_st.b,
+        .lse_head_stride = l_st.h,
+        .num_batch = num_batch,
     });
 }
 
@@ -311,7 +248,7 @@ pub fn launchBwdFixDk(
     mod_idx: u16,
     dk_accum_ptr: u64,
     dk_states_ptr: u64,
-    dk_dl: *const bind.DLTensor,
+    dk_dl: *const host.DLTensor,
     num_head_kv: u32,
     accum_rows: u32,
     batch_rows: u32,
@@ -324,34 +261,25 @@ pub fn launchBwdFixDk(
     const chunks = @as(u64, rows) * (head_dim / 8);
     const dev = ctx.device();
     const max_blocks: u64 = @max(@as(u64, 1), @as(u64, dev.sm_count) * 2);
-    const blocks: u32 = @intCast(@min(types.ceilDiv(chunks, 256), max_blocks));
+    const blocks: u32 = @intCast(@min(dt.ceilDiv(chunks, 256), max_blocks));
     if (blocks == 0) return;
 
     const dk_st = tensorStrides3(dk_dl, varlen);
-    const p_dka = dk_accum_ptr;
-    const p_dks = dk_states_ptr;
-    const p_dk = dk_dl.addr();
-    const p_rows = rows;
-    const p_ar = accum_rows;
-    const p_br = batch_rows;
-    const dk_b = dk_st.b;
-    const dk_r = dk_st.r;
-    const dk_h = dk_st.h;
 
     try submit(ctx, mod_idx, .bwd_fix_dk, .{
         .grid = .{ blocks, 1, 1 },
         .block = .{ 256, 1, 1 },
         .pdl = pdl,
     }, .{
-        .dk_accum = p_dka,
-        .dk_states = p_dks,
-        .dk = p_dk,
-        .rows = p_rows,
-        .accumulator_rows = p_ar,
-        .batch_rows = p_br,
-        .dk_batch_stride = dk_b,
-        .dk_row_stride = dk_r,
-        .dk_head_stride = dk_h,
+        .dk_accum = dk_accum_ptr,
+        .dk_states = dk_states_ptr,
+        .dk = dk_dl.addr(),
+        .rows = rows,
+        .accumulator_rows = accum_rows,
+        .batch_rows = batch_rows,
+        .dk_batch_stride = dk_st.b,
+        .dk_row_stride = dk_st.r,
+        .dk_head_stride = dk_st.h,
     });
 }
 
@@ -373,41 +301,27 @@ pub fn launchInterSeqBlockTable(
     packing: u32,
     ctx: host.Context,
 ) !void {
-    const record_ctas: u32 = if (seq_records_ptr != 0) types.ceilDiv(num_seq, 256) else 0;
-    const p_cu_q = cu_q_ptr;
-    const p_cu_k = cu_k_ptr;
-    const p_cvk = cu_vis_k_ptr;
-    const p_vis = vis_bits_ptr;
-    const p_ws = ws_ptr;
-    const p_cap = capacity;
-    const p_ns = num_seq;
-    const p_sc = split_counters_ptr;
-    const p_scc = split_counter_count;
-    const p_sr = seq_records_ptr;
-    const p_win = win_sizes_ptr;
-    const p_wl = wl;
-    const p_wr = wr;
-    const p_pack = packing;
+    const record_ctas: u32 = if (seq_records_ptr != 0) dt.ceilDiv(num_seq, 256) else 0;
 
     try submit(ctx, table_mod_idx, .inter_seq_block_table, .{
         .grid = .{ 1 + record_ctas, 1, 1 },
         .block = .{ 256, 1, 1 },
         .pdl = false,
     }, .{
-        .cu_seqlens_q = p_cu_q,
-        .cu_seqlens_k = p_cu_k,
-        .cu_visible_k = p_cvk,
-        .visibility_bits = p_vis,
-        .workspace = p_ws,
-        .capacity = p_cap,
-        .count = p_ns,
-        .split_counters = p_sc,
-        .split_counter_count = p_scc,
-        .sequence_records = p_sr,
-        .window_sizes = p_win,
-        .window_size_left = p_wl,
-        .window_size_right = p_wr,
-        .packing = p_pack,
+        .cu_seqlens_q = cu_q_ptr,
+        .cu_seqlens_k = cu_k_ptr,
+        .cu_visible_k = cu_vis_k_ptr,
+        .visibility_bits = vis_bits_ptr,
+        .workspace = ws_ptr,
+        .capacity = capacity,
+        .count = num_seq,
+        .split_counters = split_counters_ptr,
+        .split_counter_count = split_counter_count,
+        .sequence_records = seq_records_ptr,
+        .window_sizes = win_sizes_ptr,
+        .window_size_left = wl,
+        .window_size_right = wr,
+        .packing = packing,
     });
 }
 
@@ -422,11 +336,11 @@ pub fn varlenAttnFlops(tq: u64, tk: u64, b: u64, hq: u64, d: u64, wl: i64, wr: i
     return if (wl < 0 and wr == 0) raw / 2 else raw;
 }
 
-pub fn fwdSlot(idx: u16) types.AttnFwdSlot {
-    return @fromBackingInt(types.attn_modules[idx].slots[@backingInt(types.AttnKernelKind.fwd)].?);
+pub fn fwdSlot(idx: u16) dt.AttnFwdSlot {
+    return @fromBackingInt(dt.attn_modules[idx].slots[@backingInt(dt.AttnKernelKind.fwd)].?);
 }
 
-fn matching(comptime Role: types.AttnKernelKind, comptime Args: type) []const type {
+fn matching(comptime Role: dt.AttnKernelKind, comptime Args: type) []const type {
     comptime {
         @setEvalBranchQuota(4000000);
         var list: [configs.attn.modules.len]type = undefined;
@@ -448,10 +362,10 @@ fn matching(comptime Role: types.AttnKernelKind, comptime Args: type) []const ty
         return &result;
     }
 }
-pub fn submit(ctx: host.Context, idx: u16, comptime role: types.AttnKernelKind, cfg: types.LaunchConfig, values: anytype) !void {
-    const id = types.attn_modules[idx].slots[@backingInt(role)] orelse return error.MissingKernel;
+pub fn submit(ctx: host.Context, idx: u16, comptime role: dt.AttnKernelKind, cfg: dt.LaunchConfig, values: anytype) !void {
+    const id = dt.attn_modules[idx].slots[@backingInt(role)] orelse return error.MissingKernel;
     inline for (comptime matching(role, @TypeOf(values))) |C| {
-        if (std.enums.fromInt(types.Slots(C), id)) |slot| {
+        if (std.enums.fromInt(dt.Slots(C), id)) |slot| {
             var args: kernel_abi.HostArgs(C) = undefined;
             inline for (@typeInfo(C).@"struct".field_names) |name| {
                 if (comptime role == .fwd and configs.profiling and std.mem.eql(u8, name, "profiling_buf")) {
@@ -474,7 +388,7 @@ pub const inter_seq_attn_bwd = @import("inter_seq.zig").inter_seq_attn_bwd;
 const test_arches = host.test_arches;
 const test_sm_counts = host.test_sm_counts;
 const DeviceInfo = host.DeviceInfo;
-const HostEval = bind.HostLayoutEvaluator;
+const HostEval = host.HostLayoutEvaluator;
 
 test "multi-arch workspace exact <= bound for all attention ops" {
     const FwdOp = @This().attn_fwd;

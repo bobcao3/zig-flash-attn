@@ -1,7 +1,6 @@
 const std = @import("std");
 const host = @import("host");
-const types = host.device_table;
-const bind = host.layout;
+const dt = host.device_table;
 const selection = @import("root.zig").selection;
 const gemmFp8PlanIsSplitK = @import("root.zig").gemmFp8PlanIsSplitK;
 const requireWorkspaceSlice = @import("root.zig").requireWorkspaceSlice;
@@ -13,25 +12,25 @@ const launchProduct = @import("root.zig").launchProduct;
 const workspaceBytes = @import("root.zig").workspaceBytes;
 
 pub const GemmMxfp8Params = struct {
-    a: bind.Tensor,
-    b: bind.Tensor,
-    a_scale: bind.Tensor,
-    b_scale: bind.Tensor,
-    bias: ?bind.Tensor,
-    residual: ?bind.Tensor,
-    low: ?bind.Tensor,
-    up: ?bind.Tensor,
+    a: host.Tensor,
+    b: host.Tensor,
+    a_scale: host.Tensor,
+    b_scale: host.Tensor,
+    bias: ?host.Tensor,
+    residual: ?host.Tensor,
+    low: ?host.Tensor,
+    up: ?host.Tensor,
     transpose_a: bool,
     fast_accum: bool,
-    out: bind.MutTensor,
-    workspace: ?bind.MutTensor,
+    out: host.MutTensor,
+    workspace: ?host.MutTensor,
 };
 
 pub const gemm_mxfp8 = struct {
     pub const Params = GemmMxfp8Params;
     pub const layout_branches = .{
-        .transpose_a = bind.LayoutBranch.bool_values,
-        .out = bind.LayoutBranch.last_extent_override,
+        .transpose_a = host.LayoutBranch.bool_values,
+        .out = host.LayoutBranch.last_extent_override,
     };
 
     const Request = struct {
@@ -47,19 +46,19 @@ pub const gemm_mxfp8 = struct {
         fast: bool,
         budget: u64,
     };
-    fn select(dev: types.DeviceInfo, req: Request) !selection.GemmFp8Plan {
+    fn select(dev: dt.DeviceInfo, req: Request) !selection.GemmFp8Plan {
         return selection.selectGemmFp8(dev, req.format, req.m, req.n, req.padded_n, req.k, req.bias, req.residual, req.low_rank, req.transpose, req.fast, req.budget);
     }
     pub const Workspace = struct {
-        pub fn exactBytes(dev: bind.DeviceInfo, w: anytype) !u64 {
+        pub fn exactBytes(dev: host.DeviceInfo, w: anytype) !u64 {
             if (w.m == 0 or w.n == 0 or w.k == 0) return 0;
 
             return workspaceBytes(select(dev, .{
                 .format = .mxfp8,
-                .m = try types.toU32(w.m),
-                .n = try types.toU32(w.n),
-                .padded_n = try types.toU32(w.padded_n),
-                .k = try types.toU32(w.k),
+                .m = try dt.toU32(w.m),
+                .n = try dt.toU32(w.n),
+                .padded_n = try dt.toU32(w.padded_n),
+                .k = try dt.toU32(w.k),
                 .bias = w.args.bias != null,
                 .residual = w.args.residual != null,
                 .low_rank = w.args.low != null and w.args.up != null,
@@ -70,14 +69,14 @@ pub const gemm_mxfp8 = struct {
         }
 
         pub fn boundBytes(eval: anytype, w: anytype) @TypeOf(eval.*).Extent {
-            return bind.gemmFp8WorkspaceBoundBytes(eval, w.m, w.padded_n);
+            return @import("root.zig").gemmFp8WorkspaceBoundBytes(eval, w.m, w.padded_n);
         }
     };
 
     pub fn layouts(
         eval: anytype,
-        args: bind.OutputLayoutArgs(@TypeOf(eval.*), Params),
-    ) !bind.OutputLayouts(@TypeOf(eval.*), Params) {
+        args: host.LayoutArgs(@TypeOf(eval.*), Params),
+    ) !host.LayoutResults(@TypeOf(eval.*), Params) {
         try eval.requireCuda(args.a);
         try eval.requireSameCudaDevice(args.a, args.b);
         try eval.requireSameCudaDevice(args.a, args.a_scale);
@@ -121,20 +120,20 @@ pub const gemm_mxfp8 = struct {
         };
     }
 
-    pub fn workCounts(p: Params) bind.WorkCounts {
-        const m = if (p.transpose_a) bind.lastAxisDL(p.a.dl) else bind.leadingAxisProductDL(p.a.dl);
-        const k = if (p.transpose_a) bind.leadingAxisProductDL(p.a.dl) else bind.lastAxisDL(p.a.dl);
-        const n = bind.lastAxisDL(p.out.dl);
+    pub fn workCounts(p: Params) host.WorkCounts {
+        const m = if (p.transpose_a) host.layout.lastAxisDL(p.a.dl) else host.layout.leadingAxisProductDL(p.a.dl);
+        const k = if (p.transpose_a) host.layout.leadingAxisProductDL(p.a.dl) else host.layout.lastAxisDL(p.a.dl);
+        const n = host.layout.lastAxisDL(p.out.dl);
         const lr_flops: u64 = if (p.low != null and p.up != null)
-            2 * m * n * bind.lastAxisDL(p.low.?.dl)
+            2 * m * n * host.layout.lastAxisDL(p.low.?.dl)
         else
             0;
         const read_bytes = p.a.dl.nbytes() + p.b.dl.nbytes() +
             p.a_scale.dl.nbytes() + p.b_scale.dl.nbytes() +
-            bind.optionalBytesDL(p.bias) +
-            bind.optionalBytesDL(p.residual) +
-            bind.optionalBytesDL(p.low) +
-            bind.optionalBytesDL(p.up);
+            host.layout.optionalBytesDL(p.bias) +
+            host.layout.optionalBytesDL(p.residual) +
+            host.layout.optionalBytesDL(p.low) +
+            host.layout.optionalBytesDL(p.up);
         return .{
             .flop_count = 2 * m * n * k + lr_flops,
             .read_bytes = read_bytes,
@@ -143,7 +142,7 @@ pub const gemm_mxfp8 = struct {
         };
     }
 
-    pub fn isSplitK(dev: bind.DeviceInfo, p: Params, max_workspace_bytes: u64) bool {
+    pub fn isSplitK(dev: host.DeviceInfo, p: Params, max_workspace_bytes: u64) bool {
         if (p.transpose_a) return false;
         const m = prodLeadingDims(p.a.dl);
         const k = lastDim(p.a.dl);
@@ -203,8 +202,7 @@ pub const gemm_mxfp8 = struct {
     pub fn run(ctx: host.Context, p: Params, exec: Exec) !void {
         const choice = exec.choice;
         const ws = exec.ws;
-        const dev = ctx.device();
-        return launchProduct(dev, choice, .{
+        return launchProduct(choice, .{
             .a = p.a,
             .b = p.b,
             .a_scale = p.a_scale,

@@ -1,7 +1,6 @@
 const std = @import("std");
 const host = @import("host");
-const types = host.device_table;
-const bind = host.layout;
+const dt = host.device_table;
 const configs = @import("configs");
 const ops = configs.device_module;
 const kernel_abi = configs.kernel_abi;
@@ -11,8 +10,8 @@ pub const selection = struct {
     pub fn Plan(comptime kind: configs.moe.moe.Kind) type {
         const Args = (configs.moe.moe.Spec{ .kind = kind }).KernelAbi();
         return struct {
-            kernel: types.Slots(Args),
-            launch: types.LaunchConfig,
+            kernel: dt.Slots(Args),
+            launch: dt.LaunchConfig,
         };
     }
 
@@ -20,7 +19,7 @@ pub const selection = struct {
         if (!(limit > 0) or (gelu and !std.math.isPositiveInf(limit))) return error.InvalidClamp;
     }
 
-    pub fn select(dev: types.DeviceInfo, comptime kind: configs.moe.moe.Kind, act: ops.GluActivation, rows: u64, columns: u64, experts: u64) !Plan(kind) {
+    pub fn select(dev: dt.DeviceInfo, comptime kind: configs.moe.moe.Kind, act: ops.GluActivation, rows: u64, columns: u64, experts: u64) !Plan(kind) {
         const gen = dev.smGen() orelse return error.UnsupportedArch;
         inline for (configs.moe.moe.specs) |spec| {
             if (comptime spec.kind == kind) {
@@ -33,25 +32,25 @@ pub const selection = struct {
                         .dispatch_tokens_bf16 => .{ @intCast(rows), 1, 1 },
                         .combine_tokens_bf16 => blk: {
                             const chunks = columns / 8;
-                            const gy = types.ceilDiv(chunks, configs.moe.moe.combine_bf16_threads);
+                            const gy = dt.ceilDiv(chunks, configs.moe.moe.combine_bf16_threads);
                             if (gy > std.math.maxInt(u16)) return error.GridDimOverflow;
                             break :blk .{ @intCast(rows), @intCast(gy), 1 };
                         },
                         .dispatch_tokens_mxfp8 => blk: {
-                            const scale_ctas = types.ceilDiv(rows, 128);
+                            const scale_ctas = dt.ceilDiv(rows, 128);
                             const total = rows + scale_ctas;
                             if (total > std.math.maxInt(i32)) return error.GridDimOverflow;
                             break :blk .{ @intCast(total), 1, 1 };
                         },
                         .grouped_gemm_bf16, .grouped_gemm_bf16_gated, .grouped_gemm_mxfp8, .grouped_gemm_mxfp8_glu_quantize => blk: {
-                            const tiles = if (spec.arch() == 80) rows / 128 + experts else types.ceilDiv(rows, 128);
-                            const gx = tiles * types.ceilDiv(columns, l.tile_n);
+                            const tiles = if (spec.arch() == 80) rows / 128 + experts else dt.ceilDiv(rows, 128);
+                            const gx = tiles * dt.ceilDiv(columns, l.tile_n);
                             if (gx > std.math.maxInt(i32)) return error.GridDimOverflow;
                             break :blk .{ @intCast(gx), 1, 1 };
                         },
                     };
                     return .{
-                        .kernel = types.slot(spec.Key()),
+                        .kernel = dt.slot(spec.Key()),
                         .launch = .{
                             .grid = grid,
                             .block = .{ l.threads, 1, 1 },
@@ -67,28 +66,28 @@ pub const selection = struct {
 
     fn RouterPlan(comptime Abi: type) type {
         return struct {
-            kernel: types.Slots(Abi),
-            launch: types.LaunchConfig,
+            kernel: dt.Slots(Abi),
+            launch: dt.LaunchConfig,
         };
     }
-    fn routerPlan(dev: types.DeviceInfo, kernel: anytype, blocks: u64) !RouterPlan(ops.KernelAbiOf(@TypeOf(kernel))) {
+    fn routerPlan(dev: dt.DeviceInfo, kernel: anytype, blocks: u64) !RouterPlan(ops.KernelAbiOf(@TypeOf(kernel))) {
         const gen = dev.smGen() orelse return error.UnsupportedArch;
         if (blocks > std.math.maxInt(i32)) return error.GridDimOverflow;
         return .{
             .kernel = kernel,
             .launch = .{
                 .grid = .{ @intCast(blocks), 1, 1 },
-                .block = .{ types.metadata(kernel).launch.threads, 1, 1 },
+                .block = .{ dt.metadata(kernel).launch.threads, 1, 1 },
                 .pdl = gen.resources().has_pdl,
             },
         };
     }
 
-    pub fn selectExperts(dev: types.DeviceInfo, tokens: u64, experts: u64, mode: router.ScoreMode, grouped: bool) !RouterPlan(configs.moe.SelectExperts) {
+    pub fn selectExperts(dev: dt.DeviceInfo, tokens: u64, experts: u64, mode: router.ScoreMode, grouped: bool) !RouterPlan(configs.moe.SelectExperts) {
         inline for (router.policies) |policy| {
             if (mode == policy.mode and grouped == policy.grouped) {
-                const blocks = if (!grouped and experts <= 32) types.ceilDiv(tokens, router.select_threads / 32) else tokens;
-                return routerPlan(dev, types.slot(policy.Key()), blocks);
+                const blocks = if (!grouped and experts <= 32) dt.ceilDiv(tokens, router.select_threads / 32) else tokens;
+                return routerPlan(dev, dt.slot(policy.Key()), blocks);
             }
         }
         return error.InvalidScoreMode;
@@ -99,24 +98,22 @@ pub const selection = struct {
         len: usize = 0,
     };
 
-    pub fn sortRouting(dev: types.DeviceInfo, pairs: u64, experts: u64, capacity: u64, alignment: u64) !SortPlan {
+    pub fn sortRouting(dev: dt.DeviceInfo, pairs: u64, experts: u64, capacity: u64, alignment: u64) !SortPlan {
         var result: SortPlan = .{};
         inline for (router.stages) |stage| {
             if ((pairs <= router.small_limit) == (stage == .small_cta)) {
                 const blocks = switch (stage) {
-                    .small_cta => 1 + types.ceilDiv(capacity -| (pairs * alignment), router.tile * 4),
-                    .count_tiles, .scatter_stable => types.ceilDiv(pairs, router.tile),
-                    .scan => types.ceilDiv(experts, router.tile / 32),
+                    .small_cta => 1 + dt.ceilDiv(capacity -| (pairs * alignment), router.tile * 4),
+                    .count_tiles, .scatter_stable => dt.ceilDiv(pairs, router.tile),
+                    .scan => dt.ceilDiv(experts, router.tile / 32),
                 };
-                result.steps[result.len] = try routerPlan(dev, types.slot(stage.Key()), blocks);
+                result.steps[result.len] = try routerPlan(dev, dt.slot(stage.Key()), blocks);
                 result.len += 1;
             }
         }
         return result;
     }
 };
-const T = bind.Tensor;
-const Y = bind.MutTensor;
 
 fn checkVector(ev: anytype, x: anytype, v: anytype, comptime floats: bool) !void {
     try ev.requireSameCudaDevice(x, v);
@@ -165,7 +162,7 @@ fn matrixRowStride(t: anytype, align_elems: u64, require_aligned_stride: bool) !
     return @intCast(row_stride);
 }
 
-fn view(t: T, comptime scale: bool, alignment: u64) !void {
+fn view(t: host.Tensor, comptime scale: bool, alignment: u64) !void {
     const dl = t.dl;
     if (dl.numel() == 0) return;
     if (dl.addr() == 0) return error.NullPointer;
@@ -192,25 +189,25 @@ fn view(t: T, comptime scale: bool, alignment: u64) !void {
     if (span > (std.math.maxInt(u64) - dl.addr()) / elem_bytes) return error.ShapeOverflow;
 }
 
-fn weightRowStride(t: T) u32 {
+fn weightRowStride(t: host.Tensor) u32 {
     const dl = t.dl;
     if (dl.dim(1) <= 1) return @intCast(dl.dim(2));
     return @intCast(dl.stride(1));
 }
 
-fn weightExpertStride(t: T) u64 {
+fn weightExpertStride(t: host.Tensor) u64 {
     const dl = t.dl;
     if (dl.dim(0) <= 1) return dl.dim(1) * weightRowStride(t);
     return dl.stride(0);
 }
 
-fn scaleExpertStride(t: T) u64 {
+fn scaleExpertStride(t: host.Tensor) u64 {
     const dl = t.dl;
     if (dl.dim(0) <= 1) return dl.dim(1) * dl.dim(2) * 512;
     return dl.stride(0);
 }
 
-fn counts(p: anytype, flops: u64, unit: bind.ComputeUnit) bind.WorkCounts {
+fn counts(p: anytype, flops: u64, unit: host.layout.ComputeUnit) host.WorkCounts {
     var c = host.byteCounts(p);
     c.flop_count = flops;
     c.compute_unit = unit;
@@ -222,25 +219,25 @@ pub const dispatch_tokens_mxfp8 = Dispatch(true);
 
 fn Dispatch(comptime mx: bool) type {
     return struct {
-        pub const Params = if (mx) struct { x: T, x_scale: T, padded_order: T, padded_offsets: T, top_k: host.Dim, out: Y, scales_out: Y } else struct { x: T, padded_order: T, padded_offsets: T, top_k: host.Dim, out: Y };
-        pub fn layouts(ev: anytype, a: bind.OpOutputLayoutArgs(@TypeOf(ev.*), @This())) !bind.OutputLayouts(@TypeOf(ev.*), Params) {
-            try ev.requireCuda(a.x);
-            try ev.requireRank(a.x, 2);
-            try ev.requireElement(a.x, if (mx) .fp8_e4m3 else .bf16, error.InvalidDtype);
-            try checkVector(ev, a.x, a.padded_order, false);
-            try checkVector(ev, a.x, a.padded_offsets, false);
-            try ev.requireExtentLe(ev.constant(2), ev.axis(a.padded_offsets, 0), error.InvalidOffsets);
-            try ev.requirePositive(a.top_k, error.InvalidTopK);
-            _ = try ev.requireU32(a.top_k);
-            const d = ev.lastAxis(a.x);
-            const p = ev.axis(a.padded_order, 0);
-            _ = try ev.requireU32(d);
-            try ev.requireDivisible(d, if (mx) 128 else 8, error.InvalidWidth);
-            const dev = ev.deviceOf(a.x);
-            const out = ev.buffer(&.{ p, d }, ev.elementOf(a.x), dev, .row_major_strided);
+        pub const Params = if (mx) struct { x: host.Tensor, x_scale: host.Tensor, padded_order: host.Tensor, padded_offsets: host.Tensor, top_k: host.Dim, out: host.MutTensor, scales_out: host.MutTensor } else struct { x: host.Tensor, padded_order: host.Tensor, padded_offsets: host.Tensor, top_k: host.Dim, out: host.MutTensor };
+        pub fn layouts(eval: anytype, args: host.LayoutArgs(@TypeOf(eval.*), Params)) !host.LayoutResults(@TypeOf(eval.*), Params) {
+            try eval.requireCuda(args.x);
+            try eval.requireRank(args.x, 2);
+            try eval.requireElement(args.x, if (mx) .fp8_e4m3 else .bf16, error.InvalidDtype);
+            try checkVector(eval, args.x, args.padded_order, false);
+            try checkVector(eval, args.x, args.padded_offsets, false);
+            try eval.requireExtentLe(eval.constant(2), eval.axis(args.padded_offsets, 0), error.InvalidOffsets);
+            try eval.requirePositive(args.top_k, error.InvalidTopK);
+            _ = try eval.requireU32(args.top_k);
+            const d = eval.lastAxis(args.x);
+            const p = eval.axis(args.padded_order, 0);
+            _ = try eval.requireU32(d);
+            try eval.requireDivisible(d, if (mx) 128 else 8, error.InvalidWidth);
+            const dev = eval.deviceOf(args.x);
+            const out = eval.buffer(&.{ p, d }, eval.elementOf(args.x), dev, .row_major_strided);
             if (mx) {
-                try checkScale(ev, a.x, a.x_scale, false);
-                return .{ .out = out, .scales_out = ev.mxfp8Scales2D(p, d, dev) };
+                try checkScale(eval, args.x, args.x_scale, false);
+                return .{ .out = out, .scales_out = eval.mxfp8Scales2D(p, d, dev) };
             }
             return .{ .out = out };
         }
@@ -299,26 +296,26 @@ fn Dispatch(comptime mx: bool) type {
 }
 
 pub const combine_tokens_bf16 = struct {
-    pub const Params = struct { y: T, gather_index: T, padded_to_src: T, combine_sorted: T, top_k: host.Dim, out: Y };
-    pub fn layouts(ev: anytype, a: bind.OpOutputLayoutArgs(@TypeOf(ev.*), @This())) !bind.OutputLayouts(@TypeOf(ev.*), Params) {
-        try ev.requireCuda(a.y);
-        try ev.requireRank(a.y, 2);
-        try ev.requireElement(a.y, .bf16, error.InvalidDtype);
-        try checkVector(ev, a.y, a.gather_index, false);
-        try checkVector(ev, a.y, a.padded_to_src, false);
-        try checkVector(ev, a.y, a.combine_sorted, true);
-        try ev.requireExtentEq(ev.axis(a.padded_to_src, 0), ev.axis(a.y, 0));
-        const m = ev.axis(a.gather_index, 0);
-        try ev.requireExtentEq(ev.axis(a.combine_sorted, 0), m);
-        try ev.requirePositive(a.top_k, error.InvalidTopK);
-        _ = try ev.requireU32(a.top_k);
-        const tokens = try ev.requireDivisibleBy(m, a.top_k, error.InvalidTopK);
-        const d = ev.lastAxis(a.y);
-        try ev.requireDivisible(d, 8, error.InvalidWidth);
-        _ = try ev.requireU32(d);
-        return .{ .out = ev.buffer(&.{ tokens, d }, ev.elementLit(.bf16), ev.deviceOf(a.y), .row_major_strided) };
+    pub const Params = struct { y: host.Tensor, gather_index: host.Tensor, padded_to_src: host.Tensor, combine_sorted: host.Tensor, top_k: host.Dim, out: host.MutTensor };
+    pub fn layouts(eval: anytype, args: host.LayoutArgs(@TypeOf(eval.*), Params)) !host.LayoutResults(@TypeOf(eval.*), Params) {
+        try eval.requireCuda(args.y);
+        try eval.requireRank(args.y, 2);
+        try eval.requireElement(args.y, .bf16, error.InvalidDtype);
+        try checkVector(eval, args.y, args.gather_index, false);
+        try checkVector(eval, args.y, args.padded_to_src, false);
+        try checkVector(eval, args.y, args.combine_sorted, true);
+        try eval.requireExtentEq(eval.axis(args.padded_to_src, 0), eval.axis(args.y, 0));
+        const m = eval.axis(args.gather_index, 0);
+        try eval.requireExtentEq(eval.axis(args.combine_sorted, 0), m);
+        try eval.requirePositive(args.top_k, error.InvalidTopK);
+        _ = try eval.requireU32(args.top_k);
+        const tokens = try eval.requireDivisibleBy(m, args.top_k, error.InvalidTopK);
+        const d = eval.lastAxis(args.y);
+        try eval.requireDivisible(d, 8, error.InvalidWidth);
+        _ = try eval.requireU32(d);
+        return .{ .out = eval.buffer(&.{ tokens, d }, eval.elementLit(.bf16), eval.deviceOf(args.y), .row_major_strided) };
     }
-    pub fn workCounts(p: Params) bind.WorkCounts {
+    pub fn workCounts(p: Params) host.WorkCounts {
         return counts(p, p.gather_index.dl.numel() * p.y.dl.dim(1) * 2, .none);
     }
     pub const Exec = host.Launch(configs.moe.CombineTokensBf16);
@@ -362,62 +359,62 @@ fn Grouped(comptime mx: bool, comptime gated: bool) type {
     const align_elems: u64 = if (mx) 16 else 8;
     return struct {
         pub const Params = switch (kind) {
-            .grouped_gemm_bf16 => struct { a: T, b: T, offsets: T, out: Y },
-            .grouped_gemm_bf16_gated => struct { a: T, w_gate: T, w_up: T, offsets: T, activation: selection.Activation, clamp_limit: f64, out: Y },
-            .grouped_gemm_mxfp8 => struct { a: T, b: T, a_scale: T, b_scale: T, offsets: T, out: Y },
-            .grouped_gemm_mxfp8_glu_quantize => struct { a: T, w_gate: T, w_up: T, a_scale: T, gate_scale: T, up_scale: T, offsets: T, activation: selection.GluActivation, clamp_limit: f64, hidden: host.Dim, out: Y, scales_out: Y },
+            .grouped_gemm_bf16 => struct { a: host.Tensor, b: host.Tensor, offsets: host.Tensor, out: host.MutTensor },
+            .grouped_gemm_bf16_gated => struct { a: host.Tensor, w_gate: host.Tensor, w_up: host.Tensor, offsets: host.Tensor, activation: selection.Activation, clamp_limit: f64, out: host.MutTensor },
+            .grouped_gemm_mxfp8 => struct { a: host.Tensor, b: host.Tensor, a_scale: host.Tensor, b_scale: host.Tensor, offsets: host.Tensor, out: host.MutTensor },
+            .grouped_gemm_mxfp8_glu_quantize => struct { a: host.Tensor, w_gate: host.Tensor, w_up: host.Tensor, a_scale: host.Tensor, gate_scale: host.Tensor, up_scale: host.Tensor, offsets: host.Tensor, activation: selection.GluActivation, clamp_limit: f64, hidden: host.Dim, out: host.MutTensor, scales_out: host.MutTensor },
             else => unreachable,
         };
-        pub const layout_branches = if (mx and !gated) .{ .out = bind.LayoutBranch.last_extent_override } else .{};
-        pub fn layouts(ev: anytype, a: bind.OpOutputLayoutArgs(@TypeOf(ev.*), @This())) !bind.OutputLayouts(@TypeOf(ev.*), Params) {
-            const w = if (gated) a.w_gate else a.b;
+        pub const layout_branches = if (mx and !gated) .{ .out = host.LayoutBranch.last_extent_override } else .{};
+        pub fn layouts(eval: anytype, args: host.LayoutArgs(@TypeOf(eval.*), Params)) !host.LayoutResults(@TypeOf(eval.*), Params) {
+            const w = if (gated) args.w_gate else args.b;
             const dtype = if (mx) .fp8_e4m3 else .bf16;
-            try ev.requireCuda(a.a);
-            try ev.requireRank(a.a, 2);
-            try ev.requireElement(a.a, dtype, error.InvalidDtype);
-            try checkVector(ev, a.a, a.offsets, false);
-            const k = ev.lastAxis(a.a);
-            const m = ev.axis(a.a, 0);
-            try ev.requirePositive(k, error.InvalidWidth);
-            try ev.requireDivisible(k, if (mx) 128 else 8, error.InvalidWidth);
-            _ = try ev.requireU32(k);
-            _ = try ev.requireU32(m);
-            try ev.requireRank(w, 3);
-            const e = ev.axis(w, 0);
-            const width = ev.axis(w, 1);
-            try ev.requirePositive(e, error.InvalidOffsets);
-            try ev.requireExtentEq(ev.add(e, ev.constant(1)), ev.axis(a.offsets, 0));
-            try ev.requireDivisible(width, if (mx) 128 else 8, error.InvalidWidth);
-            _ = try ev.requireU32(width);
+            try eval.requireCuda(args.a);
+            try eval.requireRank(args.a, 2);
+            try eval.requireElement(args.a, dtype, error.InvalidDtype);
+            try checkVector(eval, args.a, args.offsets, false);
+            const k = eval.lastAxis(args.a);
+            const m = eval.axis(args.a, 0);
+            try eval.requirePositive(k, error.InvalidWidth);
+            try eval.requireDivisible(k, if (mx) 128 else 8, error.InvalidWidth);
+            _ = try eval.requireU32(k);
+            _ = try eval.requireU32(m);
+            try eval.requireRank(w, 3);
+            const e = eval.axis(w, 0);
+            const width = eval.axis(w, 1);
+            try eval.requirePositive(e, error.InvalidOffsets);
+            try eval.requireExtentEq(eval.add(e, eval.constant(1)), eval.axis(args.offsets, 0));
+            try eval.requireDivisible(width, if (mx) 128 else 8, error.InvalidWidth);
+            _ = try eval.requireU32(width);
             inline for (0..if (gated) 2 else 1) |i| {
-                const b = if (i == 0) w else a.w_up;
-                try ev.requireSameCudaDevice(a.a, b);
-                try ev.requireRank(b, 3);
-                try ev.requireElement(b, dtype, error.InvalidDtype);
-                try ev.requireExtentEq(ev.axis(b, 0), e);
-                try ev.requireExtentEq(ev.axis(b, 1), width);
-                try ev.requireExtentEq(ev.lastAxis(b), k);
+                const b = if (i == 0) w else args.w_up;
+                try eval.requireSameCudaDevice(args.a, b);
+                try eval.requireRank(b, 3);
+                try eval.requireElement(b, dtype, error.InvalidDtype);
+                try eval.requireExtentEq(eval.axis(b, 0), e);
+                try eval.requireExtentEq(eval.axis(b, 1), width);
+                try eval.requireExtentEq(eval.lastAxis(b), k);
             }
             if (mx) {
-                try checkScale(ev, a.a, a.a_scale, false);
-                try checkScale(ev, w, if (gated) a.gate_scale else a.b_scale, true);
-                if (gated) try checkScale(ev, a.w_up, a.up_scale, true);
+                try checkScale(eval, args.a, args.a_scale, false);
+                try checkScale(eval, w, if (gated) args.gate_scale else args.b_scale, true);
+                if (gated) try checkScale(eval, args.w_up, args.up_scale, true);
             }
-            const dev = ev.deviceOf(a.a);
-            const n = if (mx and !gated) ev.callerLastExtentOr(a.out, width) else width;
-            try ev.requireExtentLe(n, width, error.InvalidWidth);
+            const dev = eval.deviceOf(args.a);
+            const n = if (mx and !gated) eval.callerLastExtentOr(args.out, width) else width;
+            try eval.requireExtentLe(n, width, error.InvalidWidth);
             if (mx and gated) {
-                try ev.requirePositive(a.hidden, error.InvalidWidth);
-                try ev.requireExtentLe(a.hidden, width, error.InvalidWidth);
-                const cw = ev.alignUp(a.hidden, 128);
+                try eval.requirePositive(args.hidden, error.InvalidWidth);
+                try eval.requireExtentLe(args.hidden, width, error.InvalidWidth);
+                const cw = eval.alignUp(args.hidden, 128);
                 return .{
-                    .out = ev.buffer(&.{ m, cw }, ev.elementLit(.fp8_e4m3), dev, .contiguous),
-                    .scales_out = ev.mxfp8Scales2D(m, cw, dev),
+                    .out = eval.buffer(&.{ m, cw }, eval.elementLit(.fp8_e4m3), dev, .contiguous),
+                    .scales_out = eval.mxfp8Scales2D(m, cw, dev),
                 };
             }
-            return .{ .out = ev.buffer(&.{ m, n }, ev.elementLit(.bf16), dev, .row_major_strided) };
+            return .{ .out = eval.buffer(&.{ m, n }, eval.elementLit(.bf16), dev, .row_major_strided) };
         }
-        pub fn workCounts(p: Params) bind.WorkCounts {
+        pub fn workCounts(p: Params) host.WorkCounts {
             return counts(p, p.out.dl.numel() * p.a.dl.dim(1) * (if (gated) @as(u64, 4) else 2), if (mx) .mxfp8_tensor_core else .bf16_tensor_core);
         }
         pub const Exec = host.Launch(if (mx) configs.moe.GroupedMxfp8 else configs.moe.GroupedBf16);
@@ -510,8 +507,8 @@ pub const PadAlign = router.PadAlign;
 fn checkRouterBuffers(p: anytype) !void {
     const info = @typeInfo(@TypeOf(p)).@"struct";
     inline for (info.field_names, info.field_types) |name, Ty| {
-        if (Ty == T or Ty == Y) try contiguous(@field(p, name), 4);
-        if (Ty == ?T or Ty == ?Y) {
+        if (Ty == host.Tensor or Ty == host.MutTensor) try contiguous(@field(p, name), 4);
+        if (Ty == ?host.Tensor or Ty == ?host.MutTensor) {
             if (@field(p, name)) |v| try contiguous(v, 4);
         }
     }
@@ -519,65 +516,65 @@ fn checkRouterBuffers(p: anytype) !void {
 
 pub const select_experts = struct {
     pub const Params = struct {
-        logits: T,
-        bias: ?T,
-        bias_rows: ?T,
-        expert_scale: ?T,
+        logits: host.Tensor,
+        bias: ?host.Tensor,
+        bias_rows: ?host.Tensor,
+        expert_scale: ?host.Tensor,
         top_k: host.Dim,
         score_mode: ScoreMode,
         n_group: i64,
         topk_group: i64,
         route_scale: f64,
         eps: f64,
-        expert_ids: Y,
-        combine_weights: Y,
+        expert_ids: host.MutTensor,
+        combine_weights: host.MutTensor,
     };
 
-    pub fn layouts(ev: anytype, a: bind.OpOutputLayoutArgs(@TypeOf(ev.*), @This())) !bind.OutputLayouts(@TypeOf(ev.*), Params) {
-        try ev.requireCuda(a.logits);
-        try ev.requireRank(a.logits, 2);
-        try ev.requireElement(a.logits, .f32, error.InvalidDtype);
-        const t = ev.axis(a.logits, 0);
-        const e = ev.axis(a.logits, 1);
-        try ev.requireExtentLe(t, ev.constant(std.math.maxInt(i32)), error.ShapeOverflow);
-        try ev.requirePositive(e, error.InvalidExperts);
-        try ev.requireExtentLe(e, ev.constant(router.max_experts), error.InvalidExperts);
-        try ev.requirePositive(a.top_k, error.InvalidTopK);
-        try ev.requireExtentLe(a.top_k, ev.min(e, ev.constant(32)), error.InvalidTopK);
-        if (comptime !@TypeOf(ev.*).is_symbolic) {
-            if (a.n_group < 1 or a.n_group > 32 or a.topk_group < 1 or a.topk_group > a.n_group) return error.InvalidGroups;
-            const width = try ev.requireDivisibleBy(e, @intCast(a.n_group), error.InvalidGroups);
-            if (a.n_group > 1) {
-                if (a.score_mode != .sigmoid_renorm) return error.InvalidScoreMode;
-                if (width < 2 or a.top_k > width * @as(u64, @intCast(a.topk_group))) return error.InvalidGroups;
+    pub fn layouts(eval: anytype, args: host.LayoutArgs(@TypeOf(eval.*), Params)) !host.LayoutResults(@TypeOf(eval.*), Params) {
+        try eval.requireCuda(args.logits);
+        try eval.requireRank(args.logits, 2);
+        try eval.requireElement(args.logits, .f32, error.InvalidDtype);
+        const t = eval.axis(args.logits, 0);
+        const e = eval.axis(args.logits, 1);
+        try eval.requireExtentLe(t, eval.constant(std.math.maxInt(i32)), error.ShapeOverflow);
+        try eval.requirePositive(e, error.InvalidExperts);
+        try eval.requireExtentLe(e, eval.constant(router.max_experts), error.InvalidExperts);
+        try eval.requirePositive(args.top_k, error.InvalidTopK);
+        try eval.requireExtentLe(args.top_k, eval.min(e, eval.constant(32)), error.InvalidTopK);
+        if (comptime !@TypeOf(eval.*).is_symbolic) {
+            if (args.n_group < 1 or args.n_group > 32 or args.topk_group < 1 or args.topk_group > args.n_group) return error.InvalidGroups;
+            const width = try eval.requireDivisibleBy(e, @intCast(args.n_group), error.InvalidGroups);
+            if (args.n_group > 1) {
+                if (args.score_mode != .sigmoid_renorm) return error.InvalidScoreMode;
+                if (width < 2 or args.top_k > width * @as(u64, @intCast(args.topk_group))) return error.InvalidGroups;
             }
-            if (a.bias) |b| {
-                try ev.requireSameCudaDevice(a.logits, b);
-                try ev.requireElement(b, .f32, error.InvalidDtype);
-                if (ev.rankEquals(b, 2)) {
-                    try ev.requirePositive(ev.axis(b, 0), error.InvalidBiasRows);
-                    _ = try ev.requireU32(ev.axis(b, 0));
-                    if (a.bias_rows == null) try ev.requireExtentEq(ev.axis(b, 0), 1);
+            if (args.bias) |b| {
+                try eval.requireSameCudaDevice(args.logits, b);
+                try eval.requireElement(b, .f32, error.InvalidDtype);
+                if (eval.rankEquals(b, 2)) {
+                    try eval.requirePositive(eval.axis(b, 0), error.InvalidBiasRows);
+                    _ = try eval.requireU32(eval.axis(b, 0));
+                    if (args.bias_rows == null) try eval.requireExtentEq(eval.axis(b, 0), 1);
                 } else {
-                    try ev.requireRank(b, 1);
-                    if (a.bias_rows != null) return error.InvalidBiasRows;
+                    try eval.requireRank(b, 1);
+                    if (args.bias_rows != null) return error.InvalidBiasRows;
                 }
-                try ev.requireExtentEq(ev.lastAxis(b), e);
+                try eval.requireExtentEq(eval.lastAxis(b), e);
             }
-            if (a.bias_rows) |r| {
-                if (a.bias == null) return error.InvalidBiasRows;
-                try checkVector(ev, a.logits, r, false);
-                try ev.requireExtentEq(ev.axis(r, 0), t);
+            if (args.bias_rows) |r| {
+                if (args.bias == null) return error.InvalidBiasRows;
+                try checkVector(eval, args.logits, r, false);
+                try eval.requireExtentEq(eval.axis(r, 0), t);
             }
-            if (a.expert_scale) |s| {
-                try checkVector(ev, a.logits, s, true);
-                try ev.requireExtentEq(ev.axis(s, 0), e);
+            if (args.expert_scale) |s| {
+                try checkVector(eval, args.logits, s, true);
+                try eval.requireExtentEq(eval.axis(s, 0), e);
             }
         }
-        const dev = ev.deviceOf(a.logits);
+        const dev = eval.deviceOf(args.logits);
         return .{
-            .expert_ids = ev.buffer(&.{ t, a.top_k }, ev.elementLit(.i32), dev, .contiguous),
-            .combine_weights = ev.buffer(&.{ t, a.top_k }, ev.elementLit(.f32), dev, .contiguous),
+            .expert_ids = eval.buffer(&.{ t, args.top_k }, eval.elementLit(.i32), dev, .contiguous),
+            .combine_weights = eval.buffer(&.{ t, args.top_k }, eval.elementLit(.f32), dev, .contiguous),
         };
     }
 
@@ -618,83 +615,83 @@ pub const select_experts = struct {
 
 pub const sort_routing = struct {
     pub const Params = struct {
-        expert_ids: T,
-        combine_weights: T,
-        bias_rows: ?T,
+        expert_ids: host.Tensor,
+        combine_weights: host.Tensor,
+        bias_rows: ?host.Tensor,
         num_experts: host.Dim,
         pad_align: PadAlign,
         expert_start: i64,
         num_bias_rows: host.Dim,
-        padded_order: Y,
-        padded_offsets: Y,
-        gather_index: Y,
-        padded_to_src: Y,
-        combine_sorted: Y,
-        counts: Y,
-        row_counts: ?Y,
-        workspace: ?Y,
+        padded_order: host.MutTensor,
+        padded_offsets: host.MutTensor,
+        gather_index: host.MutTensor,
+        padded_to_src: host.MutTensor,
+        combine_sorted: host.MutTensor,
+        counts: host.MutTensor,
+        row_counts: ?host.MutTensor,
+        workspace: ?host.MutTensor,
     };
-    pub const layout_branches = .{ .bias_rows = bind.LayoutBranch.presence };
+    pub const layout_branches = .{ .bias_rows = host.LayoutBranch.presence };
     pub const allocate_workspace = true;
     const Request = struct { pairs: u64, experts: u64, rows: u64, capacity: u64, alignment: u64 };
     const Selected = struct { steps: selection.SortPlan, bytes: u64 };
-    fn select(dev: types.DeviceInfo, req: Request) !Selected {
-        const eval: bind.HostLayoutEvaluator = .{ .device = dev };
+    fn select(dev: dt.DeviceInfo, req: Request) !Selected {
+        const eval: host.HostLayoutEvaluator = .{ .device = dev };
         return .{ .steps = try selection.sortRouting(dev, req.pairs, req.experts, req.capacity, req.alignment), .bytes = if (req.pairs <= router.small_limit) 0 else Workspace.boundBytes(&eval, req) };
     }
     pub const Workspace = struct {
-        pub fn exactBytes(dev: types.DeviceInfo, w: anytype) !u64 {
+        pub fn exactBytes(dev: dt.DeviceInfo, w: anytype) !u64 {
             return (try select(dev, .{ .pairs = w.pairs, .experts = w.experts, .rows = w.rows, .capacity = w.capacity, .alignment = @intCast(w.alignment) })).bytes;
         }
-        pub fn boundBytes(ev: anytype, w: anytype) @TypeOf(ev.*).Extent {
+        pub fn boundBytes(eval: anytype, w: anytype) @TypeOf(eval.*).Extent {
             // A single positive symbolic bound avoids specializing at the small routing threshold.
-            const blocks = ev.ceilDiv(w.pairs, ev.constant(router.tile));
-            const words = ev.add(ev.mul(ev.add(ev.constant(2), w.rows), ev.mul(w.experts, blocks)), ev.add(w.experts, ev.constant(1)));
-            return ev.mul(words, ev.constant(4));
+            const blocks = eval.ceilDiv(w.pairs, eval.constant(router.tile));
+            const words = eval.add(eval.mul(eval.add(eval.constant(2), w.rows), eval.mul(w.experts, blocks)), eval.add(w.experts, eval.constant(1)));
+            return eval.mul(words, eval.constant(4));
         }
     };
 
-    pub fn layouts(ev: anytype, a: bind.OpOutputLayoutArgs(@TypeOf(ev.*), @This())) !bind.OutputLayouts(@TypeOf(ev.*), Params) {
-        try ev.requireCuda(a.expert_ids);
-        try ev.requireSameCudaDevice(a.expert_ids, a.combine_weights);
-        try ev.requireRank(a.expert_ids, 2);
-        try ev.requireRank(a.combine_weights, 2);
-        try ev.requireElement(a.expert_ids, .i32, error.InvalidDtype);
-        try ev.requireElement(a.combine_weights, .f32, error.InvalidDtype);
-        const t = ev.axis(a.expert_ids, 0);
-        const k = ev.axis(a.expert_ids, 1);
-        const e = a.num_experts;
-        const r = a.num_bias_rows;
-        try ev.requireExtentEq(t, ev.axis(a.combine_weights, 0));
-        try ev.requireExtentEq(k, ev.axis(a.combine_weights, 1));
-        try ev.requireExtentLe(t, ev.constant(std.math.maxInt(i32)), error.ShapeOverflow);
-        try ev.requirePositive(k, error.InvalidTopK);
-        try ev.requireExtentLe(k, ev.constant(std.math.maxInt(i32)), error.InvalidTopK);
-        try ev.requirePositive(e, error.InvalidExperts);
-        try ev.requireExtentLe(e, ev.constant(router.max_experts), error.InvalidExperts);
-        if (a.expert_start < -1 or a.expert_start > std.math.maxInt(i32)) return error.InvalidExpertStart;
-        if (a.bias_rows) |b| {
-            try checkVector(ev, a.expert_ids, b, false);
-            try ev.requireExtentEq(t, ev.axis(b, 0));
-            try ev.requirePositive(r, error.InvalidBiasRows);
-            try ev.requireExtentLe(r, ev.constant(8), error.InvalidBiasRows);
-        } else try ev.requireExtentEq(r, ev.constant(0));
-        const m = ev.mul(t, k);
-        const aligned = ev.add(m, ev.mul(ev.constant(128), e));
-        try ev.requireExtentLe(aligned, ev.constant(std.math.maxInt(i32)), error.ShapeOverflow);
-        const capacity = if (a.pad_align == .unaligned) m else aligned;
-        const dev = ev.deviceOf(a.expert_ids);
-        const int = ev.elementLit(.i32);
-        const map = ev.buffer(&.{capacity}, int, dev, .contiguous);
+    pub fn layouts(eval: anytype, args: host.LayoutArgs(@TypeOf(eval.*), Params)) !host.LayoutResults(@TypeOf(eval.*), Params) {
+        try eval.requireCuda(args.expert_ids);
+        try eval.requireSameCudaDevice(args.expert_ids, args.combine_weights);
+        try eval.requireRank(args.expert_ids, 2);
+        try eval.requireRank(args.combine_weights, 2);
+        try eval.requireElement(args.expert_ids, .i32, error.InvalidDtype);
+        try eval.requireElement(args.combine_weights, .f32, error.InvalidDtype);
+        const t = eval.axis(args.expert_ids, 0);
+        const k = eval.axis(args.expert_ids, 1);
+        const e = args.num_experts;
+        const r = args.num_bias_rows;
+        try eval.requireExtentEq(t, eval.axis(args.combine_weights, 0));
+        try eval.requireExtentEq(k, eval.axis(args.combine_weights, 1));
+        try eval.requireExtentLe(t, eval.constant(std.math.maxInt(i32)), error.ShapeOverflow);
+        try eval.requirePositive(k, error.InvalidTopK);
+        try eval.requireExtentLe(k, eval.constant(std.math.maxInt(i32)), error.InvalidTopK);
+        try eval.requirePositive(e, error.InvalidExperts);
+        try eval.requireExtentLe(e, eval.constant(router.max_experts), error.InvalidExperts);
+        if (args.expert_start < -1 or args.expert_start > std.math.maxInt(i32)) return error.InvalidExpertStart;
+        if (args.bias_rows) |b| {
+            try checkVector(eval, args.expert_ids, b, false);
+            try eval.requireExtentEq(t, eval.axis(b, 0));
+            try eval.requirePositive(r, error.InvalidBiasRows);
+            try eval.requireExtentLe(r, eval.constant(8), error.InvalidBiasRows);
+        } else try eval.requireExtentEq(r, eval.constant(0));
+        const m = eval.mul(t, k);
+        const aligned = eval.add(m, eval.mul(eval.constant(128), e));
+        try eval.requireExtentLe(aligned, eval.constant(std.math.maxInt(i32)), error.ShapeOverflow);
+        const capacity = if (args.pad_align == .unaligned) m else aligned;
+        const dev = eval.deviceOf(args.expert_ids);
+        const int = eval.elementLit(.i32);
+        const map = eval.buffer(&.{capacity}, int, dev, .contiguous);
         return .{
             .padded_order = map,
-            .padded_offsets = ev.buffer(&.{ev.add(e, ev.constant(1))}, int, dev, .contiguous),
-            .gather_index = ev.buffer(&.{m}, int, dev, .contiguous),
+            .padded_offsets = eval.buffer(&.{eval.add(e, eval.constant(1))}, int, dev, .contiguous),
+            .gather_index = eval.buffer(&.{m}, int, dev, .contiguous),
             .padded_to_src = map,
-            .combine_sorted = ev.buffer(&.{m}, ev.elementLit(.f32), dev, .contiguous),
-            .counts = ev.buffer(&.{e}, int, dev, .contiguous),
-            .row_counts = if (a.bias_rows != null) ev.buffer(&.{ r, e }, int, dev, .contiguous) else null,
-            .workspace = try ev.deviceWorkspace(Workspace, .{ .pairs = m, .experts = e, .rows = r, .capacity = capacity, .alignment = @backingInt(a.pad_align) }, dev),
+            .combine_sorted = eval.buffer(&.{m}, eval.elementLit(.f32), dev, .contiguous),
+            .counts = eval.buffer(&.{e}, int, dev, .contiguous),
+            .row_counts = if (args.bias_rows != null) eval.buffer(&.{ r, e }, int, dev, .contiguous) else null,
+            .workspace = try eval.deviceWorkspace(Workspace, .{ .pairs = m, .experts = e, .rows = r, .capacity = capacity, .alignment = @backingInt(args.pad_align) }, dev),
         };
     }
 
@@ -739,7 +736,7 @@ pub const sort_routing = struct {
             .alignment = alignment,
             .start = if (p.expert_start >= 0) @intCast(p.expert_start) else 0,
             .capacity = @intCast(capacity),
-            .tiles = @intCast(types.ceilDiv(m, router.tile)),
+            .tiles = @intCast(dt.ceilDiv(m, router.tile)),
         };
         return .{ .sort = .{ .steps = choice, .args = args } };
     }
@@ -759,7 +756,7 @@ pub const sort_routing = struct {
 
 const test_arches = host.test_arches;
 const DeviceInfo = host.DeviceInfo;
-const HostEval = bind.HostLayoutEvaluator;
+const HostEval = host.HostLayoutEvaluator;
 
 test "expert contracts and dynamic comparison extents" {
     const moe = @This();
@@ -767,7 +764,7 @@ test "expert contracts and dynamic comparison extents" {
     const dev = DeviceInfo.synthetic(89, 128);
     const tensor = HostEval.TensorDescriptor.init;
     const Op = moe.combine_tokens_bf16;
-    var args: bind.OpOutputLayoutArgs(HostEval, Op) = .{
+    var args: host.LayoutArgs(HostEval, Op.Params) = .{
         .y = tensor(&.{ 384, 128 }, .bf16),
         .gather_index = tensor(&.{6}, .i32),
         .padded_to_src = tensor(&.{384}, .i32),
@@ -824,7 +821,7 @@ test "router dynamic expert bounds, workspace and PDL" {
     const S = moe.select_experts;
     const R = moe.sort_routing;
     const dev = DeviceInfo.synthetic(89, 128);
-    var args: bind.OpOutputLayoutArgs(HostEval, S) = .{
+    var args: host.LayoutArgs(HostEval, S.Params) = .{
         .logits = tensor(&.{ 5, 384 }, .f32),
         .bias = tensor(&.{ 2, 384 }, .f32),
         .bias_rows = tensor(&.{5}, .i32),
@@ -869,7 +866,7 @@ test "router dynamic expert bounds, workspace and PDL" {
         const device = DeviceInfo.synthetic(sm, 128);
         inline for (configs.moe.router.policies) |policy| {
             const plan = try sel.selectExperts(device, 31, 32, policy.mode, policy.grouped);
-            try std.testing.expectEqualStrings(policy.Key().symbol, types.metadata(plan.kernel).name);
+            try std.testing.expectEqualStrings(policy.Key().symbol, dt.metadata(plan.kernel).name);
             try std.testing.expectEqual(sm >= 90, plan.launch.pdl);
             try std.testing.expectEqual(@as(u32, if (policy.grouped) 31 else 8), plan.launch.grid[0]);
         }
@@ -877,7 +874,7 @@ test "router dynamic expert bounds, workspace and PDL" {
             for ([_]u64{ 1, 32, 384, 512, 896, 1024 }) |e| {
                 for ([_]u64{ 0, 2, 8 }) |r| {
                     const m = t * 8;
-                    const a: bind.OpOutputLayoutArgs(HostEval, R) = .{
+                    const sort_args: host.LayoutArgs(HostEval, R.Params) = .{
                         .expert_ids = tensor(&.{ t, 8 }, .i32),
                         .combine_weights = tensor(&.{ t, 8 }, .f32),
                         .num_experts = e,
@@ -886,7 +883,7 @@ test "router dynamic expert bounds, workspace and PDL" {
                         .num_bias_rows = r,
                         .bias_rows = if (r != 0) tensor(&.{t}, .i32) else null,
                     };
-                    const maps = try host.resolveHostOutputLayouts(R, device, a);
+                    const maps = try host.resolveHostOutputLayouts(R, device, sort_args);
                     try std.testing.expectEqual(m + 128 * e, try maps.padded_order.numel());
                     try std.testing.expectEqual(m, try maps.gather_index.numel());
                     try std.testing.expectEqual(r != 0, maps.row_counts != null);
@@ -908,10 +905,10 @@ test "sort_routing.plan requires explicit workspace on large inputs even with no
     var g_shape = [_]i64{1024};
     var cnt_shape = [_]i64{8};
     const mk = struct {
-        fn dl(addr: u64, et: bind.ElementType, sh: []i64) bind.DLTensor {
+        fn dl(addr: u64, et: host.ElementType, sh: []i64) host.DLTensor {
             return .{
                 .data = @ptrFromInt(addr),
-                .device = .{ .device_type = bind.kDLCUDA, .device_id = 0 },
+                .device = .{ .device_type = host.layout.kDLCUDA, .device_id = 0 },
                 .ndim = @intCast(sh.len),
                 .dtype = et.toDL(),
                 .shape = sh.ptr,

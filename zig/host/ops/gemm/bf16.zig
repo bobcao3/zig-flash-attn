@@ -1,7 +1,6 @@
-const types = host.device_table;
+const dt = host.device_table;
 const std = @import("std");
 const host = @import("host");
-const bind = host.layout;
 const selection = @import("root.zig").selection;
 const optAddr = @import("root.zig").optAddr;
 const requireWorkspaceSlice = @import("root.zig").requireWorkspaceSlice;
@@ -12,22 +11,22 @@ const offset = @import("root.zig").offset;
 const residualStride = @import("root.zig").residualStride;
 
 pub const GemmBf16Params = struct {
-    a: bind.Tensor,
-    b: bind.Tensor,
-    b_up: ?bind.Tensor,
-    bias: ?bind.Tensor,
-    bias_up: ?bind.Tensor,
-    residual: ?bind.Tensor,
+    a: host.Tensor,
+    b: host.Tensor,
+    b_up: ?host.Tensor,
+    bias: ?host.Tensor,
+    bias_up: ?host.Tensor,
+    residual: ?host.Tensor,
     activation: selection.Activation,
-    out: bind.MutTensor,
-    workspace: ?bind.MutTensor,
+    out: host.MutTensor,
+    workspace: ?host.MutTensor,
 };
 
 pub const gemm_bf16 = struct {
     pub const Params = GemmBf16Params;
     pub const layout_branches = .{
-        .b_up = bind.LayoutBranch.presence,
-        .out = bind.LayoutBranch{ .element_types = &.{ .bf16, .f32 } },
+        .b_up = host.LayoutBranch.presence,
+        .out = host.LayoutBranch{ .element_types = &.{ .bf16, .f32 } },
     };
 
     const Request = struct {
@@ -38,11 +37,11 @@ pub const gemm_bf16 = struct {
         k: u32,
         budget: u64,
     };
-    fn select(dev: types.DeviceInfo, req: Request) selection.GemmSm80Plan {
+    fn select(dev: dt.DeviceInfo, req: Request) selection.GemmSm80Plan {
         return selection.selectGemmSm80(dev, req.kind, req.activation, req.m, req.n, req.k, req.budget);
     }
     pub const Workspace = struct {
-        pub fn exactBytes(dev: bind.DeviceInfo, w: anytype) !u64 {
+        pub fn exactBytes(dev: host.DeviceInfo, w: anytype) !u64 {
             if (w.m == 0 or w.n == 0 or w.k == 0) return 0;
             if (w.m > std.math.maxInt(u32) or w.n > std.math.maxInt(u32) or w.k > std.math.maxInt(u32)) {
                 return error.InvalidShape;
@@ -78,8 +77,8 @@ pub const gemm_bf16 = struct {
 
     pub fn layouts(
         eval: anytype,
-        args: bind.OutputLayoutArgs(@TypeOf(eval.*), Params),
-    ) !bind.OutputLayouts(@TypeOf(eval.*), Params) {
+        args: host.LayoutArgs(@TypeOf(eval.*), Params),
+    ) !host.LayoutResults(@TypeOf(eval.*), Params) {
         try eval.requireCuda(args.a);
         try eval.requireSameCudaDevice(args.a, args.b);
         try eval.requireMinRank(args.a, 2);
@@ -122,16 +121,16 @@ pub const gemm_bf16 = struct {
         };
     }
 
-    pub fn workCounts(p: Params) bind.WorkCounts {
-        const m = bind.leadingAxisProductDL(p.a.dl);
-        const k = bind.lastAxisDL(p.a.dl);
-        const n = bind.lastAxisDL(p.out.dl);
+    pub fn workCounts(p: Params) host.WorkCounts {
+        const m = host.layout.leadingAxisProductDL(p.a.dl);
+        const k = host.layout.lastAxisDL(p.a.dl);
+        const n = host.layout.lastAxisDL(p.out.dl);
         const factor: u64 = if (p.b_up != null) 4 else 2;
         const read_bytes = p.a.dl.nbytes() + p.b.dl.nbytes() +
-            bind.optionalBytesDL(p.b_up) +
-            bind.optionalBytesDL(p.bias) +
-            bind.optionalBytesDL(p.bias_up) +
-            bind.optionalBytesDL(p.residual);
+            host.layout.optionalBytesDL(p.b_up) +
+            host.layout.optionalBytesDL(p.bias) +
+            host.layout.optionalBytesDL(p.bias_up) +
+            host.layout.optionalBytesDL(p.residual);
         return .{
             .flop_count = factor * m * n * k,
             .read_bytes = read_bytes,
@@ -140,7 +139,7 @@ pub const gemm_bf16 = struct {
         };
     }
 
-    pub fn isSplitK(dev: bind.DeviceInfo, p: Params, max_workspace_bytes: u64) bool {
+    pub fn isSplitK(dev: host.DeviceInfo, p: Params, max_workspace_bytes: u64) bool {
         const m = prodLeadingDims(p.a.dl);
         const k = lastDim(p.a.dl);
         const n = lastDim(p.out.dl);
@@ -183,9 +182,9 @@ pub const gemm_bf16 = struct {
         const k_u64: u64 = if (p.a.dl.ndim == 0) 0 else p.a.dl.dim(@intCast(p.a.dl.ndim - 1));
         const n_u64: u64 = if (p.out.dl.ndim == 0) 0 else p.out.dl.dim(@intCast(p.out.dl.ndim - 1));
         if (m_u64 == 0 or n_u64 == 0 or k_u64 == 0) return null;
-        const m = try types.toU32(m_u64);
-        const k = try types.toU32(k_u64);
-        const n = try types.toU32(n_u64);
+        const m = try dt.toU32(m_u64);
+        const k = try dt.toU32(k_u64);
+        const n = try dt.toU32(n_u64);
 
         const kind: selection.GemmKind = if (p.b_up != null) .gated else if (p.out.dl.isF32()) .store_f32 else .store_bf16;
         const ws_slice = env.workspace;

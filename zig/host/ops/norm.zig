@@ -1,7 +1,6 @@
 const std = @import("std");
 const host = @import("host");
-const types = host.device_table;
-const bind = host.layout;
+const dt = host.device_table;
 const configs = @import("configs");
 const ops = configs.device_module;
 const kernel_abi = configs.kernel_abi;
@@ -29,10 +28,10 @@ pub const selection = struct {
     };
 
     pub const RmsNormPlan = struct {
-        kernel: types.Slots(configs.norm.RmsNorm),
+        kernel: dt.Slots(configs.norm.RmsNorm),
         instance_idx: u16,
         chunks_per_thread: u32,
-        launch: types.LaunchConfig,
+        launch: dt.LaunchConfig,
     };
 
     const max_sizes: usize = blk: {
@@ -44,13 +43,13 @@ pub const selection = struct {
     };
 
     /// Comptime lookup table verifying every `norm_config` kernel exists in `ops_kernels`.
-    const kernel_table: [instances.len][max_sizes]?types.Slots(configs.norm.RmsNorm) = blk: {
+    const kernel_table: [instances.len][max_sizes]?dt.Slots(configs.norm.RmsNorm) = blk: {
         @setEvalBranchQuota(2_000_000);
-        var table: [instances.len][max_sizes]?types.Slots(configs.norm.RmsNorm) = @splat(@splat(null));
+        var table: [instances.len][max_sizes]?dt.Slots(configs.norm.RmsNorm) = @splat(@splat(null));
         for (instances, 0..) |opts, i_idx| {
             const opts_sizes = sizesOf(opts);
             for (opts_sizes, 0..) |size, s_idx| {
-                table[i_idx][s_idx] = types.slot(Key(opts, size));
+                table[i_idx][s_idx] = dt.slot(Key(opts, size));
             }
         }
         break :blk table;
@@ -65,7 +64,7 @@ pub const selection = struct {
         break :blk total;
     };
 
-    pub fn lookupKernel(instance_idx: u16, size_idx: usize) types.Slots(configs.norm.RmsNorm) {
+    pub fn lookupKernel(instance_idx: u16, size_idx: usize) dt.Slots(configs.norm.RmsNorm) {
         return kernel_table[instance_idx][size_idx].?;
     }
 
@@ -89,11 +88,11 @@ pub const selection = struct {
 
     pub fn rowLayout(width: u32, chunks_per_thread: u32) RowLayout {
         const chunks = width / norm_config.values_per_chunk;
-        const t = types.ceilDiv(chunks, chunks_per_thread);
+        const t = dt.ceilDiv(chunks, chunks_per_thread);
         const threads_per_row: u32 = if (t <= 32)
             std.math.ceilPowerOfTwo(u32, @max(1, t)) catch 32
         else
-            types.alignUp(t, 32);
+            dt.alignUp(t, 32);
         const rows_per_wg: u32 = @max(1, 128 / threads_per_row);
         return .{
             .threads_per_row = threads_per_row,
@@ -105,7 +104,7 @@ pub const selection = struct {
     /// Separates datacenter Blackwell (`sm100`: 64 warps/SM, HBM3e, hardware `f32x2`, `.maxnreg 96`)
     /// from workstation/consumer Blackwell (`sm120`: 48 warps/SM, GDDR7, scalarized `f32x2`)
     /// and prevents Ada (`sm89`) `fp8_tensorwise` from landing on 128-reg `c8` (33% occupancy).
-    pub fn preferredChunks(gen: types.SmGen, opts: Options, width: u32) ?u32 {
+    pub fn preferredChunks(gen: dt.SmGen, opts: Options, width: u32) ?u32 {
         if (!norm_config.isFp8(opts.output)) {
             return switch (gen) {
                 .sm100 => if (width >= 128 and width < 256) 2 else null,
@@ -134,7 +133,7 @@ pub const selection = struct {
         return 4;
     }
 
-    fn pickSize(sizes: []const Size, gen: types.SmGen, opts: Options, width: u32) !usize {
+    fn pickSize(sizes: []const Size, gen: dt.SmGen, opts: Options, width: u32) !usize {
         const is_blockwise = opts.output == .fp8_blockwise or opts.output == .fp8_blockwise_e8m0;
         const min_chunks: u32 = if (width >= 256) 2 else 1;
         const pref = preferredChunks(gen, opts, width);
@@ -168,7 +167,7 @@ pub const selection = struct {
         return error.WidthExceedsKernelLimit;
     }
 
-    fn pickSizeForInstance(instance_idx: u16, gen: types.SmGen, opts: Options, width: u32) !struct { size_idx: usize, size: Size } {
+    fn pickSizeForInstance(instance_idx: u16, gen: dt.SmGen, opts: Options, width: u32) !struct { size_idx: usize, size: Size } {
         inline for (instances, 0..) |inst_opts, i| {
             if (i == instance_idx) {
                 const opts_sizes = sizesOf(inst_opts);
@@ -180,7 +179,7 @@ pub const selection = struct {
     }
 
     pub fn selectRmsNorm(
-        dev: types.DeviceInfo,
+        dev: dt.DeviceInfo,
         opts: Options,
         rows: u32,
         width: u32,
@@ -196,7 +195,7 @@ pub const selection = struct {
         const chosen = try pickSizeForInstance(instance_idx, gen, opts, width);
         const layout = rowLayout(width, chosen.size.chunks_per_thread);
 
-        const gx = try types.toGridDim(types.ceilDiv(@as(u64, rows), layout.rows_per_wg));
+        const gx = try dt.toGridDim(dt.ceilDiv(@as(u64, rows), layout.rows_per_wg));
         if (@as(u64, gx) * layout.rows_per_wg > std.math.maxInt(u32)) return error.GridDimOverflow;
 
         const x_bytes: u64 = if (opts.x == .f32) 4 else 2;
@@ -239,13 +238,13 @@ pub const selection = struct {
     }
 
     pub const RmsNormVarlenPlan = struct {
-        kernel: types.Slots(configs.norm.RmsNormVarlen),
+        kernel: dt.Slots(configs.norm.RmsNormVarlen),
         instance_idx: u16,
         chunks_per_thread: u32,
-        launch: types.LaunchConfig,
+        launch: dt.LaunchConfig,
     };
 
-    pub fn selectRmsNormVarlen(dev: types.DeviceInfo, opts: Options, rows: u32, width: u32) !RmsNormVarlenPlan {
+    pub fn selectRmsNormVarlen(dev: dt.DeviceInfo, opts: Options, rows: u32, width: u32) !RmsNormVarlenPlan {
         @setEvalBranchQuota(2_000_000);
         const packed_norm = configs.norm.rms_norm_varlen;
         const plan = try selectRmsNorm(dev, opts, rows, width);
@@ -254,7 +253,7 @@ pub const selection = struct {
                 inline for (comptime sizesOf(instance)) |size| {
                     if (plan.chunks_per_thread == size.chunks_per_thread) {
                         return .{
-                            .kernel = types.slot(packed_norm.Key(instance, size)),
+                            .kernel = dt.slot(packed_norm.Key(instance, size)),
                             .instance_idx = i,
                             .chunks_per_thread = plan.chunks_per_thread,
                             .launch = plan.launch,
@@ -272,24 +271,24 @@ pub const selection = struct {
         if (rows == 0 or rope_numel == 0 or rope_numel % rows != 0) return error.InvalidRopeShape;
         const width = rope_numel / rows;
         if (width > head_dim or width % 2 != 0) return error.InvalidRopeWidth;
-        return types.toU32(width);
+        return dt.toU32(width);
     }
 
     pub const QkRmsNormRopePlan = struct {
-        kernel: types.Slots(configs.norm.QkRope),
-        launch: types.LaunchConfig,
+        kernel: dt.Slots(configs.norm.QkRope),
+        launch: dt.LaunchConfig,
     };
 
-    fn qkRmsNormRopeKernel(head_dim: i64) !types.Slots(configs.norm.QkRope) {
+    fn qkRmsNormRopeKernel(head_dim: i64) !dt.Slots(configs.norm.QkRope) {
         const cfg = configs.norm.qk_rms_norm_rope;
         inline for (cfg.head_dims) |d| {
-            if (head_dim == d) return types.slot(cfg.Key(d));
+            if (head_dim == d) return dt.slot(cfg.Key(d));
         }
         return error.UnsupportedHeadDim;
     }
 
     pub fn selectQkRmsNormRope(
-        dev: types.DeviceInfo,
+        dev: dt.DeviceInfo,
         head_dim: i64,
         rows: u64,
         attn_dim: u64,
@@ -297,10 +296,10 @@ pub const selection = struct {
         const gen = dev.smGen() orelse return error.UnsupportedArch;
         if (!gen.resources().has_fp8) return error.UnsupportedArch;
         const kernel = try qkRmsNormRopeKernel(head_dim);
-        _ = try types.toU32(rows);
-        _ = try types.toU32(attn_dim);
+        _ = try dt.toU32(rows);
+        _ = try dt.toU32(attn_dim);
         if (attn_dim % @as(u64, @intCast(head_dim)) != 0) return error.InvalidAttnDimAlignment;
-        const gx = try types.chunkGrid(rows * 3 * (attn_dim / 8), qk_rope_threads);
+        const gx = try dt.chunkGrid(rows * 3 * (attn_dim / 8), qk_rope_threads);
         return .{
             .kernel = kernel,
             .launch = .{
@@ -313,39 +312,39 @@ pub const selection = struct {
 };
 
 pub const RmsNormParams = struct {
-    x: bind.Tensor,
-    weight: ?bind.Tensor,
-    fp8_scale_in: ?bind.Tensor, // static scalar f32 for fp8_tensorwise
+    x: host.Tensor,
+    weight: ?host.Tensor,
+    fp8_scale_in: ?host.Tensor, // static scalar f32 for fp8_tensorwise
     a: f64, // fp32 scalar in (a + W)
     eps: f64,
     fp8_scaling: selection.NormScaling,
-    out: bind.MutTensor,
-    scales_out: ?bind.MutTensor,
+    out: host.MutTensor,
+    scales_out: ?host.MutTensor,
 };
 
 pub const RmsNormResidualParams = struct {
-    x: bind.Tensor,
-    residual: bind.Tensor,
-    weight: ?bind.Tensor,
-    fp8_scale_in: ?bind.Tensor, // static scalar f32 for fp8_tensorwise
+    x: host.Tensor,
+    residual: host.Tensor,
+    weight: ?host.Tensor,
+    fp8_scale_in: ?host.Tensor, // static scalar f32 for fp8_tensorwise
     a: f64, // fp32 scalar in (a + W)
     eps: f64,
     fp8_scaling: selection.ResidualFp8Scaling,
-    out: bind.MutTensor,
-    scales_out: ?bind.MutTensor,
+    out: host.MutTensor,
+    scales_out: ?host.MutTensor,
 };
 
 const RmsNormArgs = struct {
-    cu_seqlens: ?bind.Tensor = null,
-    x: bind.Tensor,
-    weight: ?bind.Tensor,
-    residual: ?bind.Tensor,
-    fp8_scale_in: ?bind.Tensor,
+    cu_seqlens: ?host.Tensor = null,
+    x: host.Tensor,
+    weight: ?host.Tensor,
+    residual: ?host.Tensor,
+    fp8_scale_in: ?host.Tensor,
     a: f64,
     eps: f64,
     fp8_scaling: selection.NormScaling,
-    out: bind.MutTensor,
-    scales_out: ?bind.MutTensor,
+    out: host.MutTensor,
+    scales_out: ?host.MutTensor,
 };
 
 fn rmsNormOutputLayouts(
@@ -355,7 +354,7 @@ fn rmsNormOutputLayouts(
     residual: ?@TypeOf(eval.*).TensorDescriptor,
     fp8_scale_in: ?@TypeOf(eval.*).TensorDescriptor,
     fp8_scaling: selection.NormScaling,
-) !bind.OutputLayouts(@TypeOf(eval.*), RmsNormParams) {
+) !host.LayoutResults(@TypeOf(eval.*), RmsNormParams) {
     try eval.requireCuda(x);
     try eval.requireMinRank(x, 1);
     try eval.requireElementIn(x, &.{ .bf16, .f32 });
@@ -447,8 +446,8 @@ pub const rms_norm = struct {
 
     pub fn layouts(
         eval: anytype,
-        args: bind.OutputLayoutArgs(@TypeOf(eval.*), Params),
-    ) !bind.OutputLayouts(@TypeOf(eval.*), Params) {
+        args: host.LayoutArgs(@TypeOf(eval.*), Params),
+    ) !host.LayoutResults(@TypeOf(eval.*), Params) {
         return rmsNormOutputLayouts(
             eval,
             args.x,
@@ -459,12 +458,12 @@ pub const rms_norm = struct {
         );
     }
 
-    pub fn workCounts(p: Params) bind.WorkCounts {
+    pub fn workCounts(p: Params) host.WorkCounts {
         const elems = p.x.dl.numel();
         const read_bytes = p.x.dl.nbytes() +
-            bind.optionalBytesDL(p.weight) +
-            bind.optionalBytesDL(p.fp8_scale_in);
-        const write_bytes = p.out.dl.nbytes() + bind.optionalMutBytesDL(p.scales_out);
+            host.layout.optionalBytesDL(p.weight) +
+            host.layout.optionalBytesDL(p.fp8_scale_in);
+        const write_bytes = p.out.dl.nbytes() + host.layout.optionalMutBytesDL(p.scales_out);
         return .{
             .flop_count = 4 * elems,
             .read_bytes = read_bytes,
@@ -474,11 +473,6 @@ pub const rms_norm = struct {
     }
 
     pub const Exec = NormExec;
-    pub fn run(ctx: host.Context, _: Params, exec: Exec) !void {
-        switch (exec) {
-            inline else => |e| try e.submit(ctx),
-        }
-    }
     pub fn plan(env: host.PlanEnv, p: Params) !?Exec {
         if (!p.x.dl.isCuda()) return error.ExpectedCudaTensor;
         return planRms(env, .{
@@ -493,12 +487,17 @@ pub const rms_norm = struct {
             .scales_out = p.scales_out,
         });
     }
+    pub fn run(ctx: host.Context, _: Params, exec: Exec) !void {
+        switch (exec) {
+            inline else => |e| try e.submit(ctx),
+        }
+    }
 };
 
 pub const rms_norm_varlen = struct {
-    pub const Params = struct { x: bind.Tensor, weight: bind.Tensor, cu_seqlens: bind.Tensor, a: f64, eps: f64, fp8_scaling: selection.VarlenNormScaling, out: bind.MutTensor, scales_out: ?bind.MutTensor };
+    pub const Params = struct { x: host.Tensor, weight: host.Tensor, cu_seqlens: host.Tensor, a: f64, eps: f64, fp8_scaling: selection.VarlenNormScaling, out: host.MutTensor, scales_out: ?host.MutTensor };
 
-    pub fn layouts(eval: anytype, args: bind.OutputLayoutArgs(@TypeOf(eval.*), Params)) !bind.OutputLayouts(@TypeOf(eval.*), Params) {
+    pub fn layouts(eval: anytype, args: host.LayoutArgs(@TypeOf(eval.*), Params)) !host.LayoutResults(@TypeOf(eval.*), Params) {
         try eval.requireRank(args.x, 2);
         try eval.requireRank(args.weight, 2);
         try eval.requireRank(args.cu_seqlens, 1);
@@ -513,20 +512,15 @@ pub const rms_norm_varlen = struct {
         const outputs = try rmsNormOutputLayouts(eval, args.x, args.weight, null, null, varlenToNormScaling(args.fp8_scaling));
         return .{ .out = outputs.out, .scales_out = outputs.scales_out };
     }
-    pub fn workCounts(p: Params) bind.WorkCounts {
+    pub fn workCounts(p: Params) host.WorkCounts {
         return .{
             .flop_count = 4 * p.x.dl.numel(),
             .read_bytes = p.x.dl.nbytes() + p.weight.dl.nbytes() + p.cu_seqlens.dl.nbytes(),
-            .write_bytes = p.out.dl.nbytes() + bind.optionalMutBytesDL(p.scales_out),
+            .write_bytes = p.out.dl.nbytes() + host.layout.optionalMutBytesDL(p.scales_out),
             .compute_unit = .none,
         };
     }
     pub const Exec = NormExec;
-    pub fn run(ctx: host.Context, _: Params, exec: Exec) !void {
-        switch (exec) {
-            inline else => |e| try e.submit(ctx),
-        }
-    }
     pub fn plan(env: host.PlanEnv, p: Params) !?Exec {
         if (!p.x.dl.isCuda()) return error.ExpectedCudaTensor;
         if (!p.cu_seqlens.dl.isContiguous() or p.cu_seqlens.dl.addr() % 4 != 0) return error.InvalidStride;
@@ -543,6 +537,11 @@ pub const rms_norm_varlen = struct {
             .fp8_scaling = varlenToNormScaling(p.fp8_scaling),
         });
     }
+    pub fn run(ctx: host.Context, _: Params, exec: Exec) !void {
+        switch (exec) {
+            inline else => |e| try e.submit(ctx),
+        }
+    }
 };
 
 pub const rms_norm_residual = struct {
@@ -550,8 +549,8 @@ pub const rms_norm_residual = struct {
 
     pub fn layouts(
         eval: anytype,
-        args: bind.OutputLayoutArgs(@TypeOf(eval.*), Params),
-    ) !bind.OutputLayouts(@TypeOf(eval.*), Params) {
+        args: host.LayoutArgs(@TypeOf(eval.*), Params),
+    ) !host.LayoutResults(@TypeOf(eval.*), Params) {
         return rmsNormOutputLayouts(
             eval,
             args.x,
@@ -562,13 +561,13 @@ pub const rms_norm_residual = struct {
         );
     }
 
-    pub fn workCounts(p: Params) bind.WorkCounts {
+    pub fn workCounts(p: Params) host.WorkCounts {
         const elems = p.x.dl.numel();
         const read_bytes = p.x.dl.nbytes() +
-            bind.optionalBytesDL(p.weight) +
+            host.layout.optionalBytesDL(p.weight) +
             p.residual.dl.nbytes() +
-            bind.optionalBytesDL(p.fp8_scale_in);
-        const write_bytes = p.out.dl.nbytes() + bind.optionalMutBytesDL(p.scales_out);
+            host.layout.optionalBytesDL(p.fp8_scale_in);
+        const write_bytes = p.out.dl.nbytes() + host.layout.optionalMutBytesDL(p.scales_out);
         return .{
             .flop_count = 4 * elems,
             .read_bytes = read_bytes,
@@ -578,11 +577,6 @@ pub const rms_norm_residual = struct {
     }
 
     pub const Exec = NormExec;
-    pub fn run(ctx: host.Context, _: Params, exec: Exec) !void {
-        switch (exec) {
-            inline else => |e| try e.submit(ctx),
-        }
-    }
     pub fn plan(env: host.PlanEnv, p: Params) !?Exec {
         if (!p.x.dl.isCuda()) return error.ExpectedCudaTensor;
         return planRms(env, .{
@@ -596,6 +590,11 @@ pub const rms_norm_residual = struct {
             .out = p.out,
             .scales_out = p.scales_out,
         });
+    }
+    pub fn run(ctx: host.Context, _: Params, exec: Exec) !void {
+        switch (exec) {
+            inline else => |e| try e.submit(ctx),
+        }
     }
 };
 
@@ -611,7 +610,7 @@ const BroadcastView = struct {
     group_rows: u32,
 };
 
-fn asMatrix(dl: *const bind.DLTensor) !MatrixView {
+fn asMatrix(dl: *const host.DLTensor) !MatrixView {
     if (dl.ndim < 1) return error.InvalidRank;
     const nd: usize = @intCast(dl.ndim);
     const width64 = dl.dim(nd - 1);
@@ -651,7 +650,7 @@ fn asMatrix(dl: *const bind.DLTensor) !MatrixView {
     };
 }
 
-fn checkSameCudaDevice(dev_id: i32, dl: *const bind.DLTensor) !void {
+fn checkSameCudaDevice(dev_id: i32, dl: *const host.DLTensor) !void {
     if (!dl.isCuda() or dl.device.device_id != dev_id) return error.DeviceMismatch;
 }
 
@@ -662,7 +661,7 @@ fn elementBytes(elem: selection.Element) u64 {
     };
 }
 
-fn checkAligned16(dl: *const bind.DLTensor, view: MatrixView, elem_bytes: u64) !void {
+fn checkAligned16(dl: *const host.DLTensor, view: MatrixView, elem_bytes: u64) !void {
     if (dl.addr() % 16 != 0) return error.AlignmentRequired;
     if (view.rows > 1 and (@as(u64, view.row_stride) * elem_bytes) % 16 != 0) {
         return error.AlignmentRequired;
@@ -670,10 +669,10 @@ fn checkAligned16(dl: *const bind.DLTensor, view: MatrixView, elem_bytes: u64) !
 }
 
 fn resolveBroadcast(
-    x_dl: *const bind.DLTensor,
+    x_dl: *const host.DLTensor,
     x_rows: u32,
     width: u32,
-    t_dl: *const bind.DLTensor,
+    t_dl: *const host.DLTensor,
     elem_bytes: u64,
 ) !BroadcastView {
     try checkSameCudaDevice(x_dl.device.device_id, t_dl);
@@ -990,13 +989,13 @@ fn planRms(env: host.PlanEnv, p: RmsNormArgs) !?NormExec {
 }
 
 pub const QkRmsNormRopeParams = struct {
-    z: bind.Tensor,
-    qk_scales: bind.Tensor,
-    rope: bind.Tensor,
+    z: host.Tensor,
+    qk_scales: host.Tensor,
+    rope: host.Tensor,
     eps: f64,
     head_dim: i64,
-    q_out: bind.MutTensor,
-    kv_out: bind.MutTensor,
+    q_out: host.MutTensor,
+    kv_out: host.MutTensor,
 };
 
 pub const qk_rms_norm_rope = struct {
@@ -1004,8 +1003,8 @@ pub const qk_rms_norm_rope = struct {
 
     pub fn layouts(
         eval: anytype,
-        args: bind.OpOutputLayoutArgs(@TypeOf(eval.*), @This()),
-    ) !bind.OutputLayouts(@TypeOf(eval.*), Params) {
+        args: host.LayoutArgs(@TypeOf(eval.*), Params),
+    ) !host.LayoutResults(@TypeOf(eval.*), Params) {
         try eval.requireCuda(args.z);
         try eval.requireSameCudaDevice(args.z, args.qk_scales);
         try eval.requireSameCudaDevice(args.z, args.rope);
@@ -1023,7 +1022,7 @@ pub const qk_rms_norm_rope = struct {
         };
     }
 
-    pub fn workCounts(p: Params) bind.WorkCounts {
+    pub fn workCounts(p: Params) host.WorkCounts {
         return .{
             .flop_count = 6 * p.q_out.dl.numel(),
             .read_bytes = p.z.dl.nbytes() + p.qk_scales.dl.nbytes() + p.rope.dl.nbytes(),
@@ -1074,8 +1073,8 @@ pub const qk_rms_norm_rope = struct {
             .qk_scales = qk_scales.addr(),
             .scales_bf16 = scales_bf16,
             .rope = rope.addr(),
-            .rows = try types.toU32(rows),
-            .attn_dim = try types.toU32(attn_dim),
+            .rows = try dt.toU32(rows),
+            .attn_dim = try dt.toU32(attn_dim),
             .rope_width = rope_width,
             .eps = @floatCast(p.eps),
         } };
@@ -1086,13 +1085,13 @@ pub const qk_rms_norm_rope = struct {
 };
 
 const DeviceInfo = host.DeviceInfo;
-const HostEval = bind.HostLayoutEvaluator;
+const HostEval = host.HostLayoutEvaluator;
 
 test "packed normalization validation and residual format domain" {
     const Op = @This().rms_norm_varlen;
     const dev = DeviceInfo.synthetic(89, 128);
     const tensor = HostEval.TensorDescriptor.init;
-    var args: bind.OpOutputLayoutArgs(HostEval, Op) = .{
+    var args: host.LayoutArgs(HostEval, Op.Params) = .{
         .x = tensor(&.{ 0, 128 }, .bf16),
         .weight = tensor(&.{ 3, 128 }, .f32),
         .cu_seqlens = tensor(&.{4}, .i32),

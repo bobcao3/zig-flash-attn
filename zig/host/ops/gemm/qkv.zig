@@ -1,7 +1,6 @@
 const std = @import("std");
 const host = @import("host");
-const types = host.device_table;
-const bind = host.layout;
+const dt = host.device_table;
 const selection = @import("root.zig").selection;
 const gemmFp8PlanIsSplitK = @import("root.zig").gemmFp8PlanIsSplitK;
 const optMutAddr = @import("root.zig").optMutAddr;
@@ -16,25 +15,25 @@ const project = @import("root.zig").project;
 const workspaceBytes = @import("root.zig").workspaceBytes;
 
 pub const GemmMxfp8QkRmsNormRopeParams = struct {
-    a: bind.Tensor,
-    b: bind.Tensor,
-    a_scale: bind.Tensor,
-    b_scale: bind.Tensor,
-    qk_scales: bind.Tensor,
-    rope: bind.Tensor,
+    a: host.Tensor,
+    b: host.Tensor,
+    a_scale: host.Tensor,
+    b_scale: host.Tensor,
+    qk_scales: host.Tensor,
+    rope: host.Tensor,
     eps: f64,
     head_dim: i64,
     fast_accum: bool,
-    q_out: bind.MutTensor,
-    kv_out: bind.MutTensor,
-    z_out: ?bind.MutTensor,
-    workspace: ?bind.MutTensor,
+    q_out: host.MutTensor,
+    kv_out: host.MutTensor,
+    z_out: ?host.MutTensor,
+    workspace: ?host.MutTensor,
 };
 
 pub const gemm_mxfp8_qk_rms_norm_rope = struct {
     pub const Params = GemmMxfp8QkRmsNormRopeParams;
     pub const layout_branches = .{
-        .z_out = bind.LayoutBranch.presence,
+        .z_out = host.LayoutBranch.presence,
     };
 
     const Request = struct {
@@ -46,18 +45,18 @@ pub const gemm_mxfp8_qk_rms_norm_rope = struct {
         fast: bool,
         budget: u64,
     };
-    fn select(dev: types.DeviceInfo, req: Request) !selection.ProjectionPlan {
+    fn select(dev: dt.DeviceInfo, req: Request) !selection.ProjectionPlan {
         return selection.selectGemmMxfp8QkRmsNormRope(dev, req.m, req.dim, req.k, req.head_dim, req.has_z, req.fast, req.budget);
     }
     pub const Workspace = struct {
-        pub fn exactBytes(dev: bind.DeviceInfo, w: anytype) !u64 {
+        pub fn exactBytes(dev: host.DeviceInfo, w: anytype) !u64 {
             if (w.m == 0 or w.attn_dim == 0 or w.k == 0) return 0;
             if (w.head_dim <= 0 or w.head_dim > std.math.maxInt(u32)) return error.UnsupportedHeadDim;
 
             return workspaceBytes(select(dev, .{
-                .m = try types.toU32(w.m),
-                .dim = try types.toU32(w.attn_dim),
-                .k = try types.toU32(w.k),
+                .m = try dt.toU32(w.m),
+                .dim = try dt.toU32(w.attn_dim),
+                .k = try dt.toU32(w.k),
                 .head_dim = @intCast(w.head_dim),
                 .has_z = w.has_z,
                 .fast = w.fast_accum,
@@ -71,15 +70,15 @@ pub const gemm_mxfp8_qk_rms_norm_rope = struct {
                 eval.constant(0)
             else
                 eval.alignUp(eval.mul(w.m, eval.mul(eval.constant(6), w.attn_dim)), 16);
-            const mm_bytes = bind.gemmFp8WorkspaceBoundBytes(eval, w.m, three_attn);
+            const mm_bytes = @import("root.zig").gemmFp8WorkspaceBoundBytes(eval, w.m, three_attn);
             return eval.add(z_bytes, mm_bytes);
         }
     };
 
     pub fn layouts(
         eval: anytype,
-        args: bind.OutputLayoutArgs(@TypeOf(eval.*), Params),
-    ) !bind.OutputLayouts(@TypeOf(eval.*), Params) {
+        args: host.LayoutArgs(@TypeOf(eval.*), Params),
+    ) !host.LayoutResults(@TypeOf(eval.*), Params) {
         try eval.requireCuda(args.a);
         try eval.requireSameCudaDevice(args.a, args.b);
         try eval.requireSameCudaDevice(args.a, args.a_scale);
@@ -117,15 +116,15 @@ pub const gemm_mxfp8_qk_rms_norm_rope = struct {
         };
     }
 
-    pub fn workCounts(p: Params) bind.WorkCounts {
-        const m = bind.leadingAxisProductDL(p.a.dl);
-        const k = bind.lastAxisDL(p.a.dl);
-        const attn_dim = bind.lastAxisDL(p.q_out.dl);
+    pub fn workCounts(p: Params) host.WorkCounts {
+        const m = host.layout.leadingAxisProductDL(p.a.dl);
+        const k = host.layout.lastAxisDL(p.a.dl);
+        const attn_dim = host.layout.lastAxisDL(p.q_out.dl);
         const read_bytes = p.a.dl.nbytes() + p.b.dl.nbytes() +
             p.a_scale.dl.nbytes() + p.b_scale.dl.nbytes() +
             p.qk_scales.dl.nbytes() + p.rope.dl.nbytes();
         const write_bytes = p.q_out.dl.nbytes() + p.kv_out.dl.nbytes() +
-            bind.optionalMutBytesDL(p.z_out);
+            host.layout.optionalMutBytesDL(p.z_out);
         return .{
             .flop_count = 2 * m * (3 * attn_dim) * k,
             .read_bytes = read_bytes,
@@ -134,7 +133,7 @@ pub const gemm_mxfp8_qk_rms_norm_rope = struct {
         };
     }
 
-    pub fn isSplitK(dev: bind.DeviceInfo, p: Params, max_workspace_bytes: u64) bool {
+    pub fn isSplitK(dev: host.DeviceInfo, p: Params, max_workspace_bytes: u64) bool {
         const m = prodLeadingDims(p.a.dl);
         const k = lastDim(p.a.dl);
         const attn_dim = lastDim(p.q_out.dl);
@@ -165,12 +164,12 @@ pub const gemm_mxfp8_qk_rms_norm_rope = struct {
     pub fn plan(env: host.PlanEnv, p: Params) !?Exec {
         if (!p.a.dl.isCuda() or !p.b.dl.isCuda() or !p.q_out.dl.isCuda() or !p.kv_out.dl.isCuda()) return error.ExpectedCudaTensor;
         const dev = env.dev;
-        const m = try types.toU32(bind.leadingAxisProductDL(p.a.dl));
-        const k = try types.toU32(bind.lastAxisDL(p.a.dl));
-        const dim = try types.toU32(bind.lastAxisDL(p.q_out.dl));
+        const m = try dt.toU32(host.layout.leadingAxisProductDL(p.a.dl));
+        const k = try dt.toU32(host.layout.lastAxisDL(p.a.dl));
+        const dim = try dt.toU32(host.layout.lastAxisDL(p.q_out.dl));
         if (m == 0 or dim == 0 or k == 0) return null;
         if (p.head_dim <= 0) return error.UnsupportedHeadDim;
-        const head_dim = try types.toU32(@intCast(p.head_dim));
+        const head_dim = try dt.toU32(@intCast(p.head_dim));
         if (!p.rope.dl.isContiguous() or !p.qk_scales.dl.isContiguous()) return error.ExpectedContiguous;
         if (dim % head_dim != 0 or p.qk_scales.dl.numel() != dim / head_dim) return error.InvalidScaleCount;
         const width = try @import("norm").selection.ropeWidth(p.rope.dl.numel(), m, head_dim);
@@ -205,7 +204,7 @@ pub const gemm_mxfp8_qk_rms_norm_rope = struct {
         const dev = ctx.device();
         if (!choice.fused) {
             var shape = [_]i64{ m, 3 * dim };
-            const z = try project(dev, choice, p, p.b, p.b_scale, &shape, ws, ctx);
+            const z = try project(choice, p, p.b, p.b_scale, &shape, ws, ctx);
             return ctx.call(@import("norm").qk_rms_norm_rope, .{
                 .z = .{ .dl = &z },
                 .qk_scales = p.qk_scales,
@@ -270,9 +269,9 @@ pub const gemm_mxfp8_qk_rms_norm_rope = struct {
                     .scales_bf16 = bf16,
                     .rows = m,
                     .attn_dim = dim,
-                    .k_blocks = types.ceilDiv(k, 128),
-                    .tiles_m = types.ceilDiv(m, 256),
-                    .tiles_n = types.ceilDiv(3 * dim, 256),
+                    .k_blocks = dt.ceilDiv(k, 128),
+                    .tiles_m = dt.ceilDiv(m, 256),
+                    .tiles_n = dt.ceilDiv(3 * dim, 256),
                     .rope_width = width,
                     .eps = eps,
                     .panel = choice.panel,

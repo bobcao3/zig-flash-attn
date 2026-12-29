@@ -1,7 +1,6 @@
 const std = @import("std");
 const host = @import("host");
-const types = host.device_table;
-const bind = host.layout;
+const dt = host.device_table;
 const selection = @import("root.zig").selection;
 const gemmFp8PlanIsSplitK = @import("root.zig").gemmFp8PlanIsSplitK;
 const optMutAddr = @import("root.zig").optMutAddr;
@@ -19,20 +18,20 @@ const project = @import("root.zig").project;
 const workspaceBytes = @import("root.zig").workspaceBytes;
 
 pub const GemmGluQuantizeParams = struct {
-    a: bind.Tensor,
-    w1: bind.Tensor,
-    a_scale: bind.Tensor,
-    w1_scale: bind.Tensor,
+    a: host.Tensor,
+    w1: host.Tensor,
+    a_scale: host.Tensor,
+    w1_scale: host.Tensor,
     format: selection.Fp8Format,
     activation: selection.GluActivation,
     gate_first: bool,
     clamp_limit: f64,
     hidden: host.Dim,
     fast_accum: bool,
-    h_out: bind.MutTensor,
-    h_scale_out: bind.MutTensor,
-    z_out: ?bind.MutTensor,
-    workspace: ?bind.MutTensor,
+    h_out: host.MutTensor,
+    h_scale_out: host.MutTensor,
+    z_out: ?host.MutTensor,
+    workspace: ?host.MutTensor,
 };
 
 pub const gemm_glu_quantize = GluProjection(false);
@@ -41,25 +40,25 @@ pub const gemm_glu_quantize_views = GluProjection(true);
 fn GluProjection(comptime views: bool) type {
     return struct {
         pub const Params = if (views) struct {
-            a: bind.Tensor,
-            w1: bind.Tensor,
-            w_up: bind.Tensor,
-            a_scale: bind.Tensor,
-            w1_scale: bind.Tensor,
-            up_scale: bind.Tensor,
+            a: host.Tensor,
+            w1: host.Tensor,
+            w_up: host.Tensor,
+            a_scale: host.Tensor,
+            w1_scale: host.Tensor,
+            up_scale: host.Tensor,
             format: selection.Fp8Format,
             activation: selection.GluActivation,
             gate_first: bool,
             clamp_limit: f64,
             hidden: host.Dim,
             fast_accum: bool,
-            h_out: bind.MutTensor,
-            h_scale_out: bind.MutTensor,
-            z_out: ?bind.MutTensor,
-            workspace: ?bind.MutTensor,
+            h_out: host.MutTensor,
+            h_scale_out: host.MutTensor,
+            z_out: ?host.MutTensor,
+            workspace: ?host.MutTensor,
         } else GemmGluQuantizeParams;
         pub const layout_branches = .{
-            .z_out = bind.LayoutBranch.presence,
+            .z_out = host.LayoutBranch.presence,
         };
 
         const Request = struct {
@@ -74,20 +73,20 @@ fn GluProjection(comptime views: bool) type {
             views_flag: bool,
             budget: u64,
         };
-        fn select(dev: types.DeviceInfo, req: Request) !selection.ProjectionPlan {
+        fn select(dev: dt.DeviceInfo, req: Request) !selection.ProjectionPlan {
             return selection.selectGemmGluQuantizeEx(dev, req.format, req.act, req.m, req.half, req.hidden, req.k, req.has_z, req.fast, req.views_flag, req.budget);
         }
         pub const Workspace = struct {
-            pub fn exactBytes(dev: bind.DeviceInfo, w: anytype) !u64 {
+            pub fn exactBytes(dev: host.DeviceInfo, w: anytype) !u64 {
                 if (w.m == 0 or w.half == 0 or w.hidden == 0 or w.k == 0) return 0;
 
                 return workspaceBytes(select(dev, .{
                     .format = w.format,
                     .act = w.activation,
-                    .m = try types.toU32(w.m),
-                    .half = try types.toU32(w.half),
-                    .hidden = try types.toU32(w.hidden),
-                    .k = try types.toU32(w.k),
+                    .m = try dt.toU32(w.m),
+                    .half = try dt.toU32(w.half),
+                    .hidden = try dt.toU32(w.hidden),
+                    .k = try dt.toU32(w.k),
                     .has_z = w.has_z,
                     .fast = w.fast_accum,
                     .views_flag = views,
@@ -105,15 +104,15 @@ fn GluProjection(comptime views: bool) type {
                     eval.alignUp(eval.mul(w.m, eval.mul(eval.constant(2), w.hidden)), 16)
                 else
                     eval.constant(0);
-                const mm_bytes = bind.gemmFp8WorkspaceBoundBytes(eval, w.m, if (views) w.half else two_half);
+                const mm_bytes = @import("root.zig").gemmFp8WorkspaceBoundBytes(eval, w.m, if (views) w.half else two_half);
                 return eval.add(eval.add(z_bytes, h_bytes), mm_bytes);
             }
         };
 
         pub fn layouts(
             eval: anytype,
-            args: bind.OpOutputLayoutArgs(@TypeOf(eval.*), @This()),
-        ) !bind.OutputLayouts(@TypeOf(eval.*), Params) {
+            args: host.LayoutArgs(@TypeOf(eval.*), Params),
+        ) !host.LayoutResults(@TypeOf(eval.*), Params) {
             try eval.requireCuda(args.a);
             try eval.requireSameCudaDevice(args.a, args.w1);
             try eval.requireSameCudaDevice(args.a, args.a_scale);
@@ -178,14 +177,14 @@ fn GluProjection(comptime views: bool) type {
             };
         }
 
-        pub fn workCounts(p: Params) bind.WorkCounts {
-            const m = bind.leadingAxisProductDL(p.a.dl);
-            const k = bind.lastAxisDL(p.a.dl);
-            const half = bind.leadingAxisProductDL(p.w1.dl) / (if (views) @as(u32, 1) else 2);
+        pub fn workCounts(p: Params) host.WorkCounts {
+            const m = host.layout.leadingAxisProductDL(p.a.dl);
+            const k = host.layout.lastAxisDL(p.a.dl);
+            const half = host.layout.leadingAxisProductDL(p.w1.dl) / (if (views) @as(u32, 1) else 2);
             const read_bytes = p.a.dl.nbytes() + p.w1.dl.nbytes() +
                 p.a_scale.dl.nbytes() + p.w1_scale.dl.nbytes() + (if (views) p.w_up.dl.nbytes() + p.up_scale.dl.nbytes() else 0);
             const write_bytes = p.h_out.dl.nbytes() + p.h_scale_out.dl.nbytes() +
-                bind.optionalMutBytesDL(p.z_out);
+                host.layout.optionalMutBytesDL(p.z_out);
             return .{
                 .flop_count = 2 * m * (2 * half) * k,
                 .read_bytes = read_bytes,
@@ -194,7 +193,7 @@ fn GluProjection(comptime views: bool) type {
             };
         }
 
-        pub fn isSplitK(dev: bind.DeviceInfo, p: Params, max_workspace_bytes: u64) bool {
+        pub fn isSplitK(dev: host.DeviceInfo, p: Params, max_workspace_bytes: u64) bool {
             const m = prodLeadingDims(p.a.dl);
             const k = lastDim(p.a.dl);
             const half = prodLeadingDims(p.w1.dl) / (if (views) @as(u32, 1) else 2);
@@ -227,9 +226,9 @@ fn GluProjection(comptime views: bool) type {
         pub fn plan(env: host.PlanEnv, p: Params) !?Exec {
             if (!p.a.dl.isCuda() or !p.w1.dl.isCuda() or !p.h_out.dl.isCuda()) return error.ExpectedCudaTensor;
             const dev = env.dev;
-            const m = try types.toU32(bind.leadingAxisProductDL(p.a.dl));
-            const k = try types.toU32(bind.lastAxisDL(p.a.dl));
-            const half = try types.toU32(bind.leadingAxisProductDL(p.w1.dl) / (if (views) @as(u32, 1) else 2));
+            const m = try dt.toU32(host.layout.leadingAxisProductDL(p.a.dl));
+            const k = try dt.toU32(host.layout.lastAxisDL(p.a.dl));
+            const half = try dt.toU32(host.layout.leadingAxisProductDL(p.w1.dl) / (if (views) @as(u32, 1) else 2));
             try validateGluScale(p.a_scale, p.format, p.a.dl.dim(0), k, true);
             try validateGluScale(p.w1_scale, p.format, p.w1.dl.dim(0), k, false);
             if (views) {
@@ -237,7 +236,7 @@ fn GluProjection(comptime views: bool) type {
                 inline for (.{ p.a, p.w1, p.w_up }) |t| {
                     if (t.dl.numel() != 0) {
                         if (t.dl.stride(1) != 1 or (t.dl.dim(0) > 1 and t.dl.stride(0) < k) or (t.dl.dim(0) > 1 and t.dl.stride(0) % 16 != 0) or t.dl.addr() % 16 != 0) return error.InvalidStride;
-                        _ = try types.toU32(t.dl.stride(0));
+                        _ = try dt.toU32(t.dl.stride(0));
                     }
                 }
                 if (p.w1.dl.dim(0) > 1 and p.w1.dl.stride(0) != p.w_up.dl.stride(0)) return error.InvalidStride;
@@ -245,7 +244,7 @@ fn GluProjection(comptime views: bool) type {
                 try validateGluScale(p.up_scale, p.format, p.w_up.dl.dim(0), k, false);
             }
             if (@backingInt(p.hidden) <= 0) return error.InvalidHidden;
-            const hidden = try types.toU32(@intCast(@backingInt(p.hidden)));
+            const hidden = try dt.toU32(@intCast(@backingInt(p.hidden)));
             if (m == 0 or half == 0 or k == 0) return null;
 
             const ws_slice = env.workspace;
@@ -283,33 +282,33 @@ fn GluProjection(comptime views: bool) type {
                 if (views) {
                     var half_shape = [_]i64{ m, half };
                     const z_half_bytes: u64 = @as(u64, m) * half * 2;
-                    const z_gate: bind.DLTensor = .{
+                    const z_gate: host.DLTensor = .{
                         .data = @ptrFromInt(ws),
                         .device = p.a.dl.device,
                         .ndim = 2,
-                        .dtype = .{ .code = bind.kDLBfloat, .bits = 16, .lanes = 1 },
+                        .dtype = .{ .code = host.layout.kDLBfloat, .bits = 16, .lanes = 1 },
                         .shape = &half_shape,
                         .strides = null,
                         .byte_offset = 0,
                     };
-                    const z_up: bind.DLTensor = .{
+                    const z_up: host.DLTensor = .{
                         .data = @ptrFromInt(ws + z_half_bytes),
                         .device = p.a.dl.device,
                         .ndim = 2,
-                        .dtype = .{ .code = bind.kDLBfloat, .bits = 16, .lanes = 1 },
+                        .dtype = .{ .code = host.layout.kDLBfloat, .bits = 16, .lanes = 1 },
                         .shape = &half_shape,
                         .strides = null,
                         .byte_offset = 0,
                     };
                     const scratch = ws + choice.scratchOffset();
-                    try launchProduct(dev, choice.mm_plan.?, .{
+                    try launchProduct(choice.mm_plan.?, .{
                         .a = p.a,
                         .b = p.w1,
                         .a_scale = p.a_scale,
                         .b_scale = p.w1_scale,
                         .out = .{ .dl = &z_gate },
                     }, scratch, ctx);
-                    try launchProduct(dev, choice.mm_plan.?, .{
+                    try launchProduct(choice.mm_plan.?, .{
                         .a = p.a,
                         .b = p.w_up,
                         .a_scale = p.a_scale,
@@ -318,11 +317,11 @@ fn GluProjection(comptime views: bool) type {
                     }, scratch, ctx);
 
                     var h_size = [_]i64{@intCast(choice.h_bytes)};
-                    const h: bind.DLTensor = .{
+                    const h: host.DLTensor = .{
                         .data = @ptrFromInt(ws + choice.z_bytes),
                         .device = p.a.dl.device,
                         .ndim = 1,
-                        .dtype = .{ .code = bind.kDLUInt, .bits = 8, .lanes = 1 },
+                        .dtype = .{ .code = host.layout.kDLUInt, .bits = 8, .lanes = 1 },
                         .shape = &h_size,
                         .strides = null,
                         .byte_offset = 0,
@@ -341,13 +340,13 @@ fn GluProjection(comptime views: bool) type {
                 }
 
                 var shape = [_]i64{ m, 2 * half };
-                const z = try project(dev, choice, p, p.w1, p.w1_scale, &shape, ws, ctx);
+                const z = try project(choice, p, p.w1, p.w1_scale, &shape, ws, ctx);
                 var h_size = [_]i64{@intCast(choice.h_bytes)};
-                const h: bind.DLTensor = .{
+                const h: host.DLTensor = .{
                     .data = @ptrFromInt(ws + choice.z_bytes),
                     .device = z.device,
                     .ndim = 1,
-                    .dtype = .{ .code = bind.kDLUInt, .bits = 8, .lanes = 1 },
+                    .dtype = .{ .code = host.layout.kDLUInt, .bits = 8, .lanes = 1 },
                     .shape = &h_size,
                     .strides = null,
                     .byte_offset = 0,
@@ -395,7 +394,7 @@ fn GluProjection(comptime views: bool) type {
 
                     const b2 = if (views) p.w_up.dl.addr() else b + @as(u64, half) * k;
                     const sb2 = if (views) p.up_scale.dl.addr() else sb + p.w1_scale.dl.nbytes() / 2;
-                    const spans = if (p.format == .mxfp8) hidden / 128 else types.ceilDiv(hidden, 512);
+                    const spans = if (p.format == .mxfp8) hidden / 128 else dt.ceilDiv(hidden, 512);
                     try ctx.launch(kern, choice.launch, .{
                         .a = a,
                         .gate = if (p.gate_first) b else b2,
@@ -446,8 +445,8 @@ fn GluProjection(comptime views: bool) type {
                         .m = m,
                         .half = half,
                         .hidden = hidden,
-                        .k_blocks = types.ceilDiv(k, 128),
-                        .scale_blocks = 4 * types.ceilDiv(k, 512),
+                        .k_blocks = dt.ceilDiv(k, 128),
+                        .scale_blocks = 4 * dt.ceilDiv(k, 512),
                         .gate_first = gate,
                         .limit = limit,
                         .panel = choice.panel,
@@ -474,8 +473,8 @@ fn GluProjection(comptime views: bool) type {
                         .z = z,
                         .rows = m,
                         .hidden = hidden,
-                        .k_blocks = types.ceilDiv(k, 128),
-                        .tiles_m = types.ceilDiv(m, 256),
+                        .k_blocks = dt.ceilDiv(k, 128),
+                        .tiles_m = dt.ceilDiv(m, 256),
                         .tiles_n = half / 128,
                         .b_blocks = half / 128,
                         .gate_first = gate,
@@ -514,7 +513,7 @@ fn GluProjection(comptime views: bool) type {
     };
 }
 
-fn validateGluScale(s: bind.Tensor, format: selection.Fp8Format, rows: u64, k: u64, input: bool) !void {
+fn validateGluScale(s: host.Tensor, format: selection.Fp8Format, rows: u64, k: u64, input: bool) !void {
     const dl = s.dl;
     if (!dl.isCuda()) return error.ExpectedCudaTensor;
     if (format == .mxfp8 or format == .fp8_block128_e8m0) {
@@ -529,20 +528,20 @@ fn validateGluScale(s: bind.Tensor, format: selection.Fp8Format, rows: u64, k: u
         if ((dl.ndim != 1 and dl.ndim != 2) or dl.dim(0) != rows or dl.numel() != rows) return error.InvalidScaleShape;
     } else if (format == .mxfp8) {
         if (!dl.isContiguous()) return error.InvalidStride;
-        const cols = types.ceilDiv(k, 128);
-        if (!isScale4DAtom(s) or dl.dim(0) != types.ceilDiv(rows, 128) or dl.dim(1) != cols) return error.InvalidScaleShape;
+        const cols = dt.ceilDiv(k, 128);
+        if (!isScale4DAtom(s) or dl.dim(0) != dt.ceilDiv(rows, 128) or dl.dim(1) != cols) return error.InvalidScaleShape;
     } else if (input) {
         if (isScale4DAtom(s)) {
             if (!dl.isContiguous()) return error.InvalidStride;
-            if (dl.dim(0) != types.ceilDiv(rows, 128) or dl.dim(1) != types.ceilDiv(k, 512)) return error.InvalidScaleShape;
-        } else if (dl.ndim != 2 or dl.dim(0) != rows or dl.dim(1) != types.ceilDiv(k, 128)) {
+            if (dl.dim(0) != dt.ceilDiv(rows, 128) or dl.dim(1) != dt.ceilDiv(k, 512)) return error.InvalidScaleShape;
+        } else if (dl.ndim != 2 or dl.dim(0) != rows or dl.dim(1) != dt.ceilDiv(k, 128)) {
             return error.InvalidScaleShape;
         }
     } else {
         if (!dl.isContiguous()) return error.InvalidStride;
-        const k_swz = 4 * types.ceilDiv(k, 512);
-        const k_lin = types.ceilDiv(k, 128);
-        if (dl.ndim != 2 or dl.dim(0) != types.ceilDiv(rows, 128) or (dl.dim(1) != k_swz and dl.dim(1) != k_lin)) {
+        const k_swz = 4 * dt.ceilDiv(k, 512);
+        const k_lin = dt.ceilDiv(k, 128);
+        if (dl.ndim != 2 or dl.dim(0) != dt.ceilDiv(rows, 128) or (dl.dim(1) != k_swz and dl.dim(1) != k_lin)) {
             return error.InvalidScaleShape;
         }
     }

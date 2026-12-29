@@ -2,7 +2,7 @@
 
 const std = @import("std");
 const host = @import("host");
-const tl = host.tensor_layout;
+const tl = host.layout;
 const select_quantize = host.ops.quantize.selection;
 
 pub const ElementType = tl.ElementType;

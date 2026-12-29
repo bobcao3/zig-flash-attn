@@ -13,7 +13,7 @@
 //! real-world TDP / driver headroom, without distorting `% SoL`.
 
 const std = @import("std");
-const tl = @import("host").tensor_layout;
+const tl = @import("host").layout;
 
 extern "c" fn dlopen(filename: ?[*:0]const u8, flags: c_int) ?*anyopaque;
 extern "c" fn dlsym(handle: ?*anyopaque, symbol: [*:0]const u8) ?*anyopaque;

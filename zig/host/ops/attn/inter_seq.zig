@@ -1,8 +1,7 @@
 const configs = @import("configs");
 const std = @import("std");
 const host = @import("host");
-const types = host.device_table;
-const bind = host.layout;
+const dt = host.device_table;
 const kernel_abi = configs.kernel_abi;
 const selection = @import("root.zig").selection;
 const Strides3 = @import("root.zig").Strides3;
@@ -21,50 +20,50 @@ const fwdSlot = @import("root.zig").fwdSlot;
 const submit = @import("root.zig").submit;
 
 pub const InterSeqAttnBwdParams = struct {
-    q: bind.Tensor,
-    k: bind.Tensor,
-    v: bind.Tensor,
-    out: bind.Tensor,
-    dout: bind.Tensor,
-    lse: bind.Tensor,
-    cu_seqlens_q: bind.Tensor,
-    cu_seqlens_k: bind.Tensor,
-    visibility_bits_t: bind.Tensor,
-    cu_visible_q: bind.Tensor,
-    window_sizes: ?bind.Tensor,
+    q: host.Tensor,
+    k: host.Tensor,
+    v: host.Tensor,
+    out: host.Tensor,
+    dout: host.Tensor,
+    lse: host.Tensor,
+    cu_seqlens_q: host.Tensor,
+    cu_seqlens_k: host.Tensor,
+    visibility_bits_t: host.Tensor,
+    cu_visible_q: host.Tensor,
+    window_sizes: ?host.Tensor,
     softmax_scale: f64,
     window_left: i64,
     window_right: i64,
-    dq: bind.MutTensor,
-    dk: bind.MutTensor,
-    dv: bind.MutTensor,
-    workspace: bind.MutTensor,
+    dq: host.MutTensor,
+    dk: host.MutTensor,
+    dv: host.MutTensor,
+    workspace: host.MutTensor,
 };
 
 pub const InterSeqAttnFwdParams = struct {
-    q: bind.Tensor,
-    k: bind.Tensor,
-    v: bind.Tensor,
-    cu_seqlens_q: bind.Tensor,
-    cu_seqlens_k: bind.Tensor,
-    visibility_bits: bind.Tensor,
-    cu_visible_k: bind.Tensor,
-    window_sizes: ?bind.Tensor,
+    q: host.Tensor,
+    k: host.Tensor,
+    v: host.Tensor,
+    cu_seqlens_q: host.Tensor,
+    cu_seqlens_k: host.Tensor,
+    visibility_bits: host.Tensor,
+    cu_visible_k: host.Tensor,
+    window_sizes: ?host.Tensor,
     softmax_scale: f64,
     window_left: i64,
     window_right: i64,
-    out: bind.MutTensor,
-    lse: bind.MutTensor,
-    workspace: bind.MutTensor,
+    out: host.MutTensor,
+    lse: host.MutTensor,
+    workspace: host.MutTensor,
 };
 
 pub const PrepareInterSeqMetaParams = struct {
-    cu_seqlens_q: bind.Tensor,
-    cu_seqlens_k: bind.Tensor,
-    visibility_bits: bind.Tensor,
-    visibility_bits_t: bind.MutTensor,
-    cu_visible_k: bind.MutTensor,
-    cu_visible_q: bind.MutTensor,
+    cu_seqlens_q: host.Tensor,
+    cu_seqlens_k: host.Tensor,
+    visibility_bits: host.Tensor,
+    visibility_bits_t: host.MutTensor,
+    cu_visible_k: host.MutTensor,
+    cu_visible_q: host.MutTensor,
 };
 
 pub const prepare_inter_seq_meta = struct {
@@ -72,8 +71,8 @@ pub const prepare_inter_seq_meta = struct {
 
     pub fn layouts(
         eval: anytype,
-        args: bind.OpOutputLayoutArgs(@TypeOf(eval.*), @This()),
-    ) !bind.OutputLayouts(@TypeOf(eval.*), Params) {
+        args: host.LayoutArgs(@TypeOf(eval.*), Params),
+    ) !host.LayoutResults(@TypeOf(eval.*), Params) {
         try eval.requireCuda(args.cu_seqlens_q);
         try eval.requireSameCudaDevice(args.cu_seqlens_q, args.cu_seqlens_k);
         try eval.requireSameCudaDevice(args.cu_seqlens_q, args.visibility_bits);
@@ -95,7 +94,7 @@ pub const prepare_inter_seq_meta = struct {
         };
     }
 
-    pub fn workCounts(p: Params) bind.WorkCounts {
+    pub fn workCounts(p: Params) host.WorkCounts {
         return .{
             .flop_count = 0,
             .read_bytes = p.cu_seqlens_q.dl.nbytes() + p.cu_seqlens_k.dl.nbytes() + p.visibility_bits.dl.nbytes(),
@@ -105,7 +104,7 @@ pub const prepare_inter_seq_meta = struct {
     }
 
     pub const Exec = struct {
-        cu_q_dl: *const bind.DLTensor,
+        cu_q_dl: *const host.DLTensor,
         num_seq: u32,
         meta_mod: u16,
     };
@@ -128,12 +127,12 @@ pub const prepare_inter_seq_meta = struct {
         const meta_mod = exec.meta_mod;
         // 1. inter_sequence_transpose
         {
-            const words = types.ceilDiv(num_seq, 32);
+            const words = dt.ceilDiv(num_seq, 32);
             const p_vis = p.visibility_bits.dl.addr();
             const p_vist = p.visibility_bits_t.dl.addr();
             const p_ns = num_seq;
             try submit(ctx, meta_mod, .inter_seq_transpose, .{
-                .grid = .{ types.ceilDiv(words * words, 8), 1, 1 },
+                .grid = .{ dt.ceilDiv(words * words, 8), 1, 1 },
                 .block = .{ 256, 1, 1 },
             }, .{
                 .visibility_bits = p_vis,
@@ -172,7 +171,7 @@ pub const inter_seq_attn_fwd = struct {
     pub const Params = InterSeqAttnFwdParams;
 
     pub const Workspace = struct {
-        pub fn exactBytes(dev: bind.DeviceInfo, w: anytype) !u64 {
+        pub fn exactBytes(dev: host.DeviceInfo, w: anytype) !u64 {
             const selected = select(dev, .{ .num_seq = @intCast(w.num_seq), .tq = @intCast(w.tq), .tk = @intCast(w.tk), .hq = @intCast(w.hq), .hkv = @intCast(w.hkv), .d = @intCast(w.d) }) catch return 0;
             return selected.ws.total_bytes;
         }
@@ -195,8 +194,8 @@ pub const inter_seq_attn_fwd = struct {
 
     pub fn layouts(
         eval: anytype,
-        args: bind.OpOutputLayoutArgs(@TypeOf(eval.*), @This()),
-    ) !bind.OutputLayouts(@TypeOf(eval.*), Params) {
+        args: host.LayoutArgs(@TypeOf(eval.*), Params),
+    ) !host.LayoutResults(@TypeOf(eval.*), Params) {
         try eval.requireCuda(args.q);
         try eval.requireSameCudaDevice(args.q, args.k);
         try eval.requireSameCudaDevice(args.q, args.v);
@@ -210,7 +209,7 @@ pub const inter_seq_attn_fwd = struct {
         try eval.requireRank(args.cu_seqlens_q, 1);
         try eval.requireElementIn(args.q, &.{ .bf16, .f16 });
         const dev = eval.deviceOf(args.q);
-        const dt = eval.elementOf(args.q);
+        const elem = eval.elementOf(args.q);
         const tq = eval.axis(args.q, 0);
         const tk = eval.axis(args.k, 0);
         const hq = eval.axis(args.q, 1);
@@ -226,19 +225,19 @@ pub const inter_seq_attn_fwd = struct {
             .d = d,
         }, dev);
         return .{
-            .out = eval.matchingShape(args.q, dt, .last_axis_contiguous),
+            .out = eval.matchingShape(args.q, elem, .last_axis_contiguous),
             .lse = eval.buffer(&.{ hq, tq }, .f32, dev, .contiguous),
             .workspace = ws,
         };
     }
 
-    pub fn workCounts(p: Params) bind.WorkCounts {
+    pub fn workCounts(p: Params) host.WorkCounts {
         const num_seq = p.cu_seqlens_q.dl.dim(0) - 1;
         const flops = varlenAttnFlops(p.q.dl.dim(0), p.k.dl.dim(0), num_seq, p.q.dl.dim(1), p.q.dl.dim(2), p.window_left, p.window_right, 4);
         const read_bytes = p.q.dl.nbytes() + p.k.dl.nbytes() + p.v.dl.nbytes() +
             p.cu_seqlens_q.dl.nbytes() + p.cu_seqlens_k.dl.nbytes() +
             p.visibility_bits.dl.nbytes() + p.cu_visible_k.dl.nbytes() +
-            bind.optionalBytesDL(p.window_sizes);
+            host.layout.optionalBytesDL(p.window_sizes);
         const write_bytes = p.out.dl.nbytes() + p.lse.dl.nbytes();
         return .{
             .flop_count = flops,
@@ -249,19 +248,19 @@ pub const inter_seq_attn_fwd = struct {
     }
 
     const Selected = struct { choice: selection.InterSeqFwdChoice, ws: selection.InterSeqFwdWorkspaceLayout };
-    fn select(dev: types.DeviceInfo, req: Request) !Selected {
+    fn select(dev: dt.DeviceInfo, req: Request) !Selected {
         const choice = try selection.selectInterSeqFwd(dev, req.d, if (req.hkv > 0) req.hq / req.hkv else 1);
-        const info = types.attn_modules[choice.mod_idx].launch;
+        const info = dt.attn_modules[choice.mod_idx].launch;
         const ws = selection.computeInterSeqFwdWorkspace(dev, info, choice.persistent, choice.packing, req.num_seq, req.tq, req.d, dev.sm_count * @max(req.bps, 1), req.budget);
         if (req.budget < ws.total_bytes) return error.WorkspaceTooSmall;
         return .{ .ws = ws, .choice = choice };
     }
     pub const Exec = struct {
-        q_dl: *const bind.DLTensor,
-        k_dl: *const bind.DLTensor,
-        v_dl: *const bind.DLTensor,
-        o_dl: *const bind.DLTensor,
-        lse_dl: *const bind.DLTensor,
+        q_dl: *const host.DLTensor,
+        k_dl: *const host.DLTensor,
+        v_dl: *const host.DLTensor,
+        o_dl: *const host.DLTensor,
+        lse_dl: *const host.DLTensor,
         total_q: u32,
         total_k: u32,
         num_head_q: u32,
@@ -271,7 +270,7 @@ pub const inter_seq_attn_fwd = struct {
         qpk: u32,
         wl: i32,
         wr: i32,
-        dev: types.DeviceInfo,
+        dev: dt.DeviceInfo,
         choice: selection.InterSeqFwdChoice,
     };
     pub fn plan(env: host.PlanEnv, p: Params) !?Exec {
@@ -331,7 +330,7 @@ pub const inter_seq_attn_fwd = struct {
         const wr = exec.wr;
         const dev = exec.dev;
         const choice = exec.choice;
-        const entry = types.attn_modules[choice.mod_idx];
+        const entry = dt.attn_modules[choice.mod_idx];
         const info = entry.launch;
 
         const bps = try ctx.occupancy(fwdSlot(choice.mod_idx), info.threads, info.shared_bytes);
@@ -579,16 +578,16 @@ pub const inter_seq_attn_fwd = struct {
 
 pub const inter_seq_attn_bwd = struct {
     const Selected = struct { mod_idx: u16, ws: selection.InterSeqBwdWorkspaceLayout };
-    fn select(dev: types.DeviceInfo, req: Request) !Selected {
+    fn select(dev: dt.DeviceInfo, req: Request) !Selected {
         const idx = try selection.selectInterSeqBwd(dev, req.d);
-        const ws = selection.computeInterSeqBwdWorkspace(types.attn_modules[idx].launch, req.num_seq, req.tq, req.tk, req.hq, req.hkv, req.d);
+        const ws = selection.computeInterSeqBwdWorkspace(dt.attn_modules[idx].launch, req.num_seq, req.tq, req.tk, req.hq, req.hkv, req.d);
         if (req.budget < ws.total_bytes) return error.WorkspaceTooSmall;
         return .{ .ws = ws, .mod_idx = idx };
     }
     pub const Params = InterSeqAttnBwdParams;
 
     pub const Workspace = struct {
-        pub fn exactBytes(dev: bind.DeviceInfo, w: anytype) !u64 {
+        pub fn exactBytes(dev: host.DeviceInfo, w: anytype) !u64 {
             const selected = select(dev, .{ .num_seq = @intCast(w.num_seq), .tq = @intCast(w.tq), .tk = @intCast(w.tk), .hq = @intCast(w.hq), .hkv = @intCast(w.hkv), .d = @intCast(w.d) }) catch return 0;
             return selected.ws.total_bytes;
         }
@@ -622,8 +621,8 @@ pub const inter_seq_attn_bwd = struct {
 
     pub fn layouts(
         eval: anytype,
-        args: bind.OpOutputLayoutArgs(@TypeOf(eval.*), @This()),
-    ) !bind.OutputLayouts(@TypeOf(eval.*), Params) {
+        args: host.LayoutArgs(@TypeOf(eval.*), Params),
+    ) !host.LayoutResults(@TypeOf(eval.*), Params) {
         try eval.requireCuda(args.q);
         try eval.requireSameCudaDevice(args.q, args.k);
         try eval.requireSameCudaDevice(args.q, args.v);
@@ -641,7 +640,7 @@ pub const inter_seq_attn_bwd = struct {
         try eval.requireElementIn(args.q, &.{ .bf16, .f16 });
         try eval.requireElement(args.lse, .f32, error.InvalidDtype);
         const dev = eval.deviceOf(args.q);
-        const dt = eval.elementOf(args.q);
+        const elem = eval.elementOf(args.q);
         const tq = eval.axis(args.q, 0);
         const tk = eval.axis(args.k, 0);
         const hq = eval.axis(args.q, 1);
@@ -657,21 +656,21 @@ pub const inter_seq_attn_bwd = struct {
             .d = d,
         }, dev);
         return .{
-            .dq = eval.matchingShape(args.q, dt, .contiguous),
-            .dk = eval.matchingShape(args.k, dt, .contiguous),
-            .dv = eval.matchingShape(args.v, dt, .contiguous),
+            .dq = eval.matchingShape(args.q, elem, .contiguous),
+            .dk = eval.matchingShape(args.k, elem, .contiguous),
+            .dv = eval.matchingShape(args.v, elem, .contiguous),
             .workspace = ws,
         };
     }
 
-    pub fn workCounts(p: Params) bind.WorkCounts {
+    pub fn workCounts(p: Params) host.WorkCounts {
         const num_seq = p.cu_seqlens_q.dl.dim(0) - 1;
         const flops = varlenAttnFlops(p.q.dl.dim(0), p.k.dl.dim(0), num_seq, p.q.dl.dim(1), p.q.dl.dim(2), p.window_left, p.window_right, 10);
         const read_bytes = p.q.dl.nbytes() + p.k.dl.nbytes() + p.v.dl.nbytes() +
             p.out.dl.nbytes() + p.dout.dl.nbytes() + p.lse.dl.nbytes() +
             p.cu_seqlens_q.dl.nbytes() + p.cu_seqlens_k.dl.nbytes() +
             p.visibility_bits_t.dl.nbytes() + p.cu_visible_q.dl.nbytes() +
-            bind.optionalBytesDL(p.window_sizes);
+            host.layout.optionalBytesDL(p.window_sizes);
         const write_bytes = p.dq.dl.nbytes() + p.dk.dl.nbytes() + p.dv.dl.nbytes();
         return .{
             .flop_count = flops,
@@ -682,15 +681,15 @@ pub const inter_seq_attn_bwd = struct {
     }
 
     pub const Exec = struct {
-        q_dl: *const bind.DLTensor,
-        k_dl: *const bind.DLTensor,
-        v_dl: *const bind.DLTensor,
-        o_dl: *const bind.DLTensor,
-        do_dl: *const bind.DLTensor,
-        lse_dl: *const bind.DLTensor,
-        dq_dl: *const bind.DLTensor,
-        dk_dl: *const bind.DLTensor,
-        dv_dl: *const bind.DLTensor,
+        q_dl: *const host.DLTensor,
+        k_dl: *const host.DLTensor,
+        v_dl: *const host.DLTensor,
+        o_dl: *const host.DLTensor,
+        do_dl: *const host.DLTensor,
+        lse_dl: *const host.DLTensor,
+        dq_dl: *const host.DLTensor,
+        dk_dl: *const host.DLTensor,
+        dv_dl: *const host.DLTensor,
         total_q: u32,
         total_k: u32,
         num_head_q: u32,
@@ -701,10 +700,10 @@ pub const inter_seq_attn_bwd = struct {
         wl: i32,
         wr: i32,
         window: selection.Window,
-        dev: types.DeviceInfo,
+        dev: dt.DeviceInfo,
         mod_idx: u16,
-        entry: types.AttnModuleEntry,
-        info: types.AttnLaunch,
+        entry: dt.AttnModuleEntry,
+        info: dt.AttnLaunch,
         ws: selection.InterSeqBwdWorkspaceLayout,
     };
     pub fn plan(env: host.PlanEnv, p: Params) !?Exec {
@@ -735,7 +734,7 @@ pub const inter_seq_attn_bwd = struct {
         const dev = env.dev;
         const selected = try select(dev, .{ .num_seq = num_seq, .tq = total_q, .tk = total_k, .hq = num_head_q, .hkv = num_head_kv, .d = head_dim, .budget = env.workspace.bytes });
         const mod_idx = selected.mod_idx;
-        const entry = types.attn_modules[mod_idx];
+        const entry = dt.attn_modules[mod_idx];
         const info = entry.launch;
         const ws = selected.ws;
         if (env.workspace.bytes < ws.total_bytes) return error.WorkspaceTooSmall;

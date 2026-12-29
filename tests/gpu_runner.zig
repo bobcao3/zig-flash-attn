@@ -7,7 +7,7 @@
 
 const std = @import("std");
 const host = @import("host");
-const tl = host.tensor_layout;
+const tl = host.layout;
 const bind = host.bind;
 const kc = @import("cases_index").kc;
 const hash_keys = @import("hash_keys.zig");
@@ -847,7 +847,7 @@ fn buildFp8QuantizedPair(
     try callTvmRandn(&x_parent.dl, parent_key, 0.0, q.std_dev);
 
     const QOp = host.ops.quantize.quantize_fp8;
-    const q_args: tl.OpOutputLayoutArgs(tl.HostLayoutEvaluator, QOp) = .{
+    const q_args: tl.OutputLayoutArgs(tl.HostLayoutEvaluator, QOp.Params) = .{
         .x = x_parent.toDescriptor(),
         .granularity = q.granularity,
         .scale_layout = q.scale_layout,
@@ -905,7 +905,7 @@ fn buildMxfp8QuantizedPair(
     try callTvmRandn(&x_parent.dl, parent_key, 0.0, q.std_dev);
 
     const QOp = host.ops.quantize.quantize_mxfp8;
-    const q_args: tl.OpOutputLayoutArgs(tl.HostLayoutEvaluator, QOp) = .{
+    const q_args: tl.OutputLayoutArgs(tl.HostLayoutEvaluator, QOp.Params) = .{
         .x = x_parent.toDescriptor(),
         .axis_mode = q.axis_mode,
         .q_out = .{},
@@ -1042,7 +1042,7 @@ fn prepareOpCase(
 
     // Pass 2: Materialize all input tensors and populate `HostLayoutEvaluator` args.
     var field_tensors: [N]?*ManagedTensor = @splat(null);
-    var layout_args: tl.OpOutputLayoutArgs(tl.HostLayoutEvaluator, Op) = undefined;
+    var layout_args: tl.OutputLayoutArgs(tl.HostLayoutEvaluator, Op.Params) = undefined;
 
     inline for (s_info.field_names, s_info.field_types, 0..) |fname, ft, idx| {
         const k = comptime tl.ParamKind.fromZigType(ft);

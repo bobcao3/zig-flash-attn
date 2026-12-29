@@ -1,7 +1,6 @@
 const std = @import("std");
 const host = @import("host");
-const types = host.device_table;
-const bind = host.layout;
+const dt = host.device_table;
 const configs = @import("configs");
 const ops = configs.device_module;
 const kernel_abi = configs.kernel_abi;
@@ -26,22 +25,22 @@ pub fn gemmFp8PlanIsSplitK(choice: selection.GemmFp8Plan) bool {
     };
 }
 
-pub const ScaleDescriptor = bind.HostLayoutEvaluator.TensorDescriptor;
+pub const ScaleDescriptor = host.HostLayoutEvaluator.TensorDescriptor;
 
 pub fn inferScaling(scale_a: ScaleDescriptor, scale_b: ScaleDescriptor, padded_n: u32, k: u32) !selection.GemmFp8Scaling {
     if (scale_a.numel() == 1 and scale_b.numel() == 1) return .tensorwise;
     if (scale_a.is4DScaleAtom()) {
         if (scale_a.element_type.isE8m0Compatible()) {
             const blocks_per_row: u64 = scale_a.shape[1] * 4;
-            if (blocks_per_row == types.ceilDiv(k, 32)) return .mxfp8;
+            if (blocks_per_row == dt.ceilDiv(k, 32)) return .mxfp8;
         }
         return .block128;
     }
     if (k >= 128) {
-        const k_blocks = types.ceilDiv(k, 128);
+        const k_blocks = dt.ceilDiv(k, 128);
         if (scale_a.ndim == 2 and scale_a.shape[1] == k_blocks) {
             if (k_blocks > 1) return .block128;
-            const n_blocks = types.ceilDiv(padded_n, 128);
+            const n_blocks = dt.ceilDiv(padded_n, 128);
             const b_is_block = scale_b.ndim == 2 and scale_b.shape[0] == n_blocks and scale_b.shape[1] == 1;
             const b_is_rowwise = scale_b.shape[0] == padded_n and
                 (scale_b.ndim == 1 or (scale_b.ndim == 2 and scale_b.shape[1] == 1));
@@ -59,11 +58,11 @@ pub fn inferScaling(scale_a: ScaleDescriptor, scale_b: ScaleDescriptor, padded_n
     return .rowwise;
 }
 
-pub fn optAddr(t: ?bind.Tensor) u64 {
+pub fn optAddr(t: ?host.Tensor) u64 {
     return if (t) |x| x.dl.addr() else 0;
 }
 
-pub fn optMutAddr(t: ?bind.MutTensor) u64 {
+pub fn optMutAddr(t: ?host.MutTensor) u64 {
     return if (t) |x| x.dl.addr() else 0;
 }
 
@@ -75,7 +74,7 @@ pub fn requireWorkspaceSlice(ws: host.WorkspaceSlice, required: u64) !u64 {
     return ws.ptr;
 }
 
-pub fn prodLeadingDims(dl: *const bind.DLTensor) u32 {
+pub fn prodLeadingDims(dl: *const host.DLTensor) u32 {
     if (dl.ndim < 2) return 1;
     var rows: u64 = 1;
     const lead: usize = @intCast(dl.ndim - 1);
@@ -83,23 +82,23 @@ pub fn prodLeadingDims(dl: *const bind.DLTensor) u32 {
     return @intCast(rows);
 }
 
-pub fn lastDim(dl: *const bind.DLTensor) u32 {
+pub fn lastDim(dl: *const host.DLTensor) u32 {
     if (dl.ndim == 0) return 0;
     return @intCast(dl.dim(@intCast(dl.ndim - 1)));
 }
 
-pub fn rowStrideElems(dl: *const bind.DLTensor) u32 {
+pub fn rowStrideElems(dl: *const host.DLTensor) u32 {
     if (dl.ndim < 2) return 0;
     return @intCast(dl.stride(@intCast(dl.ndim - 2)));
 }
 
-pub fn isScale4DAtom(t: bind.Tensor) bool {
+pub fn isScale4DAtom(t: host.Tensor) bool {
     return t.dl.ndim == 4 and t.dl.dim(2) == 32 and t.dl.dim(3) == 16;
 }
 
-pub fn scaleRowsCols(t: bind.Tensor, k: u32, is_block: bool, is_atom_a: bool) struct { rows: u32, blocks: u32 } {
+pub fn scaleRowsCols(t: host.Tensor, k: u32, is_block: bool, is_atom_a: bool) struct { rows: u32, blocks: u32 } {
     if (t.dl.numel() == 1) return .{ .rows = 0, .blocks = 0 };
-    if (is_atom_a) return .{ .rows = 16, .blocks = types.ceilDiv(k, 512) };
+    if (is_atom_a) return .{ .rows = 16, .blocks = dt.ceilDiv(k, 512) };
     if (t.dl.ndim == 4) {
         return .{ .rows = @intCast(t.dl.dim(0)), .blocks = @intCast(t.dl.dim(1) * 4) };
     }
@@ -116,7 +115,7 @@ pub fn offset(addr: u64, bytes: u64) u64 {
     return if (addr == 0) 0 else addr + bytes;
 }
 
-pub fn residualStride(residual: ?bind.Tensor) u32 {
+pub fn residualStride(residual: ?host.Tensor) u32 {
     return if (residual) |r| rowStrideElems(r.dl) else 0;
 }
 
@@ -134,15 +133,15 @@ pub const Sm89Workspace = struct {
 };
 
 pub const Product = struct {
-    a: bind.Tensor,
-    b: bind.Tensor,
-    a_scale: bind.Tensor,
-    b_scale: bind.Tensor,
-    out: bind.MutTensor,
-    bias: ?bind.Tensor = null,
-    residual: ?bind.Tensor = null,
-    low: ?bind.Tensor = null,
-    up: ?bind.Tensor = null,
+    a: host.Tensor,
+    b: host.Tensor,
+    a_scale: host.Tensor,
+    b_scale: host.Tensor,
+    out: host.MutTensor,
+    bias: ?host.Tensor = null,
+    residual: ?host.Tensor = null,
+    low: ?host.Tensor = null,
+    up: ?host.Tensor = null,
 };
 
 pub fn launchSm89(choice: selection.GemmFp8Sm89Plan, p: Product, epilogue: ?GemmFp8Params, ws_ptr: u64, ctx: host.Context) !void {
@@ -314,19 +313,42 @@ pub fn fp8Map(ctx: host.Context, addr: u64, rows: u32, cols: u32, tile_rows: u32
     return ctx.encodeTma2D(host.tma.DATA_TYPE_UINT8, addr, rows, cols, cols, tile_rows, 128, host.tma.SWIZZLE_128B);
 }
 
-pub fn scaleMap(ctx: host.Context, scale: bind.Tensor) !kernel_abi.TensorMap {
+pub fn scaleMap(ctx: host.Context, scale: host.Tensor) !kernel_abi.TensorMap {
     return ctx.encodeTmaScaleAtoms(scale.dl.addr(), scale.dl.nbytes() / 512);
 }
 
-pub fn launchProduct(_: types.DeviceInfo, choice: selection.GemmFp8Plan, p: Product, ws: u64, ctx: host.Context) !void {
+pub fn gemmFp8WorkspaceBoundBytes(
+    eval: anytype,
+    m: @TypeOf(eval.*).Extent,
+    padded_n: @TypeOf(eval.*).Extent,
+) @TypeOf(eval.*).Extent {
+    const sm_count = eval.deviceSmCount();
+    const sm_term = eval.add(
+        eval.add(
+            eval.mul(eval.constant(2 * 128 * 256 * @sizeOf(f32)), sm_count),
+            eval.mul(
+                eval.mul(eval.ceilDiv(m, eval.constant(32)), eval.ceilDiv(padded_n, eval.constant(32))),
+                eval.constant(4),
+            ),
+        ),
+        eval.constant(4096),
+    );
+    const sm120_term = eval.add(
+        eval.mul(eval.ceilDiv(padded_n, eval.constant(128)), eval.constant(1048576)),
+        eval.constant(4096),
+    );
+    return eval.max(sm_term, sm120_term);
+}
+
+pub fn launchProduct(choice: selection.GemmFp8Plan, p: Product, ws: u64, ctx: host.Context) !void {
     if (choice.sm89_plan) |sp| return launchSm89(sp, p, null, ws, ctx);
 
     const m = if (choice.transpose_a) lastDim(p.a.dl) else prodLeadingDims(p.a.dl);
     const k = if (choice.transpose_a) prodLeadingDims(p.a.dl) else lastDim(p.a.dl);
     const padded_n = if (choice.transpose_a) lastDim(p.b.dl) else prodLeadingDims(p.b.dl);
     const n = lastDim(p.out.dl);
-    const k_blocks = types.ceilDiv(k, 128);
-    const scale_blocks = 4 * types.ceilDiv(k, 512);
+    const k_blocks = dt.ceilDiv(k, 128);
+    const scale_blocks = 4 * dt.ceilDiv(k, 512);
     const out_stride = rowStrideElems(p.out.dl);
     const res_stride = residualStride(p.residual);
     try selection.validateStrides(choice, n, out_stride, res_stride);
@@ -406,7 +428,7 @@ pub fn launchProduct(_: types.DeviceInfo, choice: selection.GemmFp8Plan, p: Prod
         .sm90_store => |kern| {
             const a_map = try fp8Map(ctx, a, m, k, choice.tile_m);
             const b_map = try fp8Map(ctx, b, padded_n, k, choice.tile_n / 2);
-            const tiles_n = types.ceilDiv(padded_n, choice.tile_n);
+            const tiles_n = dt.ceilDiv(padded_n, choice.tile_n);
             return ctx.launch(kern, choice.launch, .{
                 .a_map = a_map,
                 .b_map = b_map,
@@ -426,9 +448,9 @@ pub fn launchProduct(_: types.DeviceInfo, choice: selection.GemmFp8Plan, p: Prod
         .sm90_split => |kern| {
             const a_map = try fp8Map(ctx, a, m, k, choice.tile_m);
             const b_map = try fp8Map(ctx, b, padded_n, k, choice.tile_n / 2);
-            const tiles_n = types.ceilDiv(padded_n, choice.tile_n);
+            const tiles_n = dt.ceilDiv(padded_n, choice.tile_n);
             const counters = ws + choice.counters_offset;
-            const pairs_m = types.ceilDiv(m, 2 * choice.tile_m);
+            const pairs_m = dt.ceilDiv(m, 2 * choice.tile_m);
             const groups = (pairs_m * tiles_n - choice.whole) * 2 * (choice.tile_m / 64);
             try ctx.memsetD32(counters, 0, groups);
             return ctx.launch(kern, choice.launch, .{
@@ -456,8 +478,8 @@ pub fn launchProduct(_: types.DeviceInfo, choice: selection.GemmFp8Plan, p: Prod
             const a_scale = try scaleMap(ctx, p.a_scale);
             const b_scale = try scaleMap(ctx, p.b_scale);
             const y_map = try ctx.encodeTma2D(host.tma.DATA_TYPE_BFLOAT16, out, m, n, @as(u64, out_stride) * 2, 32, 64, host.tma.SWIZZLE_128B);
-            const tm = types.ceilDiv(m, 256);
-            const tn = types.ceilDiv(n, 256);
+            const tm = dt.ceilDiv(m, 256);
+            const tn = dt.ceilDiv(n, 256);
             const rank = lastDim(p.low.?.dl);
             const rank_step = configs.gemm.gemm_fp8_sm100.rank_step;
             if (rank == 0 or rank % rank_step != 0 or rank != lastDim(p.up.?.dl)) return error.InvalidShape;
@@ -491,9 +513,9 @@ pub fn launchProduct(_: types.DeviceInfo, choice: selection.GemmFp8Plan, p: Prod
             const a_scale = if (choice.recipe == .fp8_rowwise) a_map else try scaleMap(ctx, p.a_scale);
             const b_scale = if (choice.recipe == .mxfp8) try scaleMap(ctx, p.b_scale) else a_scale;
             const y_map = try ctx.encodeTma2D(host.tma.DATA_TYPE_BFLOAT16, out, m, n, @as(u64, out_stride) * 2, 32, 64, host.tma.SWIZZLE_128B);
-            const tm = types.ceilDiv(m, 256);
-            const tn = types.ceilDiv(n, 256);
-            const blocks = if (choice.recipe == .fp8_block128_e8m0) scale_blocks / 4 else if (choice.transpose_a) types.ceilDiv(m, 128) else k_blocks;
+            const tm = dt.ceilDiv(m, 256);
+            const tn = dt.ceilDiv(n, 256);
+            const blocks = if (choice.recipe == .fp8_block128_e8m0) scale_blocks / 4 else if (choice.transpose_a) dt.ceilDiv(m, 128) else k_blocks;
             return ctx.launch(kern, choice.launch, .{
                 .a_map = a_map,
                 .b_map = b_map,
@@ -511,7 +533,7 @@ pub fn launchProduct(_: types.DeviceInfo, choice: selection.GemmFp8Plan, p: Prod
                 .tiles_m = tm,
                 .tiles_n = tn,
                 .scale_blocks = blocks,
-                .b_blocks = types.ceilDiv(padded_n, 128),
+                .b_blocks = dt.ceilDiv(padded_n, 128),
                 .residual_stride = res_stride,
                 .panel = choice.panel,
                 .by_columns = choice.by_columns,
@@ -586,9 +608,9 @@ pub fn launchProduct(_: types.DeviceInfo, choice: selection.GemmFp8Plan, p: Prod
                     @as(u64, split_row) * 4
                 else
                     @as(u64, split_row / 128) * (p.a_scale.dl.nbytes() / choice.bands);
-                const kl = types.metadata(tail_kern).launch;
-                const cfg: types.LaunchConfig = .{
-                    .grid = .{ choice.tail_bands * types.ceilDiv(n, 128), 1, 1 },
+                const kl = dt.metadata(tail_kern).launch;
+                const cfg: dt.LaunchConfig = .{
+                    .grid = .{ choice.tail_bands * dt.ceilDiv(n, 128), 1, 1 },
                     .block = .{ kl.threads, 1, 1 },
                     .shared_bytes = kl.shared_bytes,
                     .pdl = choice.launch.pdl,
@@ -620,7 +642,7 @@ pub fn launchProduct(_: types.DeviceInfo, choice: selection.GemmFp8Plan, p: Prod
         const bytes = start * n * 2;
         const row_scales = if (choice.recipe == .fp8_rowwise) sa + start * 4 else sa;
         try ctx.launch(reduce_kern, .{
-            .grid = .{ padded_n / 128, types.ceilDiv(rows, 4), 1 },
+            .grid = .{ padded_n / 128, dt.ceilDiv(rows, 4), 1 },
             .block = .{ 128, 1, 1 },
             .pdl = choice.launch.pdl,
         }, .{
@@ -642,17 +664,17 @@ pub fn launchProduct(_: types.DeviceInfo, choice: selection.GemmFp8Plan, p: Prod
 
 /// Both composed operations materialize their full-width BF16 projection
 /// in the caller's saved output or in a prefix of the workspace.
-pub fn project(dev: types.DeviceInfo, choice: selection.ProjectionPlan, p: anytype, b: bind.Tensor, b_scale: bind.Tensor, shape: *[2]i64, ws: u64, ctx: host.Context) !bind.DLTensor {
-    const z: bind.DLTensor = .{
+pub fn project(choice: selection.ProjectionPlan, p: anytype, b: host.Tensor, b_scale: host.Tensor, shape: *[2]i64, ws: u64, ctx: host.Context) !host.DLTensor {
+    const z: host.DLTensor = .{
         .data = @ptrFromInt(if (p.z_out) |saved| saved.dl.addr() else ws),
         .device = p.a.dl.device,
         .ndim = 2,
-        .dtype = .{ .code = bind.kDLBfloat, .bits = 16, .lanes = 1 },
+        .dtype = .{ .code = host.layout.kDLBfloat, .bits = 16, .lanes = 1 },
         .shape = shape,
         .strides = null,
         .byte_offset = 0,
     };
-    try launchProduct(dev, choice.mm_plan.?, .{
+    try launchProduct(choice.mm_plan.?, .{
         .a = p.a,
         .b = b,
         .a_scale = p.a_scale,
@@ -683,7 +705,7 @@ const test_arches = host.test_arches;
 const test_sm_counts = host.test_sm_counts;
 const unlimited_ws = std.math.maxInt(u64);
 const DeviceInfo = host.DeviceInfo;
-const HostEval = bind.HostLayoutEvaluator;
+const HostEval = host.HostLayoutEvaluator;
 
 test "multi-arch workspace exact <= bound for gemm_bf16" {
     const Op = @This().gemm_bf16;
@@ -696,7 +718,7 @@ test "multi-arch workspace exact <= bound for gemm_bf16" {
             const eval: HostEval = .{ .device = dev };
             for (ms) |m| for (ns) |n| for (ks) |k| {
                 for ([_]bool{ false, true }) |gated| {
-                    for ([_]bind.ElementType{ .bf16, .f32 }) |out_et| {
+                    for ([_]host.ElementType{ .bf16, .f32 }) |out_et| {
                         if (gated and out_et == .f32) continue;
                         const layouts = try host.resolveHostOutputLayouts(Op, dev, .{
                             .a = HostEval.TensorDescriptor.init(&.{ m, k }, .bf16),
@@ -731,7 +753,7 @@ test "multi-arch workspace exact <= bound for gemm_fp8 and gemm_mxfp8" {
             const dev = DeviceInfo.synthetic(arch, sms);
             const eval: HostEval = .{ .device = dev };
             for (ms) |m| for (ns) |padded_n| for (ks) |k| {
-                const bound = bind.gemmFp8WorkspaceBoundBytes(&eval, m, padded_n);
+                const bound = gemmFp8WorkspaceBoundBytes(&eval, m, padded_n);
                 // Rowwise & swizzled block128 FP8 (default and fast_accum)
                 for ([_]bool{ false, true }) |fast| {
                     const rw = try host.resolveHostOutputLayouts(Fp8Op, dev, .{
@@ -1696,7 +1718,7 @@ test "K=128 scale disambiguation, rowwise E8M0 rejection, and two-view GLU fallb
         launch_gemm.inferScaling(tensor(&.{ 16, 1 }, .f32), tensor(&.{ 2, 2 }, .f32), 256, 128),
     );
 
-    var args: bind.OpOutputLayoutArgs(HostEval, Op) = .{
+    var args: host.LayoutArgs(HostEval, Op.Params) = .{
         .a = tensor(&.{ 16, 128 }, .fp8_e4m3),
         .b = tensor(&.{ 256, 128 }, .fp8_e4m3),
         .a_scale = tensor(&.{ 16, 1 }, .f32),

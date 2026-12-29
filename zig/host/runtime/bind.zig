@@ -9,45 +9,43 @@
 const std = @import("std");
 const types = @import("device_table.zig");
 const device = @import("device.zig");
-pub const tensor_layout = @import("layout.zig");
+pub const layout = @import("layout.zig");
 
-pub const DeviceInfo = tensor_layout.DeviceInfo;
-pub const kDLCPU = tensor_layout.kDLCPU;
-pub const kDLCUDA = tensor_layout.kDLCUDA;
-pub const kDLInt = tensor_layout.kDLInt;
-pub const kDLUInt = tensor_layout.kDLUInt;
-pub const kDLFloat = tensor_layout.kDLFloat;
-pub const kDLBfloat = tensor_layout.kDLBfloat;
-pub const kDLBool = tensor_layout.kDLBool;
-pub const kDLFloat8_e4m3fn = tensor_layout.kDLFloat8_e4m3fn;
-pub const kDLFloat8_e5m2 = tensor_layout.kDLFloat8_e5m2;
-pub const kDLFloat8_e8m0fnu = tensor_layout.kDLFloat8_e8m0fnu;
-pub const DLDevice = tensor_layout.DLDevice;
-pub const DLDataType = tensor_layout.DLDataType;
-pub const DLTensor = tensor_layout.DLTensor;
-pub const Tensor = tensor_layout.Tensor;
-pub const MutTensor = tensor_layout.MutTensor;
-pub const ParamKind = tensor_layout.ParamKind;
-pub const ElementType = tensor_layout.ElementType;
-pub const max_ndim = tensor_layout.max_ndim;
-pub const max_params = tensor_layout.max_params;
-pub const max_outputs = tensor_layout.max_outputs;
-pub const BufferRole = tensor_layout.BufferRole;
-pub const StrideRule = tensor_layout.StrideRule;
-pub const OutputPresence = tensor_layout.OutputPresence;
-pub const ComputeUnit = tensor_layout.ComputeUnit;
-pub const WorkCounts = tensor_layout.WorkCounts;
-pub const LayoutBranch = tensor_layout.LayoutBranch;
-pub const HostLayoutEvaluator = tensor_layout.HostLayoutEvaluator;
-pub const OutputLayoutArgs = tensor_layout.OutputLayoutArgs;
+pub const DeviceInfo = layout.DeviceInfo;
+pub const kDLCPU = layout.kDLCPU;
+pub const kDLCUDA = layout.kDLCUDA;
+pub const kDLInt = layout.kDLInt;
+pub const kDLUInt = layout.kDLUInt;
+pub const kDLFloat = layout.kDLFloat;
+pub const kDLBfloat = layout.kDLBfloat;
+pub const kDLBool = layout.kDLBool;
+pub const kDLFloat8_e4m3fn = layout.kDLFloat8_e4m3fn;
+pub const kDLFloat8_e5m2 = layout.kDLFloat8_e5m2;
+pub const kDLFloat8_e8m0fnu = layout.kDLFloat8_e8m0fnu;
+pub const DLDevice = layout.DLDevice;
+pub const DLDataType = layout.DLDataType;
+pub const DLTensor = layout.DLTensor;
+pub const Tensor = layout.Tensor;
+pub const MutTensor = layout.MutTensor;
+pub const ParamKind = layout.ParamKind;
+pub const ElementType = layout.ElementType;
+pub const max_ndim = layout.max_ndim;
+pub const max_params = layout.max_params;
+pub const max_outputs = layout.max_outputs;
+pub const BufferRole = layout.BufferRole;
+pub const StrideRule = layout.StrideRule;
+pub const OutputPresence = layout.OutputPresence;
+pub const ComputeUnit = layout.ComputeUnit;
+pub const WorkCounts = layout.WorkCounts;
+pub const LayoutBranch = layout.LayoutBranch;
+pub const HostLayoutEvaluator = layout.HostLayoutEvaluator;
+pub const OutputLayoutArgs = layout.OutputLayoutArgs;
 
-pub const OpOutputLayoutArgs = tensor_layout.OpOutputLayoutArgs;
-pub const OutputLayouts = tensor_layout.OutputLayouts;
-pub const gemmFp8WorkspaceBoundBytes = tensor_layout.gemmFp8WorkspaceBoundBytes;
-pub const leadingAxisProductDL = tensor_layout.leadingAxisProductDL;
-pub const lastAxisDL = tensor_layout.lastAxisDL;
-pub const optionalBytesDL = tensor_layout.optionalBytesDL;
-pub const optionalMutBytesDL = tensor_layout.optionalMutBytesDL;
+pub const OutputLayouts = layout.OutputLayouts;
+pub const leadingAxisProductDL = layout.leadingAxisProductDL;
+pub const lastAxisDL = layout.lastAxisDL;
+pub const optionalBytesDL = layout.optionalBytesDL;
+pub const optionalMutBytesDL = layout.optionalMutBytesDL;
 
 extern "c" fn dlopen(filename: ?[*:0]const u8, flags: c_int) ?*anyopaque;
 extern "c" fn dlsym(handle: ?*anyopaque, symbol: [*:0]const u8) ?*anyopaque;
@@ -137,10 +135,10 @@ pub fn OpParams(comptime Op: type) type {
     return Op.Params;
 }
 
-pub fn layoutArgsFromParams(comptime Op: type, params: OpParams(Op)) !OpOutputLayoutArgs(HostLayoutEvaluator, Op) {
+pub fn layoutArgsFromParams(comptime Op: type, params: OpParams(Op)) !OutputLayoutArgs(HostLayoutEvaluator, Op.Params) {
     const Params = OpParams(Op);
 
-    const ArgsT = OpOutputLayoutArgs(HostLayoutEvaluator, Op);
+    const ArgsT = OutputLayoutArgs(HostLayoutEvaluator, Op.Params);
     const s_info = @typeInfo(Params).@"struct";
     var args: ArgsT = undefined;
 
@@ -153,7 +151,7 @@ pub fn layoutArgsFromParams(comptime Op: type, params: OpParams(Op)) !OpOutputLa
             .mut_tensor => @field(args, fname) = try HostLayoutEvaluator.CallerOutput.fromDL(val.dl),
             .opt_mut_tensor => @field(args, fname) = try HostLayoutEvaluator.CallerOutput.fromOptDL(val),
             .int => {
-                if (comptime ft == tensor_layout.Dim) {
+                if (comptime ft == layout.Dim) {
                     if (@backingInt(val) < 0) return error.InvalidShape;
                     @field(args, fname) = @intCast(@backingInt(val));
                 } else {
@@ -169,7 +167,7 @@ pub fn layoutArgsFromParams(comptime Op: type, params: OpParams(Op)) !OpOutputLa
 pub fn resolveHostOutputLayouts(
     comptime Op: type,
     dev: DeviceInfo,
-    args: OpOutputLayoutArgs(HostLayoutEvaluator, Op),
+    args: OutputLayoutArgs(HostLayoutEvaluator, Op.Params),
 ) !OutputLayouts(HostLayoutEvaluator, OpParams(Op)) {
     const Params = OpParams(Op);
     const s_info = @typeInfo(Params).@"struct";
@@ -198,7 +196,7 @@ pub fn validateOutputBuffers(
     const Params = OpParams(Op);
     const s_info = @typeInfo(Params).@"struct";
     const args = try layoutArgsFromParams(Op, params);
-    const eval: tensor_layout.HostEvaluator(.validate_outputs_only) = .{ .device = dev };
+    const eval: layout.HostEvaluator(.validate_outputs_only) = .{ .device = dev };
     const layouts = try Op.layouts(&eval, args);
     inline for (s_info.field_names, s_info.field_types) |name, T| {
         if (comptime std.mem.eql(u8, name, "workspace")) continue;
@@ -517,14 +515,14 @@ pub fn BindOp(comptime ns: [:0]const u8, comptime name: [:0]const u8, comptime O
             return byteCounts(p);
         }
     }.counts;
-    const HostArgsT = OpOutputLayoutArgs(HostLayoutEvaluator, Op);
+    const HostArgsT = OutputLayoutArgs(HostLayoutEvaluator, Op.Params);
     const HostLayoutsT = OutputLayouts(HostLayoutEvaluator, ParamsT);
 
     const s_info = @typeInfo(ParamsT).@"struct";
     const field_names = s_info.field_names;
     const field_types = s_info.field_types;
     const N = field_names.len;
-    const M = tensor_layout.countMutOutputs(ParamsT);
+    const M = layout.countMutOutputs(ParamsT);
     comptime {
         if (N > max_params) @compileError("Op '" ++ name ++ "' exceeds max_params");
         if (M > max_outputs) @compileError("Op '" ++ name ++ "' exceeds max_outputs");
@@ -591,7 +589,7 @@ pub fn BindOp(comptime ns: [:0]const u8, comptime name: [:0]const u8, comptime O
                         return std.math.maxInt(u64);
                     },
                     .int => {
-                        if (comptime field_types[i] == tensor_layout.Dim) {
+                        if (comptime field_types[i] == layout.Dim) {
                             @field(args, fname) = cur.nextU64() catch |err| {
                                 setTvmError(@errorName(err).ptr);
                                 return std.math.maxInt(u64);
@@ -696,7 +694,7 @@ pub fn BindOp(comptime ns: [:0]const u8, comptime name: [:0]const u8, comptime O
                             setTvmError("ExpectedInt");
                             return null;
                         }
-                        @field(params, fname) = if (field_types[i] == tensor_layout.Dim) @fromBackingInt(a.payload.v_int64) else a.payload.v_int64;
+                        @field(params, fname) = if (field_types[i] == layout.Dim) @fromBackingInt(a.payload.v_int64) else a.payload.v_int64;
                     },
                     .int_enum => {
                         if (a.type_index != kTVMFFIInt) {

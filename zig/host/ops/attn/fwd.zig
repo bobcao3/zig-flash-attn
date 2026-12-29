@@ -1,7 +1,6 @@
 const std = @import("std");
 const host = @import("host");
-const types = host.device_table;
-const bind = host.layout;
+const dt = host.device_table;
 const selection = @import("root.zig").selection;
 const tensorStrides3 = @import("root.zig").tensorStrides3;
 const lseStrides = @import("root.zig").lseStrides;
@@ -13,29 +12,29 @@ const fwdSlot = @import("root.zig").fwdSlot;
 const submit = @import("root.zig").submit;
 
 pub const AttnFwdParams = struct {
-    q: bind.Tensor,
-    k: bind.Tensor,
-    v: bind.Tensor,
-    cu_seqlens_q: ?bind.Tensor,
-    cu_seqlens_k: ?bind.Tensor,
+    q: host.Tensor,
+    k: host.Tensor,
+    v: host.Tensor,
+    cu_seqlens_q: ?host.Tensor,
+    cu_seqlens_k: ?host.Tensor,
     max_seqlen_q: host.Dim,
     max_seqlen_k: host.Dim,
     softmax_scale: f64,
     window_left: i64,
     window_right: i64,
-    out: bind.MutTensor,
-    lse: bind.MutTensor,
-    workspace: ?bind.MutTensor,
+    out: host.MutTensor,
+    lse: host.MutTensor,
+    workspace: ?host.MutTensor,
 };
 
 pub const attn_fwd = struct {
     pub const Params = AttnFwdParams;
     pub const layout_branches = .{
-        .cu_seqlens_q = bind.LayoutBranch.presence,
+        .cu_seqlens_q = host.LayoutBranch.presence,
     };
 
     pub const Workspace = struct {
-        pub fn exactBytes(dev: bind.DeviceInfo, w: anytype) !u64 {
+        pub fn exactBytes(dev: host.DeviceInfo, w: anytype) !u64 {
             const req: Request = .{ .facts = selection.ShapeFacts.init(w.varlen, @intCast(w.b), @intCast(w.sq), @intCast(w.sk), @intCast(w.hq), @intCast(w.hkv), @intCast(w.d), @intCast(w.max_sq), @intCast(w.max_sk)), .window = .{ .left = @intCast(w.wl), .right = @intCast(w.wr) }, .budget = std.math.maxInt(u64) };
             const selected = select(dev, req) catch return 0;
             return selected.ws.total_bytes;
@@ -57,8 +56,8 @@ pub const attn_fwd = struct {
 
     pub fn layouts(
         eval: anytype,
-        args: bind.OpOutputLayoutArgs(@TypeOf(eval.*), @This()),
-    ) !bind.OutputLayouts(@TypeOf(eval.*), Params) {
+        args: host.LayoutArgs(@TypeOf(eval.*), Params),
+    ) !host.LayoutResults(@TypeOf(eval.*), Params) {
         try eval.requireCuda(args.q);
         try eval.requireSameCudaDevice(args.q, args.k);
         try eval.requireSameCudaDevice(args.q, args.v);
@@ -66,7 +65,7 @@ pub const attn_fwd = struct {
         try eval.requireElementIn(args.k, &.{ .bf16, .f16 });
         try eval.requireElementIn(args.v, &.{ .bf16, .f16 });
         const dev = eval.deviceOf(args.q);
-        const dt = eval.elementOf(args.q);
+        const elem = eval.elementOf(args.q);
 
         if (args.cu_seqlens_q) |cu_q| {
             try eval.requireRank(args.q, 3);
@@ -100,7 +99,7 @@ pub const attn_fwd = struct {
                 .wr = args.window_right,
             }, dev);
             return .{
-                .out = eval.matchingShape(args.q, dt, .last_axis_contiguous),
+                .out = eval.matchingShape(args.q, elem, .last_axis_contiguous),
                 .lse = eval.buffer(&.{ hq, tq }, .f32, dev, .contiguous),
                 .workspace = ws,
             };
@@ -129,20 +128,20 @@ pub const attn_fwd = struct {
             .wr = args.window_right,
         }, dev);
         return .{
-            .out = eval.matchingShape(args.q, dt, .last_axis_contiguous),
+            .out = eval.matchingShape(args.q, elem, .last_axis_contiguous),
             .lse = eval.buffer(&.{ b, hq, sq }, .f32, dev, .contiguous),
             .workspace = ws,
         };
     }
 
-    pub fn workCounts(p: Params) bind.WorkCounts {
+    pub fn workCounts(p: Params) host.WorkCounts {
         const varlen = p.q.dl.ndim == 3;
         const flops = if (varlen) blk: {
             const b: u64 = if (p.cu_seqlens_q) |c| c.dl.dim(0) - 1 else 1;
             break :blk varlenAttnFlops(p.q.dl.dim(0), p.k.dl.dim(0), b, p.q.dl.dim(1), p.q.dl.dim(2), p.window_left, p.window_right, 4);
         } else attnFlops(p.q.dl.dim(0), p.q.dl.dim(1), p.k.dl.dim(1), p.q.dl.dim(2), p.q.dl.dim(3), p.window_left, p.window_right, 4);
         const read_bytes = p.q.dl.nbytes() + p.k.dl.nbytes() + p.v.dl.nbytes() +
-            bind.optionalBytesDL(p.cu_seqlens_q) + bind.optionalBytesDL(p.cu_seqlens_k);
+            host.layout.optionalBytesDL(p.cu_seqlens_q) + host.layout.optionalBytesDL(p.cu_seqlens_k);
         const write_bytes = p.out.dl.nbytes() + p.lse.dl.nbytes();
         return .{
             .flop_count = flops,
@@ -159,21 +158,21 @@ pub const attn_fwd = struct {
         bps: ?u32 = null,
     };
     const Selected = struct { mod_idx: u16, ws: selection.FwdWorkspaceLayout };
-    fn select(dev: types.DeviceInfo, req: Request) !Selected {
+    fn select(dev: dt.DeviceInfo, req: Request) !Selected {
         const idx = try selection.selectAttnFwd(dev, req.facts, req.window, req.bps, req.budget);
-        const info = types.attn_modules[idx].launch;
+        const info = dt.attn_modules[idx].launch;
         const ws = selection.computeFwdWorkspace(dev, info, req.facts, req.window, req.bps orelse selection.conservativeBlocksPerSm(dev, info), req.budget);
         if (ws.total_bytes > req.budget) return if (req.budget == 0) error.WorkspaceRequired else error.WorkspaceTooSmall;
         return .{ .mod_idx = idx, .ws = ws };
     }
     pub const Exec = struct {
-        q_dl: *const bind.DLTensor,
-        k_dl: *const bind.DLTensor,
-        v_dl: *const bind.DLTensor,
-        o_dl: *const bind.DLTensor,
-        lse_dl: *const bind.DLTensor,
+        q_dl: *const host.DLTensor,
+        k_dl: *const host.DLTensor,
+        v_dl: *const host.DLTensor,
+        o_dl: *const host.DLTensor,
+        lse_dl: *const host.DLTensor,
         varlen: bool,
-        dev: types.DeviceInfo,
+        dev: dt.DeviceInfo,
         row_q: u32,
         row_k: u32,
         num_head_q: u32,
@@ -215,7 +214,7 @@ pub const attn_fwd = struct {
         const facts = selection.ShapeFacts.init(varlen, batch, row_q, row_k, num_head_q, num_head_kv, head_dim, @backingInt(p.max_seqlen_q), @backingInt(p.max_seqlen_k));
 
         const raw_ws = env.workspace;
-        const ws_aligned = if (raw_ws.bytes > 0) types.alignUp(raw_ws.ptr, selection.workspace_align) else 0;
+        const ws_aligned = if (raw_ws.bytes > 0) dt.alignUp(raw_ws.ptr, selection.workspace_align) else 0;
         const ws_pad = if (raw_ws.bytes > 0) ws_aligned - raw_ws.ptr else 0;
         const ws_budget = if (raw_ws.bytes > ws_pad) raw_ws.bytes - ws_pad else 0;
         const ws_base = if (ws_budget > 0) ws_aligned else 0;
@@ -262,10 +261,10 @@ pub const attn_fwd = struct {
         const facts = exec.facts;
         const ws_budget = exec.ws_budget;
         const ws_base = exec.ws_base;
-        const initial = types.attn_modules[exec.selected.mod_idx].launch;
+        const initial = dt.attn_modules[exec.selected.mod_idx].launch;
         const chosen = if (initial.split_kv != 0) try select(dev, .{ .facts = facts, .window = window, .budget = ws_budget, .bps = try ctx.occupancy(fwdSlot(exec.selected.mod_idx), initial.threads, initial.shared_bytes) }) else exec.selected;
         const mod_idx = chosen.mod_idx;
-        const entry = types.attn_modules[mod_idx];
+        const entry = dt.attn_modules[mod_idx];
         const info = entry.launch;
         const ws_layout = chosen.ws;
         const cu_q: u64 = if (p.cu_seqlens_q) |t| t.dl.addr() else 0;
@@ -279,7 +278,7 @@ pub const attn_fwd = struct {
         else if (varlen)
             selection.varlenBlocks(row_q, batch, cbm)
         else
-            types.ceilDiv(row_q * packed_heads, cbm);
+            dt.ceilDiv(row_q * packed_heads, cbm);
         const grid_z: u32 = if (varlen) 1 else batch;
         const sched_meta_ptr: u64 = if (ws_layout.has_sched_meta) ws_base + ws_layout.sched_meta_off else 0;
         const sem_ptr: u64 = if (ws_layout.has_semaphore) ws_base + ws_layout.semaphore_off else 0;
@@ -514,7 +513,7 @@ test "forward planning accounts for 256 byte alignment and permits padded output
     var kv_dims = [_]i64{ 2, 1024, 4, 128 };
     var lse_dims = [_]i64{ 2, 16, 1024 };
     var strides = [_]i64{ 1024 * 2064, 2064, 128, 1 };
-    const q: bind.DLTensor = .{ .data = @ptrFromInt(0x1000), .device = .{ .device_type = bind.kDLCUDA, .device_id = 0 }, .ndim = 4, .dtype = .{ .code = bind.kDLBfloat, .bits = 16, .lanes = 1 }, .shape = &dims, .strides = null, .byte_offset = 0 };
+    const q: host.DLTensor = .{ .data = @ptrFromInt(0x1000), .device = .{ .device_type = host.layout.kDLCUDA, .device_id = 0 }, .ndim = 4, .dtype = .{ .code = host.layout.kDLBfloat, .bits = 16, .lanes = 1 }, .shape = &dims, .strides = null, .byte_offset = 0 };
     var kv = q;
     kv.shape = &kv_dims;
     var out = q;
@@ -522,7 +521,7 @@ test "forward planning accounts for 256 byte alignment and permits padded output
     var lse = q;
     lse.ndim = 3;
     lse.shape = &lse_dims;
-    lse.dtype = .{ .code = bind.kDLFloat, .bits = 32, .lanes = 1 };
+    lse.dtype = .{ .code = host.layout.kDLFloat, .bits = 32, .lanes = 1 };
     const p: AttnFwdParams = .{ .q = .{ .dl = &q }, .k = .{ .dl = &kv }, .v = .{ .dl = &kv }, .out = .{ .dl = &out }, .lse = .{ .dl = &lse }, .cu_seqlens_q = null, .cu_seqlens_k = null, .softmax_scale = 1, .window_left = -1, .window_right = -1, .max_seqlen_q = @fromBackingInt(1024), .max_seqlen_k = @fromBackingInt(1024), .workspace = null };
     const dev = host.DeviceInfo.synthetic(90, 132);
     try host.validateOutputBuffers(attn_fwd, dev, p);

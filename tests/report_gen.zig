@@ -17,7 +17,7 @@
 
 const std = @import("std");
 const host = @import("host");
-const tl = host.tensor_layout;
+const tl = host.layout;
 const cases = @import("cases_index");
 const dump_json = @import("dump_json.zig");
 const hash_keys = @import("hash_keys.zig");

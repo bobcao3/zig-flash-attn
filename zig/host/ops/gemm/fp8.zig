@@ -1,7 +1,6 @@
 const std = @import("std");
 const host = @import("host");
-const types = host.device_table;
-const bind = host.layout;
+const dt = host.device_table;
 const selection = @import("root.zig").selection;
 const gemmFp8PlanIsSplitK = @import("root.zig").gemmFp8PlanIsSplitK;
 const ScaleDescriptor = @import("root.zig").ScaleDescriptor;
@@ -16,31 +15,31 @@ const launchSm89 = @import("root.zig").launchSm89;
 const launchProduct = @import("root.zig").launchProduct;
 
 pub const GemmFp8Params = struct {
-    a: bind.Tensor,
-    b: bind.Tensor,
-    b_up: ?bind.Tensor,
-    a_scale: bind.Tensor,
-    b_scale: bind.Tensor,
-    up_scale: ?bind.Tensor,
-    bias: ?bind.Tensor,
-    bias_up: ?bind.Tensor,
-    residual: ?bind.Tensor,
+    a: host.Tensor,
+    b: host.Tensor,
+    b_up: ?host.Tensor,
+    a_scale: host.Tensor,
+    b_scale: host.Tensor,
+    up_scale: ?host.Tensor,
+    bias: ?host.Tensor,
+    bias_up: ?host.Tensor,
+    residual: ?host.Tensor,
     activation: selection.Activation,
     fast_accum: bool,
-    out: bind.MutTensor,
-    workspace: ?bind.MutTensor,
+    out: host.MutTensor,
+    workspace: ?host.MutTensor,
 };
 
 pub const gemm_fp8 = struct {
     pub const Params = GemmFp8Params;
     pub const layout_branches = .{
-        .b_up = bind.LayoutBranch.presence,
-        .out = bind.LayoutBranch.last_extent_override,
+        .b_up = host.LayoutBranch.presence,
+        .out = host.LayoutBranch.last_extent_override,
     };
 
     // Layout inference, split-K reporting and dispatch must agree on the scaling
     // recipe, logical output width and entry point.
-    fn select(dev: types.DeviceInfo, req: anytype) !selection.GemmFp8Plan {
+    fn select(dev: dt.DeviceInfo, req: anytype) !selection.GemmFp8Plan {
         const args = req.args;
         const m: u32 = req.m;
         const n: u32 = req.n;
@@ -94,28 +93,28 @@ pub const gemm_fp8 = struct {
     }
 
     pub const Workspace = struct {
-        pub fn exactBytes(dev: bind.DeviceInfo, w: anytype) !u64 {
+        pub fn exactBytes(dev: host.DeviceInfo, w: anytype) !u64 {
             if (w.m == 0 or w.n == 0 or w.k == 0) return 0;
 
             return @import("root.zig").workspaceBytes(select(dev, .{
                 .args = w.args,
-                .m = try types.toU32(w.m),
-                .n = try types.toU32(w.n),
-                .padded_n = try types.toU32(w.padded_n),
-                .k = try types.toU32(w.k),
+                .m = try dt.toU32(w.m),
+                .n = try dt.toU32(w.n),
+                .padded_n = try dt.toU32(w.padded_n),
+                .k = try dt.toU32(w.k),
                 .budget = std.math.maxInt(u64),
             }));
         }
 
         pub fn boundBytes(eval: anytype, w: anytype) @TypeOf(eval.*).Extent {
-            return bind.gemmFp8WorkspaceBoundBytes(eval, w.m, w.padded_n);
+            return @import("root.zig").gemmFp8WorkspaceBoundBytes(eval, w.m, w.padded_n);
         }
     };
 
     pub fn layouts(
         eval: anytype,
-        args: bind.OutputLayoutArgs(@TypeOf(eval.*), Params),
-    ) !bind.OutputLayouts(@TypeOf(eval.*), Params) {
+        args: host.LayoutArgs(@TypeOf(eval.*), Params),
+    ) !host.LayoutResults(@TypeOf(eval.*), Params) {
         try eval.requireCuda(args.a);
         try eval.requireSameCudaDevice(args.a, args.b);
         try eval.requireSameCudaDevice(args.a, args.a_scale);
@@ -155,18 +154,18 @@ pub const gemm_fp8 = struct {
         };
     }
 
-    pub fn workCounts(p: Params) bind.WorkCounts {
-        const m = bind.leadingAxisProductDL(p.a.dl);
-        const k = bind.lastAxisDL(p.a.dl);
-        const n = bind.lastAxisDL(p.out.dl);
+    pub fn workCounts(p: Params) host.WorkCounts {
+        const m = host.layout.leadingAxisProductDL(p.a.dl);
+        const k = host.layout.lastAxisDL(p.a.dl);
+        const n = host.layout.lastAxisDL(p.out.dl);
         const factor: u64 = if (p.b_up != null) 4 else 2;
         const read_bytes = p.a.dl.nbytes() + p.b.dl.nbytes() +
-            bind.optionalBytesDL(p.b_up) +
+            host.layout.optionalBytesDL(p.b_up) +
             p.a_scale.dl.nbytes() + p.b_scale.dl.nbytes() +
-            bind.optionalBytesDL(p.up_scale) +
-            bind.optionalBytesDL(p.bias) +
-            bind.optionalBytesDL(p.bias_up) +
-            bind.optionalBytesDL(p.residual);
+            host.layout.optionalBytesDL(p.up_scale) +
+            host.layout.optionalBytesDL(p.bias) +
+            host.layout.optionalBytesDL(p.bias_up) +
+            host.layout.optionalBytesDL(p.residual);
         return .{
             .flop_count = factor * m * n * k,
             .read_bytes = read_bytes,
@@ -175,7 +174,7 @@ pub const gemm_fp8 = struct {
         };
     }
 
-    pub fn isSplitK(dev: bind.DeviceInfo, p: Params, max_workspace_bytes: u64) bool {
+    pub fn isSplitK(dev: host.DeviceInfo, p: Params, max_workspace_bytes: u64) bool {
         const m = prodLeadingDims(p.a.dl);
         const k = lastDim(p.a.dl);
         const padded_n = prodLeadingDims(p.b.dl);
@@ -235,8 +234,7 @@ pub const gemm_fp8 = struct {
         const choice = exec.choice;
         const ws = exec.ws;
         const product = exec.product;
-        const dev = ctx.device();
         if (choice.sm89_plan) |sp| return launchSm89(sp, product, p, ws, ctx);
-        return launchProduct(dev, choice, product, ws, ctx);
+        return launchProduct(choice, product, ws, ctx);
     }
 };

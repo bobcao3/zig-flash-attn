@@ -1,7 +1,6 @@
 const std = @import("std");
 const host = @import("host");
-const types = host.device_table;
-const bind = host.layout;
+const dt = host.device_table;
 const configs = @import("configs");
 const ops = configs.device_module;
 const kernel_abi = configs.kernel_abi;
@@ -32,8 +31,8 @@ pub const selection = struct {
     pub const block128_tile: u64 = @import("quantize").selection.block128_tile;
 
     pub const GluBwdKernel = union(enum) {
-        bf16: types.Slots(configs.activations.GluBackward),
-        operands: types.Slots(configs.activations.GluOperands),
+        bf16: dt.Slots(configs.activations.GluBackward),
+        operands: dt.Slots(configs.activations.GluOperands),
 
         pub inline fn id(self: @This()) u16 {
             return switch (self) {
@@ -43,20 +42,20 @@ pub const selection = struct {
 
         pub inline fn name(self: @This()) [:0]const u8 {
             return switch (self) {
-                inline else => |k| types.metadata(k).name,
+                inline else => |k| dt.metadata(k).name,
             };
         }
     };
 
     pub const Plan = struct {
         kernel: GluBwdKernel,
-        launch: types.LaunchConfig,
+        launch: dt.LaunchConfig,
     };
 
     pub const GluQuantizeKernel = union(enum) {
-        block: types.Slots(configs.activations.GluBlock),
-        row: types.Slots(configs.activations.GluRow),
-        row_quant: types.Slots(configs.activations.GluRowQuant),
+        block: dt.Slots(configs.activations.GluBlock),
+        row: dt.Slots(configs.activations.GluRow),
+        row_quant: dt.Slots(configs.activations.GluRowQuant),
 
         pub inline fn id(self: @This()) u16 {
             return switch (self) {
@@ -66,39 +65,39 @@ pub const selection = struct {
 
         pub inline fn name(self: @This()) [:0]const u8 {
             return switch (self) {
-                inline else => |k| types.metadata(k).name,
+                inline else => |k| dt.metadata(k).name,
             };
         }
 
-        pub inline fn launchMeta(self: @This()) types.LaunchMeta {
+        pub inline fn launchMeta(self: @This()) dt.LaunchMeta {
             return switch (self) {
-                inline else => |k| types.metadata(k).launch,
+                inline else => |k| dt.metadata(k).launch,
             };
         }
     };
 
     pub const GluQuantizePlan = struct {
         kernel: GluQuantizeKernel,
-        launch: types.LaunchConfig,
+        launch: dt.LaunchConfig,
         second: ?@import("quantize").selection.QuantizeFp8Plan = null,
         workspace_bytes: u64 = 0,
     };
 
-    fn gluBlockKernel(comptime format: configs.activations.glu_quantize.Format, act: GluActivation) types.Slots(configs.activations.GluBlock) {
+    fn gluBlockKernel(comptime format: configs.activations.glu_quantize.Format, act: GluActivation) dt.Slots(configs.activations.GluBlock) {
         return switch (act) {
-            inline else => |a| types.slot(configs.activations.glu_quantize.Key(format, @field(configs.activations.glu_quantize.Activation, @tagName(a)))),
+            inline else => |a| dt.slot(configs.activations.glu_quantize.Key(format, @field(configs.activations.glu_quantize.Activation, @tagName(a)))),
         };
     }
 
-    fn gluRowKernel(act: GluActivation) types.Slots(configs.activations.GluRow) {
+    fn gluRowKernel(act: GluActivation) dt.Slots(configs.activations.GluRow) {
         return switch (act) {
-            inline else => |a| types.slot(configs.activations.glu_quantize.Key(.rowwise, @field(configs.activations.glu_quantize.Activation, @tagName(a)))),
+            inline else => |a| dt.slot(configs.activations.glu_quantize.Key(.rowwise, @field(configs.activations.glu_quantize.Activation, @tagName(a)))),
         };
     }
 
-    fn gluRowQuantKernel(comptime format: configs.activations.glu_quantize.Format, act: GluActivation) types.Slots(configs.activations.GluRowQuant) {
+    fn gluRowQuantKernel(comptime format: configs.activations.glu_quantize.Format, act: GluActivation) dt.Slots(configs.activations.GluRowQuant) {
         return switch (act) {
-            inline else => |a| types.slot(configs.activations.glu_quantize.Key(format, @field(configs.activations.glu_quantize.Activation, @tagName(a)))),
+            inline else => |a| dt.slot(configs.activations.glu_quantize.Key(format, @field(configs.activations.glu_quantize.Activation, @tagName(a)))),
         };
     }
 
@@ -117,7 +116,7 @@ pub const selection = struct {
     }
 
     pub fn selectGluQuantize(
-        dev: types.DeviceInfo,
+        dev: dt.DeviceInfo,
         format: Fp8Format,
         act: GluActivation,
         rows: u64,
@@ -127,8 +126,8 @@ pub const selection = struct {
     ) !GluQuantizePlan {
         const gen = dev.smGen() orelse return error.UnsupportedArch;
         if (!gen.resources().has_fp8) return error.UnsupportedArch;
-        _ = try types.toU32(rows);
-        _ = try types.toU32(padded);
+        _ = try dt.toU32(rows);
+        _ = try dt.toU32(padded);
         if (hidden == 0) return error.InvalidHidden;
         if (hidden > padded) return error.HiddenExceedsPadded;
         if (padded % glu_chunk_values != 0) return error.InvalidPaddedAlignment;
@@ -145,7 +144,7 @@ pub const selection = struct {
             .mxfp8 => try @import("quantize").selection.swizzledGrid(rows, hidden, mxfp8_block),
             .fp8_block128_e8m0, .fp8_block128_f32 => try @import("quantize").selection.swizzledGrid(rows, hidden, block128_tile),
             .fp8_rowwise => blk: {
-                if (one_pass != null) break :blk try types.toGridDim(rows);
+                if (one_pass != null) break :blk try dt.toGridDim(rows);
                 second = try @import("quantize").selection.selectQuantizeFp8(dev, .rowwise, .linear, .bf16, false, false, rows, hidden);
                 break :blk try @import("quantize").selection.chunkGrid(rows * (hidden / glu_chunk_values), glu_threads);
             },
@@ -157,7 +156,7 @@ pub const selection = struct {
             .fp8_rowwise => if (one_pass) |kind| switch (kind) {
                 .rowwise_one_pass_narrow => .{ .row_quant = gluRowQuantKernel(.rowwise_one_pass_narrow, act) },
                 .rowwise_one_pass_mid => .{ .row_quant = gluRowQuantKernel(.rowwise_one_pass_mid, act) },
-                .rowwise_one_pass => .{ .row_quant = types.slot(configs.activations.glu_quantize.Key(.rowwise_one_pass, .swiglu)) },
+                .rowwise_one_pass => .{ .row_quant = dt.slot(configs.activations.glu_quantize.Key(.rowwise_one_pass, .swiglu)) },
                 else => unreachable,
             } else .{ .row = gluRowKernel(act) },
         };
@@ -171,7 +170,7 @@ pub const selection = struct {
     }
 
     pub fn selectGluBwd(
-        dev: types.DeviceInfo,
+        dev: dt.DeviceInfo,
         mode: GluBwdMode,
         act: GluActivation,
         rows: u64,
@@ -179,25 +178,25 @@ pub const selection = struct {
     ) !Plan {
         const gen = dev.smGen() orelse return error.UnsupportedArch;
         if (!gen.resources().has_fp8) return error.UnsupportedArch;
-        _ = try types.toU32(rows);
-        _ = try types.toU32(hidden);
-        _ = try types.toU32(2 * hidden);
+        _ = try dt.toU32(rows);
+        _ = try dt.toU32(hidden);
+        _ = try dt.toU32(2 * hidden);
         if (hidden % 64 != 0) return error.InvalidHiddenAlignment;
-        const scale_rows: u64 = try types.toU32(types.alignUp(rows, atom_rows));
+        const scale_rows: u64 = try dt.toU32(dt.alignUp(rows, atom_rows));
         const operands = mode == .mxfp8_operands;
         return .{
             .kernel = switch (act) {
                 inline else => |a| blk: {
                     const activation = @field(configs.activations.glu_bwd.Activation, @tagName(a));
                     break :blk if (operands)
-                        .{ .operands = types.slot(configs.activations.glu_bwd.Key(.operands, activation)) }
+                        .{ .operands = dt.slot(configs.activations.glu_bwd.Key(.operands, activation)) }
                     else
-                        .{ .bf16 = types.slot(configs.activations.glu_bwd.Key(.bf16, activation)) };
+                        .{ .bf16 = dt.slot(configs.activations.glu_bwd.Key(.bf16, activation)) };
                 },
             },
             .launch = .{
                 .grid = if (operands)
-                    .{ try types.toGridDim(types.ceilDiv(hidden, atom_rows)), try @import("quantize").selection.gridY(scale_rows / mxfp8_block), 1 }
+                    .{ try dt.toGridDim(dt.ceilDiv(hidden, atom_rows)), try @import("quantize").selection.gridY(scale_rows / mxfp8_block), 1 }
                 else
                     .{ try @import("quantize").selection.chunkGrid(scale_rows * (hidden / 8), glu_bwd_threads), 1, 1 },
                 .block = .{ if (operands) glu_bwd_operands_threads else glu_bwd_threads, 1, 1 },
@@ -208,53 +207,53 @@ pub const selection = struct {
 };
 
 pub const GluQuantizeParams = struct {
-    z: bind.Tensor,
+    z: host.Tensor,
     format: selection.Fp8Format,
     activation: selection.GluActivation,
     gate_first: bool,
     clamp_limit: f64,
     hidden: host.Dim,
-    h_out: bind.MutTensor,
-    h_scale_out: bind.MutTensor,
-    workspace: ?bind.MutTensor,
+    h_out: host.MutTensor,
+    h_scale_out: host.MutTensor,
+    workspace: ?host.MutTensor,
 };
 
 pub const SplitGluQuantizeParams = struct {
-    z_gate: bind.Tensor,
-    z_up: bind.Tensor,
+    z_gate: host.Tensor,
+    z_up: host.Tensor,
     format: selection.Fp8Format,
     activation: selection.GluActivation,
     clamp_limit: f64,
     hidden: host.Dim,
-    h_out: bind.MutTensor,
-    h_scale_out: bind.MutTensor,
-    workspace: ?bind.MutTensor,
+    h_out: host.MutTensor,
+    h_scale_out: host.MutTensor,
+    workspace: ?host.MutTensor,
 };
 
 pub const GluQuantizeMxfp8BwdParams = struct {
-    dh: bind.Tensor,
-    z: bind.Tensor,
+    dh: host.Tensor,
+    z: host.Tensor,
     activation: selection.GluActivation,
     gate_first: bool,
     clamp_limit: f64,
-    dz_row: bind.MutTensor,
-    dz_row_scale: bind.MutTensor,
-    dz_col: bind.MutTensor,
-    dz_col_scale: bind.MutTensor,
-    h_col: bind.MutTensor,
-    h_col_scale: bind.MutTensor,
+    dz_row: host.MutTensor,
+    dz_row_scale: host.MutTensor,
+    dz_col: host.MutTensor,
+    dz_col_scale: host.MutTensor,
+    h_col: host.MutTensor,
+    h_col_scale: host.MutTensor,
 };
 
 pub const GluBwdParams = struct {
-    dh: bind.Tensor,
-    z: bind.Tensor,
+    dh: host.Tensor,
+    z: host.Tensor,
     activation: selection.GluActivation,
     gate_first: bool,
     clamp_limit: f64,
-    dz: bind.MutTensor,
-    out_dz_fp8: ?bind.MutTensor,
-    out_dz_scale: ?bind.MutTensor,
-    out_h: ?bind.MutTensor,
+    dz: host.MutTensor,
+    out_dz_fp8: ?host.MutTensor,
+    out_dz_scale: ?host.MutTensor,
+    out_h: ?host.MutTensor,
 };
 
 fn validateGegluParams(gate_first: bool, clamp_limit: f64) !void {
@@ -270,7 +269,7 @@ fn clampLimitF32(clamp_limit: f64) f32 {
 }
 
 const GluQuantizeWorkspace = struct {
-    pub fn exactBytes(dev: bind.DeviceInfo, w: anytype) !u64 {
+    pub fn exactBytes(dev: host.DeviceInfo, w: anytype) !u64 {
         if (w.rows == 0 or w.hidden == 0) return 0;
         const choice = glu_quantize.select(dev, .{ .format = w.format, .activation = w.activation, .rows = w.rows, .padded = w.hidden, .hidden = w.hidden, .budget = std.math.maxInt(u64) }) catch |err| switch (err) {
             error.UnsupportedArch => return selection.gluQuantizeWorkspaceBytes(w.format, w.activation, w.rows, w.hidden),
@@ -291,14 +290,14 @@ pub const glu_quantize = struct {
     pub const Params = GluQuantizeParams;
     pub const Workspace = GluQuantizeWorkspace;
     const Request = struct { format: selection.Fp8Format, activation: selection.GluActivation, rows: u64, padded: u64, hidden: u64, budget: u64 };
-    fn select(dev: types.DeviceInfo, req: Request) !selection.GluQuantizePlan {
+    fn select(dev: dt.DeviceInfo, req: Request) !selection.GluQuantizePlan {
         return selection.selectGluQuantize(dev, req.format, req.activation, req.rows, req.padded, req.hidden, req.budget);
     }
 
     pub fn layouts(
         eval: anytype,
-        args: bind.OpOutputLayoutArgs(@TypeOf(eval.*), @This()),
-    ) !bind.OutputLayouts(@TypeOf(eval.*), Params) {
+        args: host.LayoutArgs(@TypeOf(eval.*), Params),
+    ) !host.LayoutResults(@TypeOf(eval.*), Params) {
         try eval.requireCuda(args.z);
         try eval.requireElement(args.z, .bf16, error.ExpectedBf16);
         try eval.requireRank(args.z, 2);
@@ -343,7 +342,7 @@ pub const glu_quantize = struct {
         }
     }
 
-    pub fn workCounts(p: Params) bind.WorkCounts {
+    pub fn workCounts(p: Params) host.WorkCounts {
         return .{
             .flop_count = 4 * p.h_out.dl.numel(),
             .read_bytes = p.z.dl.nbytes(),
@@ -376,7 +375,7 @@ pub const glu_quantize = struct {
         if (hidden_i64 <= 0) return error.InvalidHidden;
         const hidden: u64 = @intCast(hidden_i64);
         if (rows == 0) return null;
-        if (!types.isAligned(z.addr(), 16)) return error.UnalignedInput;
+        if (!dt.isAligned(z.addr(), 16)) return error.UnalignedInput;
 
         const dev = env.dev;
         const ws_slice = env.workspace;
@@ -420,7 +419,7 @@ pub const glu_quantize = struct {
         try compose(z_gate, rows, half, half, hi_bytes / 2, p.format, p.activation, true, p.clamp_limit, @backingInt(p.hidden), p.h_out, p.h_scale_out, p.workspace, ctx, true);
     }
     fn compose(
-        z: *const bind.DLTensor,
+        z: *const host.DLTensor,
         rows: u64,
         padded: u64,
         row_stride_elems: u64,
@@ -430,9 +429,9 @@ pub const glu_quantize = struct {
         gate_first: bool,
         clamp_limit: f64,
         hidden_i64: i64,
-        h_out: bind.MutTensor,
-        h_scale_out: bind.MutTensor,
-        ws_opt: ?bind.MutTensor,
+        h_out: host.MutTensor,
+        h_scale_out: host.MutTensor,
+        ws_opt: ?host.MutTensor,
         ctx: host.Context,
         zero_pad: bool,
     ) !void {
@@ -440,7 +439,7 @@ pub const glu_quantize = struct {
         if (hidden_i64 <= 0) return error.InvalidHidden;
         const hidden: u64 = @intCast(hidden_i64);
         if (rows == 0) return;
-        if (!types.isAligned(z.addr(), 16)) return error.UnalignedInput;
+        if (!dt.isAligned(z.addr(), 16)) return error.UnalignedInput;
 
         const dev = ctx.device();
         const ws_slice: host.WorkspaceSlice = if (ws_opt) |w| .{ .ptr = w.dl.addr(), .bytes = w.dl.nbytes() } else .{};
@@ -450,7 +449,7 @@ pub const glu_quantize = struct {
     fn submit(
         choice: selection.GluQuantizePlan,
         ws_slice: host.WorkspaceSlice,
-        z: *const bind.DLTensor,
+        z: *const host.DLTensor,
         rows: u64,
         padded: u64,
         row_stride_elems: u64,
@@ -460,18 +459,18 @@ pub const glu_quantize = struct {
         gate_first: bool,
         clamp_limit: f64,
         hidden_i64: i64,
-        h_out: bind.MutTensor,
-        h_scale_out: bind.MutTensor,
+        h_out: host.MutTensor,
+        h_scale_out: host.MutTensor,
         ctx: host.Context,
         zero_pad: bool,
     ) !void {
         const hidden: u64 = @intCast(hidden_i64);
         const codes = h_out.dl.addr();
         const scales = h_scale_out.dl.addr();
-        const m = try types.toU32(rows);
-        const half = try types.toU32(padded);
-        const n = try types.toU32(hidden);
-        const z_row_stride = try types.toU32(row_stride_elems);
+        const m = try dt.toU32(rows);
+        const half = try dt.toU32(padded);
+        const n = try dt.toU32(hidden);
+        const z_row_stride = try dt.toU32(row_stride_elems);
         const z_hi_offset = hi_offset_elems;
         const gate: u32 = @intFromBool(gate_first);
         const limit = clampLimitF32(clamp_limit);
@@ -479,7 +478,7 @@ pub const glu_quantize = struct {
         switch (choice.kernel) {
             .block => |k| {
                 const block = if (format == .mxfp8) selection.mxfp8_block else selection.block128_tile;
-                const scale_width = try types.toU32(types.alignUp(hidden, selection.atom_blocks * block));
+                const scale_width = try dt.toU32(dt.alignUp(hidden, selection.atom_blocks * block));
                 try ctx.launch(k, choice.launch, .{
                     .z = z.addr(),
                     .codes = codes,
@@ -533,14 +532,14 @@ pub const glu_quantize = struct {
 pub const glu_bwd = struct {
     pub const Params = GluBwdParams;
     pub const layout_branches = .{
-        .out_dz_fp8 = bind.LayoutBranch.presence,
-        .out_h = bind.LayoutBranch.presence,
+        .out_dz_fp8 = host.LayoutBranch.presence,
+        .out_h = host.LayoutBranch.presence,
     };
 
     pub fn layouts(
         eval: anytype,
-        args: bind.OpOutputLayoutArgs(@TypeOf(eval.*), @This()),
-    ) !bind.OutputLayouts(@TypeOf(eval.*), Params) {
+        args: host.LayoutArgs(@TypeOf(eval.*), Params),
+    ) !host.LayoutResults(@TypeOf(eval.*), Params) {
         try eval.requireCuda(args.dh);
         try eval.requireSameCudaDevice(args.dh, args.z);
         try eval.requireElement(args.dh, .bf16, error.ExpectedBf16);
@@ -570,14 +569,14 @@ pub const glu_bwd = struct {
         };
     }
 
-    pub fn workCounts(p: Params) bind.WorkCounts {
+    pub fn workCounts(p: Params) host.WorkCounts {
         return .{
             .flop_count = 8 * p.dh.dl.numel(),
             .read_bytes = p.dh.dl.nbytes() + p.z.dl.nbytes(),
             .write_bytes = p.dz.dl.nbytes() +
-                bind.optionalMutBytesDL(p.out_dz_fp8) +
-                bind.optionalMutBytesDL(p.out_dz_scale) +
-                bind.optionalMutBytesDL(p.out_h),
+                host.layout.optionalMutBytesDL(p.out_dz_fp8) +
+                host.layout.optionalMutBytesDL(p.out_dz_scale) +
+                host.layout.optionalMutBytesDL(p.out_h),
             .compute_unit = .none,
         };
     }
@@ -610,8 +609,8 @@ pub const glu_bwd = struct {
             .dz_q = if (p.out_dz_fp8) |t| t.dl.addr() else 0,
             .s_dz = if (p.out_dz_scale) |t| t.dl.addr() else 0,
             .h = if (p.out_h) |t| t.dl.addr() else 0,
-            .rows = try types.toU32(rows),
-            .hidden = try types.toU32(hidden),
+            .rows = try dt.toU32(rows),
+            .hidden = try dt.toU32(hidden),
             .gate_first = @intFromBool(p.gate_first),
             .limit = clampLimitF32(p.clamp_limit),
         } };
@@ -626,8 +625,8 @@ pub const glu_quantize_mxfp8_bwd = struct {
 
     pub fn layouts(
         eval: anytype,
-        args: bind.OpOutputLayoutArgs(@TypeOf(eval.*), @This()),
-    ) !bind.OutputLayouts(@TypeOf(eval.*), Params) {
+        args: host.LayoutArgs(@TypeOf(eval.*), Params),
+    ) !host.LayoutResults(@TypeOf(eval.*), Params) {
         try eval.requireCuda(args.dh);
         try eval.requireSameCudaDevice(args.dh, args.z);
         try eval.requireElement(args.dh, .bf16, error.ExpectedBf16);
@@ -650,7 +649,7 @@ pub const glu_quantize_mxfp8_bwd = struct {
         };
     }
 
-    pub fn workCounts(p: Params) bind.WorkCounts {
+    pub fn workCounts(p: Params) host.WorkCounts {
         return .{
             .flop_count = 8 * p.dh.dl.numel(),
             .read_bytes = p.dh.dl.nbytes() + p.z.dl.nbytes(),
@@ -690,9 +689,9 @@ pub const glu_quantize_mxfp8_bwd = struct {
             .s_dz_cw = p.dz_col_scale.dl.addr(),
             .h_cw = p.h_col.dl.addr(),
             .s_h_cw = p.h_col_scale.dl.addr(),
-            .rows = try types.toU32(rows),
-            .hidden = try types.toU32(hidden),
-            .padded = try types.toU32(types.alignUp(hidden, selection.atom_rows)),
+            .rows = try dt.toU32(rows),
+            .hidden = try dt.toU32(hidden),
+            .padded = try dt.toU32(dt.alignUp(hidden, selection.atom_rows)),
             .gate_first = @intFromBool(p.gate_first),
             .limit = clampLimitF32(p.clamp_limit),
         } };
@@ -730,10 +729,10 @@ test "glu_quantize.plan records half width from z[M, 2H]" {
     var h_shape = [_]i64{ 130, 1024 };
     var s_shape = [_]i64{ 2, 8, 32, 16 };
     const mk = struct {
-        fn dl(addr: u64, et: bind.ElementType, sh: []i64) bind.DLTensor {
+        fn dl(addr: u64, et: host.ElementType, sh: []i64) host.DLTensor {
             return .{
                 .data = @ptrFromInt(addr),
-                .device = .{ .device_type = bind.kDLCUDA, .device_id = 0 },
+                .device = .{ .device_type = host.layout.kDLCUDA, .device_id = 0 },
                 .ndim = @intCast(sh.len),
                 .dtype = et.toDL(),
                 .shape = sh.ptr,

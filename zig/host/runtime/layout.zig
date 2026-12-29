@@ -324,9 +324,6 @@ pub fn countMutOutputs(comptime Params: type) usize {
     return m;
 }
 
-pub fn OpOutputLayoutArgs(comptime Evaluator: type, comptime Op: type) type {
-    return OutputLayoutArgs(Evaluator, Op.Params);
-}
 pub fn OutputLayoutArgs(comptime Evaluator: type, comptime Params: type) type {
     const s_info = @typeInfo(Params).@"struct";
     const N = s_info.field_names.len;
@@ -424,34 +421,6 @@ pub inline fn optionalBytesDL(t: ?Tensor) u64 {
 
 pub inline fn optionalMutBytesDL(t: ?MutTensor) u64 {
     return if (t) |x| x.dl.nbytes() else 0;
-}
-
-/// Architecture-independent symbolic upper bound for FP8/MXFP8 GEMM workspaces
-/// across SM89 Stream-K, SM90 decode/split, SM100 decode, and SM120 decode/split.
-pub fn gemmFp8WorkspaceBoundBytes(
-    eval: anytype,
-    m: @TypeOf(eval.*).Extent,
-    padded_n: @TypeOf(eval.*).Extent,
-) @TypeOf(eval.*).Extent {
-    const sm_count = eval.deviceSmCount();
-    const sm_term = eval.add(
-        eval.add(
-            // SM89 uses at most two 128x256 FP32 partials per SM.
-            // Decode uses at most two 128x128 partials. An SM90 split
-            // has at most one 128x192 partial per SM across both CTAs.
-            eval.mul(eval.constant(2 * 128 * 256 * @sizeOf(f32)), sm_count),
-            eval.mul(
-                eval.mul(eval.ceilDiv(m, eval.constant(32)), eval.ceilDiv(padded_n, eval.constant(32))),
-                eval.constant(4),
-            ),
-        ),
-        eval.constant(4096),
-    );
-    const sm120_term = eval.add(
-        eval.mul(eval.ceilDiv(padded_n, eval.constant(128)), eval.constant(1048576)),
-        eval.constant(4096),
-    );
-    return eval.max(sm_term, sm120_term);
 }
 
 // ============================================================================
@@ -883,11 +852,11 @@ pub fn HostEvaluator(comptime mode: enum { full, validate_outputs_only }) type {
             return caller_out.element_type orelse error.OutputDtypeRequired;
         }
 
-        pub inline fn validateRandnElement(_: *const @This(), et: ElementType) !void {
-            switch (et) {
-                .f32, .bf16, .f16, .fp8_e4m3, .fp8_e5m2 => {},
-                else => return error.UnsupportedDtype,
+        pub inline fn requireElementValueIn(_: *const @This(), et: ElementType, comptime allowed: []const ElementType) !void {
+            inline for (allowed) |a| {
+                if (et.matchesActual(a)) return;
             }
+            return error.UnsupportedDtype;
         }
 
         pub inline fn requireCallerElementOpt(_: *const @This(), caller_out: CallerOutput, comptime allowed: []const ElementType) !void {

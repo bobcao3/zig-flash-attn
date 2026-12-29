@@ -1,7 +1,6 @@
 const std = @import("std");
 const host = @import("host");
-const types = host.device_table;
-const bind = host.layout;
+const device_table = host.device_table;
 const configs = @import("configs");
 const ops = configs.device_module;
 const kernel_abi = configs.kernel_abi;
@@ -9,15 +8,15 @@ pub const selection = struct {
     pub const RandnDtype = configs.elementwise.randn.Dtype;
 
     pub const RandnPlan = struct {
-        kernel: types.Slots(configs.elementwise.Randn),
-        launch: types.LaunchConfig,
+        kernel: device_table.Slots(configs.elementwise.Randn),
+        launch: device_table.LaunchConfig,
     };
 
-    pub fn selectRandn(dev: types.DeviceInfo, dtype: RandnDtype, count: u64) !RandnPlan {
+    pub fn selectRandn(dev: device_table.DeviceInfo, dtype: RandnDtype, count: u64) !RandnPlan {
         const gen = dev.smGen() orelse return error.UnsupportedArch;
 
         const kernel = switch (dtype) {
-            inline else => |dt| types.slot(configs.elementwise.randn.Key(dt)),
+            inline else => |dt| device_table.slot(configs.elementwise.randn.Key(dt)),
         };
 
         const threads: u32 = configs.elementwise.randn.threads;
@@ -36,8 +35,8 @@ pub const selection = struct {
         }
 
         const elems_per_thread: u64 = 4 * @as(u64, configs.elementwise.randn.quadsPerThread(dtype));
-        const groups = types.ceilDiv(count, elems_per_thread);
-        const gx = try types.toGridDim(types.ceilDiv(groups, @as(u64, threads)));
+        const groups = device_table.ceilDiv(count, elems_per_thread);
+        const gx = try device_table.toGridDim(device_table.ceilDiv(groups, @as(u64, threads)));
 
         return .{
             .kernel = kernel,
@@ -53,12 +52,12 @@ pub const selection = struct {
     pub const Element = configs.elementwise.axpby.Element;
 
     pub const AxpbyPlan = struct {
-        kernel: types.Slots(configs.elementwise.Axpby),
-        launch: types.LaunchConfig,
+        kernel: device_table.Slots(configs.elementwise.Axpby),
+        launch: device_table.LaunchConfig,
     };
 
     pub fn selectAxpby(
-        dev: types.DeviceInfo,
+        dev: device_table.DeviceInfo,
         elem: Element,
         count: u64,
         alpha_nonzero: bool,
@@ -71,7 +70,7 @@ pub const selection = struct {
         const res = gen.resources();
 
         const kernel = switch (elem) {
-            inline else => |e| types.slot(configs.elementwise.axpby.Key(e)),
+            inline else => |e| device_table.slot(configs.elementwise.axpby.Key(e)),
         };
 
         const threads: u32 = configs.elementwise.axpby.threads;
@@ -100,7 +99,7 @@ pub const selection = struct {
         };
 
         const chunks = count / values_per_chunk;
-        const gx = try types.toGridDim(@max(@as(u64, 1), types.ceilDiv(chunks, @as(u64, threads) * chunks_per_thread)));
+        const gx = try device_table.toGridDim(@max(@as(u64, 1), device_table.ceilDiv(chunks, @as(u64, threads) * chunks_per_thread)));
 
         const read_x = alpha_nonzero;
         const read_y = beta_nonzero and (!same_xy or !read_x);
@@ -136,7 +135,7 @@ pub const selection = struct {
 };
 
 pub const RandnParams = struct {
-    out: bind.MutTensor,
+    out: host.MutTensor,
     key: i64,
     mean: f64,
     std_dev: f64,
@@ -145,15 +144,15 @@ pub const RandnParams = struct {
 pub const randn = struct {
     pub const Params = RandnParams;
     pub const layout_branches = .{
-        .out = bind.LayoutBranch.caller_shape_and_element,
+        .out = host.LayoutBranch.caller_shape_and_element,
     };
 
     pub fn layouts(
         eval: anytype,
-        args: bind.OutputLayoutArgs(@TypeOf(eval.*), Params),
-    ) !bind.OutputLayouts(@TypeOf(eval.*), Params) {
+        args: host.LayoutArgs(@TypeOf(eval.*), Params),
+    ) !host.LayoutResults(@TypeOf(eval.*), Params) {
         const et = try eval.requireCallerElement(args.out);
-        try eval.validateRandnElement(et);
+        try eval.requireElementValueIn(et, &.{ .f32, .bf16, .f16, .fp8_e4m3, .fp8_e5m2 });
         const dev = eval.callerDeviceOrDefault(args.out);
         try eval.requireCpuOrCuda(dev);
         return .{
@@ -167,7 +166,7 @@ pub const randn = struct {
         dims: []const i64,
     };
 
-    fn validateOut(out_dl: *const bind.DLTensor) !?Validated {
+    fn validateOut(out_dl: *const host.DLTensor) !?Validated {
         if (out_dl.ndim < 0) return error.InvalidShape;
         const nd: usize = @intCast(out_dl.ndim);
         if (nd > 0 and out_dl.shape == null) return error.InvalidShape;
@@ -226,7 +225,7 @@ pub const randn = struct {
     }
 };
 
-fn randnDtype(dl: *const bind.DLTensor) !selection.RandnDtype {
+fn randnDtype(dl: *const host.DLTensor) !selection.RandnDtype {
     if (dl.isF32()) return .f32;
     if (dl.isBf16()) return .bf16;
     if (dl.isF16()) return .f16;
@@ -236,11 +235,11 @@ fn randnDtype(dl: *const bind.DLTensor) !selection.RandnDtype {
 }
 
 pub const AxpbyParams = struct {
-    x: bind.Tensor,
-    y: bind.Tensor,
+    x: host.Tensor,
+    y: host.Tensor,
     alpha: f64,
     beta: f64,
-    out: bind.MutTensor,
+    out: host.MutTensor,
 };
 
 pub const axpby = struct {
@@ -248,8 +247,8 @@ pub const axpby = struct {
 
     pub fn layouts(
         eval: anytype,
-        args: bind.OutputLayoutArgs(@TypeOf(eval.*), Params),
-    ) !bind.OutputLayouts(@TypeOf(eval.*), Params) {
+        args: host.LayoutArgs(@TypeOf(eval.*), Params),
+    ) !host.LayoutResults(@TypeOf(eval.*), Params) {
         try eval.requireCuda(args.x);
         try eval.requireSameCudaDevice(args.x, args.y);
         try eval.requireElementIn(args.x, &.{ .bf16, .f32 });
@@ -264,7 +263,7 @@ pub const axpby = struct {
         };
     }
 
-    pub fn workCounts(p: Params) bind.WorkCounts {
+    pub fn workCounts(p: Params) host.WorkCounts {
         const n = p.out.dl.numel();
         const alpha_f32: f32 = @floatCast(p.alpha);
         const beta_f32: f32 = @floatCast(p.beta);
@@ -357,7 +356,7 @@ pub const axpby = struct {
     }
 };
 
-fn sameShape(a: *const bind.DLTensor, b: *const bind.DLTensor) bool {
+fn sameShape(a: *const host.DLTensor, b: *const host.DLTensor) bool {
     if (a.ndim != b.ndim) return false;
     if (a.ndim < 0) return false;
     const nd: usize = @intCast(a.ndim);
@@ -472,7 +471,7 @@ test "elementwise occupancy follows the generation and working set" {
 test "CPU randn runs without a GPU device and skips zero-length outputs" {
     var dims = [_]i64{0};
     var data: [4]f32 = @splat(0);
-    var tensor: bind.DLTensor = .{ .data = &data, .device = .{ .device_type = bind.kDLCPU, .device_id = 0 }, .ndim = 1, .dtype = .{ .code = bind.kDLFloat, .bits = 32, .lanes = 1 }, .shape = &dims, .strides = null, .byte_offset = 0 };
+    var tensor: host.DLTensor = .{ .data = &data, .device = .{ .device_type = host.layout.kDLCPU, .device_id = 0 }, .ndim = 1, .dtype = .{ .code = host.layout.kDLFloat, .bits = 32, .lanes = 1 }, .shape = &dims, .strides = null, .byte_offset = 0 };
     const p: RandnParams = .{ .out = .{ .dl = &tensor }, .key = 37, .mean = 0, .std_dev = 1 };
     try randn.runCpu(p);
     for (data) |v| try std.testing.expectEqual(@as(f32, 0), v);

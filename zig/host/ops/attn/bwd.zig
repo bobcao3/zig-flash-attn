@@ -1,8 +1,7 @@
 const configs = @import("configs");
 const std = @import("std");
 const host = @import("host");
-const types = host.device_table;
-const bind = host.layout;
+const dt = host.device_table;
 const kernel_abi = configs.kernel_abi;
 const selection = @import("root.zig").selection;
 const Strides3 = @import("root.zig").Strides3;
@@ -22,29 +21,29 @@ const varlenAttnFlops = @import("root.zig").varlenAttnFlops;
 const submit = @import("root.zig").submit;
 
 pub const AttnBwdParams = struct {
-    q: bind.Tensor,
-    k: bind.Tensor,
-    v: bind.Tensor,
-    out: bind.Tensor,
-    dout: bind.Tensor,
-    lse: bind.Tensor,
-    cu_seqlens_q: ?bind.Tensor,
-    cu_seqlens_k: ?bind.Tensor,
+    q: host.Tensor,
+    k: host.Tensor,
+    v: host.Tensor,
+    out: host.Tensor,
+    dout: host.Tensor,
+    lse: host.Tensor,
+    cu_seqlens_q: ?host.Tensor,
+    cu_seqlens_k: ?host.Tensor,
     max_seqlen_q: host.Dim,
     max_seqlen_k: host.Dim,
     softmax_scale: f64,
     window_left: i64,
     window_right: i64,
-    dq: bind.MutTensor,
-    dk: bind.MutTensor,
-    dv: bind.MutTensor,
-    workspace: bind.MutTensor,
+    dq: host.MutTensor,
+    dk: host.MutTensor,
+    dv: host.MutTensor,
+    workspace: host.MutTensor,
 };
 
 pub const attn_bwd = struct {
     pub const Params = AttnBwdParams;
     pub const layout_branches = .{
-        .cu_seqlens_q = bind.LayoutBranch.presence,
+        .cu_seqlens_q = host.LayoutBranch.presence,
     };
 
     const Request = struct {
@@ -53,15 +52,15 @@ pub const attn_bwd = struct {
         budget: u64,
     };
     const Selected = struct { mod_idx: u16, ws: selection.BwdWorkspaceLayout };
-    fn select(dev: types.DeviceInfo, req: Request) !Selected {
+    fn select(dev: dt.DeviceInfo, req: Request) !Selected {
         const idx = try selection.selectAttnBwd(dev, req.facts, req.window, req.budget);
-        const info = types.attn_modules[idx].launch;
+        const info = dt.attn_modules[idx].launch;
         const ws = selection.computeBwdWorkspace(dev, info, req.facts, req.window, req.budget);
         if (ws.total_bytes > req.budget) return if (req.budget == 0) error.WorkspaceRequired else error.WorkspaceTooSmall;
         return .{ .mod_idx = idx, .ws = ws };
     }
     pub const Workspace = struct {
-        pub fn exactBytes(dev: bind.DeviceInfo, w: anytype) !u64 {
+        pub fn exactBytes(dev: host.DeviceInfo, w: anytype) !u64 {
             const req: Request = .{ .facts = selection.ShapeFacts.init(w.varlen, @intCast(w.b), @intCast(w.sq), @intCast(w.sk), @intCast(w.hq), @intCast(w.hkv), @intCast(w.d), @intCast(w.max_sq), @intCast(w.max_sk)), .window = .{ .left = @intCast(w.wl), .right = @intCast(w.wr) }, .budget = std.math.maxInt(u64) };
             const selected = select(dev, req) catch return 0;
             return selected.ws.total_bytes;
@@ -106,8 +105,8 @@ pub const attn_bwd = struct {
 
     pub fn layouts(
         eval: anytype,
-        args: bind.OpOutputLayoutArgs(@TypeOf(eval.*), @This()),
-    ) !bind.OutputLayouts(@TypeOf(eval.*), Params) {
+        args: host.LayoutArgs(@TypeOf(eval.*), Params),
+    ) !host.LayoutResults(@TypeOf(eval.*), Params) {
         try eval.requireCuda(args.q);
         try eval.requireSameCudaDevice(args.q, args.k);
         try eval.requireSameCudaDevice(args.q, args.v);
@@ -117,7 +116,7 @@ pub const attn_bwd = struct {
         try eval.requireElementIn(args.q, &.{ .bf16, .f16 });
         try eval.requireElement(args.lse, .f32, error.InvalidDtype);
         const dev = eval.deviceOf(args.q);
-        const dt = eval.elementOf(args.q);
+        const elem = eval.elementOf(args.q);
 
         if (args.cu_seqlens_q) |cu_q| {
             try eval.requireRank(args.q, 3);
@@ -151,9 +150,9 @@ pub const attn_bwd = struct {
                 .wr = args.window_right,
             }, dev);
             return .{
-                .dq = eval.matchingShape(args.q, dt, .contiguous),
-                .dk = eval.matchingShape(args.k, dt, .contiguous),
-                .dv = eval.matchingShape(args.v, dt, .contiguous),
+                .dq = eval.matchingShape(args.q, elem, .contiguous),
+                .dk = eval.matchingShape(args.k, elem, .contiguous),
+                .dv = eval.matchingShape(args.v, elem, .contiguous),
                 .workspace = ws,
             };
         }
@@ -181,14 +180,14 @@ pub const attn_bwd = struct {
             .wr = args.window_right,
         }, dev);
         return .{
-            .dq = eval.matchingShape(args.q, dt, .contiguous),
-            .dk = eval.matchingShape(args.k, dt, .contiguous),
-            .dv = eval.matchingShape(args.v, dt, .contiguous),
+            .dq = eval.matchingShape(args.q, elem, .contiguous),
+            .dk = eval.matchingShape(args.k, elem, .contiguous),
+            .dv = eval.matchingShape(args.v, elem, .contiguous),
             .workspace = ws,
         };
     }
 
-    pub fn workCounts(p: Params) bind.WorkCounts {
+    pub fn workCounts(p: Params) host.WorkCounts {
         const varlen = p.q.dl.ndim == 3;
         const flops = if (varlen) blk: {
             const b: u64 = if (p.cu_seqlens_q) |c| c.dl.dim(0) - 1 else 1;
@@ -196,7 +195,7 @@ pub const attn_bwd = struct {
         } else attnFlops(p.q.dl.dim(0), p.q.dl.dim(1), p.k.dl.dim(1), p.q.dl.dim(2), p.q.dl.dim(3), p.window_left, p.window_right, 10);
         const read_bytes = p.q.dl.nbytes() + p.k.dl.nbytes() + p.v.dl.nbytes() +
             p.out.dl.nbytes() + p.dout.dl.nbytes() + p.lse.dl.nbytes() +
-            bind.optionalBytesDL(p.cu_seqlens_q) + bind.optionalBytesDL(p.cu_seqlens_k);
+            host.layout.optionalBytesDL(p.cu_seqlens_q) + host.layout.optionalBytesDL(p.cu_seqlens_k);
         const write_bytes = p.dq.dl.nbytes() + p.dk.dl.nbytes() + p.dv.dl.nbytes();
         return .{
             .flop_count = flops,
@@ -207,17 +206,17 @@ pub const attn_bwd = struct {
     }
 
     pub const Exec = struct {
-        q_dl: *const bind.DLTensor,
-        k_dl: *const bind.DLTensor,
-        v_dl: *const bind.DLTensor,
-        o_dl: *const bind.DLTensor,
-        do_dl: *const bind.DLTensor,
-        lse_dl: *const bind.DLTensor,
-        dq_dl: *const bind.DLTensor,
-        dk_dl: *const bind.DLTensor,
-        dv_dl: *const bind.DLTensor,
+        q_dl: *const host.DLTensor,
+        k_dl: *const host.DLTensor,
+        v_dl: *const host.DLTensor,
+        o_dl: *const host.DLTensor,
+        do_dl: *const host.DLTensor,
+        lse_dl: *const host.DLTensor,
+        dq_dl: *const host.DLTensor,
+        dk_dl: *const host.DLTensor,
+        dv_dl: *const host.DLTensor,
         varlen: bool,
-        dev: types.DeviceInfo,
+        dev: dt.DeviceInfo,
         row_q: u32,
         row_k: u32,
         num_head_q: u32,
@@ -229,8 +228,8 @@ pub const attn_bwd = struct {
         wr: i32,
         window: selection.Window,
         mod_idx: u16,
-        entry: types.AttnModuleEntry,
-        info: types.AttnLaunch,
+        entry: dt.AttnModuleEntry,
+        info: dt.AttnLaunch,
         ws: selection.BwdWorkspaceLayout,
     };
     pub fn plan(env: host.PlanEnv, p: Params) !?Exec {
@@ -268,7 +267,7 @@ pub const attn_bwd = struct {
         const ws_bytes = env.workspace.bytes;
         const selected = try select(dev, .{ .facts = facts, .window = window, .budget = ws_bytes });
         const mod_idx = selected.mod_idx;
-        const entry = types.attn_modules[mod_idx];
+        const entry = dt.attn_modules[mod_idx];
         const info = entry.launch;
         const ws = selected.ws;
         if (ws_bytes < ws.total_bytes) return error.WorkspaceTooSmall;
@@ -346,7 +345,7 @@ pub const attn_bwd = struct {
         else if (varlen)
             selection.varlenBlocks(row_k, batch, key_block)
         else
-            types.ceilDiv(row_k, key_block);
+            dt.ceilDiv(row_k, key_block);
 
         const dqa_st = accumStrides(row_q, ws.accum_rows_q, head_dim, varlen);
         const dka_st = accumStrides(row_k, ws.accum_rows_k, head_dim, varlen);
@@ -461,7 +460,7 @@ pub const attn_bwd = struct {
             const k_h = k_st.h;
 
             if (row_q > 0) {
-                const dq_blocks = if (varlen) selection.varlenBlocks(row_q, batch, info.dq_block_m) else types.ceilDiv(row_q, info.dq_block_m);
+                const dq_blocks = if (varlen) selection.varlenBlocks(row_q, batch, info.dq_block_m) else dt.ceilDiv(row_q, info.dq_block_m);
                 try submit(ctx, mod_idx, .bwd_dq, .{
                     .grid = .{ 2 * dq_blocks, num_head_q, grid_z },
                     .block = .{ info.threads, 1, 1 },
@@ -792,7 +791,7 @@ pub const attn_bwd = struct {
 
         // 6. Optional dK/dV postprocess for head_split OR fix_dk
         if (ws.use_dkv_accum) {
-            const kv_gx = types.ceilDiv(row_k, 16);
+            const kv_gx = dt.ceilDiv(row_k, 16);
             const zero_st: Strides3 = .{ .b = 0, .r = 0, .h = 0 };
             const zero_lse: LseStrides = .{ .b = 0, .h = 0 };
             // dK

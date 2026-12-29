@@ -1,7 +1,6 @@
 const std = @import("std");
 const host = @import("host");
-const types = host.device_table;
-const bind = host.layout;
+const dt = host.device_table;
 const configs = @import("configs");
 const ops = configs.device_module;
 const kernel_abi = configs.kernel_abi;
@@ -45,8 +44,8 @@ pub const selection = struct {
     pub const block128_tile: u64 = 128;
 
     pub const Mxfp8Kernel = union(enum) {
-        block: types.Slots(configs.quantize.QuantizeBlock),
-        column: types.Slots(configs.quantize.QuantizeColumn),
+        block: dt.Slots(configs.quantize.QuantizeBlock),
+        column: dt.Slots(configs.quantize.QuantizeColumn),
 
         pub fn id(self: Mxfp8Kernel) u16 {
             return switch (self) {
@@ -56,24 +55,24 @@ pub const selection = struct {
 
         pub fn name(self: Mxfp8Kernel) []const u8 {
             return switch (self) {
-                inline else => |k| types.metadata(k).name,
+                inline else => |k| dt.metadata(k).name,
             };
         }
 
         pub fn launchMeta(self: Mxfp8Kernel) ops.LaunchMeta {
             return switch (self) {
-                inline else => |k| types.metadata(k).launch,
+                inline else => |k| dt.metadata(k).launch,
             };
         }
     };
 
     pub const Fp8Kernel = union(enum) {
-        tensor: types.Slots(configs.quantize.QuantizeTensor),
-        linear: types.Slots(configs.quantize.QuantizeLinear),
-        block: types.Slots(configs.quantize.QuantizeBlock),
-        tile: types.Slots(configs.quantize.QuantizeTile),
-        row: types.Slots(configs.quantize.QuantizeRow),
-        held: types.Slots(configs.quantize.QuantizeHeld),
+        tensor: dt.Slots(configs.quantize.QuantizeTensor),
+        linear: dt.Slots(configs.quantize.QuantizeLinear),
+        block: dt.Slots(configs.quantize.QuantizeBlock),
+        tile: dt.Slots(configs.quantize.QuantizeTile),
+        row: dt.Slots(configs.quantize.QuantizeRow),
+        held: dt.Slots(configs.quantize.QuantizeHeld),
 
         pub fn id(self: Fp8Kernel) u16 {
             return switch (self) {
@@ -83,31 +82,31 @@ pub const selection = struct {
 
         pub fn name(self: Fp8Kernel) []const u8 {
             return switch (self) {
-                inline else => |k| types.metadata(k).name,
+                inline else => |k| dt.metadata(k).name,
             };
         }
 
         pub fn launchMeta(self: Fp8Kernel) ops.LaunchMeta {
             return switch (self) {
-                inline else => |k| types.metadata(k).launch,
+                inline else => |k| dt.metadata(k).launch,
             };
         }
     };
 
     pub const Plan = struct {
         kernel: Mxfp8Kernel,
-        launch: types.LaunchConfig,
+        launch: dt.LaunchConfig,
     };
 
     pub const QuantizeFp8Plan = struct {
         kernel: Fp8Kernel,
-        launch: types.LaunchConfig,
-        amax_kernel: ?types.Slots(configs.quantize.Amax) = null,
-        amax_launch: ?types.LaunchConfig = null,
+        launch: dt.LaunchConfig,
+        amax_kernel: ?dt.Slots(configs.quantize.Amax) = null,
+        amax_launch: ?dt.LaunchConfig = null,
     };
 
     /// Linear kernels divide a u32 chunk index. Validate before rounding the grid up.
-    pub const chunkGrid = types.chunkGrid;
+    pub const chunkGrid = dt.chunkGrid;
 
     pub fn gridY(count: u64) !u32 {
         if (count > std.math.maxInt(u16)) return error.GridDimOverflow;
@@ -115,16 +114,16 @@ pub const selection = struct {
     }
 
     pub fn swizzledGrid(rows: u64, width: u64, block: u64) !u32 {
-        const scale_rows = try types.toU32(types.alignUp(rows, atom_rows));
-        const scale_width = try types.toU32(types.alignUp(width, atom_blocks * block));
+        const scale_rows = try dt.toU32(dt.alignUp(rows, atom_rows));
+        const scale_width = try dt.toU32(dt.alignUp(width, atom_blocks * block));
         return chunkGrid(@as(u64, scale_rows) * (scale_width / swizzled_chunk_values), swizzled_threads);
     }
 
     /// Grid size for `BlockQuantizer`: on HBM Blackwell (`has_f32x2`, sm_100+), BF16 threads quantize
     /// 32 elements each via 2x 256-bit loads and 1x 256-bit streaming store.
-    pub fn blockQuantizerGrid(gen: types.SmGen, elem: Element, rows: u64, width: u64, block: u64) !u32 {
-        const scale_rows = try types.toU32(types.alignUp(rows, atom_rows));
-        const scale_width = try types.toU32(types.alignUp(width, atom_blocks * block));
+    pub fn blockQuantizerGrid(gen: dt.SmGen, elem: Element, rows: u64, width: u64, block: u64) !u32 {
+        const scale_rows = try dt.toU32(dt.alignUp(rows, atom_rows));
+        const scale_width = try dt.toU32(dt.alignUp(width, atom_blocks * block));
         const thread_values: u64 = if (gen.resources().has_f32x2 and elem == .bf16) 32 else swizzled_chunk_values;
         return chunkGrid(@as(u64, scale_rows) * (scale_width / thread_values), swizzled_threads);
     }
@@ -133,15 +132,15 @@ pub const selection = struct {
         comptime kind: swizzled.Quantizer,
         elem: Element,
         e8m0: bool,
-    ) @TypeOf(types.slot(swizzled.Key(kind, .bf16, swizzled.formatsOf(kind)[0]))) {
+    ) @TypeOf(dt.slot(swizzled.Key(kind, .bf16, swizzled.formatsOf(kind)[0]))) {
         const fmts = comptime swizzled.formatsOf(kind);
         return switch (elem) {
             inline else => |e| if (comptime fmts.len == 1)
-                types.slot(swizzled.Key(kind, e, fmts[0]))
+                dt.slot(swizzled.Key(kind, e, fmts[0]))
             else if (e8m0)
-                types.slot(swizzled.Key(kind, e, .e8m0))
+                dt.slot(swizzled.Key(kind, e, .e8m0))
             else
-                types.slot(swizzled.Key(kind, e, .f32)),
+                dt.slot(swizzled.Key(kind, e, .f32)),
         };
     }
 
@@ -149,19 +148,19 @@ pub const selection = struct {
         comptime kind: linear.Quantizer,
         elem: Element,
         e8m0: bool,
-    ) @TypeOf(types.slot(linear.Key(kind, .bf16, .f32))) {
+    ) @TypeOf(dt.slot(linear.Key(kind, .bf16, .f32))) {
         return switch (elem) {
             inline else => |e| if (comptime (kind == .block128 or kind == .tile128))
                 if (e8m0)
-                    types.slot(linear.Key(kind, @field(linear.Element, @tagName(e)), .e8m0))
+                    dt.slot(linear.Key(kind, @field(linear.Element, @tagName(e)), .e8m0))
                 else
-                    types.slot(linear.Key(kind, @field(linear.Element, @tagName(e)), .f32))
+                    dt.slot(linear.Key(kind, @field(linear.Element, @tagName(e)), .f32))
             else
-                types.slot(linear.Key(kind, @field(linear.Element, @tagName(e)), .f32)),
+                dt.slot(linear.Key(kind, @field(linear.Element, @tagName(e)), .f32)),
         };
     }
 
-    fn launch(meta: ops.LaunchMeta, x: u32, y: u32, pdl: bool) types.LaunchConfig {
+    fn launch(meta: ops.LaunchMeta, x: u32, y: u32, pdl: bool) dt.LaunchConfig {
         return .{
             .grid = .{ x, y, 1 },
             .block = .{ meta.threads, 1, 1 },
@@ -170,7 +169,7 @@ pub const selection = struct {
     }
 
     pub fn selectQuantizeMxfp8(
-        dev: types.DeviceInfo,
+        dev: dt.DeviceInfo,
         axis: Mxfp8Axis,
         elem: Element,
         matrices: u64,
@@ -180,8 +179,8 @@ pub const selection = struct {
         const gen = dev.smGen() orelse return error.UnsupportedArch;
         const res = gen.resources();
         if (!res.has_fp8) return error.UnsupportedArch;
-        _ = try types.toU32(rows);
-        _ = try types.toU32(width);
+        _ = try dt.toU32(rows);
+        _ = try dt.toU32(width);
         const k: Mxfp8Kernel = switch (axis) {
             .row => .{ .block = swizzledKernel(.mxfp8, elem, true) },
             .col => .{ .column = swizzledKernel(.mxfp8_col, elem, true) },
@@ -192,12 +191,12 @@ pub const selection = struct {
             .launch = if (axis == .row)
                 launch(k.launchMeta(), try blockQuantizerGrid(gen, elem, rows, width, mxfp8_block), try gridY(matrices), res.has_pdl)
             else
-                launch(k.launchMeta(), try types.toU32(types.alignUp(width, atom_rows)) / swizzled.tile, try gridY(types.alignUp(rows, atom_rows) / mxfp8_block), res.has_pdl),
+                launch(k.launchMeta(), try dt.toU32(dt.alignUp(width, atom_rows)) / swizzled.tile, try gridY(dt.alignUp(rows, atom_rows) / mxfp8_block), res.has_pdl),
         };
     }
 
     pub fn selectQuantizeFp8(
-        dev: types.DeviceInfo,
+        dev: dt.DeviceInfo,
         granularity: Fp8Granularity,
         scale_layout: ScaleLayout,
         elem: Element,
@@ -209,8 +208,8 @@ pub const selection = struct {
         const gen = dev.smGen() orelse return error.UnsupportedArch;
         const res = gen.resources();
         if (!res.has_fp8) return error.UnsupportedArch;
-        _ = try types.toU32(rows);
-        _ = try types.toU32(width);
+        _ = try dt.toU32(rows);
+        _ = try dt.toU32(width);
         switch (granularity) {
             .rowwise => {
                 const k: Fp8Kernel = if (width <= held_rowwise_narrow_max_width)
@@ -221,8 +220,8 @@ pub const selection = struct {
                     .{ .held = swizzledKernel(.rowwise_held, elem, false) }
                 else
                     .{ .row = swizzledKernel(.rowwise, elem, false) };
-                const grid = if (k == .held) rows else types.ceilDiv(rows, swizzled_threads / 32);
-                return .{ .kernel = k, .launch = launch(k.launchMeta(), try types.toGridDim(grid), 1, res.has_pdl) };
+                const grid = if (k == .held) rows else dt.ceilDiv(rows, swizzled_threads / 32);
+                return .{ .kernel = k, .launch = launch(k.launchMeta(), try dt.toGridDim(grid), 1, res.has_pdl) };
             },
             .tensorwise => {
                 const gx = @max(1, try chunkGrid(rows * (width / 8), linear_quantize_threads));
@@ -232,7 +231,7 @@ pub const selection = struct {
                     const amax = linearKernel(.amax, elem, false);
                     plan.amax_kernel = amax;
                     const amax_wave_ctas = @as(u64, res.maxCtasForThreads(linear_quantize_threads)) * @as(u64, @max(1, dev.sm_count));
-                    plan.amax_launch = launch(types.metadata(amax).launch, @intCast(@max(1, @min(gx, amax_wave_ctas))), 1, res.has_pdl);
+                    plan.amax_launch = launch(dt.metadata(amax).launch, @intCast(@max(1, @min(gx, amax_wave_ctas))), 1, res.has_pdl);
                 }
                 return plan;
             },
@@ -241,7 +240,7 @@ pub const selection = struct {
                 if (scale_layout == .linear) {
                     const k: Fp8Kernel = .{ .linear = if (tile) linearKernel(.tile128, elem, e8m0) else linearKernel(.block128, elem, e8m0) };
                     const gx = if (tile)
-                        try types.toGridDim(types.ceilDiv(rows, block128_tile) * (width / block128_tile))
+                        try dt.toGridDim(dt.ceilDiv(rows, block128_tile) * (width / block128_tile))
                     else
                         try chunkGrid(rows * (width / 8), linear_quantize_threads);
                     return .{ .kernel = k, .launch = launch(k.launchMeta(), gx, 1, res.has_pdl) };
@@ -249,7 +248,7 @@ pub const selection = struct {
                 if (tile) {
                     if (rows % block128_tile != 0) return error.InvalidShapeAlignment;
                     const k: Fp8Kernel = .{ .tile = swizzledKernel(.tile128, elem, e8m0) };
-                    const gx = try types.toGridDim(atom_blocks * types.ceilDiv(width, atom_blocks * block128_tile));
+                    const gx = try dt.toGridDim(atom_blocks * dt.ceilDiv(width, atom_blocks * block128_tile));
                     return .{ .kernel = k, .launch = launch(k.launchMeta(), gx, try gridY(rows / block128_tile), res.has_pdl) };
                 }
                 const k: Fp8Kernel = .{ .block = swizzledKernel(.block128, elem, e8m0) };
@@ -260,25 +259,25 @@ pub const selection = struct {
 };
 
 pub const QuantizeFp8Params = struct {
-    x: bind.Tensor,
+    x: host.Tensor,
     granularity: selection.Fp8Granularity,
     scale_layout: selection.ScaleLayout,
-    static_scale: ?bind.Tensor,
-    q_out: bind.MutTensor,
-    scale_out: ?bind.MutTensor,
-    amax_scratch: ?bind.MutTensor,
+    static_scale: ?host.Tensor,
+    q_out: host.MutTensor,
+    scale_out: ?host.MutTensor,
+    amax_scratch: ?host.MutTensor,
 };
 
 pub const QuantizeMxfp8Params = struct {
-    x: bind.Tensor,
+    x: host.Tensor,
     axis_mode: selection.Mxfp8Axis,
-    q_out: bind.MutTensor,
-    scale_out: bind.MutTensor,
-    col_q_out: ?bind.MutTensor,
-    col_scale_out: ?bind.MutTensor,
+    q_out: host.MutTensor,
+    scale_out: host.MutTensor,
+    col_q_out: ?host.MutTensor,
+    col_scale_out: ?host.MutTensor,
 };
 
-fn parseElem(dl: *const bind.DLTensor) !selection.Element {
+fn parseElem(dl: *const host.DLTensor) !selection.Element {
     if (dl.isBf16()) return .bf16;
     if (dl.isF32()) return .f32;
     return error.UnsupportedDtype;
@@ -320,14 +319,14 @@ pub fn launchQuantizeFp8RowwiseBf16(input: u64, codes: u64, scales: u64, rows: u
 pub const quantize_fp8 = struct {
     pub const Params = QuantizeFp8Params;
     pub const layout_branches = .{
-        .static_scale = bind.LayoutBranch.presence,
-        .scale_out = bind.LayoutBranch{ .element_types = &.{ .f32, .e8m0 } },
+        .static_scale = host.LayoutBranch.presence,
+        .scale_out = host.LayoutBranch{ .element_types = &.{ .f32, .e8m0 } },
     };
 
     pub fn layouts(
         eval: anytype,
-        args: bind.OpOutputLayoutArgs(@TypeOf(eval.*), @This()),
-    ) !bind.OutputLayouts(@TypeOf(eval.*), Params) {
+        args: host.LayoutArgs(@TypeOf(eval.*), Params),
+    ) !host.LayoutResults(@TypeOf(eval.*), Params) {
         try eval.requireCuda(args.x);
         try eval.requireElementIn(args.x, &.{ .bf16, .f32 });
         const dev = eval.deviceOf(args.x);
@@ -410,7 +409,7 @@ pub const quantize_fp8 = struct {
 
     pub const Exec = struct {
         choice: selection.QuantizeFp8Plan,
-        x: *const bind.DLTensor,
+        x: *const host.DLTensor,
         rows: u64,
         width: u64,
         granularity: selection.Fp8Granularity,
@@ -434,7 +433,7 @@ pub const quantize_fp8 = struct {
                 width = x.dim(ndim - 1);
                 if (rows == 0 or width == 0) return null;
                 if (width % selection.swizzled_chunk_values != 0) return error.InvalidWidthAlignment;
-                if (!types.isAligned(x.addr(), 16)) return error.UnalignedInput;
+                if (!dt.isAligned(x.addr(), 16)) return error.UnalignedInput;
                 if (x.numel() > std.math.maxInt(u32)) return error.TensorTooLarge;
             },
             .tensorwise, .block128, .tile128 => {
@@ -442,7 +441,7 @@ pub const quantize_fp8 = struct {
                 rows = x.dim(0);
                 width = x.dim(1);
                 if (rows == 0 or width == 0) return null;
-                if (!types.isAligned(x.addr(), 16)) return error.UnalignedInput;
+                if (!dt.isAligned(x.addr(), 16)) return error.UnalignedInput;
                 if (granularity != .tensorwise and width % selection.block128_tile != 0) return error.InvalidWidthAlignment;
                 if (granularity == .tile128 and scale_layout == .swizzled_128x4 and rows % selection.block128_tile != 0) {
                     return error.InvalidShapeAlignment;
@@ -466,12 +465,12 @@ pub const quantize_fp8 = struct {
                 if (!ss.dl.isF32()) return error.InvalidScaleDtype;
                 if (ss.dl.numel() != 1) return error.InvalidScaleShape;
                 if (ss.dl.data == null) return error.NullPointer;
-                if (!types.isAligned(ss.dl.addr(), 4)) return error.AlignmentRequired;
+                if (!dt.isAligned(ss.dl.addr(), 4)) return error.AlignmentRequired;
             } else {
                 const sc_dl = (p.scale_out orelse return error.MissingScalesOut).dl;
-                if (!types.isAligned(sc_dl.addr(), 4)) return error.AlignmentRequired;
+                if (!dt.isAligned(sc_dl.addr(), 4)) return error.AlignmentRequired;
                 const amax_dl = (p.amax_scratch orelse return error.MissingAmaxScratch).dl;
-                if (!types.isAligned(amax_dl.addr(), 4)) return error.AlignmentRequired;
+                if (!dt.isAligned(amax_dl.addr(), 4)) return error.AlignmentRequired;
             }
         }
         const e8m0 = if (granularity == .tensorwise or granularity == .rowwise)
@@ -481,13 +480,13 @@ pub const quantize_fp8 = struct {
         if (granularity == .rowwise) {
             const sc_dl = (p.scale_out orelse return error.MissingScalesOut).dl;
             if (!sc_dl.isContiguous()) return error.ExpectedContiguous;
-            if (!types.isAligned(sc_dl.addr(), 4)) return error.AlignmentRequired;
+            if (!dt.isAligned(sc_dl.addr(), 4)) return error.AlignmentRequired;
         } else if (granularity == .block128 or granularity == .tile128) {
             const sc_dl = (p.scale_out orelse return error.MissingScalesOut).dl;
-            if (!e8m0 and !types.isAligned(sc_dl.addr(), 4)) return error.AlignmentRequired;
+            if (!e8m0 and !dt.isAligned(sc_dl.addr(), 4)) return error.AlignmentRequired;
         }
         const q_align: u64 = if (granularity == .rowwise or (scale_layout == .swizzled_128x4 and granularity != .tensorwise)) 16 else 8;
-        if (!types.isAligned(p.q_out.dl.addr(), q_align)) return error.AlignmentRequired;
+        if (!dt.isAligned(p.q_out.dl.addr(), q_align)) return error.AlignmentRequired;
 
         const dev = env.dev;
         const choice = try selection.selectQuantizeFp8(dev, granularity, scale_layout, elem, e8m0, dynamic_tw, rows, width);
@@ -507,8 +506,8 @@ pub const quantize_fp8 = struct {
         const granularity = exec.granularity;
         const input = x.addr();
         const codes = p.q_out.dl.addr();
-        const m = try types.toU32(rows);
-        const n = try types.toU32(width);
+        const m = try dt.toU32(rows);
+        const n = try dt.toU32(width);
         const sc = if (p.static_scale != null and granularity == .tensorwise)
             p.static_scale.?.dl
         else
@@ -516,7 +515,7 @@ pub const quantize_fp8 = struct {
         switch (choice.kernel) {
             .held, .row => return launchRowwise(choice, input, codes, sc.addr(), m, n, ctx),
             .tensor => |k| {
-                const stride = try types.toU32(x.stride(0));
+                const stride = try dt.toU32(x.stride(0));
                 var amax: u64 = 0;
                 if (choice.amax_kernel) |amax_k| {
                     amax = (p.amax_scratch orelse return error.MissingAmaxScratch).dl.addr();
@@ -540,10 +539,10 @@ pub const quantize_fp8 = struct {
                 });
             },
             .linear => |k| {
-                const scale_stride = try types.toU32(sc.stride(if (granularity == .block128) 1 else 0));
+                const scale_stride = try dt.toU32(sc.stride(if (granularity == .block128) 1 else 0));
                 try ctx.launch(k, choice.launch, .{
                     .input = input,
-                    .input_stride = try types.toU32(x.stride(0)),
+                    .input_stride = try dt.toU32(x.stride(0)),
                     .codes = codes,
                     .scales = sc.addr(),
                     .scale_stride = scale_stride,
@@ -552,7 +551,7 @@ pub const quantize_fp8 = struct {
                 });
             },
             .block => |k| {
-                const scale_width = try types.toU32(types.alignUp(width, selection.atom_blocks * selection.block128_tile));
+                const scale_width = try dt.toU32(dt.alignUp(width, selection.atom_blocks * selection.block128_tile));
                 try ctx.launch(k, choice.launch, .{
                     .input = input,
                     .codes = codes,
@@ -580,13 +579,13 @@ pub const quantize_fp8 = struct {
 pub const quantize_mxfp8 = struct {
     pub const Params = QuantizeMxfp8Params;
     pub const layout_branches = .{
-        .x = bind.LayoutBranch{ .ranks = &.{ 2, 3 } },
+        .x = host.LayoutBranch{ .ranks = &.{ 2, 3 } },
     };
 
     pub fn layouts(
         eval: anytype,
-        args: bind.OpOutputLayoutArgs(@TypeOf(eval.*), @This()),
-    ) !bind.OutputLayouts(@TypeOf(eval.*), Params) {
+        args: host.LayoutArgs(@TypeOf(eval.*), Params),
+    ) !host.LayoutResults(@TypeOf(eval.*), Params) {
         try eval.requireCuda(args.x);
         try eval.requireElementIn(args.x, &.{ .bf16, .f32 });
         const dev = eval.deviceOf(args.x);
@@ -645,7 +644,7 @@ pub const quantize_mxfp8 = struct {
 
     pub const Exec = struct {
         choice: selection.Plan,
-        x: *const bind.DLTensor,
+        x: *const host.DLTensor,
         rows: u64,
         width: u64,
         ndim: usize,
@@ -664,15 +663,15 @@ pub const quantize_mxfp8 = struct {
         const width = x.dim(ndim - 1);
         if (matrices == 0 or rows == 0 or width == 0) return null;
         if (width % selection.swizzled_chunk_values != 0) return error.InvalidWidthAlignment;
-        if (!types.isAligned(x.addr(), 16)) return error.UnalignedInput;
+        if (!dt.isAligned(x.addr(), 16)) return error.UnalignedInput;
         if (x.numel() > std.math.maxInt(u32)) return error.TensorTooLarge;
-        if (!types.isAligned(p.q_out.dl.addr(), 16)) return error.AlignmentRequired;
-        if (!types.isAligned(p.scale_out.dl.addr(), 4)) return error.AlignmentRequired;
+        if (!dt.isAligned(p.q_out.dl.addr(), 16)) return error.AlignmentRequired;
+        if (!dt.isAligned(p.scale_out.dl.addr(), 4)) return error.AlignmentRequired;
         if (axis == .dual) {
             const col_q = (p.col_q_out orelse return error.MissingColumnValuesOut).dl;
             const col_s = (p.col_scale_out orelse return error.MissingColumnScalesOut).dl;
-            if (!types.isAligned(col_q.addr(), 16)) return error.AlignmentRequired;
-            if (!types.isAligned(col_s.addr(), 4)) return error.AlignmentRequired;
+            if (!dt.isAligned(col_q.addr(), 16)) return error.AlignmentRequired;
+            if (!dt.isAligned(col_s.addr(), 4)) return error.AlignmentRequired;
         }
 
         const dev = env.dev;
@@ -691,14 +690,14 @@ pub const quantize_mxfp8 = struct {
         const rows = exec.rows;
         const width = exec.width;
         const ndim = exec.ndim;
-        const m = try types.toU32(rows);
-        const n = try types.toU32(width);
-        const code_width = try types.toU32(types.alignUp(width, selection.atom_rows));
+        const m = try dt.toU32(rows);
+        const n = try dt.toU32(width);
+        const code_width = try dt.toU32(dt.alignUp(width, selection.atom_rows));
         const codes = p.q_out.dl.addr();
         const scales = p.scale_out.dl.addr();
         switch (choice.kernel) {
             .block => |k| {
-                const code_rows = if (ndim == 3) try types.toU32(types.alignUp(rows, selection.atom_rows)) else m;
+                const code_rows = if (ndim == 3) try dt.toU32(dt.alignUp(rows, selection.atom_rows)) else m;
                 try ctx.launch(k, choice.launch, .{
                     .input = x.addr(),
                     .codes = codes,
@@ -750,7 +749,7 @@ test "quantize_fp8 rejects invalid static_scale, strided rowwise scales, and mis
     const dev = host.DeviceInfo.synthetic(89, 142);
     const env: host.PlanEnv = .{ .dev = dev };
     const mk = struct {
-        fn dl(addr: u64, et: bind.ElementType, sh: []i64, st: ?[]i64, dev_type: i32, dev_id: i32) bind.DLTensor {
+        fn dl(addr: u64, et: host.ElementType, sh: []i64, st: ?[]i64, dev_type: i32, dev_id: i32) host.DLTensor {
             return .{
                 .data = if (addr == 0) null else @ptrFromInt(addr),
                 .device = .{ .device_type = dev_type, .device_id = dev_id },
@@ -769,18 +768,18 @@ test "quantize_fp8 rejects invalid static_scale, strided rowwise scales, and mis
     var row_s_st_bad = [_]i64{ 2, 1 };
     var row_s_st_ok = [_]i64{ 1, 1 };
 
-    const x_dl = mk(0x10000, .bf16, &x_sh, null, bind.kDLCUDA, 0);
-    const q_dl = mk(0x20000, .fp8_e4m3, &x_sh, null, bind.kDLCUDA, 0);
-    const q_bad_align = mk(0x20004, .fp8_e4m3, &x_sh, null, bind.kDLCUDA, 0);
+    const x_dl = mk(0x10000, .bf16, &x_sh, null, host.layout.kDLCUDA, 0);
+    const q_dl = mk(0x20000, .fp8_e4m3, &x_sh, null, host.layout.kDLCUDA, 0);
+    const q_bad_align = mk(0x20004, .fp8_e4m3, &x_sh, null, host.layout.kDLCUDA, 0);
 
     // Tensorwise static_scale validation: CPU, device mismatch, dtype, numel, null, alignment.
-    const ss_cpu = mk(0x30000, .f32, &s1_sh, null, bind.kDLCPU, 0);
-    const ss_dev1 = mk(0x30000, .f32, &s1_sh, null, bind.kDLCUDA, 1);
-    const ss_bf16 = mk(0x30000, .bf16, &s1_sh, null, bind.kDLCUDA, 0);
-    const ss_len2 = mk(0x30000, .f32, &s2_sh, null, bind.kDLCUDA, 0);
-    const ss_null = mk(0, .f32, &s1_sh, null, bind.kDLCUDA, 0);
-    const ss_unaligned = mk(0x30002, .f32, &s1_sh, null, bind.kDLCUDA, 0);
-    const ss_ok = mk(0x30000, .f32, &s1_sh, null, bind.kDLCUDA, 0);
+    const ss_cpu = mk(0x30000, .f32, &s1_sh, null, host.layout.kDLCPU, 0);
+    const ss_dev1 = mk(0x30000, .f32, &s1_sh, null, host.layout.kDLCUDA, 1);
+    const ss_bf16 = mk(0x30000, .bf16, &s1_sh, null, host.layout.kDLCUDA, 0);
+    const ss_len2 = mk(0x30000, .f32, &s2_sh, null, host.layout.kDLCUDA, 0);
+    const ss_null = mk(0, .f32, &s1_sh, null, host.layout.kDLCUDA, 0);
+    const ss_unaligned = mk(0x30002, .f32, &s1_sh, null, host.layout.kDLCUDA, 0);
+    const ss_ok = mk(0x30000, .f32, &s1_sh, null, host.layout.kDLCUDA, 0);
 
     const base_tw: QuantizeFp8Params = .{
         .x = .{ .dl = &x_dl },
@@ -807,8 +806,8 @@ test "quantize_fp8 rejects invalid static_scale, strided rowwise scales, and mis
     try std.testing.expectError(error.AlignmentRequired, quantize_fp8.plan(env, bad));
 
     // Rowwise dense scale stride and 16-byte output alignment.
-    const sc_bad_stride = mk(0x40000, .f32, &row_s_sh, &row_s_st_bad, bind.kDLCUDA, 0);
-    const sc_ok = mk(0x40000, .f32, &row_s_sh, &row_s_st_ok, bind.kDLCUDA, 0);
+    const sc_bad_stride = mk(0x40000, .f32, &row_s_sh, &row_s_st_bad, host.layout.kDLCUDA, 0);
+    const sc_ok = mk(0x40000, .f32, &row_s_sh, &row_s_st_ok, host.layout.kDLCUDA, 0);
     const base_rw: QuantizeFp8Params = .{
         .x = .{ .dl = &x_dl },
         .granularity = .rowwise,

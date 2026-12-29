@@ -1,6 +1,6 @@
 const std = @import("std");
 const host = @import("host");
-const tl = host.tensor_layout;
+const tl = host.layout;
 
 // ============================================================================
 // CSE recorder & scope-local Common Subexpression Elimination
@@ -466,7 +466,7 @@ pub const PythonLayoutEmitter = struct {
         return caller_out.element_type orelse error.OutputDtypeRequired;
     }
 
-    pub fn validateRandnElement(_: *const PythonLayoutEmitter, _: ElementVal) !void {}
+    pub fn requireElementValueIn(_: *const PythonLayoutEmitter, _: ElementVal, comptime _: []const tl.ElementType) !void {}
 
     pub fn requireCallerElementOpt(
         _: *const PythonLayoutEmitter,
@@ -834,11 +834,11 @@ fn outputEverPresent(node: *const Node, out_idx: usize) bool {
 fn initBaseArgs(
     comptime Op: type,
     alloc: std.mem.Allocator,
-) tl.OpOutputLayoutArgs(PythonLayoutEmitter, Op) {
+) tl.OutputLayoutArgs(PythonLayoutEmitter, Op.Params) {
     const Params = Op.Params;
     const s_info = @typeInfo(Params).@"struct";
 
-    const ArgsT = tl.OpOutputLayoutArgs(PythonLayoutEmitter, Op);
+    const ArgsT = tl.OutputLayoutArgs(PythonLayoutEmitter, Op.Params);
 
     var args: ArgsT = undefined;
     inline for (s_info.field_names, s_info.field_types) |fname, ft| {
@@ -887,7 +887,7 @@ fn initBaseArgs(
 fn fillNonBranchedOptTensors(
     comptime Op: type,
     alloc: std.mem.Allocator,
-    args: *tl.OpOutputLayoutArgs(PythonLayoutEmitter, Op),
+    args: *tl.OutputLayoutArgs(PythonLayoutEmitter, Op.Params),
 ) bool {
     const s_info = @typeInfo(Op.Params).@"struct";
     var filled_any = false;
@@ -912,7 +912,7 @@ fn fillNonBranchedOptTensors(
 fn evalLeaf(
     comptime Op: type,
     alloc: std.mem.Allocator,
-    args_in: tl.OpOutputLayoutArgs(PythonLayoutEmitter, Op),
+    args_in: tl.OutputLayoutArgs(PythonLayoutEmitter, Op.Params),
 ) *const Node {
     const Params = Op.Params;
     const s_info = @typeInfo(Params).@"struct";
@@ -1023,7 +1023,7 @@ fn buildTree(
     comptime axis_indices: []const usize,
     comptime depth: usize,
     alloc: std.mem.Allocator,
-    args: tl.OpOutputLayoutArgs(PythonLayoutEmitter, Op),
+    args: tl.OutputLayoutArgs(PythonLayoutEmitter, Op.Params),
 ) *const Node {
     if (depth >= axis_indices.len) {
         return evalLeaf(Op, alloc, args);

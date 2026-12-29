@@ -8,7 +8,7 @@
 //! - `.atol_rtol`: standard `|got - ref| <= atol + rtol * |ref|` with optional outlier cap.
 
 const std = @import("std");
-const tl = @import("host").tensor_layout;
+const tl = @import("host").layout;
 const kc = @import("cases_index").kc;
 const hash_keys = @import("hash_keys.zig");
 

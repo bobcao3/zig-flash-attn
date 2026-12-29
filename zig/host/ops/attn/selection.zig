@@ -1,14 +1,14 @@
 const std = @import("std");
 const host = @import("host");
-const types = host.device_table;
+const dt = host.device_table;
 const configs = @import("configs");
 const ops = configs.device_module;
 
-pub const DeviceInfo = types.DeviceInfo;
-pub const Source = types.Source;
-pub const AttnLaunch = types.AttnLaunch;
-pub const ceilDiv = types.ceilDiv;
-pub const alignUp = types.alignUp;
+pub const DeviceInfo = dt.DeviceInfo;
+pub const Source = dt.Source;
+pub const AttnLaunch = dt.AttnLaunch;
+pub const ceilDiv = dt.ceilDiv;
+pub const alignUp = dt.alignUp;
 
 pub const Window = struct {
     left: i32,
@@ -552,7 +552,7 @@ pub fn selectAttnFwd(
     const arch = stdArch(dev) orelse return error.UnsupportedArch;
     const source = fwdSourceForArch(arch) orelse return error.UnsupportedArch;
     var fallback: ?u16 = null;
-    for (types.attn_modules, 0..) |m, i| {
+    for (dt.attn_modules, 0..) |m, i| {
         if (m.source != source or m.head_dim != facts.head_dim) continue;
         if (m.variant_name.len == 0) fallback = @intCast(i);
         if (!serves(m.launch, facts)) continue;
@@ -567,7 +567,7 @@ pub fn selectAttnFwd(
         return @intCast(i);
     }
     const fb = fallback orelse return error.UnsupportedHeadDim;
-    const fb_ws = computeFwdWorkspace(dev, types.attn_modules[fb].launch, facts, window, 1, max_workspace_bytes);
+    const fb_ws = computeFwdWorkspace(dev, dt.attn_modules[fb].launch, facts, window, 1, max_workspace_bytes);
     if (fb_ws.total_bytes > max_workspace_bytes) {
         return if (max_workspace_bytes == 0) error.WorkspaceRequired else error.WorkspaceTooSmall;
     }
@@ -584,16 +584,16 @@ pub fn selectAttnBwd(
     const source = bwdSourceForArch(arch) orelse return error.UnsupportedArch;
 
     // 2-CTA override: check unrestricted "" first (e.g. flash_bwd_sm100_hd128).
-    const regular_idx = types.findAttnModule(source, facts.head_dim, "") orelse
+    const regular_idx = dt.findAttnModule(source, facts.head_dim, "") orelse
         return error.UnsupportedHeadDim;
-    const regular_info = types.attn_modules[regular_idx].launch;
+    const regular_info = dt.attn_modules[regular_idx].launch;
     if (regular_info.head_split != 0 and regular_info.cluster_ctas != 0 and
         headSplitPays(dev, regular_info, facts, window))
     {
         return regular_idx;
     }
 
-    for (types.attn_modules, 0..) |m, i| {
+    for (dt.attn_modules, 0..) |m, i| {
         if (m.source != source or m.head_dim != facts.head_dim) continue;
         if (!serves(m.launch, facts)) continue;
         if (!accepts(dev, m.launch, facts, Window.unbounded)) continue;
@@ -622,10 +622,10 @@ pub fn selectInterSeqFwd(
     const wants_pack = qhead_per_kvhead > 1;
 
     for (ps.slice()) |src| {
-        const unpacked_idx = types.findAttnModule(src, head_dim, "") orelse continue;
+        const unpacked_idx = dt.findAttnModule(src, head_dim, "") orelse continue;
         if (wants_pack) {
-            if (types.findAttnModule(src, head_dim, "_gqa")) |packed_idx| {
-                const info = types.attn_modules[packed_idx].launch;
+            if (dt.findAttnModule(src, head_dim, "_gqa")) |packed_idx| {
+                const info = dt.attn_modules[packed_idx].launch;
                 const rows = if (info.q_box_rows != 0) info.q_box_rows else info.block_m;
                 if (info.box_columns == 0 or (rows % qhead_per_kvhead == 0)) {
                     return .{
@@ -649,7 +649,7 @@ pub fn selectInterSeqFwd(
     const is_arch = interSeqArch(dev) orelse return error.UnsupportedArch;
     const fwd_src = fwdSourceForArch(is_arch) orelse return error.UnsupportedArch;
     if (wants_pack) {
-        if (types.findAttnModule(fwd_src, head_dim, "_varlen_gqa_inter_sequence")) |idx| {
+        if (dt.findAttnModule(fwd_src, head_dim, "_varlen_gqa_inter_sequence")) |idx| {
             return .{
                 .mod_idx = idx,
                 .table_mod_idx = idx,
@@ -658,7 +658,7 @@ pub fn selectInterSeqFwd(
             };
         }
     }
-    if (types.findAttnModule(fwd_src, head_dim, "_varlen_inter_sequence")) |idx| {
+    if (dt.findAttnModule(fwd_src, head_dim, "_varlen_inter_sequence")) |idx| {
         return .{
             .mod_idx = idx,
             .table_mod_idx = idx,
@@ -672,19 +672,19 @@ pub fn selectInterSeqFwd(
 pub fn selectInterSeqBwd(dev: DeviceInfo, head_dim: u32) !u16 {
     const is_arch = interSeqArch(dev) orelse return error.UnsupportedArch;
     const bwd_src = bwdSourceForArch(is_arch) orelse return error.UnsupportedArch;
-    return types.findAttnModule(bwd_src, head_dim, "_varlen_inter_sequence") orelse
+    return dt.findAttnModule(bwd_src, head_dim, "_varlen_inter_sequence") orelse
         error.UnsupportedHeadDim;
 }
 
 pub fn selectInterSeqMetaModule(dev: DeviceInfo) !u16 {
     const ps = persistentSources(dev);
     for (ps.slice()) |src| {
-        if (types.findAttnModule(src, 64, "")) |idx| return idx;
+        if (dt.findAttnModule(src, 64, "")) |idx| return idx;
     }
     const is_arch = interSeqArch(dev) orelse return error.UnsupportedArch;
     const fwd_src = fwdSourceForArch(is_arch) orelse return error.UnsupportedArch;
     for ([_]u32{ 256, 128, 64 }) |hd| {
-        if (types.findAttnModule(fwd_src, hd, "_varlen_inter_sequence")) |idx| return idx;
+        if (dt.findAttnModule(fwd_src, hd, "_varlen_inter_sequence")) |idx| return idx;
     }
     return error.UnsupportedArch;
 }

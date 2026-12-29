@@ -9,7 +9,7 @@
 
 const std = @import("std");
 const host = @import("host");
-const tl = host.tensor_layout;
+const tl = host.layout;
 const kc = @import("cases_index").kc;
 const hash_keys = @import("hash_keys.zig");
 const cases = @import("cases_index");
@@ -442,7 +442,7 @@ fn descriptor(input: kc.TensorInput) tl.HostLayoutEvaluator.TensorDescriptor {
 }
 
 pub fn resolveCaseLayouts(comptime Op: type, case: kc.KernelCase(Op.Params)) !tl.OutputLayouts(tl.HostLayoutEvaluator, Op.Params) {
-    var args: tl.OpOutputLayoutArgs(tl.HostLayoutEvaluator, Op) = undefined;
+    var args: tl.OutputLayoutArgs(tl.HostLayoutEvaluator, Op.Params) = undefined;
     const info = @typeInfo(Op.Params).@"struct";
     inline for (info.field_names, info.field_types) |name, T| {
         @field(args, name) = switch (comptime tl.ParamKind.fromZigType(T)) {
