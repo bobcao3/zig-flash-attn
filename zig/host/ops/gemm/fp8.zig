@@ -56,7 +56,7 @@ pub const gemm_fp8 = struct {
         if ((scaling == .rowwise or scaling == .tensorwise) and (sa.element_type != .f32 or sb.element_type != .f32)) {
             return error.InvalidScaleDtype;
         }
-        if (scaling == .block128) {
+        if (scaling.isBlock128()) {
             const a_e8m0 = sa.element_type.isE8m0Compatible();
             const b_e8m0 = sb.element_type.isE8m0Compatible();
             if ((!a_e8m0 and sa.element_type != .f32) or (!b_e8m0 and sb.element_type != .f32) or a_e8m0 != b_e8m0) {
@@ -71,7 +71,7 @@ pub const gemm_fp8 = struct {
                 if ((scaling == .rowwise or scaling == .tensorwise) and !us.dl.isF32()) {
                     return error.InvalidScaleDtype;
                 }
-                if (scaling == .block128) {
+                if (scaling.isBlock128()) {
                     const up_e8m0 = us.dl.isE8m0();
                     if ((!up_e8m0 and !us.dl.isF32()) or up_e8m0 != sa.element_type.isE8m0Compatible()) {
                         return error.InvalidScaleDtype;
@@ -90,11 +90,12 @@ pub const gemm_fp8 = struct {
         try validateScaleShapes(scaling, sa, sb, up_desc, m, padded_n, k, false);
         const recipe: selection.Fp8Format = switch (scaling) {
             .rowwise, .tensorwise => .fp8_rowwise,
-            .block128 => if (sa.element_type.isE8m0Compatible()) .fp8_block128_e8m0 else .fp8_block128_f32,
+            .block128_e8m0 => .fp8_block128_e8m0,
+            .block128_f32 => .fp8_block128_f32,
             .mxfp8 => .mxfp8,
         };
         const gated = args.b_up != null;
-        if (!gated and args.activation == .none and (scaling == .rowwise or (scaling == .block128 and sa.is4DScaleAtom())))
+        if (!gated and args.activation == .none and (scaling == .rowwise or (scaling.isBlock128() and sa.is4DScaleAtom())))
             return selection.selectGemmFp8(dev, recipe, m, n, padded_n, k, args.bias != null, args.residual != null, false, false, args.fast_accum, max_workspace_bytes);
 
         const sp = try selection.selectGemmFp8Sm89(dev, scaling, if (gated) .gated else .store, args.activation, args.fast_accum, true, m, n, k, max_workspace_bytes);

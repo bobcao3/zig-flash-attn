@@ -29,28 +29,27 @@ pub const ScaleDescriptor = host.HostLayoutEvaluator.TensorDescriptor;
 
 pub fn inferScaling(scale_a: ScaleDescriptor, scale_b: ScaleDescriptor, padded_n: u32, k: u32) !selection.GemmFp8Scaling {
     if (scale_a.numel() == 1 and scale_b.numel() == 1) return .tensorwise;
+    const any_e8m0 = scale_a.element_type.isE8m0Compatible() or scale_b.element_type.isE8m0Compatible();
+    const block128_scaling: selection.GemmFp8Scaling = if (any_e8m0) .block128_e8m0 else .block128_f32;
     if (scale_a.is4DScaleAtom()) {
         if (scale_a.element_type.isE8m0Compatible()) {
             const blocks_per_row: u64 = scale_a.shape[1] * 4;
             if (blocks_per_row == dt.ceilDiv(k, 32)) return .mxfp8;
         }
-        return .block128;
+        return block128_scaling;
     }
     if (k >= 128) {
         const k_blocks = dt.ceilDiv(k, 128);
         if (scale_a.ndim == 2 and scale_a.shape[1] == k_blocks) {
-            if (k_blocks > 1) return .block128;
+            if (k_blocks > 1) return block128_scaling;
             const n_blocks = dt.ceilDiv(padded_n, 128);
             const b_is_block = scale_b.ndim == 2 and scale_b.shape[0] == n_blocks and scale_b.shape[1] == 1;
             const b_is_rowwise = scale_b.shape[0] == padded_n and
                 (scale_b.ndim == 1 or (scale_b.ndim == 2 and scale_b.shape[1] == 1));
-            if (b_is_block and !b_is_rowwise) return .block128;
+            if (b_is_block and !b_is_rowwise) return block128_scaling;
             if (b_is_rowwise and !b_is_block) return .rowwise;
             if (b_is_block and b_is_rowwise) {
-                return if (scale_a.element_type.isE8m0Compatible() or scale_b.element_type.isE8m0Compatible())
-                    .block128
-                else
-                    .rowwise;
+                return if (any_e8m0) .block128_e8m0 else .rowwise;
             }
             return error.InvalidScaleShape;
         }
@@ -80,7 +79,7 @@ pub fn validateScaleShapes(
                 if (us.numel() < padded_n or (us.ndim != 1 and us.shape[us.ndim - 1] != 1)) return error.InvalidScaleShape;
             }
         },
-        .block128 => {
+        .block128_f32, .block128_e8m0 => {
             const k_blocks = dt.ceilDiv(k, 128);
             const n_blocks = dt.ceilDiv(padded_n, 128);
             const m_atoms = dt.ceilDiv(m, 128);
@@ -247,18 +246,18 @@ pub fn launchSm89(choice: selection.GemmFp8Sm89Plan, p: Product, epilogue: ?Gemm
     const k = lastDim(p.a.dl);
     const n = lastDim(p.out.dl);
     const ws = try Sm89Workspace.prepare(choice, ws_ptr, ctx);
-    if ((choice.scaling == .rowwise or choice.scaling == .tensorwise) and (!p.a_scale.dl.isF32() or !p.b_scale.dl.isF32())) {
+    const expect_e8m0 = choice.scaling == .block128_e8m0 or choice.scaling == .mxfp8;
+    if (expect_e8m0) {
+        if (!p.a_scale.dl.isE8m0() or !p.b_scale.dl.isE8m0()) return error.InvalidScaleDtype;
+    } else if (!p.a_scale.dl.isF32() or !p.b_scale.dl.isF32()) {
         return error.InvalidScaleDtype;
     }
-    const block = choice.scaling == .block128;
+    const block = choice.scaling.isBlock128();
     const atom = block and isScale4DAtom(p.a_scale);
     const sa = scaleRowsCols(p.a_scale, k, block, atom);
     const sb = scaleRowsCols(p.b_scale, k, block, false);
-    var flags: u32 = 0;
-    if (p.a_scale.dl.isE8m0()) flags |= 1;
-    if (p.b_scale.dl.isE8m0()) flags |= 2;
-    if (atom) flags |= 16;
-    if (choice.scaling == .mxfp8 and p.residual != null and p.residual.?.dl.isF32()) flags |= 8;
+    const a_scale_swizzled: u32 = @intFromBool(atom);
+    const residual_f32: u32 = @intFromBool(choice.scaling == .mxfp8 and p.residual != null and p.residual.?.dl.isF32());
 
     const a = p.a.dl.addr();
     const b = p.b.dl.addr();
@@ -291,7 +290,7 @@ pub fn launchSm89(choice: selection.GemmFp8Sm89Plan, p: Product, epilogue: ?Gemm
             .sa_blocks = sa.blocks,
             .sb_rows = sb.rows,
             .sb_blocks = sb.blocks,
-            .flags = flags,
+            .residual_f32 = residual_f32,
             .out_stride = out_stride,
             .res_stride = res_stride,
             .m = m,
@@ -307,11 +306,12 @@ pub fn launchSm89(choice: selection.GemmFp8Sm89Plan, p: Product, epilogue: ?Gemm
         .gated => |kern| {
             const e = epilogue.?;
             const up_scale = e.up_scale orelse return error.MissingScaleUp;
-            if ((choice.scaling == .rowwise or choice.scaling == .tensorwise) and !up_scale.dl.isF32()) {
+            if (expect_e8m0) {
+                if (!up_scale.dl.isE8m0()) return error.InvalidScaleDtype;
+            } else if (!up_scale.dl.isF32()) {
                 return error.InvalidScaleDtype;
             }
             const su = scaleRowsCols(up_scale, k, block, false);
-            if (up_scale.dl.isE8m0()) flags |= 4;
             return ctx.launch(kern, choice.launch, .{
                 .a = a,
                 .gate = b,
@@ -333,7 +333,7 @@ pub fn launchSm89(choice: selection.GemmFp8Sm89Plan, p: Product, epilogue: ?Gemm
                 .sg_blocks = sb.blocks,
                 .su_rows = su.rows,
                 .su_blocks = su.blocks,
-                .flags = flags,
+                .a_scale_swizzled = a_scale_swizzled,
                 .out_stride = out_stride,
                 .res_stride = res_stride,
                 .m = m,
@@ -362,7 +362,8 @@ pub fn launchSm89(choice: selection.GemmFp8Sm89Plan, p: Product, epilogue: ?Gemm
                 .sa_blocks = sa.blocks,
                 .sb_rows = sb.rows,
                 .sb_blocks = sb.blocks,
-                .flags = flags,
+                .a_scale_swizzled = a_scale_swizzled,
+                .residual_f32 = residual_f32,
                 .out_stride = out_stride,
                 .res_stride = res_stride,
                 .m = m,
@@ -392,7 +393,8 @@ pub fn launchSm89(choice: selection.GemmFp8Sm89Plan, p: Product, epilogue: ?Gemm
                 .sa_blocks = sa.blocks,
                 .sb_rows = sb.rows,
                 .sb_blocks = sb.blocks,
-                .flags = flags,
+                .a_scale_swizzled = a_scale_swizzled,
+                .residual_f32 = residual_f32,
                 .out_stride = out_stride,
                 .res_stride = res_stride,
                 .m = m,
@@ -1057,7 +1059,7 @@ test "SM80/SM89 GEMM selectors return valid bounded raster parameters across all
         for (ms) |m| {
             for ([_]u32{ 256, 4096, 8192, 12288 }) |n| {
                 for ([_]u32{ 512, 4096, 6144 }) |k| {
-                    for ([_]sel.GemmFp8Scaling{ .rowwise, .block128, .mxfp8 }) |scaling| {
+                    for ([_]sel.GemmFp8Scaling{ .rowwise, .block128_f32, .block128_e8m0, .mxfp8 }) |scaling| {
                         for ([_]sel.GemmFp8Kind{ .store, .gated }) |kind| {
                             if (scaling == .mxfp8 and kind == .gated) continue;
                             for ([_]bool{ false, true }) |fast| {
@@ -1468,7 +1470,7 @@ test "SM89 Stream-K uses logical N for native and SM100 fallback tiling" {
     for ([_]u32{ 89, 100 }) |arch| {
         const dev = DeviceInfo.synthetic(arch, 84);
         const p = try gemm.selectGemmFp8(dev, .fp8_block128_f32, 128, 960, 4096, 4096, false, false, false, false, false, unlimited_ws);
-        const expected = try gemm.selectGemmFp8Sm89(dev, .block128, .store, .none, false, arch == 89, 128, 960, 4096, unlimited_ws);
+        const expected = try gemm.selectGemmFp8Sm89(dev, .block128_f32, .store, .none, false, arch == 89, 128, 960, 4096, unlimited_ws);
         try std.testing.expectEqual(expected.tiles_n, p.sm89_plan.?.tiles_n);
         try std.testing.expectEqual(expected.data_parallel_tiles, p.sm89_plan.?.data_parallel_tiles);
         try std.testing.expectEqual(expected.total_workspace_bytes, p.total_workspace_bytes);
@@ -1542,7 +1544,7 @@ test "specialized GEMM epilogue dispatch selects distinct kernels for every acti
 
     // 2. SM89 FP8/MXFP8 store (m=4 decode, m=8 decode, m=16 decode, m=1024 tiled) and gated (m=1024)
     const dev89_consumer = DeviceInfo.syntheticWithRate(89, 142, false);
-    for ([_]gemm.GemmFp8Scaling{ .rowwise, .block128, .mxfp8 }) |scaling| {
+    for ([_]gemm.GemmFp8Scaling{ .rowwise, .block128_f32, .block128_e8m0, .mxfp8 }) |scaling| {
         for ([_]u32{ 4, 8, 16, 1024 }) |m| {
             var ids: [acts.len]u16 = undefined;
             for (acts, 0..) |act, i| {
@@ -1637,7 +1639,7 @@ test "SM89 FP8/MXFP8 accumulation dispatch by fp8_f32_full_rate across store, ga
     //    - `fast_accum = false`: always `.promoted` (no `_fast_accum` suffix).
     //    - `fast_accum = true` + `rowwise`/`tensorwise`: `.fast_f32` (`_fast_accum`, not `_f16_fast_accum`).
     //    - `fast_accum = true` + `block128`/`mxfp8`: stays `.promoted` (never regresses to `_f16_fast_accum`).
-    for ([_]gemm.GemmFp8Scaling{ .tensorwise, .rowwise, .block128, .mxfp8 }) |scaling| {
+    for ([_]gemm.GemmFp8Scaling{ .tensorwise, .rowwise, .block128_f32, .block128_e8m0, .mxfp8 }) |scaling| {
         const p_prom = try gemm.selectGemmFp8Sm89(full_rate, scaling, .store, .none, false, true, 4096, 4096, 4096, unlimited_ws);
         const name_prom = p_prom.kernel.name();
         try std.testing.expect(!std.mem.endsWith(u8, name_prom, "_fast_accum"));
@@ -1661,7 +1663,7 @@ test "SM89 FP8/MXFP8 accumulation dispatch by fp8_f32_full_rate across store, ga
     try std.testing.expect(std.mem.endsWith(u8, rw_gated_fast.kernel.name(), "_fast_accum"));
     try std.testing.expect(!std.mem.endsWith(u8, rw_gated_fast.kernel.name(), "_f16_fast_accum"));
 
-    const b128_gated_fast = try gemm.selectGemmFp8Sm89(full_rate, .block128, .gated, .silu, true, true, 4096, 4096, 4096, unlimited_ws);
+    const b128_gated_fast = try gemm.selectGemmFp8Sm89(full_rate, .block128_f32, .gated, .silu, true, true, 4096, 4096, 4096, unlimited_ws);
     try std.testing.expect(!std.mem.endsWith(u8, b128_gated_fast.kernel.name(), "_fast_accum"));
 
     // GLU on full-rate sm_89
@@ -1692,7 +1694,7 @@ test "SM89 FP8/MXFP8 accumulation dispatch by fp8_f32_full_rate across store, ga
     // 2. Consumer sm_89 (`fp8_f32_full_rate = false`):
     //    - `fast_accum = false`: `.promoted`
     //    - `fast_accum = true`: `.fast_f16` (`_f16_fast_accum`) across rowwise, tensorwise, block128, mxfp8, GLU, and QKV
-    for ([_]gemm.GemmFp8Scaling{ .tensorwise, .rowwise, .block128, .mxfp8 }) |scaling| {
+    for ([_]gemm.GemmFp8Scaling{ .tensorwise, .rowwise, .block128_f32, .block128_e8m0, .mxfp8 }) |scaling| {
         const p_prom = try gemm.selectGemmFp8Sm89(consumer, scaling, .store, .none, false, true, 4096, 4096, 4096, unlimited_ws);
         try std.testing.expect(!std.mem.endsWith(u8, p_prom.kernel.name(), "_fast_accum"));
 
@@ -1804,11 +1806,11 @@ test "K=128 scale disambiguation, rowwise E8M0 rejection, and two-view GLU fallb
         try launch_gemm.inferScaling(tensor(&.{ 16, 1 }, .f32), tensor(&.{ 256, 1 }, .f32), 256, 128),
     );
     try std.testing.expectEqual(
-        gemm.GemmFp8Scaling.block128,
+        gemm.GemmFp8Scaling.block128_f32,
         try launch_gemm.inferScaling(tensor(&.{ 16, 1 }, .f32), tensor(&.{ 2, 1 }, .f32), 256, 128),
     );
     try std.testing.expectEqual(
-        gemm.GemmFp8Scaling.block128,
+        gemm.GemmFp8Scaling.block128_e8m0,
         try launch_gemm.inferScaling(tensor(&.{ 16, 1 }, .e8m0), tensor(&.{ 1, 1 }, .e8m0), 1, 128),
     );
     try std.testing.expectError(

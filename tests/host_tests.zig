@@ -517,9 +517,11 @@ test "pdl host parity across all op selectors" {
         }
 
         // Direct SM89-family GEMM selector (compiled for SM89/SM90/SM100/SM120)
-        const s89 = try gemm.selectGemmFp8Sm89(dev, .block128, .store, .none, false, true, 1024, 4096, 4096, unlimited_ws);
-        try std.testing.expectEqual(expect_pdl, s89.launch.pdl);
-        if (s89.tail_n != 0) try std.testing.expectEqual(expect_pdl, s89.tail_launch.pdl);
+        for ([_]gemm.GemmFp8Scaling{ .block128_f32, .block128_e8m0 }) |b128| {
+            const s89 = try gemm.selectGemmFp8Sm89(dev, b128, .store, .none, false, true, 1024, 4096, 4096, unlimited_ws);
+            try std.testing.expectEqual(expect_pdl, s89.launch.pdl);
+            if (s89.tail_n != 0) try std.testing.expectEqual(expect_pdl, s89.tail_launch.pdl);
+        }
 
         // Fused and composed GEMM + GLU quantize
         const glu_fused = try gemm.selectGemmGluQuantize(dev, recipe, .swiglu, 1024, 4096, 4096, 4096, false, false, unlimited_ws);
@@ -676,7 +678,7 @@ test "strict workspace-budget enforcement across SM80/SM89/SM90/SM100/SM120 GEMM
     const dev89 = DeviceInfo.synthetic(89, 142);
     for ([_]u32{ 4, 16, 65, 128, 256, 1024, 4136, 8232 }) |m| {
         for ([_]u32{ 512, 1024, 4096, 12288 }) |n| {
-            for ([_]gemm.GemmFp8Scaling{ .rowwise, .block128, .mxfp8 }) |scaling| {
+            for ([_]gemm.GemmFp8Scaling{ .rowwise, .block128_f32, .block128_e8m0, .mxfp8 }) |scaling| {
                 for (budgets) |budget| {
                     const p = try gemm.selectGemmFp8Sm89(dev89, scaling, .store, .none, false, true, m, n, 4096, budget);
                     try std.testing.expect(p.total_workspace_bytes <= budget);

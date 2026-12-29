@@ -377,20 +377,11 @@ fn GluProjection(comptime views: bool) type {
                 .sm89_glu => |kern| {
                     const sp = choice.sm89_plan.?;
                     const scratch = try Sm89Workspace.prepare(sp, ws + choice.scratchOffset(), ctx);
-                    const block = sp.scaling == .block128;
+                    const block = sp.scaling.isBlock128();
                     const atom = block and isScale4DAtom(p.a_scale);
                     const x = scaleRowsCols(p.a_scale, k, block, atom);
                     const w = scaleRowsCols(p.w1_scale, k, block, false);
                     const wu_scale = if (views) scaleRowsCols(p.up_scale, k, block, false) else w;
-                    var flags: u32 = 0;
-                    if (p.a_scale.dl.isE8m0()) flags |= 1;
-                    if (views) {
-                        if (p.w1_scale.dl.isE8m0()) flags |= 2;
-                        if (p.up_scale.dl.isE8m0()) flags |= 4;
-                    } else {
-                        if (p.w1_scale.dl.isE8m0()) flags |= 6;
-                    }
-                    if (atom) flags |= 16;
 
                     const b2 = if (views) p.w_up.dl.addr() else b + @as(u64, half) * k;
                     const sb2 = if (views) p.up_scale.dl.addr() else sb + p.w1_scale.dl.nbytes() / 2;
@@ -416,7 +407,7 @@ fn GluProjection(comptime views: bool) type {
                         .sg_blocks = w.blocks,
                         .su_rows = wu_scale.rows,
                         .su_blocks = wu_scale.blocks,
-                        .flags = flags,
+                        .a_scale_swizzled = @intFromBool(atom),
                         .z_stride = 0,
                         .code_stride = lastDim(p.h_out.dl),
                         .scale_span = spans,

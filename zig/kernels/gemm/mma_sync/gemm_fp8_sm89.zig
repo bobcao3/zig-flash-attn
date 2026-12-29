@@ -78,7 +78,6 @@ pub const Epilogue = struct {
     activation: epilogue.Activation = .none,
     glu_activation: GluActivation = .swiglu,
     grouped: bool = false,
-    glu_scale_format: ScaleFormat = .e8m0,
 };
 
 pub fn Gemm(
@@ -88,7 +87,8 @@ pub fn Gemm(
     comptime tiling: Tiling,
 ) type {
     return struct {
-        const block_scales = variant.scaling == .block128;
+        const block_scales = variant.scaling.isBlock128();
+        const scale_is_e8m0 = variant.scaling.isE8m0();
         const atom_scales = variant.scaling == .mxfp8;
         const promoted = variant.accumulation == .promoted;
         const fast_f32 = variant.accumulation == .fast_f32;
@@ -245,7 +245,7 @@ pub fn Gemm(
         /// Row `r` of A has the scale with index `r * a_rows + j * a_blocks` in scale group `j`, or
         /// `atomIndex(r, j, a_blocks)` with `a_atoms`.
         /// Row `c` of half `h` of B has the index `c * b_rows[h]` (rowwise) or, in weight tile row
-        /// `t`, `t * b_rows[h] + j * b_blocks[h]`. The `e8m0` tensors hold one byte per scale.
+        /// `t`, `t * b_rows[h] + j * b_blocks[h]`. E8M0 variants hold one byte per scale.
         const Scales = struct {
             a: u64,
             b: [2]u64,
@@ -253,8 +253,6 @@ pub fn Gemm(
             a_blocks: u32,
             b_rows: [2]u32,
             b_blocks: [2]u32,
-            a_e8m0: bool,
-            b_e8m0: [2]bool,
             a_atoms: bool,
             a_vectors: bool,
         };
@@ -510,9 +508,7 @@ pub fn Gemm(
                 .a_blocks = 0,
                 .b_rows = .{ 0, 0 },
                 .b_blocks = .{ 0, 0 },
-                .a_e8m0 = true,
                 .a_atoms = true,
-                .b_e8m0 = .{ true, true },
                 .a_vectors = undefined,
             }, m, n, k, 1, 0);
             const row = p.tileAt(@workGroupId(0)).m_offset;
@@ -534,20 +530,21 @@ pub fn Gemm(
         pub fn storeKernel(args_wire: anytype) void {
             const a = args_wire.a;
             const b = args_wire.b;
-            const scale_a = args_wire.scale_a;
-            const scale_b = args_wire.scale_b;
+            const scale_a = @intFromPtr(args_wire.scale_a);
+            const scale_b = @intFromPtr(args_wire.scale_b);
             const out = args_wire.out;
-            const bias = args_wire.bias;
-            const residual = args_wire.residual;
-            const workspace = args_wire.workspace;
-            const counters = args_wire.counters;
+            const bias = @intFromPtr(args_wire.bias);
+            const residual = @intFromPtr(args_wire.residual);
+            const workspace = @intFromPtr(args_wire.workspace);
+            const counters = @intFromPtr(args_wire.counters);
             const a_stride = args_wire.a_stride;
             const b_stride = args_wire.b_stride;
             const scale_a_rows = args_wire.sa_rows;
             const scale_a_blocks = args_wire.sa_blocks;
             const scale_b_rows = args_wire.sb_rows;
             const scale_b_blocks = args_wire.sb_blocks;
-            const e8m0 = args_wire.flags;
+            const a_scale_swizzled = args_wire.a_scale_swizzled;
+            const residual_f32 = args_wire.residual_f32;
             const out_stride = args_wire.out_stride;
             const residual_stride = args_wire.res_stride;
             const m = args_wire.m;
@@ -557,10 +554,10 @@ pub fn Gemm(
             const along_m = args_wire.along_m;
             const data_parallel_tiles = args_wire.dp_tiles;
 
-            runStore(false, a, b, scale_a, scale_b, out, bias, residual, undefined, workspace, counters, .{
-                a_stride, b_stride,   scale_a_rows,        scale_a_blocks, scale_b_rows, scale_b_blocks,
-                e8m0,     out_stride, residual_stride,     m,              n,            k,
-                panel,    along_m,    data_parallel_tiles,
+            runStore(false, a, b, scale_a, scale_b, out, bias, residual, undefined, workspace, counters, a_scale_swizzled != 0, residual_f32 != 0, .{
+                a_stride,   b_stride,            scale_a_rows, scale_a_blocks, scale_b_rows, scale_b_blocks,
+                out_stride, residual_stride,     m,            n,              k,            panel,
+                along_m,    data_parallel_tiles,
             });
         }
 
@@ -570,22 +567,22 @@ pub fn Gemm(
         pub fn lowRankKernel(args_wire: anytype) void {
             const a = args_wire.a;
             const b = args_wire.b;
-            const scale_a = args_wire.scale_a;
-            const scale_b = args_wire.scale_b;
+            const scale_a = @intFromPtr(args_wire.scale_a);
+            const scale_b = @intFromPtr(args_wire.scale_b);
             const out = args_wire.out;
-            const bias = args_wire.bias;
-            const residual = args_wire.residual;
-            const low = args_wire.low;
-            const up = args_wire.up;
-            const workspace = args_wire.workspace;
-            const counters = args_wire.counters;
+            const bias = @intFromPtr(args_wire.bias);
+            const residual = @intFromPtr(args_wire.residual);
+            const low = @intFromPtr(args_wire.low);
+            const up = @intFromPtr(args_wire.up);
+            const workspace = @intFromPtr(args_wire.workspace);
+            const counters = @intFromPtr(args_wire.counters);
             const a_stride = args_wire.a_stride;
             const b_stride = args_wire.b_stride;
             const scale_a_rows = args_wire.sa_rows;
             const scale_a_blocks = args_wire.sa_blocks;
             const scale_b_rows = args_wire.sb_rows;
             const scale_b_blocks = args_wire.sb_blocks;
-            const e8m0 = args_wire.flags;
+            const residual_f32 = args_wire.residual_f32;
             const out_stride = args_wire.out_stride;
             const residual_stride = args_wire.res_stride;
             const m = args_wire.m;
@@ -597,10 +594,10 @@ pub fn Gemm(
             const data_parallel_tiles = args_wire.dp_tiles;
 
             const low_rank: LowRank = .{ .low = low, .up = up, .rank = rank };
-            runStore(true, a, b, scale_a, scale_b, out, bias, residual, low_rank, workspace, counters, .{
-                a_stride, b_stride,   scale_a_rows,        scale_a_blocks, scale_b_rows, scale_b_blocks,
-                e8m0,     out_stride, residual_stride,     m,              n,            k,
-                panel,    along_m,    data_parallel_tiles,
+            runStore(true, a, b, scale_a, scale_b, out, bias, residual, low_rank, workspace, counters, false, residual_f32 != 0, .{
+                a_stride,   b_stride,            scale_a_rows, scale_a_blocks, scale_b_rows, scale_b_blocks,
+                out_stride, residual_stride,     m,            n,              k,            panel,
+                along_m,    data_parallel_tiles,
             });
         }
 
@@ -616,13 +613,14 @@ pub fn Gemm(
             low_rank: LowRank,
             workspace: u64,
             counters: u64,
-            sizes: [15]u32,
+            a_scale_swizzled: bool,
+            residual_f32: bool,
+            sizes: [14]u32,
         ) void {
             const a_stride, const b_stride, const scale_a_rows, const scale_a_blocks = sizes[0..4].*;
-            const scale_b_rows, const scale_b_blocks, const e8m0, const out_stride = sizes[4..8].*;
-            const residual_stride, const m, const n, const k = sizes[8..12].*;
-            const panel, const along_m, const data_parallel_tiles = sizes[12..15].*;
-            const b_e8m0 = e8m0 & 2 != 0;
+            const scale_b_rows, const scale_b_blocks, const out_stride, const residual_stride = sizes[4..8].*;
+            const m, const n, const k, const panel = sizes[8..12].*;
+            const along_m, const data_parallel_tiles = sizes[12..14].*;
             const problem = problemOf(a, .{ b, b }, a_stride, b_stride, .{
                 .a = scale_a,
                 .b = .{ scale_b, scale_b },
@@ -630,9 +628,7 @@ pub fn Gemm(
                 .a_blocks = scale_a_blocks,
                 .b_rows = .{ scale_b_rows, scale_b_rows },
                 .b_blocks = .{ scale_b_blocks, scale_b_blocks },
-                .a_e8m0 = e8m0 & 1 != 0,
-                .a_atoms = e8m0 & 16 != 0,
-                .b_e8m0 = .{ b_e8m0, b_e8m0 },
+                .a_atoms = a_scale_swizzled,
                 .a_vectors = undefined,
             }, m, n, k, panel, along_m);
             run(problem, .init(problem, data_parallel_tiles, workspace, counters), .{
@@ -641,26 +637,26 @@ pub fn Gemm(
                 .bias = .{bias},
                 .residual = residual,
                 .residual_stride = residual_stride,
-                .residual_f32 = e8m0 & 8 != 0,
+                .residual_f32 = residual_f32,
                 .low_rank = low_rank,
             }, with_low_rank);
         }
 
-        /// The assumptions of `storeKernel` hold with `f` for `n` and `gate` for B. Bit 2 of `e8m0`
-        /// marks E8M0 `up` scales. `gate` and `up` hold `f` rows each at the stride `b_stride`.
+        /// The assumptions of `storeKernel` hold with `f` for `n` and `gate` for B.
+        /// `gate` and `up` hold `f` rows each at the stride `b_stride`.
         pub fn gatedKernel(args_wire: anytype) void {
             const a = args_wire.a;
             const gate = args_wire.gate;
             const up = args_wire.up;
-            const scale_a = args_wire.scale_a;
-            const scale_gate = args_wire.scale_gate;
-            const scale_up = args_wire.scale_up;
+            const scale_a = @intFromPtr(args_wire.scale_a);
+            const scale_gate = @intFromPtr(args_wire.scale_gate);
+            const scale_up = @intFromPtr(args_wire.scale_up);
             const out = args_wire.out;
-            const bias_gate = args_wire.bias_gate;
-            const bias_up = args_wire.bias_up;
-            const residual = args_wire.residual;
-            const workspace = args_wire.workspace;
-            const counters = args_wire.counters;
+            const bias_gate = @intFromPtr(args_wire.bias_gate);
+            const bias_up = @intFromPtr(args_wire.bias_up);
+            const residual = @intFromPtr(args_wire.residual);
+            const workspace = @intFromPtr(args_wire.workspace);
+            const counters = @intFromPtr(args_wire.counters);
             const a_stride = args_wire.a_stride;
             const b_stride = args_wire.b_stride;
             const scale_a_rows = args_wire.sa_rows;
@@ -669,7 +665,7 @@ pub fn Gemm(
             const scale_gate_blocks = args_wire.sg_blocks;
             const scale_up_rows = args_wire.su_rows;
             const scale_up_blocks = args_wire.su_blocks;
-            const e8m0 = args_wire.flags;
+            const a_scale_swizzled = args_wire.a_scale_swizzled;
             const out_stride = args_wire.out_stride;
             const residual_stride = args_wire.res_stride;
             const m = args_wire.m;
@@ -686,9 +682,7 @@ pub fn Gemm(
                 .a_blocks = scale_a_blocks,
                 .b_rows = .{ scale_up_rows, scale_gate_rows },
                 .b_blocks = .{ scale_up_blocks, scale_gate_blocks },
-                .a_e8m0 = e8m0 & 1 != 0,
-                .a_atoms = e8m0 & 16 != 0,
-                .b_e8m0 = .{ e8m0 & 4 != 0, e8m0 & 2 != 0 },
+                .a_atoms = a_scale_swizzled != 0,
                 .a_vectors = undefined,
             }, m, f, k, panel, along_m);
             run(problem, .init(problem, data_parallel_tiles, workspace, counters), .{
@@ -706,15 +700,15 @@ pub fn Gemm(
             const a = args_wire.a;
             const gate = args_wire.gate;
             const up = args_wire.up;
-            const scale_a = args_wire.scale_a;
-            const scale_gate = args_wire.scale_gate;
-            const scale_up = args_wire.scale_up;
-            const z_gate = args_wire.z_gate;
-            const z_up = args_wire.z_up;
-            const codes = args_wire.codes;
-            const scales = args_wire.h_scales;
-            const workspace = args_wire.workspace;
-            const counters = args_wire.counters;
+            const scale_a = @intFromPtr(args_wire.scale_a);
+            const scale_gate = @intFromPtr(args_wire.scale_gate);
+            const scale_up = @intFromPtr(args_wire.scale_up);
+            const z_gate = @intFromPtr(args_wire.z_gate);
+            const z_up = @intFromPtr(args_wire.z_up);
+            const codes = @intFromPtr(args_wire.codes);
+            const scales = @intFromPtr(args_wire.h_scales);
+            const workspace = @intFromPtr(args_wire.workspace);
+            const counters = @intFromPtr(args_wire.counters);
             const a_stride = args_wire.a_stride;
             const b_stride = args_wire.b_stride;
             const scale_a_rows = args_wire.sa_rows;
@@ -723,7 +717,7 @@ pub fn Gemm(
             const scale_gate_blocks = args_wire.sg_blocks;
             const scale_up_rows = args_wire.su_rows;
             const scale_up_blocks = args_wire.su_blocks;
-            const e8m0 = args_wire.flags;
+            const a_scale_swizzled = args_wire.a_scale_swizzled;
             const z_stride = args_wire.z_stride;
             const code_stride = args_wire.code_stride;
             const scale_spans = args_wire.scale_span;
@@ -743,9 +737,7 @@ pub fn Gemm(
                 .a_blocks = scale_a_blocks,
                 .b_rows = .{ scale_up_rows, scale_gate_rows },
                 .b_blocks = .{ scale_up_blocks, scale_gate_blocks },
-                .a_e8m0 = e8m0 & 1 != 0,
-                .a_atoms = e8m0 & 16 != 0,
-                .b_e8m0 = .{ e8m0 & 4 != 0, e8m0 & 2 != 0 },
+                .a_atoms = a_scale_swizzled != 0,
                 .a_vectors = undefined,
             }, m, f, k, panel, along_m);
             run(problem, .init(problem, data_parallel_tiles, workspace, counters), .{
@@ -774,15 +766,15 @@ pub fn Gemm(
         pub fn qkRmsNormRopeKernel(args_wire: anytype) void {
             const a = args_wire.a;
             const b = args_wire.b;
-            const scale_a = args_wire.scale_a;
-            const scale_b = args_wire.scale_b;
-            const q_out = args_wire.q;
-            const kv_out = args_wire.kv;
-            const z_out = args_wire.z;
-            const qk_scales = args_wire.qk_scales;
-            const rope = args_wire.rope;
-            const workspace = args_wire.workspace;
-            const counters = args_wire.counters;
+            const scale_a = @intFromPtr(args_wire.scale_a);
+            const scale_b = @intFromPtr(args_wire.scale_b);
+            const q_out = @intFromPtr(args_wire.q);
+            const kv_out = @intFromPtr(args_wire.kv);
+            const z_out = @intFromPtr(args_wire.z);
+            const qk_scales = @intFromPtr(args_wire.qk_scales);
+            const rope = @intFromPtr(args_wire.rope);
+            const workspace = @intFromPtr(args_wire.workspace);
+            const counters = @intFromPtr(args_wire.counters);
             const a_stride = args_wire.a_stride;
             const b_stride = args_wire.b_stride;
             const scales_bf16 = args_wire.scales_bf16;
@@ -802,9 +794,7 @@ pub fn Gemm(
                 .a_blocks = 0,
                 .b_rows = .{ 0, 0 },
                 .b_blocks = .{ 0, 0 },
-                .a_e8m0 = true,
                 .a_atoms = false,
-                .b_e8m0 = .{ true, true },
                 .a_vectors = undefined,
             }, m, 3 * attn_dim, k, panel, along_m);
             run(problem, .init(problem, data_parallel_tiles, workspace, counters), .{
@@ -843,7 +833,7 @@ pub fn Gemm(
             along_m: u32,
         ) Problem {
             var with_vectors = scales;
-            with_vectors.a_vectors = !scales.a_e8m0 and scales.a_rows == 1 and
+            with_vectors.a_vectors = (comptime !scale_is_e8m0) and scales.a_rows == 1 and
                 scales.a_blocks % 4 == 0 and scales.a % 16 == 0;
             return .{
                 .a = a,
@@ -1089,7 +1079,6 @@ pub fn Gemm(
                             &target[first_row + e],
                             scales.a,
                             first + e * scales.a_rows,
-                            scales.a_e8m0,
                             e < count,
                         );
                     }
@@ -1106,7 +1095,6 @@ pub fn Gemm(
                     &layout.b_scales[stage][index / 2][half],
                     pick(u64, scales.b, half),
                     problem.weightIndex(half, b_row, block),
-                    pick(bool, scales.b_e8m0, half),
                     block < blocks,
                 );
             }
@@ -1117,13 +1105,12 @@ pub fn Gemm(
             target: *addrspace(.shared) f32,
             base: u64,
             index: u64,
-            one_byte: bool,
             exists: bool,
         ) void {
-            const address = if (!exists) base else if (one_byte) base + index else base + index * 4;
+            const address = if (!exists) base else if (comptime scale_is_e8m0) base + index else base + index * 4;
             const source: *addrspace(.global) const f32 = @ptrFromInt(address & ~@as(u64, 3));
             const byte_size = @as(u32, @truncate(address % 4)) + 1;
-            const size: u32 = if (!exists) 0 else if (one_byte) byte_size else @sizeOf(f32);
+            const size: u32 = if (!exists) 0 else if (comptime scale_is_e8m0) byte_size else @sizeOf(f32);
             cp_async.copyZeroFill(.cache_all_levels, target, source, size);
         }
 
@@ -1356,7 +1343,7 @@ pub fn Gemm(
             /// from SMEM inside each row keeps live register pressure minimal (`STACK:0`).
             const BlockScaleInfo = struct {
                 weights: [halves]f32,
-                a_shift: u5,
+                a_shift: if (scale_is_e8m0) u5 else void,
             };
 
             inline fn blockScaleInfo(
@@ -1372,7 +1359,7 @@ pub fn Gemm(
                 inline for (&weights, 0..) |*weight, half| {
                     const slot = warp.box + @as(u32, half);
                     const word = layout.b_scales[stage][warp.localBlock()][slot];
-                    var w = if (pick(bool, scales.b_e8m0, slot)) one_byte: {
+                    var w = if (comptime scale_is_e8m0) one_byte: {
                         const row = @min(pick(u32, tile.b_rows, slot), problem.columns - 1);
                         const tile_row = row / scale_group;
                         const address = @as(u32, @truncate(pick(u64, scales.b, slot))) +%
@@ -1383,13 +1370,16 @@ pub fn Gemm(
                     if (comptime fast_f16) w *= preshift_b_scale;
                     weight.* = w;
                 }
-                const first_row = tile.m_offset + warp.m + warp.lane / 4;
-                const a_address = if (scales.a_atoms)
-                    @as(u32, @truncate(scales.a)) +% block
-                else
-                    @as(u32, @truncate(scales.a)) +% block *% scales.a_blocks +%
-                        first_row *% scales.a_rows;
-                return .{ .weights = weights, .a_shift = @intCast((a_address & 3) * 8) };
+                const a_shift: if (scale_is_e8m0) u5 else void = if (comptime scale_is_e8m0) blk: {
+                    const first_row = tile.m_offset + warp.m + warp.lane / 4;
+                    const a_address = if (scales.a_atoms)
+                        @as(u32, @truncate(scales.a)) +% block
+                    else
+                        @as(u32, @truncate(scales.a)) +% block *% scales.a_blocks +%
+                            first_row *% scales.a_rows;
+                    break :blk @intCast((a_address & 3) * 8);
+                } else {};
+                return .{ .weights = weights, .a_shift = a_shift };
             }
 
             inline fn localKWord(warp: Warp) u32 {
@@ -1940,11 +1930,11 @@ pub fn Gemm(
                                     sum.* += if (comptime fast_f16) unpackF16x4(p) else p;
                                 }
                             } else {
-                                var sa0 = if (problem.scales.a_e8m0)
+                                var sa0 = if (comptime scale_is_e8m0)
                                     fp8.e8m0ToF32Fast(@truncate(@as(u32, @bitCast(w0)) >> block_info.a_shift))
                                 else
                                     w0;
-                                var sa1 = if (problem.scales.a_e8m0)
+                                var sa1 = if (comptime scale_is_e8m0)
                                     fp8.e8m0ToF32Fast(@truncate(@as(u32, @bitCast(w1)) >> block_info.a_shift))
                                 else
                                     w1;
@@ -2134,7 +2124,7 @@ pub fn Gemm(
                 if (kind == .glu) {
                     storeGlu(
                         epilogue_spec.glu_activation,
-                        if (block_scales) epilogue_spec.glu_scale_format else .e8m0,
+                        if (block_scales) variant.scaling.scaleFormat() else .e8m0,
                         output.glu,
                         problem,
                         warp,
@@ -2561,8 +2551,8 @@ pub fn FewRowsMxfp8(comptime activation: epilogue.Activation) type {
             }
         }
 
-        inline fn addResidualVals(vals: *[8]f32, residual: u64, residual_stride: u32, e8m0: u32, row: u32, col: u32) void {
-            if (e8m0 & 8 != 0) {
+        inline fn addResidualVals(vals: *[8]f32, residual: u64, residual_stride: u32, residual_f32: bool, row: u32, col: u32) void {
+            if (residual_f32) {
                 const base = @as(u64, row) * residual_stride + col;
                 if ((residual & 15) == 0 and (residual_stride & 3) == 0) {
                     const res_quads: [*]addrspace(.global) const @Vector(4, f32) = @ptrFromInt(residual);
@@ -2592,14 +2582,14 @@ pub fn FewRowsMxfp8(comptime activation: epilogue.Activation) type {
         pub fn storeKernel(args_wire: anytype) void {
             const a = args_wire.a;
             const b = args_wire.b;
-            const scale_a = args_wire.scale_a;
-            const scale_b = args_wire.scale_b;
+            const scale_a = @intFromPtr(args_wire.scale_a);
+            const scale_b = @intFromPtr(args_wire.scale_b);
             const out = args_wire.out;
-            const bias = args_wire.bias;
-            const residual = args_wire.residual;
+            const bias = @intFromPtr(args_wire.bias);
+            const residual = @intFromPtr(args_wire.residual);
             const a_stride = args_wire.a_stride;
             const b_stride = args_wire.b_stride;
-            const e8m0 = args_wire.flags;
+            const residual_f32 = args_wire.residual_f32 != 0;
             const out_stride = args_wire.out_stride;
             const residual_stride = args_wire.res_stride;
             const m = args_wire.m;
@@ -2671,7 +2661,7 @@ pub fn FewRowsMxfp8(comptime activation: epilogue.Activation) type {
                         }
                     }
                     if (activation == .none) {
-                        if (residual != 0) addResidualVals(&vals, residual, residual_stride, e8m0, row, col);
+                        if (residual != 0) addResidualVals(&vals, residual, residual_stride, residual_f32, row, col);
                         if (bias != 0) {
                             const bias_chunks: [*]addrspace(.global) const Chunk = @ptrFromInt(bias);
                             const bv = bf16.unpackChunk(
@@ -2690,9 +2680,9 @@ pub fn FewRowsMxfp8(comptime activation: epilogue.Activation) type {
                         }
                         var chunk = epilogue.activateChunk(activation, bf16.packChunk(vals));
                         if (residual != 0) {
-                            if (e8m0 & 8 != 0) {
+                            if (residual_f32) {
                                 var act_vals = bf16.unpackChunk(chunk);
-                                addResidualVals(&act_vals, residual, residual_stride, e8m0, row, col);
+                                addResidualVals(&act_vals, residual, residual_stride, residual_f32, row, col);
                                 chunk = bf16.packChunk(act_vals);
                             } else {
                                 const res_chunks: [*]addrspace(.global) const Chunk = @ptrFromInt(residual);

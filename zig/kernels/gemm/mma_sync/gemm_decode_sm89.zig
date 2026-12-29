@@ -28,7 +28,7 @@ const mma_options: nvptx.matrix.MmaOptions = .{
     .accumulator = .f32,
 };
 
-inline fn loadScale(base: u64, index: u64, is_e8m0: bool) f32 {
+inline fn loadScale(comptime is_e8m0: bool, base: u64, index: u64) f32 {
     if (is_e8m0) {
         const ptr: *addrspace(.global) const u8 = @ptrFromInt(base + index);
         return fp8.e8m0ToF32Fast(ptr.*);
@@ -63,7 +63,8 @@ pub fn Decode(
 
     return struct {
         const threads = k_warps * 32;
-        const block_scales = scaling == .block128;
+        const block_scales = scaling.isBlock128();
+        const scale_is_e8m0 = scaling.isE8m0();
         const rows_hi = max_m > 8;
 
         var warp_reduce: [k_warps - 1][32]@Vector(4, f32) addrspace(.shared) = undefined;
@@ -73,11 +74,11 @@ pub fn Decode(
         pub fn storeKernel(args_wire: anytype) void {
             const a = args_wire.a;
             const b = args_wire.b;
-            const scale_a = args_wire.scale_a;
-            const scale_b = args_wire.scale_b;
+            const scale_a = @intFromPtr(args_wire.scale_a);
+            const scale_b = @intFromPtr(args_wire.scale_b);
             const out = args_wire.out;
-            const bias = args_wire.bias;
-            const residual = args_wire.residual;
+            const bias = @intFromPtr(args_wire.bias);
+            const residual = @intFromPtr(args_wire.residual);
             const workspace = args_wire.workspace;
             const counters = args_wire.counters;
             const a_stride = args_wire.a_stride;
@@ -86,7 +87,7 @@ pub fn Decode(
             const scale_a_blocks = args_wire.sa_blocks;
             const scale_b_rows = args_wire.sb_rows;
             const scale_b_blocks = args_wire.sb_blocks;
-            const e8m0 = args_wire.flags;
+            const a_atoms = args_wire.a_scale_swizzled != 0;
             const out_stride = args_wire.out_stride;
             const residual_stride = args_wire.res_stride;
             const m = args_wire.m;
@@ -126,9 +127,6 @@ pub fn Decode(
             else
                 a0_chunks;
 
-            const a_e8m0 = (e8m0 & 1) != 0;
-            const b_e8m0 = (e8m0 & 2) != 0;
-            const a_atoms = (e8m0 & 16) != 0;
             const b_tile_row: u64 = (n_base / scale_group) * @as(u64, scale_b_rows);
 
             const evict_first = nvptx.cache.createpolicy(.evict_first, null, 1.0);
@@ -175,13 +173,13 @@ pub fn Decode(
                     var f0: f32 = 1.0;
                     var f1: f32 = 1.0;
                     if (block_scales) {
-                        const sb = loadScale(scale_b, b_tile_row + @as(u64, blk) * scale_b_blocks, b_e8m0);
+                        const sb = loadScale(scale_is_e8m0, scale_b, b_tile_row + @as(u64, blk) * scale_b_blocks);
                         if (a_row0_valid) {
                             const sa0_idx = if (a_atoms)
                                 fp8_swizzled.atomIndex(group_id, blk, scale_a_blocks)
                             else
                                 @as(u64, blk) * scale_a_blocks + @as(u64, group_id) * scale_a_rows;
-                            f0 = loadScale(scale_a, sa0_idx, a_e8m0) * sb;
+                            f0 = loadScale(scale_is_e8m0, scale_a, sa0_idx) * sb;
                         } else {
                             f0 = 0.0;
                         }
@@ -192,7 +190,7 @@ pub fn Decode(
                                     fp8_swizzled.atomIndex(r1, blk, scale_a_blocks)
                                 else
                                     @as(u64, blk) * scale_a_blocks + @as(u64, r1) * scale_a_rows;
-                                f1 = loadScale(scale_a, sa1_idx, a_e8m0) * sb;
+                                f1 = loadScale(scale_is_e8m0, scale_a, sa1_idx) * sb;
                             } else {
                                 f1 = 0.0;
                             }
@@ -353,7 +351,8 @@ pub fn DecodeContiguous(comptime scaling: Scaling, comptime activation: epilogue
         const k_chunk: u32 = 4096;
         const chunks_per_k_chunk: u32 = k_chunk / 512; // 8
         const blocks_per_k_chunk: u32 = k_chunk / scale_group; // 32
-        const block_scales = scaling == .block128;
+        const block_scales = scaling.isBlock128();
+        const scale_is_e8m0 = scaling.isE8m0();
 
         var a_smem: [max_m][chunks_per_k_chunk][4][32]u32 addrspace(.shared) = undefined;
         var sa_smem: [max_m][blocks_per_k_chunk]f32 addrspace(.shared) = undefined;
@@ -365,7 +364,6 @@ pub fn DecodeContiguous(comptime scaling: Scaling, comptime activation: epilogue
             a_stride: u32,
             scale_a_rows: u32,
             scale_a_blocks: u32,
-            a_e8m0: bool,
             a_atoms: bool,
             m: u32,
             k: u32,
@@ -400,7 +398,7 @@ pub fn DecodeContiguous(comptime scaling: Scaling, comptime activation: epilogue
                         fp8_swizzled.atomIndex(r, blk, scale_a_blocks)
                     else
                         @as(u64, blk) * scale_a_blocks + @as(u64, r) * scale_a_rows;
-                    break :blk_sa loadScale(scale_a, sa_idx, a_e8m0);
+                    break :blk_sa loadScale(scale_is_e8m0, scale_a, sa_idx);
                 } else 0.0;
             }
             nvptx.barrierSyncAligned(.work_group, null);
@@ -439,11 +437,11 @@ pub fn DecodeContiguous(comptime scaling: Scaling, comptime activation: epilogue
         pub fn storeKernel(args_wire: anytype) void {
             const a = args_wire.a;
             const b = args_wire.b;
-            const scale_a = args_wire.scale_a;
-            const scale_b = args_wire.scale_b;
+            const scale_a = @intFromPtr(args_wire.scale_a);
+            const scale_b = @intFromPtr(args_wire.scale_b);
             const out = args_wire.out;
-            const bias = args_wire.bias;
-            const residual = args_wire.residual;
+            const bias = @intFromPtr(args_wire.bias);
+            const residual = @intFromPtr(args_wire.residual);
             const workspace = args_wire.workspace;
             const counters = args_wire.counters;
             const a_stride = args_wire.a_stride;
@@ -452,7 +450,7 @@ pub fn DecodeContiguous(comptime scaling: Scaling, comptime activation: epilogue
             const scale_a_blocks = args_wire.sa_blocks;
             const scale_b_rows = args_wire.sb_rows;
             const scale_b_blocks = args_wire.sb_blocks;
-            const e8m0 = args_wire.flags;
+            const a_atoms = args_wire.a_scale_swizzled != 0;
             const out_stride = args_wire.out_stride;
             const residual_stride = args_wire.res_stride;
             const m = args_wire.m;
@@ -479,9 +477,6 @@ pub fn DecodeContiguous(comptime scaling: Scaling, comptime activation: epilogue
             const lane = tid % 32;
             const lane_blk = lane / 8; // 0..3 within a 512-byte chunk (exact 128-elem block!)
 
-            const a_e8m0 = (e8m0 & 1) != 0;
-            const b_e8m0 = (e8m0 & 2) != 0;
-            const a_atoms = (e8m0 & 16) != 0;
             const k_blocks = k / scale_group;
             const residual_ptr: [*]allowzero addrspace(.global) const Chunk = @ptrFromInt(residual);
             const single_k_chunk = (k <= k_chunk);
@@ -498,7 +493,7 @@ pub fn DecodeContiguous(comptime scaling: Scaling, comptime activation: epilogue
             }
 
             if (single_k_chunk) {
-                loadAChunk(a, scale_a, a_stride, scale_a_rows, scale_a_blocks, a_e8m0, a_atoms, m, k, 0, tid, evict_last);
+                loadAChunk(a, scale_a, a_stride, scale_a_rows, scale_a_blocks, a_atoms, m, k, 0, tid, evict_last);
             }
 
             var group: u32 = cta_id;
@@ -511,7 +506,7 @@ pub fn DecodeContiguous(comptime scaling: Scaling, comptime activation: epilogue
                 var k_base: u32 = 0;
                 while (k_base < k) : (k_base += k_chunk) {
                     if (!single_k_chunk) {
-                        loadAChunk(a, scale_a, a_stride, scale_a_rows, scale_a_blocks, a_e8m0, a_atoms, m, k, k_base, tid, evict_last);
+                        loadAChunk(a, scale_a, a_stride, scale_a_rows, scale_a_blocks, a_atoms, m, k, k_base, tid, evict_last);
                     }
                     const b_row_chunks: [*]addrspace(.global) const Chunk =
                         @as([*]addrspace(.global) const Chunk, @ptrCast(@alignCast(b + @as(u64, b_row) * b_stride + k_base))) + lane;
@@ -526,11 +521,11 @@ pub fn DecodeContiguous(comptime scaling: Scaling, comptime activation: epilogue
                         const blk0 = k_base / scale_group + lb0;
                         const blk1 = k_base / scale_group + lb1;
                         const sb0: f32 = if (block_scales)
-                            loadScale(scale_b, b_tile_row + @as(u64, blk0) * scale_b_blocks, b_e8m0)
+                            loadScale(scale_is_e8m0, scale_b, b_tile_row + @as(u64, blk0) * scale_b_blocks)
                         else
                             1.0;
                         const sb1: f32 = if (block_scales)
-                            loadScale(scale_b, b_tile_row + @as(u64, blk1) * scale_b_blocks, b_e8m0)
+                            loadScale(scale_is_e8m0, scale_b, b_tile_row + @as(u64, blk1) * scale_b_blocks)
                         else
                             1.0;
                         accumChunk512(&sums, b0, s, lb0, sb0, lane, m);
@@ -544,7 +539,7 @@ pub fn DecodeContiguous(comptime scaling: Scaling, comptime activation: epilogue
                             const blk = k_base / scale_group + lb;
                             const sb: f32 = if (block_scales)
                                 if (blk < k_blocks)
-                                    loadScale(scale_b, b_tile_row + @as(u64, blk) * scale_b_blocks, b_e8m0)
+                                    loadScale(scale_is_e8m0, scale_b, b_tile_row + @as(u64, blk) * scale_b_blocks)
                                 else
                                     0.0
                             else

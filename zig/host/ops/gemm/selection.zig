@@ -6,7 +6,17 @@ const ops = configs.device_module;
 
 pub const GemmKind = enum(u8) { store_bf16 = 0, store_f32 = 1, gated = 2 };
 pub const Activation = enum(i64) { none = 0, silu = 1, gelu_tanh = 2, gelu = 3 };
-pub const GemmFp8Scaling = enum(u8) { tensorwise = 0, rowwise = 1, block128 = 2, mxfp8 = 3 };
+pub const GemmFp8Scaling = enum(u8) {
+    tensorwise = 0,
+    rowwise = 1,
+    block128_f32 = 2,
+    block128_e8m0 = 3,
+    mxfp8 = 4,
+
+    pub fn isBlock128(self: GemmFp8Scaling) bool {
+        return self == .block128_f32 or self == .block128_e8m0;
+    }
+};
 pub const Fp8Format = ops.Fp8Format;
 pub const GluActivation = ops.GluActivation;
 
@@ -49,9 +59,9 @@ pub const Sm80Kernel = union(enum) {
 };
 
 pub const Sm89Kernel = union(enum) {
-    store: dt.Slots(configs.gemm.Sm89Store),
-    gated: dt.Slots(configs.gemm.Sm89Gated),
-    glu: dt.Slots(configs.gemm.Sm89Glu),
+    store: dt.Slots(configs.gemm.Sm89StoreHost),
+    gated: dt.Slots(configs.gemm.Sm89GatedHost),
+    glu: dt.Slots(configs.gemm.Sm89GluHost),
     qkv: dt.Slots(configs.gemm.Sm89Qkv),
 
     pub fn id(self: Sm89Kernel) u16 {
@@ -74,8 +84,8 @@ pub const Sm89Kernel = union(enum) {
 };
 
 pub const GemmFp8Kernel = union(enum) {
-    sm89_store: dt.Slots(configs.gemm.Sm89Store),
-    sm89_gated: dt.Slots(configs.gemm.Sm89Gated),
+    sm89_store: dt.Slots(configs.gemm.Sm89StoreHost),
+    sm89_gated: dt.Slots(configs.gemm.Sm89GatedHost),
     sm89_low_rank: dt.Slots(configs.gemm.Sm89LowRank),
     sm90_decode: dt.Slots(configs.gemm.Sm90DecodeHost),
     sm90_store: dt.Slots(configs.gemm.Sm90StoreHost),
@@ -109,7 +119,7 @@ pub const GemmFp8Kernel = union(enum) {
 
 pub const ProjectionKernel = union(enum) {
     composed: GemmFp8Kernel,
-    sm89_glu: dt.Slots(configs.gemm.Sm89Glu),
+    sm89_glu: dt.Slots(configs.gemm.Sm89GluHost),
     sm90_glu: dt.Slots(configs.gemm.Sm90GluHost),
     sm100_glu: dt.Slots(configs.gemm.Sm100Glu),
     sm120_glu: dt.Slots(configs.gemm.Sm120GluHost),
@@ -184,7 +194,7 @@ pub const GemmFp8Sm89Plan = struct {
     along_m: u32,
     launch: dt.LaunchConfig,
     tail_n: u32 = 0,
-    tail_kernel: ?dt.Slots(configs.gemm.Sm89Store) = null,
+    tail_kernel: ?dt.Slots(configs.gemm.Sm89StoreHost) = null,
     tail_tiles_m: u32 = 0,
     tail_tiles_n: u32 = 0,
     tail_panel: u32 = 1,
@@ -684,7 +694,7 @@ pub fn resolveSm89Accumulation(dev: dt.DeviceInfo, scaling: GemmFp8Scaling, fast
     if (!dev.fp8_f32_full_rate) return .fast_f16;
     return switch (scaling) {
         .rowwise, .tensorwise => .fast_f32,
-        .block128, .mxfp8 => .promoted,
+        .block128_f32, .block128_e8m0, .mxfp8 => .promoted,
     };
 }
 
@@ -753,16 +763,24 @@ fn sm89Candidates(scaling: GemmFp8Scaling, accum: sm89.Accumulation, gated: bool
     unreachable;
 }
 
-fn sm89DecodeKernel(scaling: GemmFp8Scaling, activation: Activation, m: u32) dt.Slots(configs.gemm.Sm89Store) {
+fn sm89DecodeKernel(scaling: GemmFp8Scaling, activation: Activation, m: u32) dt.Slots(configs.gemm.Sm89StoreHost) {
     const act = toSm89Act(activation);
     return switch (scaling) {
-        .block128 => switch (act) {
+        .block128_f32 => switch (act) {
             inline else => |a| if (m <= 4)
-                dt.slot(sm89.decodeContigKey(.block128, a))
+                dt.slot(sm89.decodeContigKey(.block128_f32, a))
             else if (m <= 8)
-                dt.slot(sm89.decodeKey(.block128, a, 8))
+                dt.slot(sm89.decodeKey(.block128_f32, a, 8))
             else
-                dt.slot(sm89.decodeKey(.block128, a, 16)),
+                dt.slot(sm89.decodeKey(.block128_f32, a, 16)),
+        },
+        .block128_e8m0 => switch (act) {
+            inline else => |a| if (m <= 4)
+                dt.slot(sm89.decodeContigKey(.block128_e8m0, a))
+            else if (m <= 8)
+                dt.slot(sm89.decodeKey(.block128_e8m0, a, 8))
+            else
+                dt.slot(sm89.decodeKey(.block128_e8m0, a, 16)),
         },
         .rowwise, .tensorwise => switch (act) {
             inline else => |a| if (m <= 4)
@@ -835,14 +853,13 @@ fn chooseMxfp8HybridDpTiles(tiles: u32, k_tiles: u32, sms: u32) u32 {
 fn sm89GluTiles(
     comptime variant: sm89.Variant,
     comptime glu_act: sm89.GluActivation,
-    comptime fmt: sm89.ScaleFormat,
 ) []const Sm89Tile {
     return comptime blk: {
         @setEvalBranchQuota(1_000_000);
         const tilings = sm89.gluTilingsOf(variant.scaling);
         var tiles: [tilings.len]Sm89Tile = undefined;
         for (tilings, &tiles) |t, *tile| {
-            tile.* = sm89Tile(.{ .glu = dt.slot(sm89.gluKey(variant, glu_act, fmt, t)) }, null, t.k_warps);
+            tile.* = sm89Tile(.{ .glu = dt.slot(sm89.gluKey(variant, glu_act, t)) }, null, t.k_warps);
         }
         const result = tiles;
         break :blk &result;
@@ -852,25 +869,21 @@ fn sm89GluTiles(
 fn sm89GluCandidates(recipe: Fp8Format, act: GluActivation, accum: sm89.Accumulation) []const Sm89Tile {
     const scaling: sm89.Scaling = switch (recipe) {
         .mxfp8 => .mxfp8,
-        .fp8_block128_e8m0, .fp8_block128_f32 => .block128,
+        .fp8_block128_e8m0 => .block128_e8m0,
+        .fp8_block128_f32 => .block128_f32,
         .fp8_rowwise => .rowwise,
     };
-    const fmt: sm89.ScaleFormat = if (recipe == .fp8_block128_f32) .f32 else .e8m0;
     inline for (sm89.variants) |v| {
         if (v.scaling == scaling and v.accumulation == accum) {
-            inline for (comptime sm89.gluScaleFormats(v.scaling)) |sf| {
-                if (sf == fmt) {
-                    inline for (std.enums.values(sm89.GluActivation)) |ga| {
-                        if (ga == act) return sm89GluTiles(v, ga, sf);
-                    }
-                }
+            inline for (std.enums.values(sm89.GluActivation)) |ga| {
+                if (ga == act) return sm89GluTiles(v, ga);
             }
         }
     }
     unreachable;
 }
 
-fn sm89GluKernel(dev: dt.DeviceInfo, recipe: Fp8Format, act: GluActivation, accum: sm89.Accumulation, m: u32, cols: u32, k: u32) dt.Slots(configs.gemm.Sm89Glu) {
+fn sm89GluKernel(dev: dt.DeviceInfo, recipe: Fp8Format, act: GluActivation, accum: sm89.Accumulation, m: u32, cols: u32, k: u32) dt.Slots(configs.gemm.Sm89GluHost) {
     const scaling = recipeToSm89Scaling(recipe);
     const candidates = sm89GluCandidates(recipe, act, accum);
     const sms = @max(@as(u32, 1), dev.sm_count);
@@ -1106,7 +1119,7 @@ pub fn selectGemmFp8Sm89(
     // running the narrow N-tail with a smaller pure-DP tile (reading A hot from L2, zero redundant
     // B reads, zero extra workspace).
     var tail_n: u32 = 0;
-    var tail_kernel: ?dt.Slots(configs.gemm.Sm89Store) = null;
+    var tail_kernel: ?dt.Slots(configs.gemm.Sm89StoreHost) = null;
     var tail_tiles_m: u32 = 0;
     var tail_tiles_n: u32 = 0;
     var tail_panel: u32 = 1;
@@ -1231,7 +1244,8 @@ pub fn decodeReduceKernel(recipe: Fp8Format, epilogue: ReduceEpilogue) dt.Slots(
 fn recipeToSm89Scaling(recipe: Fp8Format) GemmFp8Scaling {
     return switch (recipe) {
         .mxfp8 => .mxfp8,
-        .fp8_block128_e8m0, .fp8_block128_f32 => .block128,
+        .fp8_block128_e8m0 => .block128_e8m0,
+        .fp8_block128_f32 => .block128_f32,
         .fp8_rowwise => .rowwise,
     };
 }
@@ -1616,7 +1630,7 @@ pub fn selectGemmFp8(
         .sm100 => {
             if (recipe == .fp8_block128_f32) {
                 if (transpose_a or has_low_rank) return error.UnsupportedOnArch;
-                const s89 = try selectGemmFp8Sm89(dev, .block128, .store, .none, fast_accum, false, m, n, k, 0);
+                const s89 = try selectGemmFp8Sm89(dev, .block128_f32, .store, .none, fast_accum, false, m, n, k, 0);
                 return fromSm89(s89, recipe, false);
             }
             if (recipe == .fp8_block128_e8m0 and k > 45056) return error.UnsupportedShape;

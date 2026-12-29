@@ -8,9 +8,31 @@ pub const GluActivation = ops.GluActivation;
 
 /// `rowwise` kernels multiply the sum of row `r` and column `c` by the FP32 scales of row `r` of A
 /// and row `c` of B. The kernels read the scales at element strides, and a zero stride gives
-/// tensorwise scales. `block128` kernels multiply each K-group by the scales of its scale group.
-/// `mxfp8` kernels multiply each 32-element K-group by the E8M0 scales of its row of A and of B.
-pub const Scaling = enum { rowwise, block128, mxfp8 };
+/// tensorwise scales. `block128_f32` and `block128_e8m0` kernels multiply each K-group by the FP32
+/// or E8M0 scales of its scale group. `mxfp8` kernels multiply each 32-element K-group by the E8M0
+/// scales of its row of A and of B.
+pub const Scaling = enum {
+    rowwise,
+    block128_f32,
+    block128_e8m0,
+    mxfp8,
+
+    pub fn isBlock128(self: Scaling) bool {
+        return self == .block128_f32 or self == .block128_e8m0;
+    }
+
+    pub fn isE8m0(self: Scaling) bool {
+        return self == .block128_e8m0 or self == .mxfp8;
+    }
+
+    pub fn scaleFormat(self: Scaling) ScaleFormat {
+        return if (self.isE8m0()) .e8m0 else .f32;
+    }
+
+    pub fn ScaleType(comptime self: Scaling) type {
+        return if (self.isE8m0()) u8 else f32;
+    }
+};
 
 /// Accumulation policy for `sm_89` FP8 tensor-core GEMMs:
 /// - `promoted`: `QMMA.16832.F32` promoted into true FP32 sums every K-group (`64`, `128`, or
@@ -29,7 +51,7 @@ pub const Variant = struct {
 pub fn accumulationsOf(comptime scaling: Scaling) []const Accumulation {
     return switch (scaling) {
         .rowwise => &.{ .promoted, .fast_f32, .fast_f16 },
-        .block128, .mxfp8 => &.{ .promoted, .fast_f16 },
+        .block128_f32, .block128_e8m0, .mxfp8 => &.{ .promoted, .fast_f16 },
     };
 }
 
@@ -37,8 +59,10 @@ pub const variants: []const Variant = &.{
     .{ .scaling = .rowwise, .accumulation = .promoted },
     .{ .scaling = .rowwise, .accumulation = .fast_f32 },
     .{ .scaling = .rowwise, .accumulation = .fast_f16 },
-    .{ .scaling = .block128, .accumulation = .promoted },
-    .{ .scaling = .block128, .accumulation = .fast_f16 },
+    .{ .scaling = .block128_f32, .accumulation = .promoted },
+    .{ .scaling = .block128_f32, .accumulation = .fast_f16 },
+    .{ .scaling = .block128_e8m0, .accumulation = .promoted },
+    .{ .scaling = .block128_e8m0, .accumulation = .fast_f16 },
     .{ .scaling = .mxfp8, .accumulation = .promoted },
     .{ .scaling = .mxfp8, .accumulation = .fast_f16 },
 };
@@ -83,7 +107,7 @@ pub const ModuleSpec = union(enum) {
 
 pub const module_specs = blk: {
     var list: []const ModuleSpec = &.{};
-    for ([_]Scaling{ .rowwise, .block128, .mxfp8 }) |scaling| {
+    for ([_]Scaling{ .rowwise, .block128_f32, .block128_e8m0, .mxfp8 }) |scaling| {
         for (std.enums.values(Activation)) |activation| {
             for (accumulationsOf(scaling)) |accumulation| {
                 list = list ++ .{ModuleSpec{ .store = .{
@@ -94,7 +118,7 @@ pub const module_specs = blk: {
             }
         }
     }
-    for ([_]Scaling{ .rowwise, .block128 }) |scaling| {
+    for ([_]Scaling{ .rowwise, .block128_f32, .block128_e8m0 }) |scaling| {
         for (std.enums.values(Activation)) |activation| {
             for (accumulationsOf(scaling)) |accumulation| {
                 list = list ++ .{ModuleSpec{ .gated = .{
@@ -105,7 +129,7 @@ pub const module_specs = blk: {
             }
         }
     }
-    for ([_]Scaling{ .rowwise, .block128 }) |scaling| {
+    for ([_]Scaling{ .rowwise, .block128_f32, .block128_e8m0 }) |scaling| {
         for (accumulationsOf(scaling)) |accumulation| {
             list = list ++ .{ModuleSpec{ .fp8_glu_quantize = .{
                 .scaling = scaling,
@@ -158,7 +182,7 @@ pub const Tiling = struct {
         const operands = (tiling.tile_m + tiling.tile_n) * tiling.tile_k;
         const scales = switch (scaling) {
             .rowwise, .mxfp8 => 0,
-            .block128 => @max(1, tiling.tile_k / scale_group) * (tiling.tile_m + 4) * @sizeOf(f32),
+            .block128_f32, .block128_e8m0 => @max(1, tiling.tile_k / scale_group) * (tiling.tile_m + 4) * @sizeOf(f32),
         };
         return tiling.stages * (operands + scales);
     }
@@ -334,7 +358,7 @@ pub fn mxfp8FewRowsName(comptime activation: Activation) []const u8 {
 pub fn tilingsOf(comptime variant: Variant) []const Tiling {
     return switch (variant.scaling) {
         .rowwise => rowwise_tilings,
-        .block128 => block128_tilings,
+        .block128_f32, .block128_e8m0 => block128_tilings,
         .mxfp8 => mxfp8_tilings,
     };
 }
@@ -342,13 +366,9 @@ pub fn tilingsOf(comptime variant: Variant) []const Tiling {
 pub fn gluTilingsOf(comptime scaling: Scaling) []const Tiling {
     return switch (scaling) {
         .rowwise => &.{ tiling_128x256x128, tiling_128x256x64 },
-        .block128 => &.{tiling_128x256x128},
+        .block128_f32, .block128_e8m0 => &.{tiling_128x256x128},
         .mxfp8 => &.{mxfp8_tilings[0]},
     };
-}
-
-pub fn gluScaleFormats(comptime scaling: Scaling) []const ScaleFormat {
-    return if (scaling == .block128) &.{ .e8m0, .f32 } else &.{.e8m0};
 }
 
 pub fn gemmKey(
@@ -418,16 +438,15 @@ pub fn gemmName(
 pub fn gluKey(
     comptime variant: Variant,
     comptime glu_activation: GluActivation,
-    comptime scale_format: ScaleFormat,
     comptime tiling: Tiling,
 ) type {
     return struct {
-        pub const symbol = gluName(variant, glu_activation, scale_format, tiling);
+        pub const symbol = gluName(variant, glu_activation, tiling);
 
         pub fn Body(comptime pkg: type) type {
             const impl = pkg.gemm_fp8_sm89;
             return struct {
-                pub const run = impl.Gemm(variant, .glu, .{ .glu_activation = glu_activation, .glu_scale_format = scale_format }, tiling).gluKernel;
+                pub const run = impl.Gemm(variant, .glu, .{ .glu_activation = glu_activation }, tiling).gluKernel;
             };
         }
     };
@@ -435,7 +454,6 @@ pub fn gluKey(
 pub fn gluName(
     comptime variant: Variant,
     comptime glu_activation: GluActivation,
-    comptime scale_format: ScaleFormat,
     comptime tiling: Tiling,
 ) []const u8 {
     const acc_suffix = accumulationSuffix(variant.accumulation);
@@ -448,15 +466,8 @@ pub fn gluName(
             tiling.tile_k,
             acc_suffix,
         }),
-        .rowwise => std.fmt.comptimePrint("gemm_fp8_rowwise_glu_{s}_quantize_sm89_{d}x{d}x{d}{s}", .{
-            gate_act,
-            tiling.tile_m,
-            tiling.tile_n,
-            tiling.tile_k,
-            acc_suffix,
-        }),
-        .block128 => std.fmt.comptimePrint("gemm_fp8_block128_{s}_glu_{s}_quantize_sm89_{d}x{d}x{d}{s}", .{
-            @tagName(scale_format),
+        .rowwise, .block128_f32, .block128_e8m0 => std.fmt.comptimePrint("gemm_fp8_{s}_glu_{s}_quantize_sm89_{d}x{d}x{d}{s}", .{
+            @tagName(variant.scaling),
             gate_act,
             tiling.tile_m,
             tiling.tile_n,
@@ -577,12 +588,13 @@ fn specKernels(comptime spec: ModuleSpec) []const ops.KernelSpec {
     switch (spec) {
         .store => |s| {
             const variant: Variant = .{ .scaling = s.scaling, .accumulation = s.accumulation };
+            const Abi = gemm.Sm89Store(s.scaling);
             for (tilingsOf(variant)) |tiling| {
                 kernels = kernels ++ .{ops.KernelSpec{
                     .Key = gemmKey(variant, .store, s.activation, tiling),
                     .block = .required,
                     .min_blocks = 1,
-                    .KernelAbi = gemm.Sm89Store,
+                    .KernelAbi = Abi,
                     .launch = tiledLaunch(s.scaling, tiling),
                 }};
             }
@@ -592,7 +604,7 @@ fn specKernels(comptime spec: ModuleSpec) []const ops.KernelSpec {
                         .Key = mxfp8FewRowsKey(s.activation),
                         .block = .required,
                         .min_blocks = 2,
-                        .KernelAbi = gemm.Sm89Store,
+                        .KernelAbi = Abi,
                         .launch = .{
                             .threads = mxfp8_few_rows_threads,
                             .shared_bytes = mxfp8_few_rows_shared_bytes,
@@ -606,7 +618,7 @@ fn specKernels(comptime spec: ModuleSpec) []const ops.KernelSpec {
                         .Key = decodeContigKey(s.scaling, s.activation),
                         .block = .required,
                         .min_blocks = 3,
-                        .KernelAbi = gemm.Sm89Store,
+                        .KernelAbi = Abi,
                         .launch = .{
                             .threads = 256,
                             .shared_bytes = 0,
@@ -623,7 +635,7 @@ fn specKernels(comptime spec: ModuleSpec) []const ops.KernelSpec {
                             .Key = decodeKey(s.scaling, s.activation, max_m),
                             .block = .required,
                             .min_blocks = 2,
-                            .KernelAbi = gemm.Sm89Store,
+                            .KernelAbi = Abi,
                             .launch = .{
                                 .threads = decode_k_warps * 32,
                                 .shared_bytes = 0,
@@ -646,7 +658,7 @@ fn specKernels(comptime spec: ModuleSpec) []const ops.KernelSpec {
                     .Key = gemmKey(variant, .gated, s.activation, tiling),
                     .block = .required,
                     .min_blocks = 1,
-                    .KernelAbi = gemm.Sm89Gated,
+                    .KernelAbi = gemm.Sm89Gated(s.scaling),
                     .launch = tiledLaunch(s.scaling, tiling),
                 }};
             }
@@ -668,16 +680,14 @@ fn specKernels(comptime spec: ModuleSpec) []const ops.KernelSpec {
         .fp8_glu_quantize => |g| {
             const variant: Variant = .{ .scaling = g.scaling, .accumulation = g.accumulation };
             for (gluTilingsOf(g.scaling)) |tiling| {
-                for (gluScaleFormats(g.scaling)) |fmt| {
-                    for (std.enums.values(GluActivation)) |glu_act| {
-                        kernels = kernels ++ .{ops.KernelSpec{
-                            .Key = gluKey(variant, glu_act, fmt, tiling),
-                            .block = .required,
-                            .min_blocks = 1,
-                            .KernelAbi = gemm.Sm89Glu,
-                            .launch = tiledLaunch(g.scaling, tiling),
-                        }};
-                    }
+                for (std.enums.values(GluActivation)) |glu_act| {
+                    kernels = kernels ++ .{ops.KernelSpec{
+                        .Key = gluKey(variant, glu_act, tiling),
+                        .block = .required,
+                        .min_blocks = 1,
+                        .KernelAbi = gemm.Sm89Glu(g.scaling),
+                        .launch = tiledLaunch(g.scaling, tiling),
+                    }};
                 }
             }
         },
@@ -687,10 +697,10 @@ fn specKernels(comptime spec: ModuleSpec) []const ops.KernelSpec {
                 for (gluTilingsOf(.mxfp8)) |tiling| {
                     for (std.enums.values(GluActivation)) |glu_act| {
                         kernels = kernels ++ .{ops.KernelSpec{
-                            .Key = gluKey(variant, glu_act, .e8m0, tiling),
+                            .Key = gluKey(variant, glu_act, tiling),
                             .block = .required,
                             .min_blocks = 1,
-                            .KernelAbi = gemm.Sm89Glu,
+                            .KernelAbi = gemm.Sm89Glu(.mxfp8),
                             .launch = tiledLaunch(.mxfp8, tiling),
                         }};
                     }
