@@ -46,7 +46,12 @@ pub fn Mapped(comptime options: Options, comptime size: Size, comptime row_map: 
         const quantized = configurations.isFp8(options.output);
         const scale_format: fp8.ScaleFormat =
             if (options.output == .fp8_blockwise_e8m0 or options.output == .fp8_rowwise_e8m0 or options.output == .mxfp8) .e8m0 else .f32;
-        const ScaleOutput = [*]allowzero addrspace(.global) fp8.Scale(scale_format);
+        const ScalePtr = switch (options.output) {
+            .bf16, .f32 => [*]allowzero addrspace(.global) u8,
+            .fp8_tensorwise => [*]addrspace(.global) const f32,
+            .fp8_rowwise, .fp8_blockwise => [*]addrspace(.global) f32,
+            .fp8_rowwise_e8m0, .fp8_blockwise_e8m0, .mxfp8 => [*]addrspace(.global) u8,
+        };
         const weight_element: Element = if (options.weight == .f32) .f32 else .bf16;
         const residual_element: Element = if (options.residual == .f32) .f32 else .bf16;
         /// A work item with at most two chunks loads its values of `w` and `r` together with its
@@ -190,7 +195,7 @@ pub fn Mapped(comptime options: Options, comptime size: Size, comptime row_map: 
         const Operands = struct {
             y: Output,
             y_stride: u32,
-            y_scales: ScaleOutput,
+            y_scales: ScalePtr,
             y_scale_stride: u32,
             rows: u32,
             width: u32,
@@ -253,7 +258,7 @@ pub fn Mapped(comptime options: Options, comptime size: Size, comptime row_map: 
 
             execute(x, x_stride, w, w_stride, batch, @ptrFromInt(0), 0, 0, y, y_stride, y_scales, y_scale_stride, rows, width, a, epsilon, cu_seqlens);
         }
-        inline fn execute(x: Input, x_stride: u32, w: OptionalInput, w_stride: u32, w_group_rows: u32, r: OptionalInput, r_stride: u32, r_group_rows: u32, y: Output, y_stride: u32, y_scales: ScaleOutput, y_scale_stride: u32, rows: u32, width: u32, a: f32, epsilon: f32, cu_seqlens: [*]allowzero addrspace(.global) const u32) void {
+        inline fn execute(x: Input, x_stride: u32, w: OptionalInput, w_stride: u32, w_group_rows: u32, r: OptionalInput, r_stride: u32, r_group_rows: u32, y: Output, y_stride: u32, y_scales: ScalePtr, y_scale_stride: u32, rows: u32, width: u32, a: f32, epsilon: f32, cu_seqlens: [*]allowzero addrspace(.global) const u32) void {
             @setEvalBranchQuota(60_000);
             const row = @workGroupId(0) * @workGroupSize(1) + @workItemId(1);
             const position = positionOf(row, rows, width);
@@ -435,7 +440,7 @@ pub fn Mapped(comptime options: Options, comptime size: Size, comptime row_map: 
             a: f32,
             factors: Factors,
             codes: [*]addrspace(.global) fp8.Codes,
-            y_scales: ScaleOutput,
+            y_scales: ScalePtr,
             y_scale_stride: u32,
         ) void {
             comptime std.debug.assert(slots % 2 == 0 and slots <= chunks_per_scale_group);
@@ -531,7 +536,7 @@ pub fn Mapped(comptime options: Options, comptime size: Size, comptime row_map: 
             a: f32,
             factors: Factors,
             codes: [*]addrspace(.global) fp8.Codes,
-            row_scale: ScaleOutput,
+            row_scale: ScalePtr,
             in_rows: bool,
         ) void {
             var results: [slots]Packed(.bf16) = undefined;

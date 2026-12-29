@@ -1,47 +1,61 @@
 const ops = @import("device_module.zig");
 const std = @import("std");
 const kernel_abi = @import("kernel_abi.zig");
-pub const RmsNorm = struct {
-    x: kernel_abi.Read(@Vector(4, u32)),
-    x_stride: u32,
-    w: kernel_abi.OptionalRead(@Vector(4, u32)),
-    w_stride: u32,
-    w_group_rows: u32,
-    r: kernel_abi.OptionalRead(@Vector(4, u32)),
-    r_stride: u32,
-    r_group_rows: u32,
-    y: kernel_abi.Write(@Vector(4, u32)),
-    y_stride: u32,
-    y_scales: kernel_abi.KeyedOptionalWrite,
-    y_scale_stride: u32,
-    rows: u32,
-    width: u32,
-    a: f32,
-    eps: f32,
-};
-pub const RmsNormVarlen = struct {
-    x: kernel_abi.Read(@Vector(4, u32)),
-    x_stride: u32,
-    w: kernel_abi.OptionalRead(@Vector(4, u32)),
-    w_stride: u32,
-    cu_seqlens: kernel_abi.Read(u32),
-    batch: u32,
-    y: kernel_abi.Write(@Vector(4, u32)),
-    y_stride: u32,
-    y_scales: kernel_abi.KeyedOptionalWrite,
-    y_scale_stride: u32,
-    rows: u32,
-    width: u32,
-    a: f32,
-    eps: f32,
-};
+fn RmsNormScalePtr(comptime output: rms_norm.Output) type {
+    return switch (output) {
+        .bf16, .f32 => [*]allowzero u8,
+        .fp8_tensorwise => [*]const f32,
+        .fp8_rowwise, .fp8_blockwise => [*]f32,
+        .fp8_rowwise_e8m0, .fp8_blockwise_e8m0, .mxfp8 => [*]u8,
+    };
+}
+pub fn RmsNorm(comptime opts: rms_norm.Options) type {
+    return struct {
+        x: [*]const @Vector(4, u32),
+        x_stride: u32,
+        w: if (opts.weight == .none) [*]allowzero const @Vector(4, u32) else [*]const @Vector(4, u32),
+        w_stride: u32,
+        w_group_rows: u32,
+        r: if (opts.residual == .none) [*]allowzero const @Vector(4, u32) else [*]const @Vector(4, u32),
+        r_stride: u32,
+        r_group_rows: u32,
+        y: [*]@Vector(4, u32),
+        y_stride: u32,
+        y_scales: RmsNormScalePtr(opts.output),
+        y_scale_stride: u32,
+        rows: u32,
+        width: u32,
+        a: f32,
+        eps: f32,
+    };
+}
+pub const RmsNormHost = kernel_abi.HostArgs(RmsNorm(.{}));
+pub fn RmsNormVarlen(comptime opts: rms_norm.Options) type {
+    return struct {
+        x: [*]const @Vector(4, u32),
+        x_stride: u32,
+        w: [*]const @Vector(4, u32),
+        w_stride: u32,
+        cu_seqlens: [*]const u32,
+        batch: u32,
+        y: [*]@Vector(4, u32),
+        y_stride: u32,
+        y_scales: RmsNormScalePtr(opts.output),
+        y_scale_stride: u32,
+        rows: u32,
+        width: u32,
+        a: f32,
+        eps: f32,
+    };
+}
+pub const RmsNormVarlenHost = kernel_abi.HostArgs(RmsNormVarlen(.{}));
 pub const QkRope = struct {
-    z: kernel_abi.Read(@Vector(4, u32)),
-    q: kernel_abi.Write(@Vector(4, u32)),
-    kv: kernel_abi.Write(@Vector(4, u32)),
-    qk_scales: kernel_abi.Read(u16),
+    z: [*]const @Vector(4, u32),
+    q: [*]@Vector(4, u32),
+    kv: [*]@Vector(4, u32),
+    qk_scales: [*]const u16,
     scales_bf16: u32,
-    rope: kernel_abi.Read(f32),
+    rope: [*]const f32,
     rows: u32,
     attn_dim: u32,
     rope_width: u32,
@@ -176,10 +190,6 @@ pub const rms_norm = struct {
     pub fn Key(comptime options: Options, comptime size: Size) type {
         return struct {
             pub const symbol = kernelName(options, size);
-            pub const Element = switch (options.output) {
-                .fp8_blockwise_e8m0, .fp8_rowwise_e8m0, .mxfp8 => u8,
-                else => f32,
-            };
             pub fn Body(comptime pkg: type) type {
                 return struct {
                     pub const run = pkg.rms_norm.RmsNorm(options, size).kernel;
@@ -216,7 +226,7 @@ pub const rms_norm = struct {
                 .Key = Key(options, size),
                 .block = .maximum,
                 .max_registers = if (ops.sm >= 100) size.max_registers else null,
-                .KernelAbi = RmsNorm,
+                .KernelAbi = RmsNorm(options),
                 .launch = .{
                     .threads = size.threads,
                     .max_width = size.maxWidth(),
@@ -258,10 +268,6 @@ pub const rms_norm_varlen = struct {
     pub fn Key(comptime options: dense.Options, comptime size: dense.Size) type {
         return struct {
             pub const symbol = kernelName(options, size);
-            pub const Element = switch (options.output) {
-                .fp8_blockwise_e8m0, .fp8_rowwise_e8m0, .mxfp8 => u8,
-                else => f32,
-            };
             pub fn Body(comptime pkg: type) type {
                 return struct {
                     pub const run = pkg.rms_norm.Mapped(options, size, .varlen).varlenKernel;
@@ -282,7 +288,7 @@ pub const rms_norm_varlen = struct {
                 .Key = Key(options, size),
                 .block = .maximum,
                 .max_registers = if (ops.sm >= 100) size.max_registers else null,
-                .KernelAbi = RmsNormVarlen,
+                .KernelAbi = RmsNormVarlen(options),
                 .launch = .{
                     .threads = size.threads,
                     .max_width = size.maxWidth(),

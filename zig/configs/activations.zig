@@ -1,23 +1,26 @@
 const ops = @import("device_module.zig");
 const std = @import("std");
 const kernel_abi = @import("kernel_abi.zig");
-pub const GluBlock = struct {
-    z: kernel_abi.Read(@Vector(4, u32)),
-    codes: kernel_abi.Write(@Vector(4, u32)),
-    scales: kernel_abi.KeyedWrite,
-    rows: u32,
-    padded: u32,
-    hidden: u32,
-    zero_pad: u32,
-    scale_width: u32,
-    z_row_stride: u32,
-    z_hi_offset: u64,
-    gate_first: u32,
-    limit: f32,
-};
+pub fn GluBlock(comptime Scale: type) type {
+    return struct {
+        z: [*]const @Vector(4, u32),
+        codes: [*]@Vector(4, u32),
+        scales: [*]Scale,
+        rows: u32,
+        padded: u32,
+        hidden: u32,
+        zero_pad: u32,
+        scale_width: u32,
+        z_row_stride: u32,
+        z_hi_offset: u64,
+        gate_first: u32,
+        limit: f32,
+    };
+}
+pub const GluBlockHost = kernel_abi.HostArgs(GluBlock(u8));
 pub const GluRow = struct {
-    z: kernel_abi.Read(@Vector(4, u32)),
-    out: kernel_abi.Write(@Vector(4, u32)),
+    z: [*]const @Vector(4, u32),
+    out: [*]@Vector(4, u32),
     rows: u32,
     padded: u32,
     hidden: u32,
@@ -27,9 +30,9 @@ pub const GluRow = struct {
     limit: f32,
 };
 pub const GluRowQuant = struct {
-    z: kernel_abi.Read(@Vector(4, u32)),
-    codes: kernel_abi.Write(@Vector(4, u32)),
-    scales: kernel_abi.Write(f32),
+    z: [*]const @Vector(4, u32),
+    codes: [*]@Vector(4, u32),
+    scales: [*]f32,
     padded: u32,
     hidden: u32,
     z_row_stride: u32,
@@ -38,26 +41,26 @@ pub const GluRowQuant = struct {
     limit: f32,
 };
 pub const GluBackward = struct {
-    dh: kernel_abi.Read(u32),
-    z: kernel_abi.Read(u32),
-    dz: kernel_abi.Write(u32),
-    dz_q: kernel_abi.OptionalWrite(u16),
-    s_dz: kernel_abi.OptionalWrite(u8),
-    h: kernel_abi.OptionalWrite(u32),
+    dh: [*]const u32,
+    z: [*]const u32,
+    dz: [*]u32,
+    dz_q: [*]allowzero u16,
+    s_dz: [*]allowzero u8,
+    h: [*]allowzero u32,
     rows: u32,
     hidden: u32,
     gate_first: u32,
     limit: f32,
 };
 pub const GluOperands = struct {
-    dh: kernel_abi.Read(u32),
-    z: kernel_abi.Read(u32),
-    dz_rw: kernel_abi.Write(u16),
-    s_dz_rw: kernel_abi.Write(u8),
-    dz_cw: kernel_abi.Write(u16),
-    s_dz_cw: kernel_abi.Write(u8),
-    h_cw: kernel_abi.Write(u16),
-    s_h_cw: kernel_abi.Write(u8),
+    dh: [*]const u32,
+    z: [*]const u32,
+    dz_rw: [*]u16,
+    s_dz_rw: [*]u8,
+    dz_cw: [*]u16,
+    s_dz_cw: [*]u8,
+    h_cw: [*]u16,
+    s_h_cw: [*]u8,
     rows: u32,
     hidden: u32,
     padded: u32,
@@ -94,7 +97,6 @@ pub const glu_quantize = struct {
     pub fn Key(comptime format: Format, comptime activation: Activation) type {
         return struct {
             pub const symbol = kernelName(format, activation);
-            pub const Element = if (format == .block128_f32) f32 else u8;
             pub fn Body(comptime pkg: type) type {
                 const impl = pkg.glu_quantize;
                 return struct {
@@ -145,7 +147,8 @@ pub const glu_quantize = struct {
                     .Key = Key(format, activation),
                     .block = .required,
                     .KernelAbi = switch (format) {
-                        .mxfp8, .block128_e8m0, .block128_f32 => GluBlock,
+                        .mxfp8, .block128_e8m0 => GluBlock(u8),
+                        .block128_f32 => GluBlock(f32),
                         .rowwise => GluRow,
                         .rowwise_one_pass_narrow, .rowwise_one_pass_mid, .rowwise_one_pass => GluRowQuant,
                     },

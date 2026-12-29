@@ -820,7 +820,7 @@ test "each device kernel has one typed slot, matching contract, and matching lau
         for (m.kernels) |k| {
             const s = dm.slot(k.Key);
             if (@backingInt(s) != id) @compileError("typed slot ID mismatch");
-            if (dm.KernelAbiOf(@TypeOf(s)) != k.KernelAbi) @compileError("typed slot contract mismatch");
+            if (dm.HostArgsOf(@TypeOf(s)) != configs.kernel_abi.HostArgs(k.KernelAbi)) @compileError("typed slot host ABI mismatch");
             if (kernels[id].module_idx != mi) @compileError("slot module index mismatch");
             if (!std.mem.eql(u8, k.Key.symbol, kernels[id].name)) @compileError("slot symbol mismatch");
             if (!std.meta.eql(k.launch, kernels[id].launch)) @compileError("slot launch metadata mismatch");
@@ -895,4 +895,40 @@ test "reference cache keys are deterministic and invalidate on comparison-extent
     const after = try key(moe.grouped_gemm_bf16_gated, name, change, std.testing.allocator);
     try std.testing.expectEqualStrings(&prior, &repeat);
     try std.testing.expect(!std.mem.eql(u8, &prior, &after));
+}
+
+test "kernel_abi projects native Zig pointers and unifies polymorphic host slots" {
+    const ka = configs.kernel_abi;
+    const dm = configs.device_module;
+    const ew = configs.elementwise;
+    const norm = configs.norm;
+    const quant = configs.quantize;
+
+    // Polymorphic specializations share one canonical HostArgs and Slots enum.
+    try std.testing.expect(ka.HostArgs(ew.Randn(f32)) == ka.HostArgs(ew.Randn(u16)));
+    try std.testing.expect(ka.HostArgs(ew.Randn(u8)) == ew.RandnHost);
+    try std.testing.expect(dm.Slots(ew.Randn(f32)) == dm.Slots(ew.Randn(u8)));
+    try std.testing.expect(dm.Slots(ew.Randn(f32)) == dm.Slots(ew.RandnHost));
+    try std.testing.expect(dm.Slots(quant.QuantizeColumn(u32, false)) == dm.Slots(quant.QuantizeColumn(u32, true)));
+
+    // Bidirectional RmsNorm.y_scales preserves const, allowzero, and element type on device.
+    const bf16_scales = @typeInfo(@FieldType(ka.DeviceParams(norm.RmsNorm(.{ .output = .bf16 })), "y_scales")).pointer;
+    try std.testing.expect(bf16_scales.attrs.@"allowzero");
+    try std.testing.expectEqual(u8, bf16_scales.child);
+
+    const tw_scales = @typeInfo(@FieldType(ka.DeviceParams(norm.RmsNorm(.{ .output = .fp8_tensorwise })), "y_scales")).pointer;
+    try std.testing.expect(!tw_scales.attrs.@"allowzero");
+    try std.testing.expect(tw_scales.attrs.@"const");
+    try std.testing.expectEqual(f32, tw_scales.child);
+
+    const mx_scales = @typeInfo(@FieldType(ka.DeviceParams(norm.RmsNorm(.{ .output = .mxfp8 })), "y_scales")).pointer;
+    try std.testing.expect(!mx_scales.attrs.@"allowzero");
+    try std.testing.expect(!mx_scales.attrs.@"const");
+    try std.testing.expectEqual(u8, mx_scales.child);
+
+    // QuantizeColumn specializes row_codes nullability cleanly by dual mode.
+    const col_only = @typeInfo(@FieldType(ka.DeviceParams(quant.QuantizeColumn(u32, false)), "row_codes")).pointer;
+    const dual = @typeInfo(@FieldType(ka.DeviceParams(quant.QuantizeColumn(u32, true)), "row_codes")).pointer;
+    try std.testing.expect(col_only.attrs.@"allowzero");
+    try std.testing.expect(!dual.attrs.@"allowzero");
 }

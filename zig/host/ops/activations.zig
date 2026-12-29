@@ -53,7 +53,7 @@ pub const selection = struct {
     };
 
     pub const GluQuantizeKernel = union(enum) {
-        block: dt.Slots(configs.activations.GluBlock),
+        block: dt.Slots(configs.activations.GluBlockHost),
         row: dt.Slots(configs.activations.GluRow),
         row_quant: dt.Slots(configs.activations.GluRowQuant),
 
@@ -83,7 +83,7 @@ pub const selection = struct {
         workspace_bytes: u64 = 0,
     };
 
-    fn gluBlockKernel(comptime format: configs.activations.glu_quantize.Format, act: GluActivation) dt.Slots(configs.activations.GluBlock) {
+    fn gluBlockKernel(comptime format: configs.activations.glu_quantize.Format, act: GluActivation) dt.Slots(configs.activations.GluBlockHost) {
         return switch (act) {
             inline else => |a| dt.slot(configs.activations.glu_quantize.Key(format, @field(configs.activations.glu_quantize.Activation, @tagName(a)))),
         };

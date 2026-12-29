@@ -8,7 +8,7 @@ pub const selection = struct {
     pub const RandnDtype = configs.elementwise.randn.Dtype;
 
     pub const RandnPlan = struct {
-        kernel: device_table.Slots(configs.elementwise.Randn),
+        kernel: device_table.Slots(configs.elementwise.RandnHost),
         launch: device_table.LaunchConfig,
     };
 

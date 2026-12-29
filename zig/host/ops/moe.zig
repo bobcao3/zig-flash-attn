@@ -64,13 +64,13 @@ pub const selection = struct {
         return error.UnsupportedActivation;
     }
 
-    fn RouterPlan(comptime Abi: type) type {
+    fn RouterPlan(comptime Slot: type) type {
         return struct {
-            kernel: dt.Slots(Abi),
+            kernel: Slot,
             launch: dt.LaunchConfig,
         };
     }
-    fn routerPlan(dev: dt.DeviceInfo, kernel: anytype, blocks: u64) !RouterPlan(ops.KernelAbiOf(@TypeOf(kernel))) {
+    fn routerPlan(dev: dt.DeviceInfo, kernel: anytype, blocks: u64) !RouterPlan(@TypeOf(kernel)) {
         const gen = dev.smGen() orelse return error.UnsupportedArch;
         if (blocks > std.math.maxInt(i32)) return error.GridDimOverflow;
         return .{
@@ -83,7 +83,7 @@ pub const selection = struct {
         };
     }
 
-    pub fn selectExperts(dev: dt.DeviceInfo, tokens: u64, experts: u64, mode: router.ScoreMode, grouped: bool) !RouterPlan(configs.moe.SelectExperts) {
+    pub fn selectExperts(dev: dt.DeviceInfo, tokens: u64, experts: u64, mode: router.ScoreMode, grouped: bool) !RouterPlan(dt.Slots(configs.moe.SelectExperts)) {
         inline for (router.policies) |policy| {
             if (mode == policy.mode and grouped == policy.grouped) {
                 const blocks = if (!grouped and experts <= 32) dt.ceilDiv(tokens, router.select_threads / 32) else tokens;
@@ -94,7 +94,7 @@ pub const selection = struct {
     }
 
     pub const SortPlan = struct {
-        steps: [3]RouterPlan(configs.moe.SortRouting) = undefined,
+        steps: [3]RouterPlan(dt.Slots(configs.moe.SortRouting)) = undefined,
         len: usize = 0,
     };
 

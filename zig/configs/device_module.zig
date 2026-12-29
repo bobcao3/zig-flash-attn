@@ -161,21 +161,36 @@ pub fn validate(comptime ms: []const DeviceModule) void {
 
 pub const modules = catalog.modules;
 
-/// The enum values are global kernel IDs. A slot can only name an entry
-/// whose physical parameter ABI matches P, even when symbols repeat across cubins.
-pub fn Slots(comptime P: type) type {
+const total_kernels: usize = blk: {
+    var n: usize = 0;
+    for (modules) |m| n += m.kernels.len;
+    break :blk n;
+};
+
+const kernel_host_abis: [total_kernels]type = blk: {
+    @setEvalBranchQuota(40_000_000);
+    var out: [total_kernels]type = undefined;
+    var i: usize = 0;
+    for (modules) |m| for (m.kernels) |k| {
+        out[i] = kernel_abi.HostArgs(k.KernelAbi);
+        i += 1;
+    };
+    break :blk out;
+};
+
+fn SlotsForHost(comptime TargetHost: type) type {
     comptime {
         @setEvalBranchQuota(4_000_000);
         var count: usize = 0;
-        for (modules) |m| for (m.kernels) |k| {
-            if (k.KernelAbi == P) count += 1;
-        };
+        for (kernel_host_abis) |H| {
+            if (H == TargetHost) count += 1;
+        }
         var names: [count][]const u8 = undefined;
         var values: [count]u16 = undefined;
         var i: usize = 0;
         var id: u16 = 0;
         for (modules) |m| for (m.kernels) |k| {
-            if (k.KernelAbi == P) {
+            if (kernel_host_abis[id] == TargetHost) {
                 names[i] = m.name ++ "." ++ k.Key.symbol;
                 values[i] = id;
                 i += 1;
@@ -186,6 +201,13 @@ pub fn Slots(comptime P: type) type {
     }
 }
 
+/// The enum values are global kernel IDs. A slot can only name an entry
+/// whose host parameter ABI matches P, even when symbols repeat across cubins
+/// or specializations differ in device pointer element types.
+pub fn Slots(comptime P: type) type {
+    return SlotsForHost(kernel_abi.HostArgs(P));
+}
+
 pub fn byId(comptime id: u16) KernelSpec {
     var base: usize = 0;
     for (modules) |m| {
@@ -194,11 +216,11 @@ pub fn byId(comptime id: u16) KernelSpec {
     }
     unreachable;
 }
-pub fn KernelAbiOf(comptime S: type) type {
+pub fn HostArgsOf(comptime S: type) type {
     comptime {
-        const P = byId(@backingInt(std.enums.values(S)[0])).KernelAbi;
-        if (S != Slots(P)) @compileError("invalid kernel slot");
-        return P;
+        const H = kernel_abi.HostArgs(byId(@backingInt(std.enums.values(S)[0])).KernelAbi);
+        if (S != SlotsForHost(H)) @compileError("invalid kernel slot");
+        return H;
     }
 }
 fn index(comptime Key: type) u16 {

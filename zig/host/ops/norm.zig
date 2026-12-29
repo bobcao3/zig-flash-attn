@@ -28,7 +28,7 @@ pub const selection = struct {
     };
 
     pub const RmsNormPlan = struct {
-        kernel: dt.Slots(configs.norm.RmsNorm),
+        kernel: dt.Slots(configs.norm.RmsNormHost),
         instance_idx: u16,
         chunks_per_thread: u32,
         launch: dt.LaunchConfig,
@@ -42,10 +42,10 @@ pub const selection = struct {
         break :blk m;
     };
 
-    /// Comptime lookup table verifying every `norm_config` kernel exists in `ops_kernels`.
-    const kernel_table: [instances.len][max_sizes]?dt.Slots(configs.norm.RmsNorm) = blk: {
+    /// Comptime lookup table verifying every `norm_config` kernel exists in `device_kernels`.
+    const kernel_table: [instances.len][max_sizes]?dt.Slots(configs.norm.RmsNormHost) = blk: {
         @setEvalBranchQuota(2_000_000);
-        var table: [instances.len][max_sizes]?dt.Slots(configs.norm.RmsNorm) = @splat(@splat(null));
+        var table: [instances.len][max_sizes]?dt.Slots(configs.norm.RmsNormHost) = @splat(@splat(null));
         for (instances, 0..) |opts, i_idx| {
             const opts_sizes = sizesOf(opts);
             for (opts_sizes, 0..) |size, s_idx| {
@@ -64,7 +64,7 @@ pub const selection = struct {
         break :blk total;
     };
 
-    pub fn lookupKernel(instance_idx: u16, size_idx: usize) dt.Slots(configs.norm.RmsNorm) {
+    pub fn lookupKernel(instance_idx: u16, size_idx: usize) dt.Slots(configs.norm.RmsNormHost) {
         return kernel_table[instance_idx][size_idx].?;
     }
 
@@ -238,7 +238,7 @@ pub const selection = struct {
     }
 
     pub const RmsNormVarlenPlan = struct {
-        kernel: dt.Slots(configs.norm.RmsNormVarlen),
+        kernel: dt.Slots(configs.norm.RmsNormVarlenHost),
         instance_idx: u16,
         chunks_per_thread: u32,
         launch: dt.LaunchConfig,
@@ -748,7 +748,7 @@ fn resolveBroadcast(
     return error.ShapeMismatch;
 }
 
-const NormExec = union(enum) { packed_rows: host.Launch(configs.norm.RmsNormVarlen), dense: host.Launch(configs.norm.RmsNorm) };
+const NormExec = union(enum) { packed_rows: host.Launch(configs.norm.RmsNormVarlenHost), dense: host.Launch(configs.norm.RmsNormHost) };
 fn planRms(env: host.PlanEnv, p: RmsNormArgs) !?NormExec {
     const x_dl = p.x.dl;
     if (!x_dl.isCuda()) return error.ExpectedCudaTensor;

@@ -18,7 +18,7 @@ pub const Context = *const opaque {
     pub fn workspace(ctx: Context) WorkspaceSlice {
         return ctx.state().env.workspace;
     }
-    pub fn launch(ctx: Context, k: anytype, config: dt.LaunchConfig, args: cfg.kernel_abi.HostArgs(cfg.device_module.KernelAbiOf(@TypeOf(k)))) !void {
+    pub fn launch(ctx: Context, k: anytype, config: dt.LaunchConfig, args: cfg.device_module.HostArgsOf(@TypeOf(k))) !void {
         const func: driver.Function(@TypeOf(args)) = .{ .raw = try registry.getFunction(ctx.device().device_id, @backingInt(k), config.shared_bytes) };
         try func.launch(config, ctx.state().stream, args);
     }

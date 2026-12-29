@@ -10,7 +10,7 @@ pub const commitGroup = nvptx.cp_async_bulk.commitGroup;
 pub const waitGroup = nvptx.cp_async_bulk.waitGroup;
 
 /// A kernel receives a tensor map by value.
-pub const TensorMap = @import("configs").ops.TensorMap;
+pub const TensorMap = @import("configs").kernel_abi.TensorMap;
 
 /// An opaque L2 eviction policy from `createpolicy` (PTX ISA 9.7.10.21).
 pub const CachePolicy = nvptx.cache.CachePolicy;

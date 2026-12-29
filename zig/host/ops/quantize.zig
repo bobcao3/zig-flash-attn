@@ -44,8 +44,8 @@ pub const selection = struct {
     pub const block128_tile: u64 = 128;
 
     pub const Mxfp8Kernel = union(enum) {
-        block: dt.Slots(configs.quantize.QuantizeBlock),
-        column: dt.Slots(configs.quantize.QuantizeColumn),
+        block: dt.Slots(configs.quantize.QuantizeBlockHost),
+        column: dt.Slots(configs.quantize.QuantizeColumnHost),
 
         pub fn id(self: Mxfp8Kernel) u16 {
             return switch (self) {
@@ -68,9 +68,9 @@ pub const selection = struct {
 
     pub const Fp8Kernel = union(enum) {
         tensor: dt.Slots(configs.quantize.QuantizeTensor),
-        linear: dt.Slots(configs.quantize.QuantizeLinear),
-        block: dt.Slots(configs.quantize.QuantizeBlock),
-        tile: dt.Slots(configs.quantize.QuantizeTile),
+        linear: dt.Slots(configs.quantize.QuantizeLinearHost),
+        block: dt.Slots(configs.quantize.QuantizeBlockHost),
+        tile: dt.Slots(configs.quantize.QuantizeTileHost),
         row: dt.Slots(configs.quantize.QuantizeRow),
         held: dt.Slots(configs.quantize.QuantizeHeld),
 

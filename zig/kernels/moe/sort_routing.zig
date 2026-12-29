@@ -1,7 +1,7 @@
 const std = @import("std");
 const nv = std.nvptx;
 const hw = @import("hw_base");
-const cfg = @import("configs").ops.router;
+const cfg = @import("configs").moe.router;
 const threads = cfg.tile;
 const max_e = cfg.max_experts;
 const Out = [*]addrspace(.global) u32;

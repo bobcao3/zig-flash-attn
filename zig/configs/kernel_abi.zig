@@ -1,36 +1,20 @@
 //! Physical CUDA parameter types. Field order is the driver argument order.
+//! Config structs declare plain Zig pointers (`[*]const T`, `[*]T`, `[*]allowzero const T`,
+//! `[*]allowzero T`), scalars, and `TensorMap`. On the host, `HostArgs` projects pointers to
+//! `u64`; on NVPTX, `DeviceParams` attaches `.addrspace = .global` via `@Pointer`.
 const std = @import("std");
+const builtin = @import("builtin");
+
 pub const TensorMap = extern struct { bytes: [128]u8 align(64) = @splat(0) };
 pub const max_arguments = 48;
 
-fn Pointer(comptime Child: type, comptime read: bool, comptime optional: bool) type {
-    return struct {
-        pub fn DevicePointer(comptime key: anytype) type {
-            const T = if (Child == void) key.Element else Child;
-            return if (optional)
-                (if (read) [*]allowzero addrspace(.global) const T else [*]allowzero addrspace(.global) T)
-            else if (read) [*]addrspace(.global) const T else [*]addrspace(.global) T;
-        }
-    };
-}
-pub fn Read(comptime T: type) type {
-    return Pointer(T, true, false);
-}
-pub fn Write(comptime T: type) type {
-    return Pointer(T, false, false);
-}
-pub fn OptionalRead(comptime T: type) type {
-    return Pointer(T, true, true);
-}
-pub fn OptionalWrite(comptime T: type) type {
-    return Pointer(T, false, true);
-}
-pub const KeyedRead = Read(void);
-pub const KeyedWrite = Write(void);
-pub const KeyedOptionalWrite = OptionalWrite(void);
+const is_nvptx = builtin.cpu.arch.isNvptx();
 
-pub fn validate(comptime C: type) void {
-    const info = @typeInfo(C).@"struct";
+pub fn validate(comptime P: type) void {
+    const info = switch (@typeInfo(P)) {
+        .@"struct" => |s| s,
+        else => @compileError("kernel ABI must be a struct"),
+    };
     if (info.field_names.len > max_arguments) @compileError("too many kernel parameters");
     for (info.field_names, info.field_types) |name, T| {
         for ([_][]const u8{ "activation", "epilogue", "glu_activation", "scale_format", "score_mode" }) |bad| {
@@ -38,38 +22,79 @@ pub fn validate(comptime C: type) void {
         }
         switch (@typeInfo(T)) {
             .int, .float => {},
-            .@"struct" => if (T != TensorMap and !@hasDecl(T, "DevicePointer")) @compileError("invalid kernel ABI marker"),
-            else => @compileError("invalid kernel ABI type"),
+            .@"struct" => if (T != TensorMap) @compileError("invalid kernel ABI struct: " ++ name),
+            .pointer => |p| {
+                if (p.size != .many) @compileError("kernel ABI pointer must be many-item ([*]T): " ++ name);
+                if (p.attrs.@"volatile") @compileError("volatile kernel ABI pointer: " ++ name);
+                if (p.sentinel_ptr != null) @compileError("sentinel kernel ABI pointer: " ++ name);
+                if (p.child == anyopaque) @compileError("opaque kernel ABI pointer: " ++ name);
+                if (p.attrs.@"addrspace" != null and p.attrs.@"addrspace" != .generic) {
+                    @compileError("kernel ABI pointer must use default address space: " ++ name);
+                }
+            },
+            else => @compileError("invalid kernel ABI type: " ++ name),
         }
     }
 }
-const View = enum { host, device, body };
-fn project(comptime C: type, comptime key: anytype, comptime view: View) type {
+
+fn CanonicalHost(comptime names: []const []const u8, comptime types: []const type) type {
+    return @Struct(.auto, null, names, types, &@splat(.{}));
+}
+
+fn deviceFieldType(comptime T: type) type {
+    return switch (@typeInfo(T)) {
+        .pointer => |p| blk: {
+            var attrs = p.attrs;
+            if (is_nvptx) attrs.@"addrspace" = .global;
+            break :blk @Pointer(p.size, attrs, p.child, null);
+        },
+        else => T,
+    };
+}
+
+pub fn HostArgs(comptime P: type) type {
     comptime {
-        const fields = @typeInfo(C).@"struct";
-        var types: [fields.field_names.len]type = undefined;
-        for (fields.field_types, &types) |T, *out| {
-            out.* = if (T == TensorMap) (if (view == .body) *const TensorMap else TensorMap) else if (@typeInfo(T) == .@"struct") (if (view == .host) u64 else T.DevicePointer(key)) else T;
+        validate(P);
+        const info = @typeInfo(P).@"struct";
+        var types: [info.field_names.len]type = undefined;
+        for (info.field_types, &types) |T, *out| {
+            out.* = if (@typeInfo(T) == .pointer) u64 else T;
         }
-        return @Struct(.auto, null, fields.field_names, &types, &@splat(.{}));
+        const final_types = types;
+        return CanonicalHost(info.field_names, &final_types);
     }
 }
-pub fn HostArgs(comptime C: type) type {
-    return project(C, {}, .host);
+
+pub fn DeviceParams(comptime P: type) type {
+    comptime {
+        validate(P);
+        const info = @typeInfo(P).@"struct";
+        var types: [info.field_names.len]type = undefined;
+        for (info.field_types, &types) |T, *out| {
+            out.* = deviceFieldType(T);
+        }
+        return @Struct(.auto, null, info.field_names, &types, &@splat(.{}));
+    }
 }
-pub fn DeviceParams(comptime C: type, comptime key: anytype) type {
-    return project(C, key, .device);
-}
-pub fn BodyArgs(comptime C: type, comptime key: anytype) type {
-    return project(C, key, .body);
+
+pub fn BodyArgs(comptime P: type) type {
+    comptime {
+        validate(P);
+        const info = @typeInfo(P).@"struct";
+        var types: [info.field_names.len]type = undefined;
+        for (info.field_types, &types) |T, *out| {
+            out.* = if (T == TensorMap) *const TensorMap else deviceFieldType(T);
+        }
+        return @Struct(.auto, null, info.field_names, &types, &@splat(.{}));
+    }
 }
 
 // PTX ISA 5.1.6.1. Take addresses of the original kernel parameters before
 // constructing the body so TMA descriptors stay in parameter space.
-pub fn Entry(comptime C: type, comptime key: anytype, comptime options: std.lang.CallingConvention.NvptxKernelOptions, comptime Impl: type) type {
-    comptime validate(C);
+pub fn Entry(comptime P: type, comptime options: std.lang.CallingConvention.NvptxKernelOptions, comptime Impl: type) type {
+    comptime validate(P);
     return struct {
-        const fields = @typeInfo(DeviceParams(C, key)).@"struct";
+        const fields = @typeInfo(DeviceParams(P)).@"struct";
         fn Argument(comptime i: usize) type {
             return if (i < fields.field_types.len) fields.field_types[i] else void;
         }
@@ -144,7 +169,7 @@ pub fn Entry(comptime C: type, comptime key: anytype, comptime options: std.lang
                 if (comptime Argument(45) == TensorMap) &a45 else a45, if (comptime Argument(46) == TensorMap) &a46 else a46, if (comptime Argument(47) == TensorMap) &a47 else a47,
             };
 
-            var args: BodyArgs(C, key) = undefined;
+            var args: BodyArgs(P) = undefined;
             inline for (fields.field_names, 0..) |name, i| @field(args, name) = arguments[i];
             @call(.always_inline, Impl.run, .{args});
         }

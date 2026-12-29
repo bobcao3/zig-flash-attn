@@ -1,71 +1,83 @@
 const ops = @import("device_module.zig");
 const std = @import("std");
 const kernel_abi = @import("kernel_abi.zig");
-pub const QuantizeLinear = struct {
-    input: kernel_abi.Read(@Vector(4, u32)),
-    input_stride: u32,
-    codes: kernel_abi.Write(@Vector(2, u32)),
-    scales: kernel_abi.KeyedWrite,
-    scale_stride: u32,
-    rows: u32,
-    width: u32,
-};
+pub fn QuantizeLinear(comptime Scale: type) type {
+    return struct {
+        input: [*]const @Vector(4, u32),
+        input_stride: u32,
+        codes: [*]@Vector(2, u32),
+        scales: [*]Scale,
+        scale_stride: u32,
+        rows: u32,
+        width: u32,
+    };
+}
+pub const QuantizeLinearHost = kernel_abi.HostArgs(QuantizeLinear(u8));
 pub const QuantizeTensor = struct {
-    input: kernel_abi.Read(@Vector(4, u32)),
+    input: [*]const @Vector(4, u32),
     input_stride: u32,
-    codes: kernel_abi.Write(@Vector(2, u32)),
+    codes: [*]@Vector(2, u32),
     rows: u32,
     width: u32,
-    scale: kernel_abi.Write(f32),
+    scale: [*]f32,
     amax: u64,
 };
 pub const Amax = struct {
-    input: kernel_abi.Read(@Vector(4, u32)),
+    input: [*]const @Vector(4, u32),
     input_stride: u32,
     rows: u32,
     width: u32,
-    amax: kernel_abi.Write(u32),
+    amax: [*]u32,
 };
-pub const QuantizeBlock = struct {
-    input: kernel_abi.Read(@Vector(4, u32)),
-    codes: kernel_abi.Write(@Vector(4, u32)),
-    scales: kernel_abi.KeyedWrite,
-    rows: u32,
-    width: u32,
-    code_rows: u32,
-    code_width: u32,
-    scale_width: u32,
-};
-pub const QuantizeTile = struct {
-    input: kernel_abi.Read(@Vector(4, u32)),
-    codes: kernel_abi.Write(@Vector(4, u32)),
-    scales: kernel_abi.KeyedWrite,
-    width: u32,
-    scale_width: u32,
-};
+pub fn QuantizeBlock(comptime Scale: type) type {
+    return struct {
+        input: [*]const @Vector(4, u32),
+        codes: [*]@Vector(4, u32),
+        scales: [*]Scale,
+        rows: u32,
+        width: u32,
+        code_rows: u32,
+        code_width: u32,
+        scale_width: u32,
+    };
+}
+pub const QuantizeBlockHost = kernel_abi.HostArgs(QuantizeBlock(u8));
+pub fn QuantizeTile(comptime Scale: type) type {
+    return struct {
+        input: [*]const @Vector(4, u32),
+        codes: [*]@Vector(4, u32),
+        scales: [*]Scale,
+        width: u32,
+        scale_width: u32,
+    };
+}
+pub const QuantizeTileHost = kernel_abi.HostArgs(QuantizeTile(u8));
 pub const QuantizeRow = struct {
-    input: kernel_abi.Read(@Vector(4, u32)),
-    codes: kernel_abi.Write(@Vector(4, u32)),
-    scales: kernel_abi.Write(f32),
+    input: [*]const @Vector(4, u32),
+    codes: [*]@Vector(4, u32),
+    scales: [*]f32,
     rows: u32,
     width: u32,
 };
 pub const QuantizeHeld = struct {
-    input: kernel_abi.Read(@Vector(4, u32)),
-    codes: kernel_abi.Write(@Vector(4, u32)),
-    scales: kernel_abi.Write(f32),
+    input: [*]const @Vector(4, u32),
+    codes: [*]@Vector(4, u32),
+    scales: [*]f32,
     width: u32,
 };
-pub const QuantizeColumn = struct {
-    input: kernel_abi.KeyedRead,
-    row_codes: kernel_abi.OptionalWrite(u16),
-    row_scales: kernel_abi.OptionalWrite(u8),
-    col_codes: kernel_abi.Write(u16),
-    col_scales: kernel_abi.Write(u8),
-    rows: u32,
-    width: u32,
-    code_width: u32,
-};
+pub fn QuantizeColumn(comptime Elem: type, comptime dual: bool) type {
+    return struct {
+        input: [*]const Elem,
+        row_codes: if (dual) [*]u16 else [*]allowzero u16,
+        row_scales: if (dual) [*]u8 else [*]allowzero u8,
+        col_codes: [*]u16,
+        col_scales: [*]u8,
+        rows: u32,
+        width: u32,
+        code_width: u32,
+    };
+}
+pub const QuantizeColumnHost = kernel_abi.HostArgs(QuantizeColumn(u32, false));
 pub const quantize_fp8_linear = struct {
     pub const ScaleFormat = ops.ScaleFormat;
     pub const Element = enum { bf16, f32 };
@@ -81,7 +93,6 @@ pub const quantize_fp8_linear = struct {
     ) type {
         return struct {
             pub const symbol = kernelName(quantizer, element, format);
-            pub const Element = if (format == .f32) f32 else u8;
             pub fn Body(comptime pkg: type) type {
                 const impl = pkg.quantize_fp8_linear;
                 return struct {
@@ -128,7 +139,7 @@ pub const quantize_fp8_linear = struct {
                         .Key = Key(quantizer, element, format),
                         .block = .required,
                         .KernelAbi = switch (quantizer) {
-                            .block128, .tile128 => QuantizeLinear,
+                            .block128, .tile128 => QuantizeLinear(if (format == .f32) f32 else u8),
                             .tensorwise => QuantizeTensor,
                             .amax => Amax,
                         },
@@ -182,7 +193,6 @@ pub const quantize_fp8_swizzled = struct {
     ) type {
         return struct {
             pub const symbol = kernelName(quantizer, element, format);
-            pub const Element = if (quantizer == .mxfp8_col or quantizer == .mxfp8_dual) (if (element == .bf16) u32 else @Vector(2, u32)) else if (format == .f32) f32 else u8;
             pub fn Body(comptime pkg: type) type {
                 const impl = pkg.quantize_fp8_swizzled;
                 return struct {
@@ -261,9 +271,10 @@ pub const quantize_fp8_swizzled = struct {
                             else => null,
                         },
                         .KernelAbi = switch (quantizer) {
-                            .mxfp8, .block128 => QuantizeBlock,
-                            .mxfp8_col, .mxfp8_dual => QuantizeColumn,
-                            .tile128 => QuantizeTile,
+                            .mxfp8, .block128 => QuantizeBlock(if (format == .f32) f32 else u8),
+                            .mxfp8_col => QuantizeColumn(if (element == .bf16) u32 else @Vector(2, u32), false),
+                            .mxfp8_dual => QuantizeColumn(if (element == .bf16) u32 else @Vector(2, u32), true),
+                            .tile128 => QuantizeTile(if (format == .f32) f32 else u8),
                             .rowwise => QuantizeRow,
                             .rowwise_held, .rowwise_held_narrow, .rowwise_held_mid => QuantizeHeld,
                         },

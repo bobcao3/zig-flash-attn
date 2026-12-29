@@ -1045,7 +1045,6 @@ pub fn ColumnQuantizer(comptime element: Element, comptime rowwise: bool) type {
                         // Striped 4+4+4+4 cols/lane on sm_89: 128B contiguous LDG.E.NA.ENL2.128
                         // and 32B contiguous STG.E.EF.32 -> 100% L2 sector utilization.
                         var r_scales: [4]u8 = undefined;
-                        const row_codes_u32: [*]addrspace(.global) u32 = @ptrCast(@alignCast(row_codes));
                         inline for (0..4) |q| {
                             const col_q = col_base + @as(u32, q) * 32 + c16 * 4;
                             var v4: [4]f32 = @splat(0);
@@ -1062,6 +1061,7 @@ pub fn ColumnQuantizer(comptime element: Element, comptime rowwise: bool) type {
                                 const r_sc: fp8_swizzled.Scaling(.e8m0) = .init(fp8.maxNanOverLanes(amax4, 8));
                                 r_scales[q] = r_sc.scale;
                                 if (row < rows) {
+                                    const row_codes_u32: [*]addrspace(.global) u32 = @ptrCast(@alignCast(row_codes));
                                     nvptx.cache.store(
                                         .{ .operator = .cache_streaming },
                                         &row_codes_u32[(@as(u64, row) * code_width + col_q) / 4],
