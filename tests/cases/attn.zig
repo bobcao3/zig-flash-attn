@@ -4,7 +4,7 @@ const host = @import("host");
 const kc = @import("../kernel_case.zig");
 const ib = @import("../input_builder.zig");
 
-const attn = host.launch.attn;
+const attn = host.ops.attn;
 const Axis = kc.Axis;
 
 const attn_out_tol: kc.OutputTolerance = .{

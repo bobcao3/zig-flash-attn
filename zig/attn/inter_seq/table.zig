@@ -224,13 +224,11 @@ const Workspace = struct {
 const metadata_threads = 1024;
 const transpose_warps = 8;
 
-pub fn transposeVisibility(
-    visibility_bits: u64,
-    visibility_bits_t: u64,
-    count: u32,
-) callconv(.{ .nvptx_kernel = .{
-    .required_work_group_size = .{ .x = transpose_warps * 32 },
-} }) void {
+pub fn transposeVisibility(args_wire: anytype) void {
+    const visibility_bits = args_wire.visibility_bits;
+    const visibility_bits_t = args_wire.visibility_bits_t;
+    const count = args_wire.count;
+
     const words = wordsPerRow(count);
     const block = @workGroupId(0) * transpose_warps + thread.warp();
     if (block >= words * words) return;
@@ -619,24 +617,22 @@ pub fn TableKernel(comptime block_rows: []const u32, comptime summarize: bool) t
     return struct {
         var shared: TableBuilder.Shared addrspace(.shared) = undefined;
 
-        pub fn build(
-            cu_seqlens_q: u64,
-            cu_seqlens_k: u64,
-            cu_visible_k: u64,
-            visibility_bits: u64,
-            workspace: u64,
-            capacity: u32,
-            count: u32,
-            split_counters: u64,
-            split_counter_count: u32,
-            sequence_records: u64,
-            window_sizes: u64,
-            window_size_left: i32,
-            window_size_right: i32,
-            packing: u32,
-        ) callconv(.{ .nvptx_kernel = .{
-            .required_work_group_size = .{ .x = table_threads },
-        } }) void {
+        pub fn build(args_wire: anytype) void {
+            const cu_seqlens_q = args_wire.cu_seqlens_q;
+            const cu_seqlens_k = args_wire.cu_seqlens_k;
+            const cu_visible_k = args_wire.cu_visible_k;
+            const visibility_bits = args_wire.visibility_bits;
+            const workspace = args_wire.workspace;
+            const capacity = args_wire.capacity;
+            const count = args_wire.count;
+            const split_counters = args_wire.split_counters;
+            const split_counter_count = args_wire.split_counter_count;
+            const sequence_records = args_wire.sequence_records;
+            const window_sizes = args_wire.window_sizes;
+            const window_size_left = args_wire.window_size_left;
+            const window_size_right = args_wire.window_size_right;
+            const packing = args_wire.packing;
+
             if (comptime hw_base.arch.has_pdl) nvptx.griddepcontrol(.launch_dependents);
             const sequences: Sequences = .{
                 .cu_seqlens_q = @ptrFromInt(cu_seqlens_q),
@@ -681,17 +677,15 @@ pub fn TableKernel(comptime block_rows: []const u32, comptime summarize: bool) t
     };
 }
 
-pub fn countVisibleTokens(
-    visibility_bits: u64,
-    visibility_bits_t: u64,
-    cu_seqlens_q: u64,
-    cu_seqlens_k: u64,
-    cu_visible_k: u64,
-    cu_visible_q: u64,
-    count: u32,
-) callconv(.{ .nvptx_kernel = .{
-    .required_work_group_size = .{ .x = metadata_threads },
-} }) void {
+pub fn countVisibleTokens(args_wire: anytype) void {
+    const visibility_bits = args_wire.visibility_bits;
+    const visibility_bits_t = args_wire.visibility_bits_t;
+    const cu_seqlens_q = args_wire.cu_seqlens_q;
+    const cu_seqlens_k = args_wire.cu_seqlens_k;
+    const cu_visible_k = args_wire.cu_visible_k;
+    const cu_visible_q = args_wire.cu_visible_q;
+    const count = args_wire.count;
+
     const lengths: [2][*]addrspace(.global) const i32 = .{
         @ptrFromInt(cu_seqlens_k), @ptrFromInt(cu_seqlens_q),
     };

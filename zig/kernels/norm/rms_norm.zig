@@ -215,30 +215,42 @@ pub fn Mapped(comptime options: Options, comptime size: Size, comptime row_map: 
         /// up to 32 or a multiple of 32. Assumes that `@workGroupSize(0)` is a multiple of 16 for a
         /// blockwise FP8 output. The strides count elements. A pointer that the options do not use
         /// may be 0.
-        pub fn kernel(
-            x: Input,
-            x_stride: u32,
-            w: OptionalInput,
-            w_stride: u32,
-            w_group_rows: u32,
-            r: OptionalInput,
-            r_stride: u32,
-            r_group_rows: u32,
-            y: Output,
-            y_stride: u32,
-            y_scales: ScaleOutput,
-            y_scale_stride: u32,
-            rows: u32,
-            width: u32,
-            a: f32,
-            epsilon: f32,
-        ) callconv(.{ .nvptx_kernel = .{
-            .max_work_group_size = .{ .x = size.threads },
-            .max_registers_per_work_item = if (arch.sm >= 100) size.max_registers else null,
-        } }) void {
+        pub fn kernel(args_wire: anytype) void {
+            const x = args_wire.x;
+            const x_stride = args_wire.x_stride;
+            const w = args_wire.w;
+            const w_stride = args_wire.w_stride;
+            const w_group_rows = args_wire.w_group_rows;
+            const r = args_wire.r;
+            const r_stride = args_wire.r_stride;
+            const r_group_rows = args_wire.r_group_rows;
+            const y = args_wire.y;
+            const y_stride = args_wire.y_stride;
+            const y_scales = args_wire.y_scales;
+            const y_scale_stride = args_wire.y_scale_stride;
+            const rows = args_wire.rows;
+            const width = args_wire.width;
+            const a = args_wire.a;
+            const epsilon = args_wire.eps;
+
             execute(x, x_stride, w, w_stride, w_group_rows, r, r_stride, r_group_rows, y, y_stride, y_scales, y_scale_stride, rows, width, a, epsilon, @ptrFromInt(0));
         }
-        pub fn varlenKernel(x: Input, x_stride: u32, w: OptionalInput, w_stride: u32, cu_seqlens: [*]addrspace(.global) const u32, batch: u32, y: Output, y_stride: u32, y_scales: ScaleOutput, y_scale_stride: u32, rows: u32, width: u32, a: f32, epsilon: f32) callconv(.{ .nvptx_kernel = .{ .max_work_group_size = .{ .x = size.threads }, .max_registers_per_work_item = if (arch.sm >= 100) size.max_registers else null } }) void {
+        pub fn varlenKernel(args_wire: anytype) void {
+            const x = args_wire.x;
+            const x_stride = args_wire.x_stride;
+            const w = args_wire.w;
+            const w_stride = args_wire.w_stride;
+            const cu_seqlens = args_wire.cu_seqlens;
+            const batch = args_wire.batch;
+            const y = args_wire.y;
+            const y_stride = args_wire.y_stride;
+            const y_scales = args_wire.y_scales;
+            const y_scale_stride = args_wire.y_scale_stride;
+            const rows = args_wire.rows;
+            const width = args_wire.width;
+            const a = args_wire.a;
+            const epsilon = args_wire.eps;
+
             execute(x, x_stride, w, w_stride, batch, @ptrFromInt(0), 0, 0, y, y_stride, y_scales, y_scale_stride, rows, width, a, epsilon, cu_seqlens);
         }
         inline fn execute(x: Input, x_stride: u32, w: OptionalInput, w_stride: u32, w_group_rows: u32, r: OptionalInput, r_stride: u32, r_group_rows: u32, y: Output, y_stride: u32, y_scales: ScaleOutput, y_scale_stride: u32, rows: u32, width: u32, a: f32, epsilon: f32, cu_seqlens: [*]allowzero addrspace(.global) const u32) void {

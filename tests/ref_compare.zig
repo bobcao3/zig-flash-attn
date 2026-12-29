@@ -9,7 +9,7 @@
 
 const std = @import("std");
 const tl = @import("host").tensor_layout;
-const kc = @import("kernel_case.zig");
+const kc = @import("cases_index").kc;
 const hash_keys = @import("hash_keys.zig");
 
 pub const ElementType = tl.ElementType;

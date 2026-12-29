@@ -63,10 +63,6 @@ pub fn Decode(comptime tokens: u32) type {
 
         var ring: Ring addrspace(.shared) = undefined;
 
-        const kernel_convention: std.builtin.CallingConvention = .{ .nvptx_kernel = .{
-            .required_work_group_size = .{ .x = configurations.threads },
-        } };
-
         fn produce(
             map_w: *const tma.TensorMap,
             map_x: *const tma.TensorMap,
@@ -356,21 +352,21 @@ pub fn Decode(comptime tokens: u32) type {
 
         pub fn Kernel(comptime recipe: Recipe) type {
             return struct {
-                pub fn kernel(
-                    map_w: tma.TensorMap,
-                    map_x: tma.TensorMap,
-                    out: u64,
-                    bias: u64,
-                    residual: u64,
-                    scale_x: u64,
-                    scale_w: u64,
-                    partials: u64,
-                    m: u32,
-                    n: u32,
-                    padded_n: u32,
-                    k: u32,
-                    ctas: u32,
-                ) callconv(kernel_convention) void {
+                pub fn kernel(args_wire: anytype) void {
+                    const map_w = args_wire.map_w;
+                    const map_x = args_wire.map_x;
+                    const out = args_wire.out;
+                    const bias = args_wire.bias;
+                    const residual = args_wire.residual;
+                    const scale_x = args_wire.scale_x;
+                    const scale_w = args_wire.scale_w;
+                    const partials = args_wire.partials;
+                    const m = args_wire.m;
+                    const n = args_wire.n;
+                    const padded_n = args_wire.padded_n;
+                    const k = args_wire.k;
+                    const ctas = args_wire.ctas;
+
                     const p: Problem = .{
                         .out = out,
                         .bias = bias,
@@ -393,8 +389,8 @@ pub fn Decode(comptime tokens: u32) type {
                         configurations.swizzle_alignment,
                     );
                     if (thread == 0) {
-                        nvptx.cache.prefetchTensormap(&map_w);
-                        nvptx.cache.prefetchTensormap(&map_x);
+                        nvptx.cache.prefetchTensormap(map_w);
+                        nvptx.cache.prefetchTensormap(map_x);
                         ring.init(1, configurations.consumer_warps);
                     }
                     nvptx.barrierSyncAligned(.work_group, null);
@@ -407,7 +403,7 @@ pub fn Decode(comptime tokens: u32) type {
                         p.ctas,
                     );
                     if (warp == configurations.consumer_warps) {
-                        if (lane == 0) produce(&map_w, &map_x, base, p, r);
+                        if (lane == 0) produce(map_w, map_x, base, p, r);
                         return;
                     }
                     Consumer(recipe).run(p, r, base, warp, lane);

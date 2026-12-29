@@ -1,6 +1,6 @@
 //! Deterministic Philox4x32-10 + exact IEEE-754 RNE non-FTZ Box-Muller Gaussian generator.
 //! Every float instruction explicitly specifies `.rn` without `.ftz` or `.approx` so every SM
-//! produces bit-identical output matching the CPU implementation in `zig/host/rng/randn.zig`.
+//! produces bit-identical output matching the CPU implementation in `zig/host/ops/elementwise.zig`.
 
 const std = @import("std");
 const nvptx = std.nvptx;
@@ -41,19 +41,16 @@ pub fn Randn(comptime dtype: Dtype) type {
             std.debug.assert(elems_per_thread * @sizeOf(Elem) == 16);
         }
 
-        pub fn kernel(
-            out: [*]addrspace(.global) Elem,
-            count: u64,
-            k0: u32,
-            k1: u32,
-            n0: u32,
-            n1: u32,
-            mean: f32,
-            std_dev: f32,
-        ) callconv(.{ .nvptx_kernel = .{
-            .required_work_group_size = .{ .x = threads },
-            .max_registers_per_work_item = if (arch.has_f32x2) 32 else null,
-        } }) void {
+        pub fn kernel(args_wire: anytype) void {
+            const out = args_wire.out;
+            const count = args_wire.count;
+            const k0 = args_wire.k0;
+            const k1 = args_wire.k1;
+            const n0 = args_wire.n0;
+            const n1 = args_wire.n1;
+            const mean = args_wire.mean;
+            const std_dev = args_wire.std_dev;
+
             @setEvalBranchQuota(20_000);
             const tid: u64 = @as(u64, @workGroupId(0)) * threads + @workItemId(0);
             const base: u64 = tid * elems_per_thread;

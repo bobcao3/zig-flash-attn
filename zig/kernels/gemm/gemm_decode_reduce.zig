@@ -28,22 +28,20 @@ pub fn Reduce(comptime recipe: Recipe, comptime epilogue: Epilogue) type {
     return struct {
         /// Assumes the partials layout `[ctas, 2, token_tile, 128]` and `n % 8 == 0`, and a grid
         /// of `(padded_n / 128, ceil(m / 4))` work groups.
-        pub fn kernel(
-            partials: [*]addrspace(.global) const Quad,
-            y: [*]addrspace(.global) @Vector(2, u32),
-            bias_addr: u64,
-            residual: [*]addrspace(.global) const @Vector(2, u32),
-            scale_a: [*]addrspace(.global) const f32,
-            scale_w: [*]addrspace(.global) const f32,
-            m: u32,
-            n: u32,
-            padded_n: u32,
-            k: u32,
-            ctas: u32,
-            token_tile: u32,
-        ) callconv(.{ .nvptx_kernel = .{
-            .required_work_group_size = .{ .x = threads },
-        } }) void {
+        pub fn kernel(args_wire: anytype) void {
+            const partials = args_wire.partials;
+            const y = args_wire.y;
+            const bias_addr = args_wire.bias;
+            const residual = args_wire.residual;
+            const scale_a = args_wire.scale_a;
+            const scale_w = args_wire.scale_w;
+            const m = args_wire.m;
+            const n = args_wire.n;
+            const padded_n = args_wire.padded_n;
+            const k = args_wire.k;
+            const ctas = args_wire.ctas;
+            const token_tile = args_wire.token_tile;
+
             const tile = @workGroupId(0);
             const blocks = k / block_depth;
             const schedule: Schedule = .{

@@ -100,13 +100,13 @@ pub fn PrepareScheduler(
             return class_start + class_warps[class * class_stride + thread.warp()] + below;
         }
 
-        pub fn prepareVarlenNumBlocks(
-            scheduler_metadata: u64,
-            cu_seqlens: u64,
-            cu_seqlens_other: u64,
-            num_batch: u32,
-            num_block: u32,
-        ) callconv(.{ .nvptx_kernel = .{ .required_work_group_size = .{ .x = threads } } }) void {
+        pub fn prepareVarlenNumBlocks(args_wire: anytype) void {
+            const scheduler_metadata = args_wire.scheduler_metadata;
+            const cu_seqlens = args_wire.cu_seqlens;
+            const cu_seqlens_other = args_wire.cu_seqlens_other;
+            const num_batch = args_wire.num_batch;
+            const num_block = args_wire.num_block;
+
             if (comptime hw_base.arch.has_pdl) nvptx.griddepcontrol(.launch_dependents);
             const m_cu_seqlens: [*]addrspace(.global) const i32 = @ptrFromInt(cu_seqlens);
             const table: [*]addrspace(.global) Entry = @ptrFromInt(scheduler_metadata);

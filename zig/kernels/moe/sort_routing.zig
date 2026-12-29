@@ -104,27 +104,27 @@ pub fn Sort(comptime stage: cfg.Stage) type {
             }
         }
 
-        pub fn run(
-            ids: In,
-            weights: In,
-            bias_rows: ?In,
-            order: Out,
-            offsets: Out,
-            gather: Out,
-            inverse: Out,
-            sorted: Out,
-            counts: Out,
-            row_counts: ?Out,
-            workspace: ?Out,
-            pairs: u32,
-            experts: u32,
-            k: u32,
-            rows: u32,
-            alignment: u32,
-            start: i32,
-            capacity: u32,
-            tiles: u32,
-        ) callconv(.{ .nvptx_kernel = .{ .required_work_group_size = .{ .x = threads } } }) void {
+        pub fn run(args_wire: anytype) void {
+            const ids = args_wire.expert_ids;
+            const weights = args_wire.combine_weights;
+            const bias_rows: ?In = if (@intFromPtr(args_wire.bias_rows) == 0) null else @ptrFromInt(@intFromPtr(args_wire.bias_rows));
+            const order = args_wire.padded_order;
+            const offsets = args_wire.padded_offsets;
+            const gather = args_wire.gather_index;
+            const inverse = args_wire.padded_to_src;
+            const sorted = args_wire.combine_sorted;
+            const counts = args_wire.counts;
+            const row_counts: ?Out = if (@intFromPtr(args_wire.row_counts) == 0) null else @ptrFromInt(@intFromPtr(args_wire.row_counts));
+            const workspace: ?Out = if (@intFromPtr(args_wire.workspace) == 0) null else @ptrFromInt(@intFromPtr(args_wire.workspace));
+            const pairs = args_wire.pairs;
+            const experts = args_wire.experts;
+            const k = args_wire.k;
+            const rows = args_wire.rows;
+            const alignment = args_wire.alignment;
+            const start = args_wire.start;
+            const capacity = args_wire.capacity;
+            const tiles = args_wire.tiles;
+
             const block: u32 = @intCast(@workGroupId(0));
             const tid: u32 = @intCast(@workItemId(0));
             const lane = tid & 31;

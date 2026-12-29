@@ -94,29 +94,25 @@ pub fn Kernel(comptime variant: Variant) type {
         const Scale = if (variant.recipe == .fp8_block128_e8m0) u8 else f32;
         const scale_stage_bytes = variant.scaleStageBytes();
         const atom_bytes = 512 * @sizeOf(Scale);
-        const options: std.lang.CallingConvention.NvptxKernelOptions = .{
-            .required_work_group_size = .{ .x = variant.threads() },
-            .cluster_size = .{ .x = ctas },
-        };
 
         var ring: Ring addrspace(.shared) = undefined;
 
-        pub fn kernel(
-            a_map: tma.TensorMap,
-            b_map: tma.TensorMap,
-            y: [*]addrspace(.global) u32,
-            s_a: u64,
-            s_b: u64,
-            bias: [*]addrspace(.global) const u32,
-            m: u32,
-            width: u32,
-            k_blocks: u32,
-            scale_blocks: u32,
-            tiles_n: u32,
-            panel: u32,
-            by_columns: u32,
-        ) callconv(.{ .nvptx_kernel = options }) void {
-            start(&a_map, &b_map, tiles_n, panel, by_columns, .{
+        pub fn kernel(args_wire: anytype) void {
+            const a_map = args_wire.a_map;
+            const b_map = args_wire.b_map;
+            const y = args_wire.y;
+            const s_a = args_wire.s_a;
+            const s_b = args_wire.s_b;
+            const bias = args_wire.bias;
+            const m = args_wire.m;
+            const width = args_wire.width;
+            const k_blocks = args_wire.k_blocks;
+            const scale_blocks = args_wire.scale_blocks;
+            const tiles_n = args_wire.tiles_n;
+            const panel = args_wire.panel;
+            const by_columns = args_wire.by_columns;
+
+            start(a_map, b_map, tiles_n, panel, by_columns, .{
                 .y = y,
                 .s_a = s_a,
                 .s_b = s_b,
@@ -128,25 +124,25 @@ pub fn Kernel(comptime variant: Variant) type {
             });
         }
 
-        pub fn kernelSplit(
-            a_map: tma.TensorMap,
-            b_map: tma.TensorMap,
-            y: [*]addrspace(.global) u32,
-            s_a: u64,
-            s_b: u64,
-            partials: u64,
-            counters: u64,
-            m: u32,
-            width: u32,
-            k_blocks: u32,
-            scale_blocks: u32,
-            tiles_n: u32,
-            whole: u32,
-            splits: u32,
-            panel: u32,
-            by_columns: u32,
-        ) callconv(.{ .nvptx_kernel = options }) void {
-            start(&a_map, &b_map, tiles_n, panel, by_columns, .{
+        pub fn kernelSplit(args_wire: anytype) void {
+            const a_map = args_wire.a_map;
+            const b_map = args_wire.b_map;
+            const y = args_wire.y;
+            const s_a = args_wire.s_a;
+            const s_b = args_wire.s_b;
+            const partials = args_wire.partials;
+            const counters = args_wire.counters;
+            const m = args_wire.m;
+            const width = args_wire.width;
+            const k_blocks = args_wire.k_blocks;
+            const scale_blocks = args_wire.scale_blocks;
+            const tiles_n = args_wire.tiles_n;
+            const whole = args_wire.whole;
+            const splits = args_wire.splits;
+            const panel = args_wire.panel;
+            const by_columns = args_wire.by_columns;
+
+            start(a_map, b_map, tiles_n, panel, by_columns, .{
                 .y = y,
                 .s_a = s_a,
                 .s_b = s_b,
@@ -162,25 +158,25 @@ pub fn Kernel(comptime variant: Variant) type {
             });
         }
 
-        pub fn kernelGlu(
-            a_map: tma.TensorMap,
-            b_map: tma.TensorMap,
-            codes: [*]addrspace(.global) u32,
-            h_scales: u64,
-            z: u64,
-            s_a: u64,
-            s_b: u64,
-            m: u32,
-            half: u32,
-            hidden: u32,
-            k_blocks: u32,
-            scale_blocks: u32,
-            gate_first: u32,
-            limit: f32,
-            panel: u32,
-            by_columns: u32,
-        ) callconv(.{ .nvptx_kernel = options }) void {
-            start(&a_map, &b_map, half / (n / 2), panel, by_columns, .{
+        pub fn kernelGlu(args_wire: anytype) void {
+            const a_map = args_wire.a_map;
+            const b_map = args_wire.b_map;
+            const codes = args_wire.codes;
+            const h_scales = args_wire.h_scales;
+            const z = args_wire.z;
+            const s_a = args_wire.s_a;
+            const s_b = args_wire.s_b;
+            const m = args_wire.m;
+            const half = args_wire.half;
+            const hidden = args_wire.hidden;
+            const k_blocks = args_wire.k_blocks;
+            const scale_blocks = args_wire.scale_blocks;
+            const gate_first = args_wire.gate_first;
+            const limit = args_wire.limit;
+            const panel = args_wire.panel;
+            const by_columns = args_wire.by_columns;
+
+            start(a_map, b_map, half / (n / 2), panel, by_columns, .{
                 .y = codes,
                 .s_a = s_a,
                 .s_b = s_b,

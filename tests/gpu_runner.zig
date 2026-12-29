@@ -9,14 +9,13 @@ const std = @import("std");
 const host = @import("host");
 const tl = host.tensor_layout;
 const bind = host.bind;
-const ops_table = host.ops_table;
-const kc = @import("kernel_case.zig");
+const kc = @import("cases_index").kc;
 const hash_keys = @import("hash_keys.zig");
 const ref_compare = @import("ref_compare.zig");
 const sol_bench = @import("sol_bench.zig");
 const cupti_timer = @import("cupti_timer.zig");
 const tui_report = @import("tui_report.zig");
-const cases = @import("cases/root.zig");
+const cases = @import("cases_index");
 const dump_json = @import("dump_json.zig");
 
 extern "c" fn dlopen(filename: ?[*:0]const u8, flags: c_int) ?*anyopaque;
@@ -847,7 +846,7 @@ fn buildFp8QuantizedPair(
     const x_parent = try mem.createTensor(shape_slice, null, q.parent_element, false);
     try callTvmRandn(&x_parent.dl, parent_key, 0.0, q.std_dev);
 
-    const QOp = host.launch.quantize.quantize_fp8;
+    const QOp = host.ops.quantize.quantize_fp8;
     const q_args: tl.OpOutputLayoutArgs(tl.HostLayoutEvaluator, QOp) = .{
         .x = x_parent.toDescriptor(),
         .granularity = q.granularity,
@@ -905,7 +904,7 @@ fn buildMxfp8QuantizedPair(
     const x_parent = try mem.createTensor(shape_slice, null, q.parent_element, false);
     try callTvmRandn(&x_parent.dl, parent_key, 0.0, q.std_dev);
 
-    const QOp = host.launch.quantize.quantize_mxfp8;
+    const QOp = host.ops.quantize.quantize_mxfp8;
     const q_args: tl.OpOutputLayoutArgs(tl.HostLayoutEvaluator, QOp) = .{
         .x = x_parent.toDescriptor(),
         .axis_mode = q.axis_mode,
@@ -1015,7 +1014,6 @@ fn prepareOpCase(
     const Params = Op.Params;
     const s_info = @typeInfo(Params).@"struct";
     const N = s_info.field_names.len;
-    const extent_fields = comptime tl.opExtentScalarFields(Op);
 
     var quant_pairs: [tl.max_params]QuantizedBuiltPair = undefined;
     var num_pairs: usize = 0;
@@ -1069,7 +1067,7 @@ fn prepareOpCase(
             },
             .int => {
                 const v = @field(case.inputs, fname);
-                if (comptime tl.isExtentScalarField(extent_fields, fname)) {
+                if (comptime @FieldType(Op.Params, fname) == tl.Dim) {
                     @field(layout_args, fname) = @intCast(v);
                 } else {
                     @field(layout_args, fname) = v;
@@ -1125,12 +1123,12 @@ fn prepareOpCase(
             },
             .int => {
                 const v = @field(case.inputs, fname);
-                @field(params, fname) = v;
+                @field(params, fname) = if (@FieldType(Op.Params, fname) == tl.Dim) @fromBackingInt(v) else v;
                 ffi_args[idx] = .{ .type_index = bind.kTVMFFIInt, .zero_padding = 0, .payload = .{ .v_int64 = v } };
             },
             .int_enum => {
                 const v = @field(case.inputs, fname);
-                @field(params, fname) = v;
+                @field(params, fname) = if (@FieldType(Op.Params, fname) == tl.Dim) @fromBackingInt(v) else v;
                 ffi_args[idx] = .{ .type_index = bind.kTVMFFIInt, .zero_padding = 0, .payload = .{ .v_int64 = @backingInt(v) } };
             },
             .float => {
@@ -1924,7 +1922,7 @@ fn runVerify(init: std.process.Init, args: []const []const u8) !u8 {
     defer gpa.free(cubins_z);
     if (zig_set_cubin_dir(cubins_z.ptr) != 0) return error.SetCubinDirFailed;
 
-    const dev = try host.cuda.device.getInfo(0);
+    const dev = try host.runtime.device.getInfo(0);
 
     var report_arena = std.heap.ArenaAllocator.init(gpa);
     defer report_arena.deinit();
@@ -1935,22 +1933,22 @@ fn runVerify(init: std.process.Init, args: []const []const u8) !u8 {
     var first_op_name: []const u8 = "all";
     var first_family_name: []const u8 = "all";
 
-    inline for (ops_table.all_ops) |entry| {
+    inline for (host.all_ops) |entry| {
         const fam = comptime cases.familyForOp(entry.name);
         const run_this_op = if (op_filter) |want| std.mem.eql(u8, entry.name, want) else true;
         if (run_this_op) {
             matched_op = true;
             if (op_filter != null) {
                 first_op_name = entry.name;
-                first_family_name = fam.label();
+                first_family_name = fam;
             }
-            const op_cases = dump_json.opCases(entry.name);
+            const op_cases = cases.casesForOp(entry.name);
             for (op_cases) |case| {
-                if (!matchesFilter(substr_filter, entry.name, fam.label(), case.id)) continue;
+                if (!matchesFilter(substr_filter, entry.name, fam, case.id)) continue;
                 const rep = try verifyOneCase(
                     entry.Op,
                     entry.name,
-                    fam.label(),
+                    fam,
                     case,
                     &cuda,
                     dev,
@@ -2544,7 +2542,7 @@ fn benchOneCase(
     const median_us = quantileSorted(&sorted, 0.50);
     const p95_us = quantileSorted(&sorted, 0.95);
 
-    const work = Op.workCounts(prepared.params);
+    const work = bind.BindOp("zfa", op_name, Op).workCounts(prepared.params);
     const use_fp16_accum = dev.sm_arch == 89 and
         if (comptime @hasField(Op.Params, "fast_accum")) prepared.params.fast_accum else false;
     const roof = sol_bench.evaluateRooflineForOp(sol, work, median_us, use_fp16_accum);
@@ -2654,7 +2652,7 @@ fn runBench(init: std.process.Init, args: []const []const u8) !u8 {
     defer gpa.free(cubins_z);
     if (zig_set_cubin_dir(cubins_z.ptr) != 0) return error.SetCubinDirFailed;
 
-    const dev = try host.cuda.device.getInfo(0);
+    const dev = try host.runtime.device.getInfo(0);
 
     var flusher: L2Flusher = if (warm_l2) .{} else try L2Flusher.init(gpa, &cuda, cubins, sol);
     defer flusher.deinit(&cuda);
@@ -2705,13 +2703,13 @@ fn runBench(init: std.process.Init, args: []const []const u8) !u8 {
     defer _ = cuda.cuEventDestroy(stop_ev);
 
     var total_cases: u64 = 0;
-    inline for (ops_table.all_ops) |entry| {
+    inline for (host.all_ops) |entry| {
         const fam = comptime cases.familyForOp(entry.name);
         if (op_filter == null or std.mem.eql(u8, entry.name, op_filter.?)) {
-            for (dump_json.opCases(entry.name)) |case| {
+            for (cases.casesForOp(entry.name)) |case| {
                 if (!case.benchmark) continue;
                 if (dev.sm_arch < case.min_sm_arch or dev.sm_arch > case.max_sm_arch) continue;
-                if (!matchesFilter(substr_filter, entry.name, fam.label(), case.id)) continue;
+                if (!matchesFilter(substr_filter, entry.name, fam, case.id)) continue;
                 total_cases += 1;
             }
         }
@@ -2745,19 +2743,19 @@ fn runBench(init: std.process.Init, args: []const []const u8) !u8 {
         var done: u64 = 0;
         var skipped_unsupported: u64 = 0;
         var graph_fallbacks: u64 = 0;
-        inline for (ops_table.all_ops) |entry| {
+        inline for (host.all_ops) |entry| {
             const fam = comptime cases.familyForOp(entry.name);
             if (op_filter == null or std.mem.eql(u8, entry.name, op_filter.?)) {
-                for (dump_json.opCases(entry.name)) |case| {
+                for (cases.casesForOp(entry.name)) |case| {
                     if (!case.benchmark) continue;
                     if (dev.sm_arch < case.min_sm_arch or dev.sm_arch > case.max_sm_arch) continue;
-                    if (!matchesFilter(substr_filter, entry.name, fam.label(), case.id)) continue;
+                    if (!matchesFilter(substr_filter, entry.name, fam, case.id)) continue;
 
                     try progress.update(done, case.id);
                     const maybe_row = try benchOneCase(
                         entry.Op,
                         entry.name,
-                        fam.label(),
+                        fam,
                         case,
                         &cuda,
                         dev,

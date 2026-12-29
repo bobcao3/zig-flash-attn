@@ -2,7 +2,7 @@
 //!
 //! Reads one or more directories (or files) of `gpu_runner bench --jsonl=...` outputs
 //! across any set of NVIDIA GPUs, joins them with live compile-time metadata from
-//! `ops_table.all_ops`, `tests/cases/`, and `sol_bench.known_device_specs`, computes
+//! `host.all_ops`, `tests/cases/`, and `sol_bench.known_device_specs`, computes
 //! cubin-hash freshness and optional baseline `delta_pct`, and emits:
 //!   1. `reports/ops_perf_data.json` (consumed directly by `reports/ops_perf_explorer.tsx`)
 //!   2. `reports/ops_perf.html` (standalone offline interactive Platinum report)
@@ -18,8 +18,7 @@
 const std = @import("std");
 const host = @import("host");
 const tl = host.tensor_layout;
-const ops_table = host.ops_table;
-const cases = @import("cases/root.zig");
+const cases = @import("cases_index");
 const dump_json = @import("dump_json.zig");
 const hash_keys = @import("hash_keys.zig");
 const sol_bench = @import("sol_bench.zig");
@@ -891,10 +890,10 @@ fn writeReportJson(w: *std.Io.Writer, report: AggregatedReport) !void {
     }
 
     try w.writeAll("],\"coverage\":[");
-    inline for (ops_table.all_ops, 0..) |entry, oi| {
+    inline for (host.all_ops, 0..) |entry, oi| {
         if (oi > 0) try w.writeByte(',');
         const fam = comptime cases.familyForOp(entry.name);
-        const op_cases = dump_json.opCases(entry.name);
+        const op_cases = cases.casesForOp(entry.name);
         var bench_cnt: usize = 0;
         for (op_cases) |kc_item| {
             if (kc_item.benchmark) bench_cnt += 1;
@@ -902,7 +901,7 @@ fn writeReportJson(w: *std.Io.Writer, report: AggregatedReport) !void {
         try w.writeAll("{\"op\":");
         try dump_json.writeJsonString(w, entry.name);
         try w.writeAll(",\"family\":");
-        try dump_json.writeJsonString(w, fam.label());
+        try dump_json.writeJsonString(w, fam);
         try w.print(",\"tests\":{d},\"benchmarks\":{d},\"devices_benched\":[", .{ op_cases.len, bench_cnt });
         var first_db = true;
         for (report.devices) |d| {

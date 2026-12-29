@@ -7,7 +7,7 @@ const ib = @import("../input_builder.zig");
 const Axis = kc.Axis;
 const KernelCase = kc.KernelCase;
 const OutputTolerance = kc.OutputTolerance;
-const quantize_launch = host.launch.quantize;
+const quantize_launch = host.ops.quantize;
 
 const tol_bitwise: OutputTolerance = .{ .default = .bitwise };
 const tol_ulp1: OutputTolerance = .{ .default = .{ .ulp = .{ .max_ulp = 1 } } };

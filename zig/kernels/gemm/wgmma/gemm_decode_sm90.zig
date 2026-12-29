@@ -57,26 +57,23 @@ pub fn Kernel(comptime variant: Variant) type {
         const Scale = if (variant.recipe == .fp8_block128_e8m0) u8 else f32;
         const Sums = wgmma.Accumulator(tokens);
         const steps = tokens / 8;
-        const options: std.lang.CallingConvention.NvptxKernelOptions = .{
-            .required_work_group_size = .{ .x = configurations.threads },
-        };
 
         var ring: Ring addrspace(.shared) = undefined;
 
-        pub fn kernel(
-            w_map: tma.TensorMap,
-            a_map: tma.TensorMap,
-            y: [*]addrspace(.global) u16,
-            workspace: [*]addrspace(.global) f32,
-            s_a: u64,
-            s_w: u64,
-            bias: [*]addrspace(.global) const u16,
-            m: u32,
-            n: u32,
-            tiles: u32,
-            k_blocks: u32,
-            scale_blocks: u32,
-        ) callconv(.{ .nvptx_kernel = options }) void {
+        pub fn kernel(args_wire: anytype) void {
+            const w_map = args_wire.w_map;
+            const a_map = args_wire.a_map;
+            const y = args_wire.y;
+            const workspace = args_wire.workspace;
+            const s_a = args_wire.s_a;
+            const s_w = args_wire.s_w;
+            const bias = args_wire.bias;
+            const m = args_wire.m;
+            const n = args_wire.n;
+            const tiles = args_wire.tiles;
+            const k_blocks = args_wire.k_blocks;
+            const scale_blocks = args_wire.scale_blocks;
+
             const problem: Problem = .{
                 .y = y,
                 .workspace = workspace,
@@ -92,14 +89,14 @@ pub fn Kernel(comptime variant: Variant) type {
             const stages = std.mem.alignForward(u32, base, 1024);
             const tid = @workItemId(0);
             if (tid == 0) {
-                nvptx.cache.prefetchTensormap(&w_map);
-                nvptx.cache.prefetchTensormap(&a_map);
+                nvptx.cache.prefetchTensormap(w_map);
+                nvptx.cache.prefetchTensormap(a_map);
                 ring.init(1, 8);
             }
             nvptx.barrierSyncAligned(.work_group, null);
             nvptx.griddepcontrol(.wait);
             nvptx.griddepcontrol(.launch_dependents);
-            if (tid == 0) produce(stages, &w_map, &a_map, problem);
+            if (tid == 0) produce(stages, w_map, a_map, problem);
             if (tid >= 128) consume(stages, tid / 128 - 1, tid % 128, problem);
         }
 

@@ -3,7 +3,7 @@
 const std = @import("std");
 const host = @import("host");
 const tl = host.tensor_layout;
-const select_quantize = host.select.quantize;
+const select_quantize = host.ops.quantize.selection;
 
 pub const ElementType = tl.ElementType;
 pub const OutputPresence = tl.OutputPresence;

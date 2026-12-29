@@ -1,6 +1,6 @@
 # Programmatic Dependent Launch reference
 
-This reference defines the terminology, handoff points, safety invariants, kernel templates, and verification commands for Programmatic Dependent Launch (PDL). It applies to compute capability 9.0 and newer (`sm_90a`, `sm_100f`, and `sm_120f`). PDL uses the PTX `griddepcontrol` instruction (PTX ISA 9.7.13.4) and the CUDA launch attribute `CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION` in `zig/host/cuda/driver.zig`.
+This reference defines the terminology, handoff points, safety invariants, kernel templates, and verification commands for Programmatic Dependent Launch (PDL). It applies to compute capability 9.0 and newer (`sm_90a`, `sm_100f`, and `sm_120f`). PDL uses the PTX `griddepcontrol` instruction (PTX ISA 9.7.13.4) and the CUDA launch attribute `CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION` in `zig/host/runtime/driver.zig`.
 
 For operator naming and host dispatch layers, read [the operator naming reference](op-naming.md) and [the host runtime architecture reference](host-architecture.md).
 
@@ -68,7 +68,7 @@ In files that compile only for `sm_90a`, `sm_100f`, or `sm_120f`, call `nvptx.gr
 
 ### Match host launch flags to device support
 
-Set `LaunchConfig.pdl = gen.resources().has_pdl` in every host selector that launches a PDL kernel. The flag `has_pdl` in `zig/host/select/types.zig` is `false` on `sm80`, `sm86`, and `sm89`, and `true` on `sm90`, `sm100`, and `sm120`.
+Set `LaunchConfig.pdl = gen.resources().has_pdl` in every host selector that launches a PDL kernel. The flag `has_pdl` in `zig/host/runtime/catalog.zig` is `false` on `sm80`, `sm86`, and `sm89`, and `true` on `sm90`, `sm100`, and `sm120`.
 
 Apply the same rule to secondary launches (`Amax`, `Reduce`, and composed launches) and tail launches (`tail_launch` and `sm120` square tail bands). Never set `LaunchConfig.pdl = true` on `sm80`, `sm86`, or `sm89`. Never set `LaunchConfig.pdl = true` on a kernel that omits `ACQBULK`.
 
@@ -182,10 +182,10 @@ For `gemm_decode_sm100`:
 
 ### Archetype E, non-persistent warp-specialized GEMM and FlashAttention
 
-Applies to `gemm_fp8_sm120` (`zig/kernels/gemm/sm120/gemm_fp8_sm120.zig`) and FlashAttention (`zig/kernels/exports/sm90/flash_fwd.zig`, `zig/kernels/exports/sm100/flash_fwd.zig`, `zig/attn/bwd_aux/preprocess.zig`, `zig/attn/bwd_aux/postprocess.zig`, `zig/configs/manifest.zig`, and `zig/host/launch/attn.zig`).
+Applies to `gemm_fp8_sm120` (`zig/kernels/gemm/sm120/gemm_fp8_sm120.zig`) and FlashAttention (`zig/kernels/attn/body.zig`, `zig/attn/bwd_aux/preprocess.zig`, `zig/attn/bwd_aux/postprocess.zig`, `zig/configs/attn/root.zig`, and `zig/host/ops/attn/`).
 
 - In `gemm_fp8_sm120`, prefetch `map_a` and `map_b`, initialize `ring`, and call `nvptx.barrierSyncAligned(.work_group, null)`. Then emit `ACQBULK` and `PREEXIT` unconditionally for every variant (`store`, `low_rank`, `glu`, `qk_rms_norm_rope`, `split_k`, and square tail tiles).
-- In `flash_fwd` on `sm_90a` and `sm_100f`, set `result.pdl = 1` in `zig/configs/manifest.zig` and call `nvptx.griddepcontrol(.wait)` unconditionally before `Forward.Kernel.run`. That order keeps `ACQBULK` ahead of TMEM allocation in `WarpSpecializedKernel` and overlaps dense attention with `qk_rms_norm_rope`.
+- In `flash_fwd` on `sm_90a` and `sm_100f`, set `result.pdl = 1` in `zig/configs/attn/root.zig` and call `nvptx.griddepcontrol(.wait)` unconditionally before `Forward.Kernel.run`. That order keeps `ACQBULK` ahead of TMEM allocation in `WarpSpecializedKernel` and overlaps dense attention with `qk_rms_norm_rope`.
 - In `flash_bwd`, `preprocess` emits `ACQBULK` and `PREEXIT` before `clearGridChunks`. The main backward kernels keep their existing per-stage `ACQBULK` and `PREEXIT` calls. Both `postprocess` and `fix_dk` emit `ACQBULK` before reading `cu_seqlens_q` or `dk_states` and emit `PREEXIT` before writing outputs. Keep `LaunchConfig.pdl = false` on `flash_attn_bwd_clear` and `prepare_varlen_num_blocks` because neither kernel emits `ACQBULK`.
 
 ## Verification commands

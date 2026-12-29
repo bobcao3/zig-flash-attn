@@ -1,0 +1,223 @@
+const std = @import("std");
+const host = @import("host");
+const types = host.types;
+const bind = host.layout;
+const selection = @import("root.zig").selection;
+const gemmFp8PlanIsSplitK = @import("root.zig").gemmFp8PlanIsSplitK;
+const ScaleDescriptor = @import("root.zig").ScaleDescriptor;
+const inferScaling = @import("root.zig").inferScaling;
+const requireWorkspaceSlice = @import("root.zig").requireWorkspaceSlice;
+const prodLeadingDims = @import("root.zig").prodLeadingDims;
+const lastDim = @import("root.zig").lastDim;
+const rowStrideElems = @import("root.zig").rowStrideElems;
+const residualStride = @import("root.zig").residualStride;
+const Product = @import("root.zig").Product;
+const launchSm89 = @import("root.zig").launchSm89;
+const launchProduct = @import("root.zig").launchProduct;
+
+pub const GemmFp8Params = struct {
+    a: bind.Tensor,
+    b: bind.Tensor,
+    b_up: ?bind.Tensor,
+    a_scale: bind.Tensor,
+    b_scale: bind.Tensor,
+    up_scale: ?bind.Tensor,
+    bias: ?bind.Tensor,
+    bias_up: ?bind.Tensor,
+    residual: ?bind.Tensor,
+    activation: selection.Activation,
+    fast_accum: bool,
+    out: bind.MutTensor,
+    workspace: ?bind.MutTensor,
+};
+
+pub const gemm_fp8 = struct {
+    pub const Params = GemmFp8Params;
+    pub const layout_branches = .{
+        .b_up = bind.LayoutBranch.presence,
+        .out = bind.LayoutBranch.last_extent_override,
+    };
+
+    // Layout inference, split-K reporting and dispatch must agree on the scaling
+    // recipe, logical output width and entry point.
+    fn select(dev: types.DeviceInfo, req: anytype) !selection.GemmFp8Plan {
+        const args = req.args;
+        const m: u32 = req.m;
+        const n: u32 = req.n;
+        const padded_n: u32 = req.padded_n;
+        const k: u32 = req.k;
+        const max_workspace_bytes: u64 = req.budget;
+        const runtime = @TypeOf(args) == Params;
+        const sa = if (runtime) try ScaleDescriptor.fromDL(args.a_scale.dl) else args.a_scale;
+        const sb = if (runtime) try ScaleDescriptor.fromDL(args.b_scale.dl) else args.b_scale;
+        const scaling = try inferScaling(sa, sb, padded_n, k);
+        if ((scaling == .rowwise or scaling == .tensorwise) and (sa.element_type != .f32 or sb.element_type != .f32)) {
+            return error.InvalidScaleDtype;
+        }
+        if (runtime) {
+            if (args.up_scale) |us| {
+                if ((scaling == .rowwise or scaling == .tensorwise) and !us.dl.isF32()) {
+                    return error.InvalidScaleDtype;
+                }
+            }
+        }
+        const recipe: selection.Recipe = switch (scaling) {
+            .rowwise, .tensorwise => .fp8_rowwise,
+            .block128 => if (sa.element_type.isE8m0Compatible()) .fp8_block128_e8m0 else .fp8_block128_f32,
+            .mxfp8 => .mxfp8,
+        };
+        const gated = args.b_up != null;
+        if (!gated and args.activation == .none and (scaling == .rowwise or (scaling == .block128 and sa.is4DScaleAtom())))
+            return selection.selectGemmFp8(dev, recipe, m, n, padded_n, k, args.bias != null, args.residual != null, false, false, args.fast_accum, max_workspace_bytes);
+
+        const sp = try selection.selectGemmFp8Sm89(dev, scaling, if (gated) .gated else .store, args.activation, args.fast_accum, true, m, n, k, max_workspace_bytes);
+        return selection.fromSm89(sp, recipe, false);
+    }
+
+    pub const Workspace = struct {
+        pub fn exactBytes(dev: bind.DeviceInfo, w: anytype) !u64 {
+            if (w.m == 0 or w.n == 0 or w.k == 0) return 0;
+
+            return @import("root.zig").workspaceBytes(select(dev, .{
+                .args = w.args,
+                .m = try types.toU32(w.m),
+                .n = try types.toU32(w.n),
+                .padded_n = try types.toU32(w.padded_n),
+                .k = try types.toU32(w.k),
+                .budget = std.math.maxInt(u64),
+            }));
+        }
+
+        pub fn boundBytes(eval: anytype, w: anytype) @TypeOf(eval.*).Extent {
+            return bind.gemmFp8WorkspaceBoundBytes(eval, w.m, w.padded_n);
+        }
+    };
+
+    pub fn layouts(
+        eval: anytype,
+        args: bind.OutputLayoutArgs(@TypeOf(eval.*), Params),
+    ) !bind.OutputLayouts(@TypeOf(eval.*), Params) {
+        try eval.requireCuda(args.a);
+        try eval.requireSameCudaDevice(args.a, args.b);
+        try eval.requireSameCudaDevice(args.a, args.a_scale);
+        try eval.requireSameCudaDevice(args.a, args.b_scale);
+        try eval.requireMinRank(args.a, 2);
+        try eval.requireRank(args.b, 2);
+        try eval.requireElement(args.a, .fp8_e4m3, error.InvalidDtype);
+        try eval.requireElement(args.b, .fp8_e4m3, error.InvalidDtype);
+        try eval.requireCallerElementOpt(args.out, &.{.bf16});
+
+        const m = eval.leadingAxisProduct(args.a);
+        const k = eval.lastAxis(args.a);
+        const padded_n = eval.axis(args.b, 0);
+        try eval.requireExtentEq(k, eval.axis(args.b, 1));
+
+        if (args.b_up) |bu| {
+            try eval.requireSameCudaDevice(args.a, bu);
+            try eval.requireRank(bu, 2);
+            try eval.requireElement(bu, .fp8_e4m3, error.InvalidDtype);
+            try eval.requireExtentEq(padded_n, eval.axis(bu, 0));
+            try eval.requireExtentEq(k, eval.axis(bu, 1));
+        }
+
+        const n = eval.callerLastExtentOr(args.out, padded_n);
+        try eval.requireExtentLe(n, padded_n, error.ShapeMismatch);
+
+        const dev = eval.deviceOf(args.a);
+        return .{
+            .out = try eval.leadingAxesWithLast(args.a, n, eval.elementLit(.bf16), .row_major_strided),
+            .workspace = try eval.deviceWorkspace(Workspace, .{
+                .args = args,
+                .m = m,
+                .n = n,
+                .padded_n = padded_n,
+                .k = k,
+            }, dev),
+        };
+    }
+
+    pub fn workCounts(p: Params) bind.WorkCounts {
+        const m = bind.leadingAxisProductDL(p.a.dl);
+        const k = bind.lastAxisDL(p.a.dl);
+        const n = bind.lastAxisDL(p.out.dl);
+        const factor: u64 = if (p.b_up != null) 4 else 2;
+        const read_bytes = p.a.dl.nbytes() + p.b.dl.nbytes() +
+            bind.optionalBytesDL(p.b_up) +
+            p.a_scale.dl.nbytes() + p.b_scale.dl.nbytes() +
+            bind.optionalBytesDL(p.up_scale) +
+            bind.optionalBytesDL(p.bias) +
+            bind.optionalBytesDL(p.bias_up) +
+            bind.optionalBytesDL(p.residual);
+        return .{
+            .flop_count = factor * m * n * k,
+            .read_bytes = read_bytes,
+            .write_bytes = p.out.dl.nbytes(),
+            .compute_unit = .fp8_tensor_core,
+        };
+    }
+
+    pub fn isSplitK(dev: bind.DeviceInfo, p: Params, max_workspace_bytes: u64) bool {
+        const m = prodLeadingDims(p.a.dl);
+        const k = lastDim(p.a.dl);
+        const padded_n = prodLeadingDims(p.b.dl);
+        const n = lastDim(p.out.dl);
+        if (m == 0 or n == 0 or k == 0) return false;
+
+        const choice = select(dev, .{
+            .args = p,
+            .m = m,
+            .n = n,
+            .padded_n = padded_n,
+            .k = k,
+            .budget = max_workspace_bytes,
+        }) catch return false;
+        return gemmFp8PlanIsSplitK(choice);
+    }
+
+    pub const Exec = struct {
+        choice: selection.GemmFp8Plan,
+        ws: u64,
+        product: Product,
+    };
+    pub fn plan(env: host.PlanEnv, p: Params) !?Exec {
+        if (!p.a.dl.isCuda() or !p.b.dl.isCuda() or !p.out.dl.isCuda()) return error.ExpectedCudaTensor;
+        const dev = env.dev;
+        const m = prodLeadingDims(p.a.dl);
+        const k = lastDim(p.a.dl);
+        const n = lastDim(p.out.dl);
+        if (m == 0 or n == 0 or k == 0) return null;
+        const product: Product = .{
+            .a = p.a,
+            .b = p.b,
+            .a_scale = p.a_scale,
+            .b_scale = p.b_scale,
+            .bias = p.bias,
+            .residual = p.residual,
+            .out = p.out,
+        };
+        const ws_slice = env.workspace;
+        const choice = try select(dev, .{
+            .args = p,
+            .m = m,
+            .n = n,
+            .padded_n = prodLeadingDims(p.b.dl),
+            .k = k,
+            .budget = ws_slice.bytes,
+        });
+        const ws = try requireWorkspaceSlice(ws_slice, choice.total_workspace_bytes);
+        if (choice.sm89_plan == null) try selection.validateStrides(choice, n, rowStrideElems(p.out.dl), residualStride(p.residual));
+        return .{
+            .choice = choice,
+            .ws = ws,
+            .product = product,
+        };
+    }
+    pub fn run(ctx: host.Context, p: Params, exec: Exec) !void {
+        const choice = exec.choice;
+        const ws = exec.ws;
+        const product = exec.product;
+        const dev = ctx.device();
+        if (choice.sm89_plan) |sp| return launchSm89(sp, product, p, ws, ctx);
+        return launchProduct(dev, choice, product, ws, ctx);
+    }
+};

@@ -27,9 +27,6 @@ const threads = configurations.threads;
 const warps = threads / 32;
 const row_chunks = configurations.row_chunks;
 const atom_blocks = fp8_swizzled.atom_blocks;
-const kernel_convention: std.builtin.CallingConvention = .{ .nvptx_kernel = .{
-    .required_work_group_size = .{ .x = threads },
-} };
 
 const pair_load_caching: nvptx.cache.LoadCaching = .{
     .l1_eviction_priority = if (arch.has_vec256) .no_allocate else .evict_first,
@@ -105,20 +102,20 @@ pub fn BlockGlu(
     return struct {
         const lanes = block / chunk_values;
 
-        pub fn kernel(
-            z: [*]addrspace(.global) const Words,
-            codes: [*]addrspace(.global) Words,
-            scales: [*]addrspace(.global) fp8.Scale(format),
-            rows: u32,
-            padded: u32,
-            hidden: u32,
-            zero_pad: u32,
-            scale_width: u32,
-            z_row_stride: u32,
-            z_hi_offset: u64,
-            gate_first: u32,
-            limit: f32,
-        ) callconv(kernel_convention) void {
+        pub fn kernel(args_wire: anytype) void {
+            const z = args_wire.z;
+            const codes = args_wire.codes;
+            const scales = args_wire.scales;
+            const rows = args_wire.rows;
+            const padded = args_wire.padded;
+            const hidden = args_wire.hidden;
+            const zero_pad = args_wire.zero_pad;
+            const scale_width = args_wire.scale_width;
+            const z_row_stride = args_wire.z_row_stride;
+            const z_hi_offset = args_wire.z_hi_offset;
+            const gate_first = args_wire.gate_first;
+            const limit = args_wire.limit;
+
             @setEvalBranchQuota(20_000);
             const code_width = if (block == 32) scale_width else hidden;
             const chunks_per_row = scale_width / chunk_values;
@@ -227,17 +224,17 @@ pub fn BlockGlu(
 
 pub fn RowGlu(comptime activation: Activation) type {
     return struct {
-        pub fn kernel(
-            z: [*]addrspace(.global) const Words,
-            h: [*]addrspace(.global) Words,
-            rows: u32,
-            padded: u32,
-            hidden: u32,
-            z_row_stride: u32,
-            z_hi_offset: u64,
-            gate_first: u32,
-            limit: f32,
-        ) callconv(kernel_convention) void {
+        pub fn kernel(args_wire: anytype) void {
+            const z = args_wire.z;
+            const h = args_wire.out;
+            const rows = args_wire.rows;
+            const padded = args_wire.padded;
+            const hidden = args_wire.hidden;
+            const z_row_stride = args_wire.z_row_stride;
+            const z_hi_offset = args_wire.z_hi_offset;
+            const gate_first = args_wire.gate_first;
+            const limit = args_wire.limit;
+
             const chunks_per_row = hidden / chunk_values;
             const i = @workGroupId(0) * threads + @workItemId(0);
             const row = i / chunks_per_row;
@@ -278,22 +275,20 @@ pub fn RowGluQuant(
 ) type {
     return struct {
         const local_warps = thread_count / 32;
-        const row_convention: std.builtin.CallingConvention = .{ .nvptx_kernel = .{
-            .required_work_group_size = .{ .x = thread_count },
-        } };
+
         var partials: [local_warps]f32 addrspace(.shared) = undefined;
 
-        pub fn kernel(
-            z: [*]addrspace(.global) const Words,
-            codes: [*]addrspace(.global) Words,
-            scales: [*]addrspace(.global) f32,
-            padded: u32,
-            hidden: u32,
-            z_row_stride: u32,
-            z_hi_offset: u64,
-            gate_first: u32,
-            limit: f32,
-        ) callconv(row_convention) void {
+        pub fn kernel(args_wire: anytype) void {
+            const z = args_wire.z;
+            const codes = args_wire.codes;
+            const scales = args_wire.scales;
+            const padded = args_wire.padded;
+            const hidden = args_wire.hidden;
+            const z_row_stride = args_wire.z_row_stride;
+            const z_hi_offset = args_wire.z_hi_offset;
+            const gate_first = args_wire.gate_first;
+            const limit = args_wire.limit;
+
             @setEvalBranchQuota(10_000);
             const row = @workGroupId(0);
             const tid = @workItemId(0);

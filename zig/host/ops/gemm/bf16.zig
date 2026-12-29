@@ -1,0 +1,311 @@
+const types = host.types;
+const std = @import("std");
+const host = @import("host");
+const bind = host.layout;
+const selection = @import("root.zig").selection;
+const optAddr = @import("root.zig").optAddr;
+const requireWorkspaceSlice = @import("root.zig").requireWorkspaceSlice;
+const prodLeadingDims = @import("root.zig").prodLeadingDims;
+const lastDim = @import("root.zig").lastDim;
+const rowStrideElems = @import("root.zig").rowStrideElems;
+const offset = @import("root.zig").offset;
+const residualStride = @import("root.zig").residualStride;
+
+pub const GemmBf16Params = struct {
+    a: bind.Tensor,
+    b: bind.Tensor,
+    b_up: ?bind.Tensor,
+    bias: ?bind.Tensor,
+    bias_up: ?bind.Tensor,
+    residual: ?bind.Tensor,
+    activation: selection.Activation,
+    out: bind.MutTensor,
+    workspace: ?bind.MutTensor,
+};
+
+pub const gemm_bf16 = struct {
+    pub const Params = GemmBf16Params;
+    pub const layout_branches = .{
+        .b_up = bind.LayoutBranch.presence,
+        .out = bind.LayoutBranch{ .element_types = &.{ .bf16, .f32 } },
+    };
+
+    const Request = struct {
+        kind: selection.GemmKind,
+        activation: selection.Activation,
+        m: u32,
+        n: u32,
+        k: u32,
+        budget: u64,
+    };
+    fn select(dev: types.DeviceInfo, req: Request) selection.GemmSm80Plan {
+        return selection.selectGemmSm80(dev, req.kind, req.activation, req.m, req.n, req.k, req.budget);
+    }
+    pub const Workspace = struct {
+        pub fn exactBytes(dev: bind.DeviceInfo, w: anytype) !u64 {
+            if (w.m == 0 or w.n == 0 or w.k == 0) return 0;
+            if (w.m > std.math.maxInt(u32) or w.n > std.math.maxInt(u32) or w.k > std.math.maxInt(u32)) {
+                return error.InvalidShape;
+            }
+            const kind: selection.GemmKind = if (w.gated)
+                .gated
+            else if (w.out_et == .f32)
+                .store_f32
+            else
+                .store_bf16;
+            return select(dev, .{
+                .kind = kind,
+                .activation = .none,
+                .m = @intCast(w.m),
+                .n = @intCast(w.n),
+                .k = @intCast(w.k),
+                .budget = std.math.maxInt(u64),
+            }).total_workspace_bytes;
+        }
+
+        pub fn boundBytes(eval: anytype, w: anytype) @TypeOf(eval.*).Extent {
+            const factor = if (w.gated) eval.constant(64) else eval.constant(32);
+            const m_pad = eval.add(w.m, eval.constant(255));
+            const n_pad = eval.add(w.n, eval.constant(255));
+            const partials = eval.mul(factor, eval.mul(m_pad, n_pad));
+            const counters = eval.mul(
+                eval.mul(eval.ceilDiv(w.m, eval.constant(64)), eval.ceilDiv(w.n, eval.constant(32))),
+                eval.constant(4),
+            );
+            return eval.add(eval.add(partials, counters), eval.constant(256));
+        }
+    };
+
+    pub fn layouts(
+        eval: anytype,
+        args: bind.OutputLayoutArgs(@TypeOf(eval.*), Params),
+    ) !bind.OutputLayouts(@TypeOf(eval.*), Params) {
+        try eval.requireCuda(args.a);
+        try eval.requireSameCudaDevice(args.a, args.b);
+        try eval.requireMinRank(args.a, 2);
+        try eval.requireRank(args.b, 2);
+        try eval.requireElement(args.a, .bf16, error.InvalidDtype);
+        try eval.requireElement(args.b, .bf16, error.InvalidDtype);
+
+        const m = eval.leadingAxisProduct(args.a);
+        const k = eval.lastAxis(args.a);
+        const n = eval.axis(args.b, 0);
+        try eval.requireExtentEq(k, eval.axis(args.b, 1));
+
+        const gated = args.b_up != null;
+        if (args.b_up) |bu| {
+            try eval.requireSameCudaDevice(args.a, bu);
+            try eval.requireRank(bu, 2);
+            try eval.requireElement(bu, .bf16, error.InvalidDtype);
+            try eval.requireExtentEq(n, eval.axis(bu, 0));
+            try eval.requireExtentEq(k, eval.axis(bu, 1));
+        }
+
+        const out_et = if (gated) blk: {
+            try eval.requireCallerElementOpt(args.out, &.{.bf16});
+            break :blk eval.elementLit(.bf16);
+        } else blk: {
+            try eval.requireCallerElementOpt(args.out, &.{ .bf16, .f32 });
+            break :blk eval.callerElementOr(args.out, eval.elementLit(.bf16));
+        };
+
+        const dev = eval.deviceOf(args.a);
+        return .{
+            .out = try eval.leadingAxesWithLast(args.a, n, out_et, .row_major_strided),
+            .workspace = try eval.deviceWorkspace(Workspace, .{
+                .gated = gated,
+                .out_et = out_et,
+                .m = m,
+                .n = n,
+                .k = k,
+            }, dev),
+        };
+    }
+
+    pub fn workCounts(p: Params) bind.WorkCounts {
+        const m = bind.leadingAxisProductDL(p.a.dl);
+        const k = bind.lastAxisDL(p.a.dl);
+        const n = bind.lastAxisDL(p.out.dl);
+        const factor: u64 = if (p.b_up != null) 4 else 2;
+        const read_bytes = p.a.dl.nbytes() + p.b.dl.nbytes() +
+            bind.optionalBytesDL(p.b_up) +
+            bind.optionalBytesDL(p.bias) +
+            bind.optionalBytesDL(p.bias_up) +
+            bind.optionalBytesDL(p.residual);
+        return .{
+            .flop_count = factor * m * n * k,
+            .read_bytes = read_bytes,
+            .write_bytes = p.out.dl.nbytes(),
+            .compute_unit = .bf16_tensor_core,
+        };
+    }
+
+    pub fn isSplitK(dev: bind.DeviceInfo, p: Params, max_workspace_bytes: u64) bool {
+        const m = prodLeadingDims(p.a.dl);
+        const k = lastDim(p.a.dl);
+        const n = lastDim(p.out.dl);
+        if (m == 0 or n == 0 or k == 0) return false;
+        const kind: selection.GemmKind = if (p.b_up != null)
+            .gated
+        else if (p.out.dl.isF32())
+            .store_f32
+        else
+            .store_bf16;
+        const choice = select(dev, .{
+            .kind = kind,
+            .activation = p.activation,
+            .m = m,
+            .n = n,
+            .k = k,
+            .budget = max_workspace_bytes,
+        });
+        return choice.splits > 1 or choice.dp_tiles < choice.tiles_m * choice.tiles_n;
+    }
+
+    pub const Exec = struct {
+        choice: selection.GemmSm80Plan,
+        ws: u64,
+        m: u32,
+        n: u32,
+        k: u32,
+        tiles: u32,
+    };
+    pub fn plan(env: host.PlanEnv, p: Params) !?Exec {
+        if (!p.a.dl.isCuda() or !p.b.dl.isCuda() or !p.out.dl.isCuda()) return error.ExpectedCudaTensor;
+        const dev = env.dev;
+        const m = prodLeadingDims(p.a.dl);
+        const k = lastDim(p.a.dl);
+        const n = lastDim(p.out.dl);
+        if (m == 0 or n == 0 or k == 0) return null;
+
+        const kind: selection.GemmKind = if (p.b_up != null) .gated else if (p.out.dl.isF32()) .store_f32 else .store_bf16;
+        const ws_slice = env.workspace;
+        const choice = select(dev, .{
+            .kind = kind,
+            .activation = p.activation,
+            .m = m,
+            .n = n,
+            .k = k,
+            .budget = ws_slice.bytes,
+        });
+        const tiles = choice.tiles_m * choice.tiles_n;
+        const ws = try requireWorkspaceSlice(ws_slice, choice.total_workspace_bytes);
+        return .{
+            .choice = choice,
+            .ws = ws,
+            .m = m,
+            .n = n,
+            .k = k,
+            .tiles = tiles,
+        };
+    }
+    pub fn run(ctx: host.Context, p: Params, exec: Exec) !void {
+        const choice = exec.choice;
+        const ws = exec.ws;
+        const m = exec.m;
+        const n = exec.n;
+        const k = exec.k;
+        const tiles = exec.tiles;
+        const counters = offset(ws, choice.counters_offset);
+        if (ws != 0) {
+            try ctx.memsetD32(counters, 0, if (choice.splits > 1) tiles else tiles - choice.dp_tiles);
+        }
+
+        const a = p.a.dl.addr();
+        const b = p.b.dl.addr();
+        const out = p.out.dl.addr();
+        const bias = optAddr(p.bias);
+        const res = optAddr(p.residual);
+        const a_stride = rowStrideElems(p.a.dl);
+        const b_stride = rowStrideElems(p.b.dl);
+        const out_stride = rowStrideElems(p.out.dl);
+        const res_stride = residualStride(p.residual);
+        switch (choice.kernel) {
+            .bf16 => |kern| {
+                const width = n - choice.tail_n;
+                try ctx.launch(kern, choice.launch, .{
+                    .a = a,
+                    .b = b,
+                    .out = out,
+                    .bias = bias,
+                    .residual = res,
+                    .partials = ws,
+                    .counters = counters,
+                    .a_stride = a_stride,
+                    .b_stride = b_stride,
+                    .out_stride = out_stride,
+                    .res_stride = res_stride,
+                    .m = m,
+                    .n = width,
+                    .k = k,
+                    .panel = choice.panel,
+                    .by_columns = choice.by_columns,
+                    .splits = choice.splits,
+                    .dp_tiles = choice.dp_tiles,
+                });
+                const tail_kern = choice.tail_kernel orelse return;
+                const bytes = @as(u64, width) * 2;
+                try ctx.launch(tail_kern, choice.tail_launch, .{
+                    .a = a,
+                    .b = b + bytes * b_stride,
+                    .out = out + bytes,
+                    .bias = offset(bias, bytes),
+                    .residual = offset(res, bytes),
+                    .partials = 0,
+                    .counters = 0,
+                    .a_stride = a_stride,
+                    .b_stride = b_stride,
+                    .out_stride = out_stride,
+                    .res_stride = res_stride,
+                    .m = m,
+                    .n = choice.tail_n,
+                    .k = k,
+                    .panel = choice.tail_panel,
+                    .by_columns = choice.tail_by_columns,
+                    .splits = 1,
+                    .dp_tiles = choice.tail_tiles_m * choice.tail_tiles_n,
+                });
+            },
+            .f32 => |kern| try ctx.launch(kern, choice.launch, .{
+                .a = a,
+                .b = b,
+                .out = out,
+                .bias = bias,
+                .partials = ws,
+                .counters = counters,
+                .a_stride = a_stride,
+                .b_stride = b_stride,
+                .out_stride = out_stride,
+                .m = m,
+                .n = n,
+                .k = k,
+                .panel = choice.panel,
+                .by_columns = choice.by_columns,
+                .splits = choice.splits,
+                .dp_tiles = choice.dp_tiles,
+            }),
+            .gated => |kern| try ctx.launch(kern, choice.launch, .{
+                .a = a,
+                .b = b,
+                .b_up = p.b_up.?.dl.addr(),
+                .out = out,
+                .bias = bias,
+                .bias_up = optAddr(p.bias_up),
+                .residual = res,
+                .partials = ws,
+                .counters = counters,
+                .a_stride = a_stride,
+                .b_stride = b_stride,
+                .out_stride = out_stride,
+                .res_stride = res_stride,
+                .m = m,
+                .n = n,
+                .k = k,
+                .panel = choice.panel,
+                .by_columns = choice.by_columns,
+                .splits = choice.splits,
+                .dp_tiles = choice.dp_tiles,
+            }),
+        }
+    }
+};

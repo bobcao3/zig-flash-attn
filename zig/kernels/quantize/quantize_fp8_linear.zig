@@ -21,9 +21,6 @@ const scale_group = configurations.scale_group;
 const threads = configurations.threads;
 const warps = threads / 32;
 const scale_group_chunks = scale_group / 8;
-const kernel_convention: std.builtin.CallingConvention = .{ .nvptx_kernel = .{
-    .required_work_group_size = .{ .x = threads },
-} };
 
 inline fn loadStreaming128(ptr: *addrspace(.global) const Chunk) Chunk {
     if (comptime arch.prefer_l2_evict_first) {
@@ -59,15 +56,15 @@ inline fn pairsOf(values: [8]f32) [4]pair.Pair {
 /// Scale group `g` of row `r` gets the scale `scales[g * scale_stride + r]`.
 pub fn QuantizeRows(comptime element: Element, comptime format: ScaleFormat) type {
     return struct {
-        pub fn kernel(
-            input: [*]addrspace(.global) const Chunk,
-            input_stride: u32,
-            codes: [*]addrspace(.global) Codes,
-            scales: [*]addrspace(.global) fp8.Scale(format),
-            scale_stride: u32,
-            rows: u32,
-            width: u32,
-        ) callconv(kernel_convention) void {
+        pub fn kernel(args_wire: anytype) void {
+            const input = args_wire.input;
+            const input_stride = args_wire.input_stride;
+            const codes = args_wire.codes;
+            const scales = args_wire.scales;
+            const scale_stride = args_wire.scale_stride;
+            const rows = args_wire.rows;
+            const width = args_wire.width;
+
             if (rows == 0) return;
             const chunks = width / 8;
             const i = @workGroupId(0) * threads + @workItemId(0);
@@ -156,15 +153,15 @@ pub fn QuantizeTiles(comptime element: Element, comptime format: ScaleFormat) ty
         const rows_per_pass = threads / scale_group_chunks;
         var partials: [warps]f32 addrspace(.shared) = undefined;
 
-        pub fn kernel(
-            input: [*]addrspace(.global) const Chunk,
-            input_stride: u32,
-            codes: [*]addrspace(.global) Codes,
-            scales: [*]addrspace(.global) fp8.Scale(format),
-            scale_stride: u32,
-            rows: u32,
-            width: u32,
-        ) callconv(kernel_convention) void {
+        pub fn kernel(args_wire: anytype) void {
+            const input = args_wire.input;
+            const input_stride = args_wire.input_stride;
+            const codes = args_wire.codes;
+            const scales = args_wire.scales;
+            const scale_stride = args_wire.scale_stride;
+            const rows = args_wire.rows;
+            const width = args_wire.width;
+
             @setEvalBranchQuota(10_000);
             const tid = @workItemId(0);
             const tiles_k = width / scale_group;
@@ -268,15 +265,15 @@ pub fn QuantizeTiles(comptime element: Element, comptime format: ScaleFormat) ty
 /// the end of the input last and the L2 cache may still hold that end.
 pub fn QuantizeTensorwise(comptime element: Element) type {
     return struct {
-        pub fn kernel(
-            input: [*]addrspace(.global) const Chunk,
-            input_stride: u32,
-            codes: [*]addrspace(.global) Codes,
-            rows: u32,
-            width: u32,
-            scale: [*]addrspace(.global) f32,
-            amax: u64,
-        ) callconv(kernel_convention) void {
+        pub fn kernel(args_wire: anytype) void {
+            const input = args_wire.input;
+            const input_stride = args_wire.input_stride;
+            const codes = args_wire.codes;
+            const rows = args_wire.rows;
+            const width = args_wire.width;
+            const scale = args_wire.scale;
+            const amax = args_wire.amax;
+
             const chunks = width / 8;
             const block = if (amax == 0) @workGroupId(0) else nvptx.nctaid(0) - 1 - @workGroupId(0);
             const i = block * threads + @workItemId(0);
@@ -318,13 +315,13 @@ pub fn Amax(comptime element: Element) type {
     return struct {
         var partials: [warps]f32 addrspace(.shared) = undefined;
 
-        pub fn kernel(
-            input: [*]addrspace(.global) const Chunk,
-            input_stride: u32,
-            rows: u32,
-            width: u32,
-            amax: *addrspace(.global) u32,
-        ) callconv(kernel_convention) void {
+        pub fn kernel(args_wire: anytype) void {
+            const input = args_wire.input;
+            const input_stride = args_wire.input_stride;
+            const rows = args_wire.rows;
+            const width = args_wire.width;
+            const amax: *addrspace(.global) u32 = @ptrCast(args_wire.amax);
+
             const chunks = width / 8;
             const tid = @workItemId(0);
             const step = @as(u64, nvptx.nctaid(0)) * threads;

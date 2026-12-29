@@ -10,10 +10,9 @@
 const std = @import("std");
 const host = @import("host");
 const tl = host.tensor_layout;
-const ops_table = host.ops_table;
-const kc = @import("kernel_case.zig");
+const kc = @import("cases_index").kc;
 const hash_keys = @import("hash_keys.zig");
-const cases = @import("cases/root.zig");
+const cases = @import("cases_index");
 
 pub const ref_cache_version_tag: []const u8 = "v1";
 
@@ -487,11 +486,9 @@ fn writeSchema(comptime Op: type, case: kc.KernelCase(Op.Params), w: *std.Io.Wri
     try w.writeByte('}');
 }
 
-pub const opCases = cases.casesForOp;
-
 fn writeOpJson(
     comptime op_idx: usize,
-    comptime entry: ops_table.Entry,
+    comptime entry: host.Entry,
     gpa: std.mem.Allocator,
     w: *std.Io.Writer,
 ) !void {
@@ -499,12 +496,12 @@ fn writeOpJson(
     const Params = Op.Params;
     const s_info = @typeInfo(Params).@"struct";
     const fam = comptime cases.familyForOp(entry.name);
-    const op_cases = opCases(entry.name);
+    const op_cases = cases.casesForOp(entry.name);
 
     try w.writeAll("{\"op\":");
     try writeJsonString(w, entry.name);
     try w.print(",\"op_index\":{d},\"family\":", .{op_idx});
-    try writeJsonString(w, fam.label());
+    try writeJsonString(w, fam);
     try w.writeAll(",\"cases\":[");
 
     for (op_cases, 0..) |case, ci| {
@@ -603,7 +600,7 @@ pub fn main(init: std.process.Init) !void {
 
     if (dump_all) {
         try aw.writer.writeAll("{\"ops\":[");
-        inline for (ops_table.all_ops, 0..) |entry, op_idx| {
+        inline for (host.all_ops, 0..) |entry, op_idx| {
             if (op_idx > 0) try aw.writer.writeByte(',');
             try writeOpJson(op_idx, entry, gpa, &aw.writer);
         }
@@ -611,7 +608,7 @@ pub fn main(init: std.process.Init) !void {
     } else {
         const target = op_name.?;
         var matched = false;
-        inline for (ops_table.all_ops, 0..) |entry, op_idx| {
+        inline for (host.all_ops, 0..) |entry, op_idx| {
             if (std.mem.eql(u8, entry.name, target)) {
                 try writeOpJson(op_idx, entry, gpa, &aw.writer);
                 try aw.writer.writeByte('\n');

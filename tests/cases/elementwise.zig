@@ -1,7 +1,7 @@
 //! Declarative test and benchmark cases for elementwise operators (`axpby`, `randn`).
 
 const host = @import("host");
-const launch = host.launch.elementwise;
+const launch = host.ops.elementwise;
 const kc = @import("../kernel_case.zig");
 const ib = @import("../input_builder.zig");
 

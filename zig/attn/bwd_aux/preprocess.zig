@@ -126,34 +126,32 @@ pub fn FlashAttnBwdPreprocess(comptime options: Options) type {
     const passes = (row_chunks + preprocess_lanes - 1) / preprocess_lanes;
     const dq_accum_row_chunks = options.dqAccumRowChunks();
     return struct {
-        pub fn flashAttnBwdPreprocess(
-            o: u64,
-            do: u64,
-            lse: u64,
-            lse_log2: u64,
-            dpsum: u64,
-            pivot_sum: u64,
-            pivot_key: u64,
-            dq_accum: u64,
-            cu_seqlens_q: u64,
-            seqlen_q: u32,
-            o_batch_stride: u64,
-            o_row_stride: u64,
-            o_head_stride: u64,
-            do_batch_stride: u64,
-            do_row_stride: u64,
-            do_head_stride: u64,
-            lse_batch_stride: u64,
-            lse_head_stride: u64,
-            dq_accum_batch_stride: u64,
-            dq_accum_row_stride: u64,
-            dq_accum_head_stride: u64,
-            num_batch: u32,
-            dk_states: u64,
-            dk_state_chunks: u32,
-        ) callconv(.{ .nvptx_kernel = .{
-            .required_work_group_size = .{ .x = auxiliary_threads },
-        } }) void {
+        pub fn flashAttnBwdPreprocess(args_wire: anytype) void {
+            const o = args_wire.o;
+            const do = args_wire.do;
+            const lse = args_wire.lse;
+            const lse_log2 = args_wire.lse_log2;
+            const dpsum = args_wire.dpsum;
+            const pivot_sum = args_wire.pivot_sum;
+            const pivot_key = args_wire.pivot_key;
+            const dq_accum = args_wire.dq_accum;
+            const cu_seqlens_q = args_wire.cu_seqlens_q;
+            const seqlen_q = args_wire.seqlen_q;
+            const o_batch_stride = args_wire.o_batch_stride;
+            const o_row_stride = args_wire.o_row_stride;
+            const o_head_stride = args_wire.o_head_stride;
+            const do_batch_stride = args_wire.do_batch_stride;
+            const do_row_stride = args_wire.do_row_stride;
+            const do_head_stride = args_wire.do_head_stride;
+            const lse_batch_stride = args_wire.lse_batch_stride;
+            const lse_head_stride = args_wire.lse_head_stride;
+            const dq_accum_batch_stride = args_wire.dq_accum_batch_stride;
+            const dq_accum_row_stride = args_wire.dq_accum_row_stride;
+            const dq_accum_head_stride = args_wire.dq_accum_head_stride;
+            const num_batch = args_wire.num_batch;
+            const dk_states = args_wire.dk_states;
+            const dk_state_chunks = args_wire.dk_state_chunks;
+
             if (options.pdl) {
                 nvptx.griddepcontrol(.wait);
                 nvptx.griddepcontrol(.launch_dependents);
@@ -276,9 +274,10 @@ fn clearGridChunks(pointer: u64, chunks: u32) void {
     while (index < chunks) : (index += blocks * auxiliary_threads) zeros[index] = @splat(0);
 }
 
-pub fn flashAttnBwdClear(accumulator: u64, chunks: u32) callconv(.{ .nvptx_kernel = .{
-    .required_work_group_size = .{ .x = auxiliary_threads },
-} }) void {
+pub fn flashAttnBwdClear(args_wire: anytype) void {
+    const accumulator = args_wire.accumulator;
+    const chunks = args_wire.chunks;
+
     const zeros: [*]addrspace(.global) Chunk = @ptrFromInt(accumulator);
     const stride = nvptx.nctaid(0) * auxiliary_threads;
     var index = @workGroupId(0) * auxiliary_threads + thread.id();

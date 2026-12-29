@@ -25,7 +25,7 @@ Source builds require the following tools:
 
 ## Operators
 
-`zigfa` exports 30 operators across seven families in [`zig/host/abi/ops_table.zig`](zig/host/abi/ops_table.zig). All public Python wrappers live in [`src/zigfa/__init__.py`](src/zigfa/__init__.py) and pass plain `torch.Tensor` values.
+`zigfa` exports 30 operators across seven families in [`zig/configs/catalog.zig`](zig/configs/catalog.zig). All public Python wrappers live in [`src/zigfa/__init__.py`](src/zigfa/__init__.py) and pass plain `torch.Tensor` values.
 
 ### FlashAttention
 
@@ -219,7 +219,7 @@ zig build test-torch -Dfilter=gemm
 
 ## Target architectures
 
-When you omit `-Dsm`, [`build.zig`](build.zig) and [`zig/configs/ops/root.zig`](zig/configs/ops/root.zig) assemble default cubins for the following module groups:
+When you omit `-Dsm`, [`build.zig`](build.zig) and [`zig/configs/contract.zig`](zig/configs/contract.zig) assemble default cubins for the following module groups:
 
 | Module group | Modules | Default targets |
 | --- | --- | --- |

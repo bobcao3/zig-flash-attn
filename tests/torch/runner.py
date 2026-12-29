@@ -60,7 +60,7 @@ _TORCH_TO_ELEMENT_TYPE: dict[torch.dtype, str] = {
 if _E8M0_DTYPE is not None:
     _TORCH_TO_ELEMENT_TYPE[_E8M0_DTYPE] = "e8m0"
 
-# Enum name <-> integer tables mirroring zig/host/select/{norm,quantize,activations,gemm}.zig.
+# Enum name <-> integer tables mirroring zig/host/ops/.
 _ENUM_NAME_TO_INT: dict[str, dict[str, int]] = {
     "fp8_scaling": {
         "none": 0,

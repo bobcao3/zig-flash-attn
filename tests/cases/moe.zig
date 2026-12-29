@@ -1,6 +1,6 @@
 const std = @import("std");
 const host = @import("host");
-const moe = host.launch.moe;
+const moe = host.ops.moe;
 const kc = @import("../kernel_case.zig");
 const ib = @import("../input_builder.zig");
 const gemm = @import("gemm.zig");

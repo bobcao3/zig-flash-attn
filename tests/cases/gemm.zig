@@ -9,7 +9,7 @@ const ib = @import("../input_builder.zig");
 const Axis = kc.Axis;
 const KernelCase = kc.KernelCase;
 const OutputTolerance = kc.OutputTolerance;
-const gemm_launch = host.launch.gemm;
+const gemm_launch = host.ops.gemm;
 
 pub const tol_gemm_bf16: OutputTolerance = .{
     .default = .{ .atol_rtol = .{ .atol = 5e-2, .rtol = 2e-2 } },

@@ -27,17 +27,14 @@ pub fn Axpby(comptime element: Element) type {
 
         /// Assumes 16-byte aligned `out`, `x` when `alpha != 0` and `y` when `beta != 0` (PTX ISA
         /// 6.4.1), and a grid of at least one work group that covers every chunk.
-        pub fn kernel(
-            x: [*]addrspace(.global) const Chunk,
-            y: [*]addrspace(.global) const Chunk,
-            out: [*]addrspace(.global) Chunk,
-            count: u64,
-            alpha: f32,
-            beta: f32,
-        ) callconv(.{ .nvptx_kernel = .{
-            .required_work_group_size = .{ .x = threads },
-            .max_registers_per_work_item = if (arch.has_f32x2) 32 else null,
-        } }) void {
+        pub fn kernel(args_wire: anytype) void {
+            const x = args_wire.x;
+            const y = args_wire.y;
+            const out = args_wire.out;
+            const count = args_wire.count;
+            const alpha = args_wire.alpha;
+            const beta = args_wire.beta;
+
             const chunks = count / values_per_chunk;
             const first = @as(u64, @workGroupId(0)) * threads * chunks_per_thread + @workItemId(0);
             const evict_first = nvptx.cache.createpolicy(.evict_first, null, 1.0);

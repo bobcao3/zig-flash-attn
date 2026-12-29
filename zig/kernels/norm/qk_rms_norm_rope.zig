@@ -19,9 +19,6 @@ const Words = bf16.Chunk;
 const F32x4 = @Vector(4, f32);
 const chunk_values = 8;
 const threads = configurations.threads;
-const kernel_convention: std.builtin.CallingConvention = .{ .nvptx_kernel = .{
-    .required_work_group_size = .{ .x = threads },
-} };
 
 /// Rotate a BF16 pair without contracting multiply-adds.
 inline fn rotate(word: u32, cosine: f32, sine: f32) u32 {
@@ -99,18 +96,18 @@ pub fn QkRmsNormRope(comptime head_dim: u32) type {
         const inverse_head_dim: f32 = 1.0 / @as(f32, @floatFromInt(head_dim));
 
         /// Row `r` of `rope` holds the cosine and sine of pair `p` at `2p` and `2p + 1`.
-        pub fn kernel(
-            z: [*]addrspace(.global) const Words,
-            q: [*]addrspace(.global) Words,
-            kv: [*]addrspace(.global) Words,
-            qk_scales: [*]addrspace(.global) const f32,
-            scales_bf16: u32,
-            rope: [*]addrspace(.global) const f32,
-            rows: u32,
-            attn_dim: u32,
-            rope_width: u32,
-            eps: f32,
-        ) callconv(kernel_convention) void {
+        pub fn kernel(args_wire: anytype) void {
+            const z = args_wire.z;
+            const q = args_wire.q;
+            const kv = args_wire.kv;
+            const qk_scales = args_wire.qk_scales;
+            const scales_bf16 = args_wire.scales_bf16;
+            const rope = args_wire.rope;
+            const rows = args_wire.rows;
+            const attn_dim = args_wire.attn_dim;
+            const rope_width = args_wire.rope_width;
+            const eps = args_wire.eps;
+
             const chunks_per_plane = attn_dim / chunk_values;
             const i = @workGroupId(0) * threads + @workItemId(0);
             const row = i / (3 * chunks_per_plane);

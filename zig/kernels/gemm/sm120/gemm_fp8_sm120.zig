@@ -124,10 +124,6 @@ pub fn Gemm(comptime tile: Tile, comptime epilogue: Epilogue) type {
             }
         }
 
-        const kernel_convention: std.builtin.CallingConvention = .{ .nvptx_kernel = .{
-            .required_work_group_size = .{ .x = tile.threads() },
-        } };
-
         const Loader = struct {
             map_a: *const tma.TensorMap,
             map_b: *const tma.TensorMap,
@@ -908,22 +904,22 @@ pub fn Gemm(comptime tile: Tile, comptime epilogue: Epilogue) type {
                     return rasterPosition(panel, by_columns != 0, @workGroupId(0), tiles_m, tiles_n);
                 }
 
-                pub fn kernel(
-                    map_a: tma.TensorMap,
-                    map_b: tma.TensorMap,
-                    out: u64,
-                    bias: u64,
-                    residual: u64,
-                    scale_a: u64,
-                    scale_b: u64,
-                    m: u32,
-                    n: u32,
-                    padded_n: u32,
-                    k: u32,
-                    panel: u32,
-                    by_columns: u32,
-                ) callconv(kernel_convention) void {
-                    run(&map_a, &map_b, .{
+                pub fn kernel(args_wire: anytype) void {
+                    const map_a = args_wire.map_a;
+                    const map_b = args_wire.map_b;
+                    const out = args_wire.out;
+                    const bias = args_wire.bias;
+                    const residual = args_wire.residual;
+                    const scale_a = args_wire.scale_a;
+                    const scale_b = args_wire.scale_b;
+                    const m = args_wire.m;
+                    const n = args_wire.n;
+                    const padded_n = args_wire.padded_n;
+                    const k = args_wire.k;
+                    const panel = args_wire.panel;
+                    const by_columns = args_wire.by_columns;
+
+                    run(map_a, map_b, .{
                         .out = out,
                         .bias = bias,
                         .residual = residual,
@@ -939,23 +935,23 @@ pub fn Gemm(comptime tile: Tile, comptime epilogue: Epilogue) type {
                 /// Work groups `[0, split_band * tiles_n)` compute whole row bands with serpentine
                 /// panel rasterization; work groups `[split_band * tiles_n, ...)` compute the last
                 /// row band over the K blocks of split `s` and write FP32 partials.
-                pub fn kernelSplit(
-                    map_a: tma.TensorMap,
-                    map_b: tma.TensorMap,
-                    out: u64,
-                    bias: u64,
-                    residual: u64,
-                    scale_a: u64,
-                    scale_b: u64,
-                    m: u32,
-                    n: u32,
-                    padded_n: u32,
-                    k: u32,
-                    partials: u64,
-                    splits: u32,
-                    panel: u32,
-                    by_columns: u32,
-                ) callconv(kernel_convention) void {
+                pub fn kernelSplit(args_wire: anytype) void {
+                    const map_a = args_wire.map_a;
+                    const map_b = args_wire.map_b;
+                    const out = args_wire.out;
+                    const bias = args_wire.bias;
+                    const residual = args_wire.residual;
+                    const scale_a = args_wire.scale_a;
+                    const scale_b = args_wire.scale_b;
+                    const m = args_wire.m;
+                    const n = args_wire.n;
+                    const padded_n = args_wire.padded_n;
+                    const k = args_wire.k;
+                    const partials = args_wire.partials;
+                    const splits = args_wire.splits;
+                    const panel = args_wire.panel;
+                    const by_columns = args_wire.by_columns;
+
                     const k_total = (k + tile_k - 1) / tile_k;
                     const split_band = (m + tile_m - 1) / tile_m - 1;
                     const tiles_n = (n + tile_n - 1) / tile_n;
@@ -970,7 +966,7 @@ pub fn Gemm(comptime tile: Tile, comptime epilogue: Epilogue) type {
                         rasterPosition(panel, by_columns != 0, cta_id, split_band, tiles_n);
                     const k_first = if (partial) split * k_total / splits else 0;
                     const k_end = if (partial) (split + 1) * k_total / splits else k_total;
-                    run(&map_a, &map_b, .{
+                    run(map_a, map_b, .{
                         .out = out,
                         .bias = bias,
                         .residual = residual,
@@ -989,25 +985,25 @@ pub fn Gemm(comptime tile: Tile, comptime epilogue: Epilogue) type {
                     }, pos);
                 }
 
-                pub fn kernelLowRank(
-                    map_a: tma.TensorMap,
-                    map_b: tma.TensorMap,
-                    out: u64,
-                    bias: u64,
-                    residual: u64,
-                    scale_a: u64,
-                    scale_b: u64,
-                    m: u32,
-                    n: u32,
-                    padded_n: u32,
-                    k: u32,
-                    low: u64,
-                    up: u64,
-                    rank: u32,
-                    panel: u32,
-                    by_columns: u32,
-                ) callconv(kernel_convention) void {
-                    run(&map_a, &map_b, .{
+                pub fn kernelLowRank(args_wire: anytype) void {
+                    const map_a = args_wire.map_a;
+                    const map_b = args_wire.map_b;
+                    const out = args_wire.out;
+                    const bias = args_wire.bias;
+                    const residual = args_wire.residual;
+                    const scale_a = args_wire.scale_a;
+                    const scale_b = args_wire.scale_b;
+                    const m = args_wire.m;
+                    const n = args_wire.n;
+                    const padded_n = args_wire.padded_n;
+                    const k = args_wire.k;
+                    const low = args_wire.low;
+                    const up = args_wire.up;
+                    const rank = args_wire.rank;
+                    const panel = args_wire.panel;
+                    const by_columns = args_wire.by_columns;
+
+                    run(map_a, map_b, .{
                         .out = out,
                         .bias = bias,
                         .residual = residual,
@@ -1023,24 +1019,24 @@ pub fn Gemm(comptime tile: Tile, comptime epilogue: Epilogue) type {
                     }, tilePosition(m, n, panel, by_columns));
                 }
 
-                pub fn kernelGlu(
-                    map_a: tma.TensorMap,
-                    map_b: tma.TensorMap,
-                    codes: u64,
-                    h_scales: u64,
-                    z: u64,
-                    scale_a: u64,
-                    scale_b: u64,
-                    m: u32,
-                    half: u32,
-                    hidden: u32,
-                    k: u32,
-                    gate_first: u32,
-                    limit: f32,
-                    panel: u32,
-                    by_columns: u32,
-                ) callconv(kernel_convention) void {
-                    run(&map_a, &map_b, .{
+                pub fn kernelGlu(args_wire: anytype) void {
+                    const map_a = args_wire.map_a;
+                    const map_b = args_wire.map_b;
+                    const codes = args_wire.codes;
+                    const h_scales = args_wire.h_scales;
+                    const z = args_wire.z;
+                    const scale_a = args_wire.scale_a;
+                    const scale_b = args_wire.scale_b;
+                    const m = args_wire.m;
+                    const half = args_wire.half;
+                    const hidden = args_wire.hidden;
+                    const k = args_wire.k;
+                    const gate_first = args_wire.gate_first;
+                    const limit = args_wire.limit;
+                    const panel = args_wire.panel;
+                    const by_columns = args_wire.by_columns;
+
+                    run(map_a, map_b, .{
                         .out = codes,
                         .bias = 0,
                         .residual = 0,
@@ -1059,26 +1055,26 @@ pub fn Gemm(comptime tile: Tile, comptime epilogue: Epilogue) type {
                     }, tilePosition(m, half, panel, by_columns));
                 }
 
-                pub fn kernelQkv(
-                    map_a: tma.TensorMap,
-                    map_b: tma.TensorMap,
-                    q: u64,
-                    kv: u64,
-                    z: u64,
-                    scale_a: u64,
-                    scale_b: u64,
-                    qk_scales: u64,
-                    rope: u64,
-                    scales_bf16: u32,
-                    m: u32,
-                    attn_dim: u32,
-                    k: u32,
-                    rope_width: u32,
-                    eps: f32,
-                    panel: u32,
-                    by_columns: u32,
-                ) callconv(kernel_convention) void {
-                    run(&map_a, &map_b, .{
+                pub fn kernelQkv(args_wire: anytype) void {
+                    const map_a = args_wire.map_a;
+                    const map_b = args_wire.map_b;
+                    const q = args_wire.q;
+                    const kv = args_wire.kv;
+                    const z = args_wire.z;
+                    const scale_a = args_wire.scale_a;
+                    const scale_b = args_wire.scale_b;
+                    const qk_scales = args_wire.qk_scales;
+                    const rope = args_wire.rope;
+                    const scales_bf16 = args_wire.scales_bf16;
+                    const m = args_wire.m;
+                    const attn_dim = args_wire.attn_dim;
+                    const k = args_wire.k;
+                    const rope_width = args_wire.rope_width;
+                    const eps = args_wire.eps;
+                    const panel = args_wire.panel;
+                    const by_columns = args_wire.by_columns;
+
+                    run(map_a, map_b, .{
                         .out = 0,
                         .bias = 0,
                         .residual = 0,

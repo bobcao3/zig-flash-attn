@@ -1,12 +1,15 @@
 pub const swizzle = @import("swizzle.zig");
 pub const policy = @import("policy.zig");
-pub const sm80 = @import("sm80.zig");
-pub const sm90 = @import("sm90.zig");
-pub const sm100 = @import("sm100.zig");
-pub const sm120 = @import("sm120.zig");
-pub const inter_sequence = @import("inter_sequence.zig");
-pub const manifest = @import("manifest.zig");
-pub const ops = @import("ops/root.zig");
+pub const sm80 = @import("attn/sm80.zig");
+pub const sm90 = @import("attn/sm90.zig");
+pub const sm100 = @import("attn/sm100.zig");
+pub const sm120 = @import("attn/sm120.zig");
+pub const inter_sequence = @import("attn/inter_sequence.zig");
+pub const attn = @import("attn/root.zig");
+pub const wire = @import("wire.zig");
+pub const contract = @import("contract.zig");
+pub const ops = contract;
+pub const catalog = @import("catalog.zig");
 
 pub const warps_per_warp_group = swizzle.warps_per_warp_group;
 pub const registers_per_cta = swizzle.registers_per_cta;
@@ -76,8 +79,8 @@ pub const PersistentSm90Tiling = inter_sequence.PersistentSm90Tiling;
 pub const inter_sequence_sm100 = inter_sequence.inter_sequence_sm100;
 pub const PersistentSm100Tiling = inter_sequence.PersistentSm100Tiling;
 
-pub const KernelFamily = manifest.KernelFamily;
-pub const Source = manifest.Source;
-pub const Launch = manifest.Launch;
-pub const variants = manifest.variants;
-pub const launch = manifest.launch;
+pub const KernelFamily = attn.KernelFamily;
+pub const Source = attn.Source;
+pub const Launch = attn.Launch;
+pub const variants = attn.variants;
+pub const launch = attn.launch;

@@ -189,11 +189,6 @@ pub fn Gemm(
             }
         }
 
-        const kernel_convention: std.builtin.CallingConvention = .{ .nvptx_kernel = .{
-            .required_work_group_size = .{ .x = threads },
-            .min_work_groups_per_sm = 1,
-        } };
-
         const Stage = struct {
             a: [tile_m * row_chunks]Chunk,
             b: [tile_n * row_chunks]Chunk,
@@ -484,7 +479,30 @@ pub fn Gemm(
         /// tiles need `2 * tile_m * tile_n` FP32 values of workspace per work group and a zero
         /// `u32` counter per tile from `data_parallel_tiles` on. A zero `bias` or `residual`
         /// address adds nothing. Bits 0 and 1 of `e8m0` mark E8M0 scales of A and B.
-        pub fn groupedKernel(a: [*]addrspace(.global) const u8, gate: [*]addrspace(.global) const u8, up: [*]addrspace(.global) const u8, offsets: @import("segments.zig").Offsets, out: u64, sa: u64, sg: u64, su: u64, scales: u64, gate_stride: u64, up_stride: u64, sg_stride: u64, su_stride: u64, a_stride: u32, b_stride: u32, out_stride: u32, experts: u32, m: u32, n: u32, k: u32, hidden: u32, limit: f32) callconv(kernel_convention) void {
+        pub fn groupedKernel(args_wire: anytype) void {
+            const a = args_wire.a;
+            const gate = args_wire.gate;
+            const up = args_wire.up;
+            const offsets = args_wire.offsets;
+            const out = args_wire.out;
+            const sa = args_wire.sa;
+            const sg = args_wire.sg;
+            const su = args_wire.su;
+            const scales = args_wire.scales;
+            const gate_stride = args_wire.gate_stride;
+            const up_stride = args_wire.up_stride;
+            const sg_stride = args_wire.sg_stride;
+            const su_stride = args_wire.su_stride;
+            const a_stride = args_wire.a_stride;
+            const b_stride = args_wire.b_stride;
+            const out_stride = args_wire.out_stride;
+            const experts = args_wire.experts;
+            const m = args_wire.m;
+            const n = args_wire.n;
+            const k = args_wire.k;
+            const hidden = args_wire.hidden;
+            const limit = args_wire.limit;
+
             var p = problemOf(a, .{ up, gate }, a_stride, b_stride, .{
                 .a = sa,
                 .b = .{ su, sg },
@@ -513,32 +531,32 @@ pub fn Gemm(
             }, false);
         }
 
-        pub fn storeKernel(
-            a: [*]addrspace(.global) const u8,
-            b: [*]addrspace(.global) const u8,
-            scale_a: u64,
-            scale_b: u64,
-            out: [*]addrspace(.global) Chunk,
-            bias: u64,
-            residual: u64,
-            workspace: u64,
-            counters: u64,
-            a_stride: u32,
-            b_stride: u32,
-            scale_a_rows: u32,
-            scale_a_blocks: u32,
-            scale_b_rows: u32,
-            scale_b_blocks: u32,
-            e8m0: u32,
-            out_stride: u32,
-            residual_stride: u32,
-            m: u32,
-            n: u32,
-            k: u32,
-            panel: u32,
-            along_m: u32,
-            data_parallel_tiles: u32,
-        ) callconv(kernel_convention) void {
+        pub fn storeKernel(args_wire: anytype) void {
+            const a = args_wire.a;
+            const b = args_wire.b;
+            const scale_a = args_wire.scale_a;
+            const scale_b = args_wire.scale_b;
+            const out = args_wire.out;
+            const bias = args_wire.bias;
+            const residual = args_wire.residual;
+            const workspace = args_wire.workspace;
+            const counters = args_wire.counters;
+            const a_stride = args_wire.a_stride;
+            const b_stride = args_wire.b_stride;
+            const scale_a_rows = args_wire.sa_rows;
+            const scale_a_blocks = args_wire.sa_blocks;
+            const scale_b_rows = args_wire.sb_rows;
+            const scale_b_blocks = args_wire.sb_blocks;
+            const e8m0 = args_wire.flags;
+            const out_stride = args_wire.out_stride;
+            const residual_stride = args_wire.res_stride;
+            const m = args_wire.m;
+            const n = args_wire.n;
+            const k = args_wire.k;
+            const panel = args_wire.panel;
+            const along_m = args_wire.along_m;
+            const data_parallel_tiles = args_wire.dp_tiles;
+
             runStore(false, a, b, scale_a, scale_b, out, bias, residual, undefined, workspace, counters, .{
                 a_stride, b_stride,   scale_a_rows,        scale_a_blocks, scale_b_rows, scale_b_blocks,
                 e8m0,     out_stride, residual_stride,     m,              n,            k,
@@ -549,35 +567,35 @@ pub fn Gemm(
         /// The assumptions of `storeKernel` hold, `rank % 16 == 0`, and the rows of `low` and
         /// `up` start at multiples of 4 bytes. The kernel adds `low upᵀ` to the FP32 sums before
         /// the bias, the residual and the one rounding to BF16.
-        pub fn lowRankKernel(
-            a: [*]addrspace(.global) const u8,
-            b: [*]addrspace(.global) const u8,
-            scale_a: u64,
-            scale_b: u64,
-            out: [*]addrspace(.global) Chunk,
-            bias: u64,
-            residual: u64,
-            low: u64,
-            up: u64,
-            workspace: u64,
-            counters: u64,
-            a_stride: u32,
-            b_stride: u32,
-            scale_a_rows: u32,
-            scale_a_blocks: u32,
-            scale_b_rows: u32,
-            scale_b_blocks: u32,
-            e8m0: u32,
-            out_stride: u32,
-            residual_stride: u32,
-            m: u32,
-            n: u32,
-            k: u32,
-            rank: u32,
-            panel: u32,
-            along_m: u32,
-            data_parallel_tiles: u32,
-        ) callconv(kernel_convention) void {
+        pub fn lowRankKernel(args_wire: anytype) void {
+            const a = args_wire.a;
+            const b = args_wire.b;
+            const scale_a = args_wire.scale_a;
+            const scale_b = args_wire.scale_b;
+            const out = args_wire.out;
+            const bias = args_wire.bias;
+            const residual = args_wire.residual;
+            const low = args_wire.low;
+            const up = args_wire.up;
+            const workspace = args_wire.workspace;
+            const counters = args_wire.counters;
+            const a_stride = args_wire.a_stride;
+            const b_stride = args_wire.b_stride;
+            const scale_a_rows = args_wire.sa_rows;
+            const scale_a_blocks = args_wire.sa_blocks;
+            const scale_b_rows = args_wire.sb_rows;
+            const scale_b_blocks = args_wire.sb_blocks;
+            const e8m0 = args_wire.flags;
+            const out_stride = args_wire.out_stride;
+            const residual_stride = args_wire.res_stride;
+            const m = args_wire.m;
+            const n = args_wire.n;
+            const k = args_wire.k;
+            const rank = args_wire.rank;
+            const panel = args_wire.panel;
+            const along_m = args_wire.along_m;
+            const data_parallel_tiles = args_wire.dp_tiles;
+
             const low_rank: LowRank = .{ .low = low, .up = up, .rank = rank };
             runStore(true, a, b, scale_a, scale_b, out, bias, residual, low_rank, workspace, counters, .{
                 a_stride, b_stride,   scale_a_rows,        scale_a_blocks, scale_b_rows, scale_b_blocks,
@@ -630,37 +648,37 @@ pub fn Gemm(
 
         /// The assumptions of `storeKernel` hold with `f` for `n` and `gate` for B. Bit 2 of `e8m0`
         /// marks E8M0 `up` scales. `gate` and `up` hold `f` rows each at the stride `b_stride`.
-        pub fn gatedKernel(
-            a: [*]addrspace(.global) const u8,
-            gate: [*]addrspace(.global) const u8,
-            up: [*]addrspace(.global) const u8,
-            scale_a: u64,
-            scale_gate: u64,
-            scale_up: u64,
-            out: [*]addrspace(.global) Chunk,
-            bias_gate: u64,
-            bias_up: u64,
-            residual: u64,
-            workspace: u64,
-            counters: u64,
-            a_stride: u32,
-            b_stride: u32,
-            scale_a_rows: u32,
-            scale_a_blocks: u32,
-            scale_gate_rows: u32,
-            scale_gate_blocks: u32,
-            scale_up_rows: u32,
-            scale_up_blocks: u32,
-            e8m0: u32,
-            out_stride: u32,
-            residual_stride: u32,
-            m: u32,
-            f: u32,
-            k: u32,
-            panel: u32,
-            along_m: u32,
-            data_parallel_tiles: u32,
-        ) callconv(kernel_convention) void {
+        pub fn gatedKernel(args_wire: anytype) void {
+            const a = args_wire.a;
+            const gate = args_wire.gate;
+            const up = args_wire.up;
+            const scale_a = args_wire.scale_a;
+            const scale_gate = args_wire.scale_gate;
+            const scale_up = args_wire.scale_up;
+            const out = args_wire.out;
+            const bias_gate = args_wire.bias_gate;
+            const bias_up = args_wire.bias_up;
+            const residual = args_wire.residual;
+            const workspace = args_wire.workspace;
+            const counters = args_wire.counters;
+            const a_stride = args_wire.a_stride;
+            const b_stride = args_wire.b_stride;
+            const scale_a_rows = args_wire.sa_rows;
+            const scale_a_blocks = args_wire.sa_blocks;
+            const scale_gate_rows = args_wire.sg_rows;
+            const scale_gate_blocks = args_wire.sg_blocks;
+            const scale_up_rows = args_wire.su_rows;
+            const scale_up_blocks = args_wire.su_blocks;
+            const e8m0 = args_wire.flags;
+            const out_stride = args_wire.out_stride;
+            const residual_stride = args_wire.res_stride;
+            const m = args_wire.m;
+            const f = args_wire.n;
+            const k = args_wire.k;
+            const panel = args_wire.panel;
+            const along_m = args_wire.along_m;
+            const data_parallel_tiles = args_wire.dp_tiles;
+
             const problem = problemOf(a, .{ up, gate }, a_stride, b_stride, .{
                 .a = scale_a,
                 .b = .{ scale_up, scale_gate },
@@ -684,40 +702,40 @@ pub fn Gemm(
 
         /// Assumes `gatedKernel` alignment, `f % 128 == 0` and `hidden == f`. `limit` bounds `gate`
         /// and `up`.
-        pub fn gluKernel(
-            a: [*]addrspace(.global) const u8,
-            gate: [*]addrspace(.global) const u8,
-            up: [*]addrspace(.global) const u8,
-            scale_a: u64,
-            scale_gate: u64,
-            scale_up: u64,
-            z_gate: u64,
-            z_up: u64,
-            codes: u64,
-            scales: u64,
-            workspace: u64,
-            counters: u64,
-            a_stride: u32,
-            b_stride: u32,
-            scale_a_rows: u32,
-            scale_a_blocks: u32,
-            scale_gate_rows: u32,
-            scale_gate_blocks: u32,
-            scale_up_rows: u32,
-            scale_up_blocks: u32,
-            e8m0: u32,
-            z_stride: u32,
-            code_stride: u32,
-            scale_spans: u32,
-            m: u32,
-            f: u32,
-            hidden: u32,
-            k: u32,
-            limit: f32,
-            panel: u32,
-            along_m: u32,
-            data_parallel_tiles: u32,
-        ) callconv(kernel_convention) void {
+        pub fn gluKernel(args_wire: anytype) void {
+            const a = args_wire.a;
+            const gate = args_wire.gate;
+            const up = args_wire.up;
+            const scale_a = args_wire.scale_a;
+            const scale_gate = args_wire.scale_gate;
+            const scale_up = args_wire.scale_up;
+            const z_gate = args_wire.z_gate;
+            const z_up = args_wire.z_up;
+            const codes = args_wire.codes;
+            const scales = args_wire.h_scales;
+            const workspace = args_wire.workspace;
+            const counters = args_wire.counters;
+            const a_stride = args_wire.a_stride;
+            const b_stride = args_wire.b_stride;
+            const scale_a_rows = args_wire.sa_rows;
+            const scale_a_blocks = args_wire.sa_blocks;
+            const scale_gate_rows = args_wire.sg_rows;
+            const scale_gate_blocks = args_wire.sg_blocks;
+            const scale_up_rows = args_wire.su_rows;
+            const scale_up_blocks = args_wire.su_blocks;
+            const e8m0 = args_wire.flags;
+            const z_stride = args_wire.z_stride;
+            const code_stride = args_wire.code_stride;
+            const scale_spans = args_wire.scale_span;
+            const m = args_wire.m;
+            const f = args_wire.half;
+            const hidden = args_wire.hidden;
+            const k = args_wire.k;
+            const limit = args_wire.limit;
+            const panel = args_wire.panel;
+            const along_m = args_wire.along_m;
+            const data_parallel_tiles = args_wire.dp_tiles;
+
             const problem = problemOf(a, .{ up, gate }, a_stride, b_stride, .{
                 .a = scale_a,
                 .b = .{ scale_up, scale_gate },
@@ -753,30 +771,30 @@ pub fn Gemm(
         /// Fused MXFP8 QKV projection + head_dim=128 Q/K RMSNorm + interleaved-pair RoPE + split
         /// into `q` `[m, attn_dim]` and `kv` `[m, 2*attn_dim]` (plus optional raw BF16 `z`).
         /// Assumes `attn_dim % 256 == 0`, `k % 128 == 0`, and `panel > 0`.
-        pub fn qkRmsNormRopeKernel(
-            a: [*]addrspace(.global) const u8,
-            b: [*]addrspace(.global) const u8,
-            scale_a: u64,
-            scale_b: u64,
-            q_out: u64,
-            kv_out: u64,
-            z_out: u64,
-            qk_scales: u64,
-            rope: u64,
-            workspace: u64,
-            counters: u64,
-            a_stride: u32,
-            b_stride: u32,
-            scales_bf16: u32,
-            m: u32,
-            attn_dim: u32,
-            k: u32,
-            rope_width: u32,
-            eps: f32,
-            panel: u32,
-            along_m: u32,
-            data_parallel_tiles: u32,
-        ) callconv(kernel_convention) void {
+        pub fn qkRmsNormRopeKernel(args_wire: anytype) void {
+            const a = args_wire.a;
+            const b = args_wire.b;
+            const scale_a = args_wire.scale_a;
+            const scale_b = args_wire.scale_b;
+            const q_out = args_wire.q;
+            const kv_out = args_wire.kv;
+            const z_out = args_wire.z;
+            const qk_scales = args_wire.qk_scales;
+            const rope = args_wire.rope;
+            const workspace = args_wire.workspace;
+            const counters = args_wire.counters;
+            const a_stride = args_wire.a_stride;
+            const b_stride = args_wire.b_stride;
+            const scales_bf16 = args_wire.scales_bf16;
+            const m = args_wire.m;
+            const attn_dim = args_wire.attn_dim;
+            const k = args_wire.k;
+            const rope_width = args_wire.rope_width;
+            const eps = args_wire.eps;
+            const panel = args_wire.panel;
+            const along_m = args_wire.along_m;
+            const data_parallel_tiles = args_wire.dp_tiles;
+
             const problem = problemOf(a, .{ b, b }, a_stride, b_stride, .{
                 .a = scale_a,
                 .b = .{ scale_b, scale_b },
@@ -2422,11 +2440,6 @@ pub fn FewRowsMxfp8(comptime activation: epilogue.Activation) type {
         const Sums = @Vector(4, f32);
         const Partials = [warps][max_m][partial_stride]f32;
 
-        const kernel_convention: std.builtin.CallingConvention = .{ .nvptx_kernel = .{
-            .required_work_group_size = .{ .x = threads },
-            .min_work_groups_per_sm = 2,
-        } };
-
         extern var shared_storage: [0]u8 align(128) addrspace(.shared);
 
         inline fn unpackTwoBlocks(v: Chunk, t: u32) [2]Pair {
@@ -2576,32 +2589,23 @@ pub fn FewRowsMxfp8(comptime activation: epilogue.Activation) type {
             }
         }
 
-        pub fn storeKernel(
-            a: [*]addrspace(.global) const u8,
-            b: [*]addrspace(.global) const u8,
-            scale_a: u64,
-            scale_b: u64,
-            out: [*]addrspace(.global) Chunk,
-            bias: u64,
-            residual: u64,
-            _: u64,
-            _: u64,
-            a_stride: u32,
-            b_stride: u32,
-            _: u32,
-            _: u32,
-            _: u32,
-            _: u32,
-            e8m0: u32,
-            out_stride: u32,
-            residual_stride: u32,
-            m: u32,
-            n: u32,
-            k: u32,
-            _: u32,
-            _: u32,
-            _: u32,
-        ) callconv(kernel_convention) void {
+        pub fn storeKernel(args_wire: anytype) void {
+            const a = args_wire.a;
+            const b = args_wire.b;
+            const scale_a = args_wire.scale_a;
+            const scale_b = args_wire.scale_b;
+            const out = args_wire.out;
+            const bias = args_wire.bias;
+            const residual = args_wire.residual;
+            const a_stride = args_wire.a_stride;
+            const b_stride = args_wire.b_stride;
+            const e8m0 = args_wire.flags;
+            const out_stride = args_wire.out_stride;
+            const residual_stride = args_wire.res_stride;
+            const m = args_wire.m;
+            const n = args_wire.n;
+            const k = args_wire.k;
+
             @setEvalBranchQuota(20_000);
             const tid = @workItemId(0);
             const lane = tid % 32;

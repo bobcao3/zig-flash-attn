@@ -30,13 +30,6 @@ const gelu_linear = glu_activations.gelu_linear;
 const gelu_cubic = glu_activations.gelu_cubic;
 const gelu_slope_constant: f32 = @bitCast(@as(u32, 0x3ecc_422a));
 const gelu_slope_quadratic: f32 = @bitCast(@as(u32, 0x3d5b_33b6));
-const kernel_convention: std.builtin.CallingConvention = .{ .nvptx_kernel = .{
-    .required_work_group_size = .{ .x = threads },
-} };
-const operands_convention: std.builtin.CallingConvention = .{ .nvptx_kernel = .{
-    .required_work_group_size = .{ .x = operands_threads },
-    .min_work_groups_per_sm = 4,
-} };
 
 const Chunk = @Vector(4, u32);
 const Codes8 = fp8.Codes;
@@ -194,21 +187,21 @@ pub fn GluBackward(comptime activation: Activation) type {
         /// 8 threads/row, 16 cols/thread). Emits 3x 256-bit Blackwell input loads, 5x 128-bit
         /// streaming code stores, 4-row warp reduction (6.75 KiB SMEM vs 27 KiB), and 3-warp 1-way
         /// `LDS.64` column reduction across all 3 operand packs.
-        pub fn operands(
-            dh: [*]addrspace(.global) const u32,
-            z: [*]addrspace(.global) const u32,
-            dz_row_codes: [*]addrspace(.global) u16,
-            dz_row_scales: [*]addrspace(.global) u8,
-            dz_column_codes: [*]addrspace(.global) u16,
-            dz_column_scales: [*]addrspace(.global) u8,
-            h_codes: [*]addrspace(.global) u16,
-            h_scales: [*]addrspace(.global) u8,
-            rows: u32,
-            hidden: u32,
-            padded: u32,
-            gate_first: u32,
-            limit: f32,
-        ) callconv(operands_convention) void {
+        pub fn operands(args_wire: anytype) void {
+            const dh = args_wire.dh;
+            const z = args_wire.z;
+            const dz_row_codes = args_wire.dz_rw;
+            const dz_row_scales = args_wire.s_dz_rw;
+            const dz_column_codes = args_wire.dz_cw;
+            const dz_column_scales = args_wire.s_dz_cw;
+            const h_codes = args_wire.h_cw;
+            const h_scales = args_wire.s_h_cw;
+            const rows = args_wire.rows;
+            const hidden = args_wire.hidden;
+            const padded = args_wire.padded;
+            const gate_first = args_wire.gate_first;
+            const limit = args_wire.limit;
+
             @setEvalBranchQuota(20_000);
             const col_base = @workGroupId(0) * atom_rows;
             const row_block = @workGroupId(1);
@@ -556,18 +549,18 @@ pub fn GluBackward(comptime activation: Activation) type {
         /// Writes the BF16 `dZ`, and the BF16 `h` and the rowwise MXFP8 pack of `dZ` where their
         /// addresses are not zero. A work item handles one 8-column BF16 chunk of one row
         /// (128-bit streaming loads, 128-bit stores, 4 lanes per 32-column MXFP8 scale block).
-        pub fn bf16Outputs(
-            dh: [*]addrspace(.global) const u32,
-            z: [*]addrspace(.global) const u32,
-            dz: [*]addrspace(.global) u32,
-            dz_row_codes: ?[*]addrspace(.global) u16,
-            dz_row_scales: ?[*]addrspace(.global) u8,
-            h: ?[*]addrspace(.global) u32,
-            rows: u32,
-            hidden: u32,
-            gate_first: u32,
-            limit: f32,
-        ) callconv(kernel_convention) void {
+        pub fn bf16Outputs(args_wire: anytype) void {
+            const dh = args_wire.dh;
+            const z = args_wire.z;
+            const dz = args_wire.dz;
+            const dz_row_codes: ?[*]addrspace(.global) u16 = if (@intFromPtr(args_wire.dz_q) == 0) null else @ptrFromInt(@intFromPtr(args_wire.dz_q));
+            const dz_row_scales: ?[*]addrspace(.global) u8 = if (@intFromPtr(args_wire.s_dz) == 0) null else @ptrFromInt(@intFromPtr(args_wire.s_dz));
+            const h: ?[*]addrspace(.global) u32 = if (@intFromPtr(args_wire.h) == 0) null else @ptrFromInt(@intFromPtr(args_wire.h));
+            const rows = args_wire.rows;
+            const hidden = args_wire.hidden;
+            const gate_first = args_wire.gate_first;
+            const limit = args_wire.limit;
+
             const chunks_per_row = hidden / 8;
             const i = @workGroupId(0) * threads + @workItemId(0);
             const row = i / chunks_per_row;

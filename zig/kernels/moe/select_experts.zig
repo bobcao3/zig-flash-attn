@@ -106,22 +106,22 @@ pub fn Select(comptime policy: cfg.Policy) type {
             return nv.voteBallotSync(v == 0, .all);
         }
 
-        pub fn run(
-            logits: F,
-            bias: ?F,
-            bias_rows: ?I,
-            scale: ?F,
-            ids: [*]addrspace(.global) u32,
-            weights: [*]addrspace(.global) f32,
-            tokens: u32,
-            experts: u32,
-            k: u32,
-            groups: u32,
-            keep: u32,
-            rows: u32,
-            route_scale: f32,
-            eps: f32,
-        ) callconv(.{ .nvptx_kernel = .{ .required_work_group_size = .{ .x = threads } } }) void {
+        pub fn run(args_wire: anytype) void {
+            const logits = args_wire.logits;
+            const bias: ?F = if (@intFromPtr(args_wire.bias) == 0) null else @ptrFromInt(@intFromPtr(args_wire.bias));
+            const bias_rows: ?I = if (@intFromPtr(args_wire.bias_rows) == 0) null else @ptrFromInt(@intFromPtr(args_wire.bias_rows));
+            const scale: ?F = if (@intFromPtr(args_wire.expert_scale) == 0) null else @ptrFromInt(@intFromPtr(args_wire.expert_scale));
+            const ids = args_wire.expert_ids;
+            const weights = args_wire.combine_weights;
+            const tokens = args_wire.tokens;
+            const experts = args_wire.experts;
+            const k = args_wire.k;
+            const groups = args_wire.groups;
+            const keep = args_wire.keep;
+            const rows = args_wire.rows;
+            const route_scale = args_wire.route_scale;
+            const eps = args_wire.eps;
+
             const tid: u32 = @intCast(@workItemId(0));
             const lane = tid & 31;
             const small = if (comptime policy.grouped) false else experts <= 32;

@@ -10,20 +10,18 @@ const moe_cfg = configs.ops.moe;
 const Chunk = bf16.Chunk;
 const Pair = pair.Pair;
 
-pub fn dispatchTokensBf16(
-    x: [*]addrspace(.global) const Chunk,
-    padded_order: [*]addrspace(.global) const i32,
-    padded_offsets: [*]addrspace(.global) const i32,
-    out: [*]addrspace(.global) Chunk,
-    x_stride: u32,
-    out_stride: u32,
-    num_experts: u32,
-    capacity: u32,
-    cols: u32,
-    top_k: u32,
-) callconv(.{ .nvptx_kernel = .{
-    .required_work_group_size = .{ .x = moe_cfg.dispatch_bf16_threads },
-} }) void {
+pub fn dispatchTokensBf16(args_wire: anytype) void {
+    const x = args_wire.x;
+    const padded_order = args_wire.padded_order;
+    const padded_offsets = args_wire.padded_offsets;
+    const out = args_wire.out;
+    const x_stride = args_wire.x_stride;
+    const out_stride = args_wire.out_stride;
+    const num_experts = args_wire.num_experts;
+    const capacity = args_wire.capacity;
+    const cols = args_wire.cols;
+    const top_k = args_wire.top_k;
+
     const row = @workGroupId(0);
     if (row >= capacity) return;
     const tid = @workItemId(0);
@@ -57,20 +55,18 @@ pub fn dispatchTokensBf16(
     }
 }
 
-pub fn combineTokensBf16(
-    y: [*]addrspace(.global) const Chunk,
-    gather_index: [*]addrspace(.global) const i32,
-    padded_to_src: [*]addrspace(.global) const i32,
-    combine_sorted: [*]addrspace(.global) const f32,
-    out: [*]addrspace(.global) Chunk,
-    y_stride: u32,
-    out_stride: u32,
-    tokens: u32,
-    cols: u32,
-    top_k: u32,
-) callconv(.{ .nvptx_kernel = .{
-    .required_work_group_size = .{ .x = moe_cfg.combine_bf16_threads },
-} }) void {
+pub fn combineTokensBf16(args_wire: anytype) void {
+    const y = args_wire.y;
+    const gather_index = args_wire.gather_index;
+    const padded_to_src = args_wire.padded_to_src;
+    const combine_sorted = args_wire.combine_sorted;
+    const out = args_wire.out;
+    const y_stride = args_wire.y_stride;
+    const out_stride = args_wire.out_stride;
+    const tokens = args_wire.tokens;
+    const cols = args_wire.cols;
+    const top_k = args_wire.top_k;
+
     const token = @workGroupId(0);
     if (token >= tokens) return;
     const tid = @workItemId(0);
@@ -112,22 +108,20 @@ pub fn combineTokensBf16(
     }
 }
 
-pub fn dispatchTokensMxfp8(
-    x: [*]addrspace(.global) const Chunk,
-    x_scale: [*]addrspace(.global) const u32,
-    padded_order: [*]addrspace(.global) const i32,
-    padded_offsets: [*]addrspace(.global) const i32,
-    out: [*]addrspace(.global) Chunk,
-    out_scale: [*]addrspace(.global) Chunk,
-    x_stride: u32,
-    out_stride: u32,
-    num_experts: u32,
-    capacity: u32,
-    cols: u32,
-    top_k: u32,
-) callconv(.{ .nvptx_kernel = .{
-    .required_work_group_size = .{ .x = moe_cfg.dispatch_mxfp8_threads },
-} }) void {
+pub fn dispatchTokensMxfp8(args_wire: anytype) void {
+    const x = args_wire.x;
+    const x_scale = args_wire.x_scale;
+    const padded_order = args_wire.padded_order;
+    const padded_offsets = args_wire.padded_offsets;
+    const out = args_wire.out;
+    const out_scale = args_wire.out_scale;
+    const x_stride = args_wire.x_stride;
+    const out_stride = args_wire.out_stride;
+    const num_experts = args_wire.num_experts;
+    const capacity = args_wire.capacity;
+    const cols = args_wire.cols;
+    const top_k = args_wire.top_k;
+
     const cta = @workGroupId(0);
     const tid = @workItemId(0);
     const atoms_per_row = cols / 128;

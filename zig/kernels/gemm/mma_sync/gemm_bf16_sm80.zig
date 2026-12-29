@@ -75,10 +75,6 @@ const Output = struct {
 
 pub fn Entry(comptime kind: Kind, comptime Body: type) type {
     return struct {
-        const convention: std.builtin.CallingConvention = .{ .nvptx_kernel = .{
-            .required_work_group_size = .{ .x = Body.threads },
-        } };
-
         pub const kernel = switch (kind) {
             .store_bf16 => storeBf16,
             .store_f32 => storeF32,
@@ -90,26 +86,26 @@ pub fn Entry(comptime kind: Kind, comptime Body: type) type {
         /// overlap. Assumes an `Activation` in `activation` and a `panel` that `rasterPosition`
         /// accepts. Assumes `splits` from 1 to `configurations.max_splits`. Assumes room for the
         /// partial sums at `partials` and zeroed counters at `counters` when `splits > 1`.
-        fn storeBf16(
-            a: Global,
-            b: Global,
-            out: u64,
-            bias: u64,
-            residual: u64,
-            partials: u64,
-            counters: u64,
-            a_stride: u32,
-            b_stride: u32,
-            out_stride: u32,
-            residual_stride: u32,
-            m: u32,
-            n: u32,
-            k: u32,
-            panel: u32,
-            by_columns: u32,
-            splits: u32,
-            dp_tiles: u32,
-        ) callconv(convention) void {
+        fn storeBf16(args_wire: anytype) void {
+            const a = args_wire.a;
+            const b = args_wire.b;
+            const out = args_wire.out;
+            const bias = args_wire.bias;
+            const residual = args_wire.residual;
+            const partials = args_wire.partials;
+            const counters = args_wire.counters;
+            const a_stride = args_wire.a_stride;
+            const b_stride = args_wire.b_stride;
+            const out_stride = args_wire.out_stride;
+            const residual_stride = args_wire.res_stride;
+            const m = args_wire.m;
+            const n = args_wire.n;
+            const k = args_wire.k;
+            const panel = args_wire.panel;
+            const by_columns = args_wire.by_columns;
+            const splits = args_wire.splits;
+            const dp_tiles = args_wire.dp_tiles;
+
             Body.run(
                 .{ .a = a, .b_up = b, .b_gate = b, .a_stride = a_stride, .b_stride = b_stride },
                 .{
@@ -135,24 +131,24 @@ pub fn Entry(comptime kind: Kind, comptime Body: type) type {
         }
 
         /// Assumes what `storeBf16` assumes, with a multiple of 4 for `out_stride`.
-        fn storeF32(
-            a: Global,
-            b: Global,
-            out: u64,
-            bias: u64,
-            partials: u64,
-            counters: u64,
-            a_stride: u32,
-            b_stride: u32,
-            out_stride: u32,
-            m: u32,
-            n: u32,
-            k: u32,
-            panel: u32,
-            by_columns: u32,
-            splits: u32,
-            dp_tiles: u32,
-        ) callconv(convention) void {
+        fn storeF32(args_wire: anytype) void {
+            const a = args_wire.a;
+            const b = args_wire.b;
+            const out = args_wire.out;
+            const bias = args_wire.bias;
+            const partials = args_wire.partials;
+            const counters = args_wire.counters;
+            const a_stride = args_wire.a_stride;
+            const b_stride = args_wire.b_stride;
+            const out_stride = args_wire.out_stride;
+            const m = args_wire.m;
+            const n = args_wire.n;
+            const k = args_wire.k;
+            const panel = args_wire.panel;
+            const by_columns = args_wire.by_columns;
+            const splits = args_wire.splits;
+            const dp_tiles = args_wire.dp_tiles;
+
             Body.run(
                 .{ .a = a, .b_up = b, .b_gate = b, .a_stride = a_stride, .b_stride = b_stride },
                 .{
@@ -171,28 +167,28 @@ pub fn Entry(comptime kind: Kind, comptime Body: type) type {
         }
 
         /// Assumes what `storeBf16` assumes, with `f` in place of `n`.
-        fn gated(
-            a: Global,
-            gate_weight: Global,
-            up_weight: Global,
-            out: u64,
-            gate_bias: u64,
-            up_bias: u64,
-            residual: u64,
-            partials: u64,
-            counters: u64,
-            a_stride: u32,
-            b_stride: u32,
-            out_stride: u32,
-            residual_stride: u32,
-            m: u32,
-            f: u32,
-            k: u32,
-            panel: u32,
-            by_columns: u32,
-            splits: u32,
-            dp_tiles: u32,
-        ) callconv(convention) void {
+        fn gated(args_wire: anytype) void {
+            const a = args_wire.a;
+            const gate_weight = args_wire.b;
+            const up_weight = args_wire.b_up;
+            const out = args_wire.out;
+            const gate_bias = args_wire.bias;
+            const up_bias = args_wire.bias_up;
+            const residual = args_wire.residual;
+            const partials = args_wire.partials;
+            const counters = args_wire.counters;
+            const a_stride = args_wire.a_stride;
+            const b_stride = args_wire.b_stride;
+            const out_stride = args_wire.out_stride;
+            const residual_stride = args_wire.res_stride;
+            const m = args_wire.m;
+            const f = args_wire.n;
+            const k = args_wire.k;
+            const panel = args_wire.panel;
+            const by_columns = args_wire.by_columns;
+            const splits = args_wire.splits;
+            const dp_tiles = args_wire.dp_tiles;
+
             Body.run(
                 .{
                     .a = a,
@@ -310,7 +306,22 @@ pub fn TileBody(comptime kind: Kind, comptime activation: Activation, comptime t
 
         const tiles: *addrspace(.shared) Tiles = @ptrCast(&shared_storage);
 
-        pub fn groupedKernel(a: Global, gate: Global, up: Global, offsets: segments.Offsets, out: u64, gate_stride: u64, up_stride: u64, a_stride: u32, b_stride: u32, out_stride: u32, experts: u32, n: u32, k: u32, limit: f32) callconv(.{ .nvptx_kernel = .{ .required_work_group_size = .{ .x = threads } } }) void {
+        pub fn groupedKernel(args_wire: anytype) void {
+            const a = args_wire.a;
+            const gate = args_wire.gate;
+            const up = args_wire.up;
+            const offsets = args_wire.offsets;
+            const out = args_wire.out;
+            const gate_stride = args_wire.gate_stride;
+            const up_stride = args_wire.up_stride;
+            const a_stride = args_wire.a_stride;
+            const b_stride = args_wire.b_stride;
+            const out_stride = args_wire.out_stride;
+            const experts = args_wire.experts;
+            const n = args_wire.n;
+            const k = args_wire.k;
+            const limit = args_wire.limit;
+
             const cols = (n + block_columns - 1) / block_columns;
             const t = @workGroupId(0) / cols;
             if (comptime hw_base.arch.has_pdl) nvptx.griddepcontrol(.wait);

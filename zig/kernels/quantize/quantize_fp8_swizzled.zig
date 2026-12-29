@@ -32,9 +32,6 @@ const tile = configurations.tile;
 const atom_rows = fp8_swizzled.atom_rows;
 const mxfp8_block = 32;
 const atom_blocks = fp8_swizzled.atom_blocks;
-const kernel_convention: std.builtin.CallingConvention = .{ .nvptx_kernel = .{
-    .required_work_group_size = .{ .x = threads },
-} };
 
 /// Streaming load caching for 32-byte pairs: bypass L1 for single 256-bit loads on Blackwell,
 /// and use L1 evict-first on earlier architectures so the second 128-bit load hits L1.
@@ -132,10 +129,6 @@ pub fn BlockQuantizer(
         const wide_bf16 = arch.has_f32x2 and element == .bf16;
         const thread_values: u32 = if (wide_bf16) 32 else chunk_values;
         const lanes = block / thread_values;
-        const block_convention: std.builtin.CallingConvention = .{ .nvptx_kernel = .{
-            .required_work_group_size = .{ .x = threads },
-            .max_registers_per_work_item = if (arch.has_f32x2 and element == .bf16) 32 else null,
-        } };
 
         inline fn storeTwoPassScales(
             scales: [*]addrspace(.global) fp8.Scale(format),
@@ -181,16 +174,16 @@ pub fn BlockQuantizer(
             }
         }
 
-        pub fn kernel(
-            input: [*]addrspace(.global) const Words,
-            codes: [*]addrspace(.global) Words,
-            scales: [*]addrspace(.global) fp8.Scale(format),
-            rows: u32,
-            width: u32,
-            code_rows: u32,
-            code_width: u32,
-            scale_width: u32,
-        ) callconv(block_convention) void {
+        pub fn kernel(args_wire: anytype) void {
+            const input = args_wire.input;
+            const codes = args_wire.codes;
+            const scales = args_wire.scales;
+            const rows = args_wire.rows;
+            const width = args_wire.width;
+            const code_rows = args_wire.code_rows;
+            const code_width = args_wire.code_width;
+            const scale_width = args_wire.scale_width;
+
             const scale_rows = std.mem.alignForward(u32, rows, atom_rows);
             const chunks_per_row = scale_width / thread_values;
             const blocks_per_row = scale_width / block;
@@ -432,13 +425,13 @@ pub fn TileQuantizer(comptime element: Element, comptime format: ScaleFormat) ty
             return .init(amax);
         }
 
-        pub fn kernel(
-            input: [*]addrspace(.global) const Words,
-            codes: [*]addrspace(.global) Words,
-            scales: [*]addrspace(.global) fp8.Scale(format),
-            width: u32,
-            scale_width: u32,
-        ) callconv(kernel_convention) void {
+        pub fn kernel(args_wire: anytype) void {
+            const input = args_wire.input;
+            const codes = args_wire.codes;
+            const scales = args_wire.scales;
+            const width = args_wire.width;
+            const scale_width = args_wire.scale_width;
+
             const tid = @workItemId(0);
             const tile_column = @workGroupId(0);
             const tile_row = @workGroupId(1);
@@ -501,13 +494,13 @@ pub fn TileQuantizer(comptime element: Element, comptime format: ScaleFormat) ty
 /// A warp quantizes a row with the scale of `rowScale`.
 pub fn RowQuantizer(comptime element: Element) type {
     return struct {
-        pub fn kernel(
-            input: [*]addrspace(.global) const Words,
-            codes: [*]addrspace(.global) Words,
-            scales: [*]addrspace(.global) f32,
-            rows: u32,
-            width: u32,
-        ) callconv(kernel_convention) void {
+        pub fn kernel(args_wire: anytype) void {
+            const input = args_wire.input;
+            const codes = args_wire.codes;
+            const scales = args_wire.scales;
+            const rows = args_wire.rows;
+            const width = args_wire.width;
+
             @setEvalBranchQuota(10_000);
             const row = @workGroupId(0) * warps + @workItemId(0) / 32;
             const lane = @workItemId(0) % 32;
@@ -568,18 +561,16 @@ pub fn HeldRowQuantizer(
 ) type {
     return struct {
         const local_warps = thread_count / 32;
-        const held_convention: std.builtin.CallingConvention = .{ .nvptx_kernel = .{
-            .required_work_group_size = .{ .x = thread_count },
-        } };
+
         var partials: [local_warps]f32 addrspace(.shared) = undefined;
         var smem_codes: [if (!(element == .bf16 and arch.has_vec256)) local_warps else 0][32]Words align(16) addrspace(.shared) = undefined;
 
-        pub fn kernel(
-            input: [*]addrspace(.global) const Words,
-            codes: [*]addrspace(.global) Words,
-            scales: [*]addrspace(.global) f32,
-            width: u32,
-        ) callconv(held_convention) void {
+        pub fn kernel(args_wire: anytype) void {
+            const input = args_wire.input;
+            const codes = args_wire.codes;
+            const scales = args_wire.scales;
+            const width = args_wire.width;
+
             @setEvalBranchQuota(20_000);
             const tid = @workItemId(0);
             const row = @workGroupId(0);
@@ -808,16 +799,7 @@ pub fn ColumnQuantizer(comptime element: Element, comptime rowwise: bool) type {
         // Hopper (sm_90a): contiguous 16 cols/lane with L1::evict_first + STG.E.EF.128.
         // Blackwell (sm_100+): contiguous 16 cols/lane with LDG.E.NA.ENL2.256 + STG.E.EF.128.
         const striped = arch.sm < 90;
-        const col_convention: std.builtin.CallingConvention = .{ .nvptx_kernel = .{
-            .required_work_group_size = .{ .x = column_threads },
-            .min_work_groups_per_sm = 4,
-            .max_registers_per_work_item = if (arch.has_f32x2 and element == .bf16)
-                32
-            else if (arch.sm < 90 and element == .bf16)
-                40
-            else
-                null,
-        } };
+
         // [8 warps][2 halves][8 col16-slots] with `c16 ^ (half * 4)` swizzle -> 1-way on STS.128 and LDS.64.
         var smem_bf16_amax: [if (element == .bf16) 8 else 0][2][8]Words align(16) addrspace(.shared) = undefined;
         // [8 warps][4 quarters][8 col16-slots] with `c16 ^ (q * 2)` swizzle -> 1-way on STS.128 and LDS.128.
@@ -825,16 +807,16 @@ pub fn ColumnQuantizer(comptime element: Element, comptime rowwise: bool) type {
         var smem_col_factor: [if (!use_mixed_col) 4 else 0][8]F32x4 align(16) addrspace(.shared) = undefined;
         var smem_col_factor_bf16: [if (use_mixed_col) 2 else 0][8]Words align(16) addrspace(.shared) = undefined;
 
-        pub fn kernel(
-            input: [*]addrspace(.global) const Word,
-            row_codes: [*]addrspace(.global) u16,
-            row_scales: [*]addrspace(.global) u8,
-            column_codes: [*]addrspace(.global) u16,
-            column_scales: [*]addrspace(.global) u8,
-            rows: u32,
-            width: u32,
-            code_width: u32,
-        ) callconv(col_convention) void {
+        pub fn kernel(args_wire: anytype) void {
+            const input = args_wire.input;
+            const row_codes = args_wire.row_codes;
+            const row_scales = args_wire.row_scales;
+            const column_codes = args_wire.col_codes;
+            const column_scales = args_wire.col_scales;
+            const rows = args_wire.rows;
+            const width = args_wire.width;
+            const code_width = args_wire.code_width;
+
             @setEvalBranchQuota(20_000);
             const col_base = @workGroupId(0) * atom_rows;
             const row_block = @workGroupId(1);

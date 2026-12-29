@@ -38,10 +38,6 @@ const producer_warp = configurations.epilogue_warps;
 const atom = configurations.scale_atom_bytes;
 const load_columns = 8;
 
-const kernel: std.builtin.CallingConvention = .{
-    .nvptx_kernel = .{ .max_work_group_size = .{ .x = configurations.threads } },
-};
-
 const Shared = struct {
     var full: [max_stages]Mbarrier addrspace(.shared) = undefined;
     var empty: [max_stages]Mbarrier addrspace(.shared) = undefined;
@@ -346,31 +342,31 @@ inline fn mmAbt(
 
 pub fn Entry(comptime recipe: Recipe, comptime tokens: u32) type {
     return struct {
-        pub fn run(
-            weight_map: TensorMap,
-            activation_map: TensorMap,
-            weight_scale_map: TensorMap,
-            activation_scale_map: TensorMap,
-            weight_words: [*]addrspace(.global) const u32,
-            row_scales: [*]addrspace(.global) const f32,
-            column_scales: [*]addrspace(.global) const f32,
-            bias: [*]addrspace(.global) const u16,
-            residual: [*]addrspace(.global) const u16,
-            y: [*]addrspace(.global) u16,
-            workspace: [*]addrspace(.global) f32,
-            m: u32,
-            n: u32,
-            k_blocks: u32,
-            tiles: u32,
-            scale_blocks: u32,
-            y_stride: u32,
-            residual_stride: u32,
-        ) callconv(kernel) void {
+        pub fn run(args_wire: anytype) void {
+            const weight_map = args_wire.weight_map;
+            const activation_map = args_wire.activation_map;
+            const weight_scale_map = args_wire.weight_scale_map;
+            const activation_scale_map = args_wire.activation_scale_map;
+            const weight_words = args_wire.weight_words;
+            const row_scales = args_wire.row_scales;
+            const column_scales = args_wire.column_scales;
+            const bias = args_wire.bias;
+            const residual = args_wire.residual;
+            const y = args_wire.y;
+            const workspace = args_wire.workspace;
+            const m = args_wire.m;
+            const n = args_wire.n;
+            const k_blocks = args_wire.k_blocks;
+            const tiles = args_wire.tiles;
+            const scale_blocks = args_wire.scale_blocks;
+            const y_stride = args_wire.y_stride;
+            const residual_stride = args_wire.residual_stride;
+
             const maps: Maps = .{
-                .weight = &weight_map,
-                .activation = &activation_map,
-                .weight_scales = &weight_scale_map,
-                .activation_scales = &activation_scale_map,
+                .weight = weight_map,
+                .activation = activation_map,
+                .weight_scales = weight_scale_map,
+                .activation_scales = activation_scale_map,
             };
             const terms: Terms = .{
                 .y = y,

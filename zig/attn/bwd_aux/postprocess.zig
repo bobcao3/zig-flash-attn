@@ -152,41 +152,38 @@ pub fn FlashAttnBwdPostprocessConvertDq(comptime options: flash_bwd_preprocess.O
         /// `dk_accum`. When `dk_states` is nonzero, `dk_states` holds one word per 8-column chunk
         /// of `dk_accum`, zero where `dk_accum` holds no sum yet. The first thread that claims a
         /// chunk stores its sum there. The other threads add their sums after that store.
-        pub fn flashAttnBwdPostprocess(
-            dq_accum: u64,
-            dq: u64,
-            pivot_sum: u64,
-            pivot_key: u64,
-            q: u64,
-            k: u64,
-            dk_accum: u64,
-            dk_states: u64,
-            cu_seqlens_q: u64,
-            seqlen_q: u32,
-            qhead_per_kvhead: u32,
-            softmax_scale: f32,
-            dq_accum_batch_stride: u64,
-            dq_accum_row_stride: u64,
-            dq_accum_head_stride: u64,
-            dq_batch_stride: u64,
-            dq_row_stride: u64,
-            dq_head_stride: u64,
-            q_batch_stride: u64,
-            q_row_stride: u64,
-            q_head_stride: u64,
-            k_batch_stride: u64,
-            k_row_stride: u64,
-            k_head_stride: u64,
-            dk_accum_batch_stride: u64,
-            dk_accum_row_stride: u64,
-            dk_accum_head_stride: u64,
-            lse_batch_stride: u64,
-            lse_head_stride: u64,
-            num_batch: u32,
-        ) callconv(.{ .nvptx_kernel = .{
-            .required_work_group_size = .{ .x = auxiliary_threads },
-            .min_work_groups_per_sm = if (arch.sm == 90) 2048 / auxiliary_threads else null,
-        } }) void {
+        pub fn flashAttnBwdPostprocess(args_wire: anytype) void {
+            const dq_accum = args_wire.dq_accum;
+            const dq = args_wire.dq;
+            const pivot_sum = args_wire.pivot_sum;
+            const pivot_key = args_wire.pivot_key;
+            const q = args_wire.q;
+            const k = args_wire.k;
+            const dk_accum = args_wire.dk_accum;
+            const dk_states = args_wire.dk_states;
+            const cu_seqlens_q = args_wire.cu_seqlens_q;
+            const seqlen_q = args_wire.seqlen_q;
+            const qhead_per_kvhead = args_wire.qhead_per_kvhead;
+            const softmax_scale = args_wire.softmax_scale;
+            const dq_accum_batch_stride = args_wire.dq_accum_batch_stride;
+            const dq_accum_row_stride = args_wire.dq_accum_row_stride;
+            const dq_accum_head_stride = args_wire.dq_accum_head_stride;
+            const dq_batch_stride = args_wire.dq_batch_stride;
+            const dq_row_stride = args_wire.dq_row_stride;
+            const dq_head_stride = args_wire.dq_head_stride;
+            const q_batch_stride = args_wire.q_batch_stride;
+            const q_row_stride = args_wire.q_row_stride;
+            const q_head_stride = args_wire.q_head_stride;
+            const k_batch_stride = args_wire.k_batch_stride;
+            const k_row_stride = args_wire.k_row_stride;
+            const k_head_stride = args_wire.k_head_stride;
+            const dk_accum_batch_stride = args_wire.dk_accum_batch_stride;
+            const dk_accum_row_stride = args_wire.dk_accum_row_stride;
+            const dk_accum_head_stride = args_wire.dk_accum_head_stride;
+            const lse_batch_stride = args_wire.lse_batch_stride;
+            const lse_head_stride = args_wire.lse_head_stride;
+            const num_batch = args_wire.num_batch;
+
             if (options.pdl) {
                 nvptx.griddepcontrol(.wait);
                 nvptx.griddepcontrol(.launch_dependents);
@@ -455,19 +452,17 @@ pub fn FlashAttnBwdFixDk(comptime options: flash_bwd_preprocess.Options) type {
         /// to the BF16 `dk`.
         /// `dk_accum` holds `accumulator_rows` rows per head, and its row r of a head belongs to
         /// the key `r % batch_rows` of the batch `r / batch_rows`.
-        pub fn flashAttnBwdFixDk(
-            dk_accum: u64,
-            dk_states: u64,
-            dk: u64,
-            rows: u32,
-            accumulator_rows: u32,
-            batch_rows: u32,
-            dk_batch_stride: u64,
-            dk_row_stride: u64,
-            dk_head_stride: u64,
-        ) callconv(.{ .nvptx_kernel = .{
-            .required_work_group_size = .{ .x = auxiliary_threads },
-        } }) void {
+        pub fn flashAttnBwdFixDk(args_wire: anytype) void {
+            const dk_accum = args_wire.dk_accum;
+            const dk_states = args_wire.dk_states;
+            const dk = args_wire.dk;
+            const rows = args_wire.rows;
+            const accumulator_rows = args_wire.accumulator_rows;
+            const batch_rows = args_wire.batch_rows;
+            const dk_batch_stride = args_wire.dk_batch_stride;
+            const dk_row_stride = args_wire.dk_row_stride;
+            const dk_head_stride = args_wire.dk_head_stride;
+
             if (options.pdl) nvptx.griddepcontrol(.wait);
             const states: [*]addrspace(.global) const u32 = @ptrFromInt(dk_states);
             const flag_idx: u64 = (@as(u64, accumulator_rows) - 1) * row_chunks + (row_chunks - 1);

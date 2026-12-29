@@ -5,7 +5,7 @@ const host = @import("host");
 const kc = @import("../kernel_case.zig");
 const ib = @import("../input_builder.zig");
 
-const launch = host.launch.norm;
+const launch = host.ops.norm;
 const Axis = kc.Axis;
 
 const bf16_tol: kc.OutputTolerance = .{
@@ -34,7 +34,7 @@ fn rmsNormBenchCase(
     comptime dynamic_group: []const u8,
     comptime rows: u64,
     comptime d: u64,
-    comptime fp8_scaling: host.select.norm.Fp8Scaling,
+    comptime fp8_scaling: host.ops.norm.selection.Fp8Scaling,
 ) kc.KernelCase(launch.RmsNormParams) {
     const is_fp8 = fp8_scaling != .none;
     return .{
@@ -438,15 +438,15 @@ pub const qk_rms_norm_rope_cases: []const kc.KernelCase(launch.QkRmsNormRopePara
 };
 
 const std = @import("std");
-const scaling_modes = [_]host.select.norm.VarlenNormScaling{ .none, .rowwise, .block128_f32, .block128_e8m0, .mxfp8, .rowwise_e8m0 };
-fn scalesTol(comptime s: host.select.norm.VarlenNormScaling) ?kc.OutputTolerance {
+const scaling_modes = [_]host.ops.norm.selection.VarlenNormScaling{ .none, .rowwise, .block128_f32, .block128_e8m0, .mxfp8, .rowwise_e8m0 };
+fn scalesTol(comptime s: host.ops.norm.selection.VarlenNormScaling) ?kc.OutputTolerance {
     return switch (s) {
         .none => null,
         .rowwise, .block128_f32 => scale_f32_tol,
         else => scale_e8m0_tol,
     };
 }
-fn modeName(comptime s: host.select.norm.VarlenNormScaling) []const u8 {
+fn modeName(comptime s: host.ops.norm.selection.VarlenNormScaling) []const u8 {
     return switch (s) {
         .none => "bf16",
         .mxfp8 => "quantize_mxfp8",
@@ -480,7 +480,7 @@ pub const rms_norm_cases = original_rms_norm_cases ++ blk: {
     const final = list;
     break :blk &final;
 };
-fn packedCase(comptime s: host.select.norm.VarlenNormScaling, comptime offsets: []const u32, comptime d: usize, comptime fp32: bool, comptime dyn: bool) kc.KernelCase(launch.rms_norm_varlen.Params) {
+fn packedCase(comptime s: host.ops.norm.selection.VarlenNormScaling, comptime offsets: []const u32, comptime d: usize, comptime fp32: bool, comptime dyn: bool) kc.KernelCase(launch.rms_norm_varlen.Params) {
     const b = offsets.len - 1;
     const t = offsets[b];
     const tokens = if (dyn) Axis.dynamic("tokens", t, .{ .min = 129, .max = 256 }) else Axis.fixed(t);

@@ -1,0 +1,288 @@
+const ops = @import("contract.zig");
+const std = @import("std");
+const wire = @import("wire.zig");
+pub const GroupedBf16 = struct {
+    a: wire.Read(u16),
+    gate: wire.Read(u16),
+    up: wire.Read(u16),
+    offsets: wire.Read(u32),
+    out: u64,
+    gate_stride: u64,
+    up_stride: u64,
+    a_stride: u32,
+    b_stride: u32,
+    out_stride: u32,
+    experts: u32,
+    n: u32,
+    k: u32,
+    limit: f32,
+};
+pub const GroupedMx = struct {
+    a: wire.Read(u8),
+    gate: wire.Read(u8),
+    up: wire.Read(u8),
+    offsets: wire.Read(u32),
+    out: u64,
+    sa: u64,
+    sg: u64,
+    su: u64,
+    scales: u64,
+    gate_stride: u64,
+    up_stride: u64,
+    sg_stride: u64,
+    su_stride: u64,
+    a_stride: u32,
+    b_stride: u32,
+    out_stride: u32,
+    experts: u32,
+    m: u32,
+    n: u32,
+    k: u32,
+    hidden: u32,
+    limit: f32,
+};
+pub const SelectExperts = struct {
+    logits: wire.Read(f32),
+    bias: wire.OptionalRead(f32),
+    bias_rows: wire.OptionalRead(u32),
+    expert_scale: wire.OptionalRead(f32),
+    expert_ids: wire.Write(u32),
+    combine_weights: wire.Write(f32),
+    tokens: u32,
+    experts: u32,
+    k: u32,
+    groups: u32,
+    keep: u32,
+    rows: u32,
+    route_scale: f32,
+    eps: f32,
+};
+pub const SortRouting = struct {
+    expert_ids: wire.Read(u32),
+    combine_weights: wire.Read(u32),
+    bias_rows: wire.OptionalRead(u32),
+    padded_order: wire.Write(u32),
+    padded_offsets: wire.Write(u32),
+    gather_index: wire.Write(u32),
+    padded_to_src: wire.Write(u32),
+    combine_sorted: wire.Write(u32),
+    counts: wire.Write(u32),
+    row_counts: wire.OptionalWrite(u32),
+    workspace: wire.OptionalWrite(u32),
+    pairs: u32,
+    experts: u32,
+    k: u32,
+    rows: u32,
+    alignment: u32,
+    start: i32,
+    capacity: u32,
+    tiles: u32,
+};
+pub const DispatchTokensBf16 = struct {
+    x: wire.Read(@Vector(4, u32)),
+    padded_order: wire.Read(i32),
+    padded_offsets: wire.Read(i32),
+    out: wire.Write(@Vector(4, u32)),
+    x_stride: u32,
+    out_stride: u32,
+    num_experts: u32,
+    capacity: u32,
+    cols: u32,
+    top_k: u32,
+};
+pub const CombineTokensBf16 = struct {
+    y: wire.Read(@Vector(4, u32)),
+    gather_index: wire.Read(i32),
+    padded_to_src: wire.Read(i32),
+    combine_sorted: wire.Read(f32),
+    out: wire.Write(@Vector(4, u32)),
+    y_stride: u32,
+    out_stride: u32,
+    tokens: u32,
+    cols: u32,
+    top_k: u32,
+};
+pub const DispatchTokensMxfp8 = struct {
+    x: wire.Read(@Vector(4, u32)),
+    x_scale: wire.Read(u32),
+    padded_order: wire.Read(i32),
+    padded_offsets: wire.Read(i32),
+    out: wire.Write(@Vector(4, u32)),
+    out_scale: wire.Write(@Vector(4, u32)),
+    x_stride: u32,
+    out_stride: u32,
+    num_experts: u32,
+    capacity: u32,
+    cols: u32,
+    top_k: u32,
+};
+pub const router = struct {
+    pub const ScoreMode = enum(i64) { softmax, softmax_renorm, sigmoid_renorm, sqrtsoftplus_renorm };
+    pub const PadAlign = enum(i64) { unaligned = 1, align128 = 128 };
+    pub const max_experts = 1024;
+    pub const select_threads = 128;
+    pub const tile = 256;
+    pub const small_limit = 512;
+
+    pub const Policy = struct {
+        mode: ScoreMode,
+        grouped: bool = false,
+
+        pub fn Key(comptime self: Policy) type {
+            return struct {
+                pub const symbol = self.name();
+
+                pub fn Body(comptime pkg: type) type {
+                    return struct {
+                        pub const run = pkg.Select(self).run;
+                    };
+                }
+            };
+        }
+        pub fn name(comptime self: Policy) []const u8 {
+            return "select_experts_" ++ @tagName(self.mode) ++ (if (self.grouped) "_group_top2_sum" else "");
+        }
+    };
+    pub const policies = [_]Policy{
+        .{ .mode = .softmax },
+        .{ .mode = .softmax_renorm },
+        .{ .mode = .sigmoid_renorm },
+        .{ .mode = .sqrtsoftplus_renorm },
+        .{ .mode = .sigmoid_renorm, .grouped = true },
+    };
+    pub const Stage = enum {
+        small_cta,
+        count_tiles,
+        scan,
+        scatter_stable,
+
+        pub fn Key(comptime self: Stage) type {
+            return struct {
+                pub const symbol = self.name();
+
+                pub fn Body(comptime pkg: type) type {
+                    return struct {
+                        pub const run = pkg.Sort(self).run;
+                    };
+                }
+            };
+        }
+        pub fn name(comptime self: Stage) []const u8 {
+            return "sort_routing_" ++ @tagName(self);
+        }
+    };
+    pub const stages = [_]Stage{ .small_cta, .count_tiles, .scan, .scatter_stable };
+
+    fn module(comptime op: []const u8, comptime specs: anytype, comptime kind: type, comptime threads: u32) ops.DeviceModule {
+        var kernels: [specs.len]ops.KernelSpec = undefined;
+        for (specs, 0..) |spec, i| {
+            kernels[i] = .{ .Key = spec.Key(), .block = .required, .Contract = kind, .launch = .{ .threads = threads } };
+        }
+        const final = kernels;
+        return .{
+            .name = op ++ "_sm80",
+
+            .arch = 80,
+            .targets = null,
+            .package = .{ .name = "moe", .path = "zig/kernels/moe/root.zig", .imports = &.{ops.hw} },
+            .kernels = &final,
+        };
+    }
+
+    pub const modules = [_]ops.DeviceModule{
+        module("select_experts", policies, SelectExperts, select_threads),
+        module("sort_routing", stages, SortRouting, tile),
+    };
+};
+pub const moe = struct {
+    pub const dispatch_bf16_threads: u32 = 256;
+    pub const dispatch_mxfp8_threads: u32 = 256;
+    pub const combine_bf16_threads: u32 = 32;
+
+    pub const Kind = enum { dispatch_tokens_bf16, combine_tokens_bf16, dispatch_tokens_mxfp8, grouped_gemm_bf16, grouped_gemm_bf16_gated, grouped_gemm_mxfp8, grouped_gemm_mxfp8_glu_quantize };
+    pub const Spec = struct {
+        kind: Kind,
+        activation: ops.GluActivation = .swiglu,
+        pub fn Key(comptime s: Spec) type {
+            return struct {
+                pub const symbol = s.name();
+
+                pub fn Body(comptime pkg: type) type {
+                    return struct {
+                        pub const run = switch (s.kind) {
+                            .dispatch_tokens_bf16 => pkg.dispatchTokensBf16,
+                            .dispatch_tokens_mxfp8 => pkg.dispatchTokensMxfp8,
+                            .combine_tokens_bf16 => pkg.combineTokensBf16,
+                            .grouped_gemm_bf16, .grouped_gemm_bf16_gated => pkg.gemm_bf16_sm80.TileBody(if (s.kind == .grouped_gemm_bf16) .store_bf16 else .gated, if (s.kind == .grouped_gemm_bf16) .none else if (s.activation == .swiglu) .silu else .gelu_tanh, bf_tile, true).groupedKernel,
+                            else => pkg.gemm_fp8_sm89.Gemm(.{ .scaling = .mxfp8 }, if (s.kind == .grouped_gemm_mxfp8) .store else .glu, .{ .grouped = true, .glu_activation = s.activation }, mxTile(s.kind)).groupedKernel,
+                        };
+                    };
+                }
+            };
+        }
+        pub fn name(comptime s: Spec) []const u8 {
+            return switch (s.kind) {
+                .grouped_gemm_bf16_gated => "grouped_gemm_bf16_gated_" ++ s.activation.gateActivationName(),
+                .grouped_gemm_mxfp8_glu_quantize => "grouped_gemm_mxfp8_glu_" ++ s.activation.gateActivationName() ++ "_quantize",
+                else => @tagName(s.kind),
+            };
+        }
+        pub fn Contract(comptime s: Spec) type {
+            return switch (s.kind) {
+                .dispatch_tokens_bf16 => DispatchTokensBf16,
+                .combine_tokens_bf16 => CombineTokensBf16,
+                .dispatch_tokens_mxfp8 => DispatchTokensMxfp8,
+                .grouped_gemm_bf16, .grouped_gemm_bf16_gated => GroupedBf16,
+                .grouped_gemm_mxfp8, .grouped_gemm_mxfp8_glu_quantize => GroupedMx,
+            };
+        }
+        pub fn arch(comptime s: Spec) u32 {
+            return switch (s.kind) {
+                .dispatch_tokens_mxfp8, .grouped_gemm_mxfp8, .grouped_gemm_mxfp8_glu_quantize => 89,
+                else => 80,
+            };
+        }
+        pub fn launch(comptime s: Spec) ops.Launch {
+            return switch (s.kind) {
+                .grouped_gemm_bf16, .grouped_gemm_bf16_gated => .{ .threads = bf_tile.threads(), .shared_bytes = bf_tile.sharedBytes(), .tile_m = 128, .tile_n = if (s.kind == .grouped_gemm_bf16) 128 else 64, .tile_k = 32 },
+                .grouped_gemm_mxfp8, .grouped_gemm_mxfp8_glu_quantize => blk: {
+                    const t = mxTile(s.kind);
+                    break :blk .{ .threads = t.threads(), .shared_bytes = t.sharedBytes(.mxfp8), .tile_m = 128, .tile_n = 128, .tile_k = 128 };
+                },
+                .combine_tokens_bf16 => .{ .threads = combine_bf16_threads },
+                .dispatch_tokens_bf16 => .{ .threads = dispatch_bf16_threads },
+                .dispatch_tokens_mxfp8 => .{ .threads = dispatch_mxfp8_threads },
+            };
+        }
+    };
+    pub const bf_tile = ops.gemm_bf16_sm80.tiling_128x128x32;
+    pub fn mxTile(comptime kind: Kind) ops.gemm_fp8_sm89.Tiling {
+        return ops.gemm_fp8_sm89.mxfp8_tilings[if (kind == .grouped_gemm_mxfp8) 1 else 0];
+    }
+    pub const specs = [_]Spec{
+        .{ .kind = .dispatch_tokens_bf16 }, .{ .kind = .combine_tokens_bf16 },             .{ .kind = .dispatch_tokens_mxfp8 },
+        .{ .kind = .grouped_gemm_bf16 },    .{ .kind = .grouped_gemm_bf16_gated },         .{ .kind = .grouped_gemm_bf16_gated, .activation = .geglu_tanh },
+        .{ .kind = .grouped_gemm_mxfp8 },   .{ .kind = .grouped_gemm_mxfp8_glu_quantize }, .{ .kind = .grouped_gemm_mxfp8_glu_quantize, .activation = .geglu_tanh },
+    };
+    pub const modules: []const ops.DeviceModule = blk: {
+        var list: [specs.len]ops.DeviceModule = undefined;
+        for (specs, 0..) |spec, i| {
+            const token = spec.launch().tile_m == 0;
+            const sm = std.fmt.comptimePrint("sm{d}", .{spec.arch()});
+
+            const kernel = ops.KernelSpec{ .Key = spec.Key(), .block = .required, .min_blocks = if (!token and spec.arch() == 89) 1 else null, .Contract = spec.Contract(), .launch = spec.launch() };
+            list[i] = .{
+                .name = spec.name() ++ "_" ++ sm,
+
+                .arch = spec.arch(),
+                .targets = null,
+                .package = if (token) .{ .name = "moe", .path = "zig/kernels/moe/root.zig", .imports = &.{ops.hw} } else ops.gemm.mma_sync,
+
+                .kernels = &.{kernel},
+            };
+        }
+        const final = list;
+        break :blk &final;
+    };
+};
+pub const modules: []const ops.DeviceModule = &router.modules ++ moe.modules;

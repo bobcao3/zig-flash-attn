@@ -66,41 +66,36 @@ pub fn Decode(
         const block_scales = scaling == .block128;
         const rows_hi = max_m > 8;
 
-        const kernel_convention: std.builtin.CallingConvention = .{ .nvptx_kernel = .{
-            .required_work_group_size = .{ .x = threads },
-            .min_work_groups_per_sm = 2,
-        } };
-
         var warp_reduce: [k_warps - 1][32]@Vector(4, f32) addrspace(.shared) = undefined;
 
         /// Matches `Gemm.storeKernel` ABI exactly. Assumes `1 <= m <= max_m`, `n % 8 == 0`,
         /// `k >= 128`, `k % 128 == 0`, and 16-byte aligned A/B/out/residual rows.
-        pub fn storeKernel(
-            a: [*]addrspace(.global) const u8,
-            b: [*]addrspace(.global) const u8,
-            scale_a: u64,
-            scale_b: u64,
-            out: [*]addrspace(.global) Chunk,
-            bias: u64,
-            residual: u64,
-            workspace: u64,
-            counters: u64,
-            a_stride: u32,
-            b_stride: u32,
-            scale_a_rows: u32,
-            scale_a_blocks: u32,
-            scale_b_rows: u32,
-            scale_b_blocks: u32,
-            e8m0: u32,
-            out_stride: u32,
-            residual_stride: u32,
-            m: u32,
-            n: u32,
-            k: u32,
-            panel: u32,
-            along_m: u32,
-            data_parallel_tiles: u32,
-        ) callconv(kernel_convention) void {
+        pub fn storeKernel(args_wire: anytype) void {
+            const a = args_wire.a;
+            const b = args_wire.b;
+            const scale_a = args_wire.scale_a;
+            const scale_b = args_wire.scale_b;
+            const out = args_wire.out;
+            const bias = args_wire.bias;
+            const residual = args_wire.residual;
+            const workspace = args_wire.workspace;
+            const counters = args_wire.counters;
+            const a_stride = args_wire.a_stride;
+            const b_stride = args_wire.b_stride;
+            const scale_a_rows = args_wire.sa_rows;
+            const scale_a_blocks = args_wire.sa_blocks;
+            const scale_b_rows = args_wire.sb_rows;
+            const scale_b_blocks = args_wire.sb_blocks;
+            const e8m0 = args_wire.flags;
+            const out_stride = args_wire.out_stride;
+            const residual_stride = args_wire.res_stride;
+            const m = args_wire.m;
+            const n = args_wire.n;
+            const k = args_wire.k;
+            const panel = args_wire.panel;
+            const along_m = args_wire.along_m;
+            const data_parallel_tiles = args_wire.dp_tiles;
+
             @setEvalBranchQuota(20_000);
             _ = workspace;
             _ = counters;
@@ -360,11 +355,6 @@ pub fn DecodeContiguous(comptime scaling: Scaling, comptime activation: epilogue
         const blocks_per_k_chunk: u32 = k_chunk / scale_group; // 32
         const block_scales = scaling == .block128;
 
-        const kernel_convention: std.builtin.CallingConvention = .{ .nvptx_kernel = .{
-            .required_work_group_size = .{ .x = threads },
-            .min_work_groups_per_sm = 3,
-        } };
-
         var a_smem: [max_m][chunks_per_k_chunk][4][32]u32 addrspace(.shared) = undefined;
         var sa_smem: [max_m][blocks_per_k_chunk]f32 addrspace(.shared) = undefined;
         var out_smem: [max_m][warps]f32 addrspace(.shared) = undefined;
@@ -446,32 +436,32 @@ pub fn DecodeContiguous(comptime scaling: Scaling, comptime activation: epilogue
             }
         }
 
-        pub fn storeKernel(
-            a: [*]addrspace(.global) const u8,
-            b: [*]addrspace(.global) const u8,
-            scale_a: u64,
-            scale_b: u64,
-            out: [*]addrspace(.global) Chunk,
-            bias: u64,
-            residual: u64,
-            workspace: u64,
-            counters: u64,
-            a_stride: u32,
-            b_stride: u32,
-            scale_a_rows: u32,
-            scale_a_blocks: u32,
-            scale_b_rows: u32,
-            scale_b_blocks: u32,
-            e8m0: u32,
-            out_stride: u32,
-            residual_stride: u32,
-            m: u32,
-            n: u32,
-            k: u32,
-            panel: u32,
-            along_m: u32,
-            data_parallel_tiles: u32,
-        ) callconv(kernel_convention) void {
+        pub fn storeKernel(args_wire: anytype) void {
+            const a = args_wire.a;
+            const b = args_wire.b;
+            const scale_a = args_wire.scale_a;
+            const scale_b = args_wire.scale_b;
+            const out = args_wire.out;
+            const bias = args_wire.bias;
+            const residual = args_wire.residual;
+            const workspace = args_wire.workspace;
+            const counters = args_wire.counters;
+            const a_stride = args_wire.a_stride;
+            const b_stride = args_wire.b_stride;
+            const scale_a_rows = args_wire.sa_rows;
+            const scale_a_blocks = args_wire.sa_blocks;
+            const scale_b_rows = args_wire.sb_rows;
+            const scale_b_blocks = args_wire.sb_blocks;
+            const e8m0 = args_wire.flags;
+            const out_stride = args_wire.out_stride;
+            const residual_stride = args_wire.res_stride;
+            const m = args_wire.m;
+            const n = args_wire.n;
+            const k = args_wire.k;
+            const panel = args_wire.panel;
+            const along_m = args_wire.along_m;
+            const data_parallel_tiles = args_wire.dp_tiles;
+
             @setEvalBranchQuota(20_000);
             _ = workspace;
             _ = counters;

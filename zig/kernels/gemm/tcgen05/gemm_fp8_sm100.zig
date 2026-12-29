@@ -47,10 +47,6 @@ const warp_chunk_bytes = chunk_bytes / configurations.epilogue_warps;
 const atom = configurations.scale_atom_bytes;
 const mn_major_step = tcgen05.k_step_bytes * swizzle / 16;
 
-const kernel: std.builtin.CallingConvention = .{
-    .nvptx_kernel = .{ .max_work_group_size = .{ .x = configurations.threads } },
-};
-
 const Shared = struct {
     var full: [stages]Mbarrier addrspace(.shared) = undefined;
     var empty: [stages]Mbarrier addrspace(.shared) = undefined;
@@ -1174,35 +1170,35 @@ inline fn multiply(
 
 pub fn Entry(comptime recipe: Recipe, comptime operation: Operation) type {
     return struct {
-        pub fn run(
-            a_map: TensorMap,
-            b_map: TensorMap,
-            a_scale_map: TensorMap,
-            b_scale_map: TensorMap,
-            y_map: TensorMap,
-            weight_scales: [*]addrspace(.global) const u32,
-            row_scales: [*]addrspace(.global) const f32,
-            column_scales: [*]addrspace(.global) const @Vector(4, f32),
-            bias: [*]addrspace(.global) const Chunk,
-            residual: [*]addrspace(.global) const Chunk,
-            rows: u32,
-            width: u32,
-            k_blocks: u32,
-            tiles_m: u32,
-            tiles_n: u32,
-            scale_blocks: u32,
-            b_blocks: u32,
-            residual_stride: u32,
-            panel: u32,
-            by_columns: u32,
-        ) callconv(kernel) void {
+        pub fn run(args_wire: anytype) void {
+            const a_map = args_wire.a_map;
+            const b_map = args_wire.b_map;
+            const a_scale_map = args_wire.a_scale_map;
+            const b_scale_map = args_wire.b_scale_map;
+            const y_map = args_wire.y_map;
+            const weight_scales = args_wire.weight_scales;
+            const row_scales = args_wire.row_scales;
+            const column_scales = args_wire.column_scales;
+            const bias = args_wire.bias;
+            const residual = args_wire.residual;
+            const rows = args_wire.rows;
+            const width = args_wire.width;
+            const k_blocks = args_wire.k_blocks;
+            const tiles_m = args_wire.tiles_m;
+            const tiles_n = args_wire.tiles_n;
+            const scale_blocks = args_wire.scale_blocks;
+            const b_blocks = args_wire.b_blocks;
+            const residual_stride = args_wire.residual_stride;
+            const panel = args_wire.panel;
+            const by_columns = args_wire.by_columns;
+
             const maps: Maps = .{
-                .a = &a_map,
-                .b = &b_map,
-                .a_scales = &a_scale_map,
-                .b_scales = &b_scale_map,
-                .low = &a_map,
-                .up = &b_map,
+                .a = a_map,
+                .b = b_map,
+                .a_scales = a_scale_map,
+                .b_scales = b_scale_map,
+                .low = a_map,
+                .up = b_map,
             };
             const terms: Terms = .{
                 .row_scales = row_scales,
@@ -1225,7 +1221,7 @@ pub fn Entry(comptime recipe: Recipe, comptime operation: Operation) type {
                 recipe,
                 operation,
                 maps,
-                &y_map,
+                y_map,
                 weight_scales,
                 terms,
                 sizes,
@@ -1240,33 +1236,33 @@ pub fn Entry(comptime recipe: Recipe, comptime operation: Operation) type {
 /// The `mxfp8` kernel adds `low · upᵀ` with `rank_steps` BF16 MMAs of depth 16, which the MMA warp
 /// issues into the same accumulator after the K blocks of each tile.
 pub const LowRankEntry = struct {
-    pub fn run(
-        a_map: TensorMap,
-        b_map: TensorMap,
-        a_scale_map: TensorMap,
-        b_scale_map: TensorMap,
-        y_map: TensorMap,
-        low_map: TensorMap,
-        up_map: TensorMap,
-        bias: [*]addrspace(.global) const Chunk,
-        residual: [*]addrspace(.global) const Chunk,
-        rows: u32,
-        width: u32,
-        k_blocks: u32,
-        tiles_m: u32,
-        tiles_n: u32,
-        scale_blocks: u32,
-        rank_steps: u32,
-        panel: u32,
-        by_columns: u32,
-    ) callconv(kernel) void {
+    pub fn run(args_wire: anytype) void {
+        const a_map = args_wire.a_map;
+        const b_map = args_wire.b_map;
+        const a_scale_map = args_wire.a_scale_map;
+        const b_scale_map = args_wire.b_scale_map;
+        const y_map = args_wire.y_map;
+        const low_map = args_wire.low_map;
+        const up_map = args_wire.up_map;
+        const bias = args_wire.bias;
+        const residual = args_wire.residual;
+        const rows = args_wire.rows;
+        const width = args_wire.width;
+        const k_blocks = args_wire.k_blocks;
+        const tiles_m = args_wire.tiles_m;
+        const tiles_n = args_wire.tiles_n;
+        const scale_blocks = args_wire.scale_blocks;
+        const rank_steps = args_wire.rank_steps;
+        const panel = args_wire.panel;
+        const by_columns = args_wire.by_columns;
+
         const maps: Maps = .{
-            .a = &a_map,
-            .b = &b_map,
-            .a_scales = &a_scale_map,
-            .b_scales = &b_scale_map,
-            .low = &low_map,
-            .up = &up_map,
+            .a = a_map,
+            .b = b_map,
+            .a_scales = a_scale_map,
+            .b_scales = b_scale_map,
+            .low = low_map,
+            .up = up_map,
         };
         const terms: Terms = .{
             .row_scales = undefined,
@@ -1289,7 +1285,7 @@ pub const LowRankEntry = struct {
             .mxfp8,
             .gemm_low_rank,
             maps,
-            &y_map,
+            y_map,
             undefined,
             terms,
             sizes,
@@ -1304,33 +1300,33 @@ pub const LowRankEntry = struct {
 /// rows in each half.
 pub fn GluEntry(comptime operation: Operation) type {
     return struct {
-        pub fn run(
-            a_map: TensorMap,
-            b_map: TensorMap,
-            a_scale_map: TensorMap,
-            b_scale_map: TensorMap,
-            z_map: TensorMap,
-            codes: [*]addrspace(.global) Chunk,
-            h_scales: [*]addrspace(.global) u16,
-            z: [*]addrspace(.global) Chunk,
-            rows: u32,
-            hidden: u32,
-            k_blocks: u32,
-            tiles_m: u32,
-            tiles_n: u32,
-            b_blocks: u32,
-            gate_first: u32,
-            limit: f32,
-            panel: u32,
-            by_columns: u32,
-        ) callconv(kernel) void {
+        pub fn run(args_wire: anytype) void {
+            const a_map = args_wire.a_map;
+            const b_map = args_wire.b_map;
+            const a_scale_map = args_wire.a_scale_map;
+            const b_scale_map = args_wire.b_scale_map;
+            const z_map = args_wire.z_map;
+            const codes = args_wire.codes;
+            const h_scales = args_wire.h_scales;
+            const z = args_wire.z;
+            const rows = args_wire.rows;
+            const hidden = args_wire.hidden;
+            const k_blocks = args_wire.k_blocks;
+            const tiles_m = args_wire.tiles_m;
+            const tiles_n = args_wire.tiles_n;
+            const b_blocks = args_wire.b_blocks;
+            const gate_first = args_wire.gate_first;
+            const limit = args_wire.limit;
+            const panel = args_wire.panel;
+            const by_columns = args_wire.by_columns;
+
             const maps: Maps = .{
-                .a = &a_map,
-                .b = &b_map,
-                .a_scales = &a_scale_map,
-                .b_scales = &b_scale_map,
-                .low = &a_map,
-                .up = &b_map,
+                .a = a_map,
+                .b = b_map,
+                .a_scales = a_scale_map,
+                .b_scales = b_scale_map,
+                .low = a_map,
+                .up = b_map,
             };
             const terms: Terms = .{
                 .row_scales = undefined,
@@ -1361,7 +1357,7 @@ pub fn GluEntry(comptime operation: Operation) type {
                 .mxfp8,
                 operation,
                 maps,
-                &z_map,
+                z_map,
                 undefined,
                 terms,
                 sizes,
@@ -1377,34 +1373,34 @@ pub fn GluEntry(comptime operation: Operation) type {
 /// and interleaved-pair RoPE (`head_dim = 128`), writing `Q` (`[rows, attn_dim]`), `KV = [k | v]`
 /// (`[rows, 2 * attn_dim]`), and optional `Z` when `z` is not 0.
 pub const QkRmsNormRopeEntry = struct {
-    pub fn run(
-        a_map: TensorMap,
-        b_map: TensorMap,
-        a_scale_map: TensorMap,
-        b_scale_map: TensorMap,
-        q: [*]addrspace(.global) Chunk,
-        kv: [*]addrspace(.global) Chunk,
-        z: [*]addrspace(.global) Chunk,
-        qk_scales: [*]addrspace(.global) const f32,
-        rope: [*]addrspace(.global) const @Vector(2, f32),
-        scales_bf16: u32,
-        rows: u32,
-        attn_dim: u32,
-        k_blocks: u32,
-        tiles_m: u32,
-        tiles_n: u32,
-        rope_width: u32,
-        eps: f32,
-        panel: u32,
-        by_columns: u32,
-    ) callconv(kernel) void {
+    pub fn run(args_wire: anytype) void {
+        const a_map = args_wire.a_map;
+        const b_map = args_wire.b_map;
+        const a_scale_map = args_wire.a_scale_map;
+        const b_scale_map = args_wire.b_scale_map;
+        const q = args_wire.q;
+        const kv = args_wire.kv;
+        const z = args_wire.z;
+        const qk_scales = args_wire.qk_scales;
+        const rope = args_wire.rope;
+        const scales_bf16 = args_wire.scales_bf16;
+        const rows = args_wire.rows;
+        const attn_dim = args_wire.attn_dim;
+        const k_blocks = args_wire.k_blocks;
+        const tiles_m = args_wire.tiles_m;
+        const tiles_n = args_wire.tiles_n;
+        const rope_width = args_wire.rope_width;
+        const eps = args_wire.eps;
+        const panel = args_wire.panel;
+        const by_columns = args_wire.by_columns;
+
         const maps: Maps = .{
-            .a = &a_map,
-            .b = &b_map,
-            .a_scales = &a_scale_map,
-            .b_scales = &b_scale_map,
-            .low = &a_map,
-            .up = &b_map,
+            .a = a_map,
+            .b = b_map,
+            .a_scales = a_scale_map,
+            .b_scales = b_scale_map,
+            .low = a_map,
+            .up = b_map,
         };
         const terms: Terms = .{
             .row_scales = undefined,
@@ -1438,7 +1434,7 @@ pub const QkRmsNormRopeEntry = struct {
             .mxfp8,
             .gemm_qk_rms_norm_rope,
             maps,
-            &a_map,
+            a_map,
             undefined,
             terms,
             sizes,

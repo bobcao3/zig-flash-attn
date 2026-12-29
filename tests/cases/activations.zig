@@ -9,7 +9,7 @@ const ib = @import("../input_builder.zig");
 const Axis = kc.Axis;
 const KernelCase = kc.KernelCase;
 const OutputTolerance = kc.OutputTolerance;
-const glu_launch = host.launch.activations;
+const glu_launch = host.ops.activations;
 
 const tol_bitwise: OutputTolerance = .{ .default = .bitwise };
 const tol_bf16_approx: OutputTolerance = .{
