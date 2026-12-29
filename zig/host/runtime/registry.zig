@@ -2,6 +2,7 @@
 //! Discovers `cubin/` relative to `libzigfa.so` via `dladdr`, with `zig_set_cubin_dir` override.
 
 const std = @import("std");
+const configs = @import("configs");
 const driver = @import("driver.zig");
 const device = @import("device.zig");
 const types = @import("catalog.zig");
@@ -95,6 +96,7 @@ fn getCubinDir() ![]const u8 {
 
 const DeviceCache = struct {
     mu: std.atomic.Value(u32) = .init(0),
+    primary_ctx: driver.CUcontext = null,
     ops_mods: [types.ops_module_count]driver.CUmodule = @splat(null),
     smem: [types.ops_kernel_count]std.atomic.Value(u32) = @splat(.init(0)),
     ops_funcs: [types.ops_kernel_count]std.atomic.Value(usize) = @splat(.init(0)),
@@ -102,21 +104,36 @@ const DeviceCache = struct {
 
 var caches: [device.max_devices]DeviceCache = @splat(.{});
 
-fn loadModuleFile(drv: *const driver.Driver, device_id: i32, module_name: [:0]const u8) !driver.CUmodule {
+fn ensurePrimaryCtx(cache: *DeviceCache, drv: *const driver.Driver, device_id: i32) !driver.CUcontext {
+    if (cache.primary_ctx) |ctx| return ctx;
+    var ctx: driver.CUcontext = null;
+    if (drv.cuDevicePrimaryCtxRetain(&ctx, device_id) != driver.CUDA_SUCCESS or ctx == null) {
+        return error.CudaContextFailed;
+    }
+    cache.primary_ctx = ctx;
+    return ctx;
+}
+
+fn loadModuleFile(drv: *const driver.Driver, module_entry: types.OpsModuleEntry) !driver.CUmodule {
     const dir = try getCubinDir();
     var path_buf: [max_path_len]u8 = undefined;
-    const path = std.fmt.bufPrint(path_buf[0 .. max_path_len - 1], "{s}/{s}.cubin", .{ dir, module_name }) catch return error.PathTooLong;
+    const path = std.fmt.bufPrint(path_buf[0 .. max_path_len - 1], "{s}/{s}.cubin", .{ dir, module_entry.name }) catch return error.PathTooLong;
     path_buf[path.len] = 0;
-
-    var ctx: driver.CUcontext = null;
-    if (drv.cuDevicePrimaryCtxRetain(&ctx, device_id) != driver.CUDA_SUCCESS) return error.CudaContextFailed;
-    if (drv.cuCtxPushCurrent(ctx) != driver.CUDA_SUCCESS) return error.CudaContextFailed;
-    var popped: driver.CUcontext = null;
-    defer _ = drv.cuCtxPopCurrent(&popped);
 
     var mod: driver.CUmodule = null;
     if (drv.cuModuleLoad(&mod, @ptrCast(&path_buf)) != driver.CUDA_SUCCESS or mod == null) {
         return error.CubinLoadFailed;
+    }
+    if (module_entry.has_profiling_zones) {
+        if (drv.cuModuleGetGlobal) |get_global| {
+            var ptr: u64 = 0;
+            var size: usize = 0;
+            const has_zones = get_global(&ptr, &size, mod, "profile_zones") == driver.CUDA_SUCCESS;
+            if (has_zones != configs.profiling) {
+                if (drv.cuModuleUnload) |unload| _ = unload(mod);
+                return error.ProfilingAbiMismatch;
+            }
+        }
     }
     return mod;
 }
@@ -141,16 +158,15 @@ pub fn getFunction(device_id: i32, kernel_id: u16, requested: u32) !driver.CUfun
     if (again != 0 and limit.load(.monotonic) >= required) return @ptrFromInt(again);
 
     const drv = try driver.get();
-    const m_idx = k_entry.module_idx;
-    if (cache.ops_mods[m_idx] == null) {
-        cache.ops_mods[m_idx] = try loadModuleFile(drv, device_id, types.ops_modules[m_idx].name);
-    }
-
-    var ctx: driver.CUcontext = null;
-    if (drv.cuDevicePrimaryCtxRetain(&ctx, device_id) != driver.CUDA_SUCCESS) return error.CudaContextFailed;
+    const ctx = try ensurePrimaryCtx(cache, drv, device_id);
     if (drv.cuCtxPushCurrent(ctx) != driver.CUDA_SUCCESS) return error.CudaContextFailed;
     var popped: driver.CUcontext = null;
     defer _ = drv.cuCtxPopCurrent(&popped);
+
+    const m_idx = k_entry.module_idx;
+    if (cache.ops_mods[m_idx] == null) {
+        cache.ops_mods[m_idx] = try loadModuleFile(drv, types.ops_modules[m_idx]);
+    }
 
     var func: driver.CUfunction = @ptrFromInt(again);
     if (func == null and (drv.cuModuleGetFunction(&func, cache.ops_mods[m_idx], k_entry.name.ptr) != driver.CUDA_SUCCESS or func == null))

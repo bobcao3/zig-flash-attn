@@ -352,7 +352,7 @@ pub fn InterSequenceFwdSm100(comptime tiling: configurations.Sm100FwdTiling, com
         }
 
         fn runLoad(params: Params, args: Args) void {
-            var trace: Trace = .init(params.profile);
+            var trace: Trace = .init(params.profiling_buf);
             defer trace.finish();
             var persistent_scheduler: PersistentScheduler = .create();
             var tile_id = persistent_scheduler.initialWorkTileInfo();
@@ -625,7 +625,7 @@ pub fn InterSequenceFwdSm100(comptime tiling: configurations.Sm100FwdTiling, com
         }
 
         fn idleUntilLastTile(params: Params) void {
-            var trace: Trace = .init(params.profile);
+            var trace: Trace = .init(params.profiling_buf);
             defer trace.finish();
             var persistent_scheduler: PersistentScheduler = .create();
             var tile_id = persistent_scheduler.initialWorkTileInfo();
@@ -664,7 +664,7 @@ pub fn InterSequenceFwdSm100(comptime tiling: configurations.Sm100FwdTiling, com
 
         fn runMma(params: Params) void {
             if (two_cta and cluster.rankIn2Cta() != 0) return idleUntilLastTile(params);
-            var trace: Trace = .init(params.profile);
+            var trace: Trace = .init(params.profiling_buf);
             defer trace.finish();
             nvptx.tcgen05.fence(.after_thread_sync);
             const tmem = tmem_base;
@@ -843,7 +843,7 @@ pub fn InterSequenceFwdSm100(comptime tiling: configurations.Sm100FwdTiling, com
         }
 
         pub fn runSoftmax(params: Params, _: Args) void {
-            var trace: Trace = .init(params.profile);
+            var trace: Trace = .init(params.profiling_buf);
             defer trace.finish();
             const stage = thread.id() / m_block_size;
             nvptx.tcgen05.fence(.after_thread_sync);
@@ -1186,7 +1186,7 @@ pub fn InterSequenceFwdSm100(comptime tiling: configurations.Sm100FwdTiling, com
         }
 
         pub fn runCorrection(params: Params, args: Args) void {
-            var trace: Trace = .init(params.profile);
+            var trace: Trace = .init(params.profiling_buf);
             defer trace.finish();
             nvptx.tcgen05.fence(.after_thread_sync);
             const output_address = tcgen05.warpAddress(tmem_base, output_column);

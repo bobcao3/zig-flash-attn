@@ -1709,6 +1709,14 @@ test "K=128 scale disambiguation, rowwise E8M0 rejection, and two-view GLU fallb
     try std.testing.expectError(error.InvalidScaleDtype, host.resolveHostOutputLayouts(Op, dev89, args));
     args.b_scale = tensor(&.{ 2, 1 }, .e8m0);
     _ = try host.resolveHostOutputLayouts(Op, dev89, args);
+    // Mismatched block128 scale dtypes (F32 vs E8M0) are rejected on both SM89 and SM90.
+    args.a_scale = tensor(&.{ 1, 1, 32, 16 }, .f32);
+    args.b_scale = tensor(&.{ 2, 1 }, .e8m0);
+    try std.testing.expectError(error.InvalidScaleDtype, host.resolveHostOutputLayouts(Op, DeviceInfo.synthetic(90, 132), args));
+    try std.testing.expectError(error.InvalidScaleDtype, host.resolveHostOutputLayouts(Op, dev89, args));
+    args.a_scale = tensor(&.{ 1, 1, 32, 16 }, .e8m0);
+    args.b_scale = tensor(&.{ 2, 1 }, .f32);
+    try std.testing.expectError(error.InvalidScaleDtype, host.resolveHostOutputLayouts(Op, DeviceInfo.synthetic(90, 132), args));
     args.a_scale = tensor(&.{1}, .e8m0);
     args.b_scale = tensor(&.{1}, .e8m0);
     try std.testing.expectError(error.InvalidScaleDtype, host.resolveHostOutputLayouts(Op, dev89, args));

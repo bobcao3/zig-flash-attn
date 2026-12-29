@@ -134,11 +134,12 @@ pub fn QkRmsNormRope(comptime head_dim: u32) type {
             const mean = math.mulF32(.nearest_even, .{}, sum, inverse_head_dim);
             const root = math.rsqrtApproxF32(true, math.addF32(.nearest_even, .{}, mean, eps));
             const head = column / head_dim;
-            const bf16_scales: [*]addrspace(.global) const u16 = @ptrCast(qk_scales);
             const scale = if (scales_bf16 != 0)
-                bf16.toF32(nvptx.cache.loadNonCoherent(.cache_all_levels, &bf16_scales[head]))
-            else
-                nvptx.cache.loadNonCoherent(.cache_all_levels, &qk_scales[head]);
+                bf16.toF32(nvptx.cache.loadNonCoherent(.cache_all_levels, &qk_scales[head]))
+            else blk: {
+                const f32_scales: [*]addrspace(.global) const f32 = @ptrCast(@alignCast(qk_scales));
+                break :blk nvptx.cache.loadNonCoherent(.cache_all_levels, &f32_scales[head]);
+            };
             const coefficient = bf16.round(math.mulF32(.nearest_even, .{}, scale, root));
             const out = applyRopeChunk(true, words, coefficient, @intFromPtr(rope), row, column % head_dim, rope_width);
             if (plane == 0) {

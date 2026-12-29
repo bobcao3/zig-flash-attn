@@ -435,7 +435,10 @@ fn matching(comptime Role: types.AttnKernelKind, comptime Args: type) []const ty
             next: for (mod.kernels) |k| {
                 if (k.Key.kind != Role) continue;
                 for (list[0..count]) |c| if (c == k.Contract) continue :next;
-                for (@typeInfo(k.Contract).@"struct".field_names) |name| if (!@hasField(Args, name)) continue :next;
+                for (@typeInfo(k.Contract).@"struct".field_names) |name| {
+                    if (Role == .fwd and configs.profiling and std.mem.eql(u8, name, "profiling_buf")) continue;
+                    if (!@hasField(Args, name)) continue :next;
+                }
                 list[count] = k.Contract;
                 count += 1;
             }
@@ -450,7 +453,13 @@ pub fn submit(ctx: host.Context, idx: u16, comptime role: types.AttnKernelKind, 
     inline for (comptime matching(role, @TypeOf(values))) |C| {
         if (std.enums.fromInt(types.Slots(C), id)) |slot| {
             var args: wire.Host(C) = undefined;
-            inline for (@typeInfo(C).@"struct".field_names) |name| @field(args, name) = @field(values, name);
+            inline for (@typeInfo(C).@"struct".field_names) |name| {
+                if (comptime role == .fwd and configs.profiling and std.mem.eql(u8, name, "profiling_buf")) {
+                    @field(args, name) = if (@hasField(@TypeOf(values), "profiling_buf")) values.profiling_buf else 0;
+                } else {
+                    @field(args, name) = @field(values, name);
+                }
+            }
             return ctx.launch(slot, cfg, args);
         }
     }

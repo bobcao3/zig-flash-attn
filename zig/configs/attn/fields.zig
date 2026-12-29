@@ -1,6 +1,7 @@
 const std = @import("std");
 const wire = @import("../wire.zig");
 const cfg = @import("root.zig");
+const root_cfg = @import("../root.zig");
 pub const backward_sequence = .{
     "cu_seqlens_q",      "cu_seqlens_k",       "seqlen_q",      "seqlen_k",
     "qhead_per_kvhead",  "softmax_scale_log2", "softmax_scale", "window_size_left",
@@ -168,12 +169,21 @@ fn physical(comptime names: anytype) type {
     }
     return @Struct(.auto, null, &fields, &types, &@splat(.{}));
 }
+fn appendProfilingBuf(comptime Base: type) type {
+    if (!root_cfg.profiling) return Base;
+    const f = @typeInfo(Base).@"struct";
+    const names = f.field_names[0..f.field_names.len].* ++ [_][]const u8{"profiling_buf"};
+    const types = f.field_types[0..f.field_types.len].* ++ [_]type{u64};
+    return @Struct(.auto, null, &names, &types, &@splat(.{}));
+}
+
 pub fn Contract(comptime inst: cfg.Instance, comptime role: cfg.AttnKernelKind) type {
     const info = inst.launch;
     const sched = if (info.scheduler_metadata != 0) .{"scheduler_metadata"} else .{};
     const inter = if (info.inter_sequence != 0) .{ "visibility_bits", "window_sizes" } else .{};
     const end = .{ "lse_batch_stride", "lse_head_stride", "num_batch" };
     const l2 = .{"l2_bytes"};
+    const prof = if (root_cfg.profiling) .{"profiling_buf"} else .{};
     const maps = .{ "q_map", "k_map", "v_map" };
     const tma = maps ++ .{"do_map"};
     const grad = .{ "lse_log2", "dpsum", "pivot_sum", "pivot_key" };
@@ -193,11 +203,11 @@ pub fn Contract(comptime inst: cfg.Instance, comptime role: cfg.AttnKernelKind) 
         .fwd => switch (inst.source) {
             .flash_fwd_sm80 => physical(.{ "q", "k", "v" } ++ pref ++ strides("q") ++ strides("k") ++ strides("v") ++ strides("o") ++ end ++ sched ++
                 (if (info.split_kv != 0) .{ "o_accum", "split_counters", "num_splits", "o_accum_warps" } else .{}) ++ inter ++
-                (if (info.inter_sequence != 0) .{ "block_table", "sequence_records", "num_head" } else .{}) ++ l2),
-            .flash_fwd_sm120 => physical(maps ++ pref ++ strides("o") ++ end ++ sched ++ l2),
-            .flash_fwd_sm90 => physical(maps ++ pref ++ tma_tail ++ .{"tile_count_semaphore"} ++ sched ++ l2),
-            .flash_fwd_sm100 => physical(maps ++ .{"o_map"} ++ pref ++ tma_tail ++ sched ++ l2),
-            .flash_fwd_persistent_sm80 => Persistent,
+                (if (info.inter_sequence != 0) .{ "block_table", "sequence_records", "num_head" } else .{}) ++ l2 ++ prof),
+            .flash_fwd_sm120 => physical(maps ++ pref ++ strides("o") ++ end ++ sched ++ l2 ++ prof),
+            .flash_fwd_sm90 => physical(maps ++ pref ++ tma_tail ++ .{"tile_count_semaphore"} ++ sched ++ l2 ++ prof),
+            .flash_fwd_sm100 => physical(maps ++ .{"o_map"} ++ pref ++ tma_tail ++ sched ++ l2 ++ prof),
+            .flash_fwd_persistent_sm80 => appendProfilingBuf(Persistent),
             else => blk: {
                 const f = @typeInfo(Persistent).@"struct";
                 var names: [f.field_names.len][]const u8 = undefined;
@@ -206,7 +216,7 @@ pub fn Contract(comptime inst: cfg.Instance, comptime role: cfg.AttnKernelKind) 
                     names[i] = if (i < 3) n ++ "_map" else n;
                     types[i] = if (i < 3) wire.TensorMap else T;
                 }
-                break :blk @Struct(.auto, null, &names, &types, &@splat(.{}));
+                break :blk appendProfilingBuf(@Struct(.auto, null, &names, &types, &@splat(.{})));
             },
         },
         .bwd_dq => physical(tma ++ grad ++ .{ "dq", "k" } ++ backward_sequence ++ strides("dq") ++ strides("k") ++ end ++ l2),

@@ -105,7 +105,7 @@ pub fn build(b: *std.Build) void {
         b.option(std.lang.Optimize, "kernel-optimize", "Kernel optimization mode");
     const optimize = optimize_option orelse .fast;
     const ptxas_option = b.option([]const u8, "ptxas", "Path to ptxas");
-    const profile = b.option(bool, "profile", "Record kernel zones into a profile buffer") orelse false;
+    const profiling = b.option(bool, "profiling", "Record attention forward kernel zones into a profiling buffer") orelse false;
     const targets = b.option([]const []const u8, "sm", "Only assemble cubins for these targets");
     const filter = b.option([]const u8, "filter", "Filter ops or case IDs for test/bench/test-torch");
     const force = b.option(bool, "force", "Force GPU test/test-torch steps to rerun even on cache hit") orelse false;
@@ -140,13 +140,20 @@ pub fn build(b: *std.Build) void {
     const ops_step = b.step("ops", "Build only the GEMM, norm, quantization, GLU, and elementwise kernels");
     const host_step = b.step("host", "Build libzigfa.so and generate src/zigfa/_output_allocators.py");
 
+    const profiling_opts = b.addOptions();
+    profiling_opts.addOption(bool, "profiling", profiling);
+    const profiling_mod = profiling_opts.createModule();
+    const profiling_off_opts = b.addOptions();
+    profiling_off_opts.addOption(bool, "profiling", false);
+    const profiling_off_mod = profiling_off_opts.createModule();
+
     var cubins: std.ArrayList(CubinEntry) = .empty;
-    buildAttn(b, attn_step, optimize, profile, ptxas, fatbinary, targets, &cubins);
-    buildOps(b, ops_step, optimize_option, optimize, ptxas, fatbinary, targets, &cubins);
+    buildAttn(b, attn_step, optimize, profiling_mod, ptxas, fatbinary, targets, &cubins);
+    buildOps(b, ops_step, optimize_option, optimize, profiling_off_mod, ptxas, fatbinary, targets, &cubins);
     const sol_cubin = buildSolCubin(b, ops_step, optimize, ptxas, fatbinary, targets);
 
     const native_target = b.graph.host;
-    const host_artifacts = buildHost(b, host_step, host_target, native_target, host_optimize);
+    const host_artifacts = buildHost(b, host_step, host_target, native_target, host_optimize, profiling_mod);
 
     b.getInstallStep().dependOn(attn_step);
     b.getInstallStep().dependOn(ops_step);
@@ -189,7 +196,7 @@ pub fn build(b: *std.Build) void {
     var local_cubins: std.ArrayList(CubinEntry) = .empty;
     const local_sm = if (targets == null) localSmTarget(gpu_stamp) else null;
     if (local_sm) |sm| {
-        collectLocalCubins(b, optimize, profile, ptxas, fatbinary, sm, &local_cubins);
+        collectLocalCubins(b, optimize, profiling_mod, profiling_off_mod, ptxas, fatbinary, sm, &local_cubins);
     }
     const test_cubins: []const CubinEntry = if (local_sm != null) local_cubins.items else cubins.items;
     const test_sol_cubin: ?std.Build.LazyPath = if (local_sm) |sm|
@@ -495,7 +502,8 @@ fn localSmTarget(gpu_stamp: []const u8) ?[]const u8 {
 fn collectLocalCubins(
     b: *std.Build,
     optimize: std.lang.Optimize,
-    profile: bool,
+    profiling_mod: *std.Build.Module,
+    profiling_off_mod: *std.Build.Module,
     ptxas: []const u8,
     fatbinary: []const u8,
     local_sm: []const u8,
@@ -513,7 +521,7 @@ fn collectLocalCubins(
                 }
             }
             if (matched) {
-                const ptx = devicePtx(b, module, optimize, ptxTarget(inst.source), profile);
+                const ptx = devicePtx(b, module, optimize, ptxTarget(inst.source), profiling_mod);
                 const pack = b.addSystemCommand(&.{ fatbinary, "-64" });
                 const cubin = pack.addOutputFileArg2(b.fmt("{s}.local.cubin", .{module.name}), .{ .prefix = "--create=" });
                 const assemble = b.addSystemCommand(&.{ ptxas, b.fmt("-arch={s}", .{local_sm}) });
@@ -533,7 +541,7 @@ fn collectLocalCubins(
             const module_targets = selectedOpsTargets(b, module, &filter);
             if (module_targets.len > 0) {
                 const cpu = ops.ptxCpu(module, local_sm);
-                const ptx = devicePtx(b, module, optimize, cpu, false);
+                const ptx = devicePtx(b, module, optimize, cpu, profiling_off_mod);
                 const pack = opsPack(b, fatbinary, false);
                 const cubin = pack.addOutputFileArg2(b.fmt("{s}.local.cubin", .{module.name}), .{ .prefix = "--create=" });
                 const assemble = b.addSystemCommand(&.{ ptxas, b.fmt("-arch={s}", .{local_sm}) });
@@ -689,11 +697,13 @@ fn buildHost(
     host_target: std.Build.ResolvedTarget,
     native_target: std.Build.ResolvedTarget,
     host_optimize: std.lang.Optimize,
+    profiling_mod: *std.Build.Module,
 ) HostArtifacts {
     const host_configs = b.createModule(.{
         .root_source_file = b.path("zig/configs/root.zig"),
         .target = host_target,
         .optimize = host_optimize,
+        .imports = &.{.{ .name = "profiling_opts", .module = profiling_mod }},
     });
     const meta_mod = hostRoot(b, host_configs);
     const host_mod = b.createModule(.{ .root_source_file = b.path("zig/host/cdylib.zig"), .target = host_target, .optimize = host_optimize, .link_libc = true });
@@ -711,6 +721,7 @@ fn buildHost(
         .root_source_file = b.path("zig/configs/root.zig"),
         .target = native_target,
         .optimize = host_optimize,
+        .imports = &.{.{ .name = "profiling_opts", .module = profiling_mod }},
     });
     const native_meta = hostRoot(b, native_configs);
 
@@ -1000,7 +1011,7 @@ fn buildAttn(
     b: *std.Build,
     step: *std.Build.Step,
     optimize: std.lang.Optimize,
-    profile: bool,
+    profiling_mod: *std.Build.Module,
     ptxas: []const u8,
     fatbinary: []const u8,
     targets: ?[]const []const u8,
@@ -1017,7 +1028,7 @@ fn buildAttn(
         if (comptime module.attention) |inst| {
             const name = module.name;
             const launch = inst.launch;
-            if (addAttnInstance(b, step, module, optimize, profile, ptxas, fatbinary, targets, cubins)) {
+            if (addAttnInstance(b, step, module, optimize, profiling_mod, ptxas, fatbinary, targets, cubins)) {
                 manifest.writer.writeAll(name) catch @panic("OOM");
                 inline for (@typeInfo(
                     configurations.Launch,
@@ -1043,6 +1054,7 @@ fn buildOps(
     step: *std.Build.Step,
     optimize_option: ?std.lang.Optimize,
     optimize: std.lang.Optimize,
+    profiling_off_mod: *std.Build.Module,
     ptxas: []const u8,
     fatbinary: []const u8,
     targets: ?[]const []const u8,
@@ -1082,7 +1094,7 @@ fn buildOps(
             }
             manifest.writer.writeByte('\n') catch @panic("OOM");
         }
-        addOpsModule(b, module, optimize, ptxas, fatbinary, module_targets, &module_installs, cubins);
+        addOpsModule(b, module, optimize, profiling_off_mod, ptxas, fatbinary, module_targets, &module_installs, cubins);
     }
     const files = b.addWriteFiles();
     const install = b.addInstallFile(files.add("ops.manifest", manifest.written()), "ops.manifest");
@@ -1130,7 +1142,7 @@ fn addAttnInstance(
     step: *std.Build.Step,
     comptime module: ops.DeviceModule,
     optimize: std.lang.Optimize,
-    profile: bool,
+    profiling_mod: *std.Build.Module,
     ptxas: []const u8,
     fatbinary: []const u8,
     targets: ?[]const []const u8,
@@ -1138,7 +1150,7 @@ fn addAttnInstance(
 ) bool {
     const source = comptime module.attention.?.source;
     const name = module.name;
-    const ptx = devicePtx(b, module, optimize, ptxTarget(source), profile);
+    const ptx = devicePtx(b, module, optimize, ptxTarget(source), profiling_mod);
     step.dependOn(&b.addInstallFile(ptx, b.fmt("ptx/{s}.ptx", .{name})).step);
     const pack = b.addSystemCommand(&.{ fatbinary, "-64" });
     const cubin = pack.addOutputFileArg2(b.fmt("{s}.cubin", .{name}), .{ .prefix = "--create=" });
@@ -1184,13 +1196,11 @@ fn familyOf(comptime module: ops.DeviceModule) []const u8 {
 const DeviceGraph = struct {
     b: *std.Build,
     configs: *std.Build.Module,
-    profile: *std.Build.Module,
     cache: std.StringHashMapUnmanaged(*std.Build.Module) = .empty,
     fn resolve(g: *DeviceGraph, spec: ops.DeviceImport) *std.Build.Module {
         if (g.cache.get(spec.name)) |m| return m;
         const m = g.b.createModule(.{ .root_source_file = g.b.path(spec.path), .target = g.configs.resolved_target, .optimize = g.configs.optimize });
         m.addImport("configs", g.configs);
-        if (std.mem.eql(u8, spec.name, "attn")) m.addImport("profile_opts", g.profile);
         g.cache.put(g.b.allocator, spec.name, m) catch @panic("OOM");
         for (spec.imports) |dep| m.addImport(dep.name, g.resolve(dep));
         return m;
@@ -1202,7 +1212,7 @@ fn devicePtx(
     comptime module: ops.DeviceModule,
     optimize: std.lang.Optimize,
     cpu: []const u8,
-    profile: bool,
+    profiling_mod: *std.Build.Module,
 ) std.Build.LazyPath {
     const device_target = b.resolveTargetQuery(std.Target.Query.parse(.{
         .arch_os_abi = "nvptx64-cuda",
@@ -1212,10 +1222,9 @@ fn devicePtx(
         .root_source_file = b.path("zig/configs/root.zig"),
         .target = device_target,
         .optimize = optimize,
+        .imports = &.{.{ .name = "profiling_opts", .module = profiling_mod }},
     });
-    const prof = b.addOptions();
-    prof.addOption(bool, "profile", profile);
-    var graph: DeviceGraph = .{ .b = b, .configs = device_configs, .profile = prof.createModule() };
+    var graph: DeviceGraph = .{ .b = b, .configs = device_configs };
     const opts = b.addOptions();
     if (module.attention) |inst| {
         opts.addOption([]const u8, "source", @tagName(inst.source));
@@ -1255,6 +1264,7 @@ fn addOpsModule(
     b: *std.Build,
     comptime module: ops.DeviceModule,
     optimize: std.lang.Optimize,
+    profiling_off_mod: *std.Build.Module,
     ptxas: []const u8,
     fatbinary: []const u8,
     targets: []const []const u8,
@@ -1262,7 +1272,7 @@ fn addOpsModule(
     cubins: *std.ArrayList(CubinEntry),
 ) void {
     if (targets.len == 0) {
-        const ptx = devicePtx(b, module, optimize, ops.ownCpu(module), false);
+        const ptx = devicePtx(b, module, optimize, ops.ownCpu(module), profiling_off_mod);
         const ptx_install = b.addInstallFile(ptx, b.fmt("ptx/{s}.ptx", .{module.name}));
         installs.append(b.allocator, &ptx_install.step) catch @panic("OOM");
         return;
@@ -1277,7 +1287,7 @@ fn addOpsModule(
         const ptx = for (cpus[0..compiled], ptxs[0..compiled]) |known, known_ptx| {
             if (std.mem.eql(u8, known, cpu)) break known_ptx;
         } else ptx: {
-            const ptx = devicePtx(b, module, optimize, cpu, false);
+            const ptx = devicePtx(b, module, optimize, cpu, profiling_off_mod);
             const name = if (std.mem.eql(u8, cpu, ops.ownCpu(module)))
                 b.fmt("ptx/{s}.ptx", .{module.name})
             else

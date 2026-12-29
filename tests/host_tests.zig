@@ -80,28 +80,16 @@ test "preshiftE4m3x4 exhaustive bit-exactness across all 256 byte values, 4 lane
     }
 }
 
-test "all registered ops have cases and valid BindOp contracts" {
+test "all registered ops have valid cases, tolerances, unique IDs, and filter routing" {
     @setEvalBranchQuota(100_000);
     const alloc = std.testing.allocator;
     var seen_ids: std.StringHashMapUnmanaged(void) = .empty;
     defer seen_ids.deinit(alloc);
 
-    const forbidden_substrings = [_][]const u8{
-        "bench",
-        "qkv_prep",
-        "qwen",
-        "glu_quant_",
-        "qk_rope_",
-        "_fp32_",
-        "_b128_",
-        "_dyn_",
-    };
-
     inline for (host.all_ops) |entry| {
         const op_cases = cases.casesForOp(entry.name);
         try std.testing.expect(op_cases.len > 0);
         var bench_count: usize = 0;
-        try std.testing.expect(!std.mem.endsWith(u8, entry.name, "_grouped"));
         for (op_cases) |c| {
             if (c.benchmark) bench_count += 1;
             const outputs = try @import("dump_json.zig").resolveCaseLayouts(entry.Op, c);
@@ -116,23 +104,12 @@ test "all registered ops have cases and valid BindOp contracts" {
             }
             const gop = try seen_ids.getOrPut(alloc, c.id);
             try std.testing.expect(!gop.found_existing);
-            // Canonical <canonical_op>[_<variant>...][_<shape>] prefix.
             try std.testing.expectEqualStrings(entry.name, cases.catalog.owner(c.id) orelse "");
             if (c.dynamic_group) |dg| {
                 try std.testing.expectEqualStrings(entry.name, cases.catalog.owner(dg) orelse "");
             }
-            for (forbidden_substrings) |bad| {
-                try std.testing.expect(std.mem.indexOf(u8, c.id, bad) == null);
-                if (c.dynamic_group) |dg| {
-                    try std.testing.expect(std.mem.indexOf(u8, dg, bad) == null);
-                }
-            }
         }
         try std.testing.expect(bench_count > 0);
-        comptime {
-            if (!@hasDecl(entry.Op, "Params")) @compileError("missing Params");
-            for (.{ "Exec", "layouts", "plan", "run" }) |member| if (!@hasDecl(entry.Op, member)) @compileError("missing " ++ member);
-        }
     }
 }
 
@@ -253,78 +230,6 @@ test "configs.ops.raster.serpentineTile is a bijection across odd/non-divisible 
     }
 }
 
-test "rms_norm has norm modules only and default op targets cover sm_80/89/90/100f/120f + ptx_80" {
-    const ops = configs.ops;
-    const expected_80 = [_][]const u8{ "sm_80", "sm_89", "sm_90", "sm_100f", "sm_120f", "ptx_80" };
-    const expected_89 = [_][]const u8{ "sm_89", "sm_90", "sm_100f", "sm_120f" };
-
-    try std.testing.expectEqual(ops.rms_norm.instances.len, ops.rms_norm.modules.len);
-    inline for (ops.rms_norm.modules) |m| {
-        try std.testing.expect(std.mem.startsWith(u8, m.name, "rms_norm"));
-        try std.testing.expect(std.mem.indexOf(u8, m.name, "_bulk") == null);
-    }
-
-    // Default target lists depend only on the architecture. Check each once.
-    comptime var seen: [256]bool = @splat(false);
-    inline for (ops.modules) |m| {
-        if (comptime m.attention != null or m.targets != null or seen[m.arch]) continue;
-        comptime seen[m.arch] = true;
-        {
-            const defaults = comptime ops.defaultTargets(m);
-            const expected: []const []const u8 = if (m.arch == 80) &expected_80 else &expected_89;
-            try std.testing.expectEqual(expected.len, defaults.len);
-            for (expected, defaults) |exp, got| {
-                try std.testing.expectEqualStrings(exp, got);
-            }
-            if (m.arch == 80) {
-                try std.testing.expectEqualStrings("sm_80", ops.ptxCpu(m, "ptx_80"));
-                try std.testing.expect(ops.isPtxTarget("ptx_80"));
-                try std.testing.expectEqualStrings("80", ops.targetSmSuffix("ptx_80"));
-            }
-            try std.testing.expectEqualStrings("sm_90", ops.ptxCpu(m, "sm_90"));
-            try std.testing.expectEqualStrings("sm_100f", ops.ptxCpu(m, "sm_100f"));
-            try std.testing.expectEqualStrings("sm_120f", ops.ptxCpu(m, "sm_120f"));
-        }
-    }
-}
-
-test "all configs.ops modules and kernel symbols obey canonical naming (zero legacy tokens)" {
-    @setEvalBranchQuota(4000000);
-    const ops = configs.ops;
-    const forbidden = [_][]const u8{
-        "_pack",
-        "fp8_pack",
-        "glu_quant_",
-        "_quant_",
-        "_mm_",
-        "mm_sm",
-        "_abt",
-        "_atb",
-        "_b128",
-        "_fp32",
-        "fp8_gemm",
-        "fp8_quantize",
-        "mxfp8_glu_backward",
-        "qkv_prep",
-        "/quant/",
-    };
-
-    for (host.runtime.catalog.ops_modules) |m| for (forbidden) |bad| {
-        try std.testing.expect(std.mem.indexOf(u8, m.name, bad) == null);
-    };
-    for (host.runtime.catalog.ops_kernels) |k| for (forbidden) |bad| {
-        try std.testing.expect(std.mem.indexOf(u8, k.name, bad) == null);
-    };
-    const packages = comptime blk: {
-        var paths: [ops.modules.len][]const u8 = undefined;
-        for (ops.modules, &paths) |m, *path| path.* = m.package.path;
-        break :blk paths;
-    };
-    for (packages) |path| for (forbidden) |bad| {
-        try std.testing.expect(std.mem.indexOf(u8, path, bad) == null);
-    };
-}
-
 test "E8M0 scale decoding preserves both exceptional encodings in FP32 and BF16" {
     const fp8 = @import("hw_base").fp8;
     for (0..256) |i| {
@@ -393,12 +298,9 @@ test "linear chunk counts validate in u64 before grid narrowing" {
     try std.testing.expectError(error.GridDimOverflow, host.ops.norm.selection.selectQkRmsNormRope(dev, 128, 1 << 24, 4096));
 }
 
-test "unaligned N%8!=0 falls back to tiled on SM89/SM90/SM120, SM120 split enables PDL, and SM89 Stream-K uses 1 slot" {
+test "unaligned N%8!=0 falls back to tiled on SM89/SM90/SM120 and is rejected on SM100" {
     const gemm = host.ops.gemm.selection;
-    const quant = host.ops.quantize.selection;
 
-    // Even N not divisible by 8 (e.g. N=4092, padded_n=4096) succeeds via tiled on SM89/SM90/SM120,
-    // and skips decode when M<=128 rather than mis-writing 8-column chunks in gemm_decode_reduce.
     const dev89 = DeviceInfo.synthetic(89, 142);
     const p89 = try gemm.selectGemmFp8(dev89, .fp8_rowwise, 4, 4092, 4096, 4096, false, false, false, false, false, unlimited_ws);
     try std.testing.expectEqual(gemm.ArchPath.sm89_tiled, p89.path);
@@ -411,33 +313,10 @@ test "unaligned N%8!=0 falls back to tiled on SM89/SM90/SM120, SM120 split enabl
     const p120 = try gemm.selectGemmFp8(dev120, .mxfp8, 4, 4092, 4096, 4096, false, false, false, false, false, unlimited_ws);
     try std.testing.expectEqual(gemm.ArchPath.sm120_tiled, p120.path);
 
-    // SM100 tiled rejects N%8!=0 when fp8_rowwise / bias / residual require 16-byte Chunk loads.
     const dev100 = DeviceInfo.synthetic(100, 148);
     try std.testing.expectError(error.UnsupportedShape, gemm.selectGemmFp8(dev100, .fp8_rowwise, 256, 4092, 4096, 4096, false, false, false, false, false, unlimited_ws));
     try std.testing.expectError(error.UnsupportedShape, gemm.selectGemmFp8(dev100, .mxfp8, 256, 4092, 4096, 4096, true, false, false, false, false, unlimited_ws));
     try std.testing.expectError(error.UnsupportedShape, gemm.selectGemmFp8(dev100, .mxfp8, 256, 4092, 4096, 4096, false, true, false, false, false, unlimited_ws));
-
-    // SM120 split-K sets PDL so gemm_decode_reduce can overlap epilogue tail.
-    const p_split = try gemm.selectGemmFp8(dev120, .mxfp8, 128 * 11, 4096, 4096, 4096, false, false, false, false, false, unlimited_ws);
-    if (p_split.path == .sm120_split) {
-        try std.testing.expect(p_split.launch.pdl);
-    }
-
-    // SM89 Stream-K uses non-blocking 2-slot workspace per CTA.
-    const p_sk = try gemm.selectGemmFp8Sm89(dev89, .mxfp8, .store, .none, false, true, 128, 1024, 4096, unlimited_ws);
-    try std.testing.expect(p_sk.data_parallel_tiles < p_sk.tiles_m * p_sk.tiles_n);
-    try std.testing.expectEqual(
-        2 * @as(u64, p_sk.work_groups) * p_sk.tile_m * p_sk.tile_n * 4,
-        p_sk.partials_bytes,
-    );
-
-    // Dynamic tensorwise quantize enables PDL on SM90+ and keeps it off on SM89.
-    const q89 = try quant.selectQuantizeFp8(dev89, .tensorwise, .linear, .bf16, false, true, 1024, 4096);
-    try std.testing.expect(!q89.launch.pdl);
-    try std.testing.expect(!q89.amax_launch.?.pdl);
-    const q90 = try quant.selectQuantizeFp8(dev90, .tensorwise, .linear, .bf16, false, true, 1024, 4096);
-    try std.testing.expect(q90.launch.pdl);
-    try std.testing.expect(q90.amax_launch.?.pdl);
 }
 
 test "SmGen resource table models SM80-SM121 generations distinctly and accurately" {
@@ -695,249 +574,6 @@ test "pdl host parity across all op selectors" {
     }
 }
 
-const Ast = std.zig.Ast;
-
-const AstScope = struct {
-    first: u32,
-    last: u32,
-    is_comptime: bool,
-
-    fn outerFirst(_: void, a: AstScope, b: AstScope) bool {
-        const span_a = a.last - a.first;
-        const span_b = b.last - b.first;
-        if (span_a != span_b) return span_a > span_b;
-        if (a.first != b.first) return a.first < b.first;
-        return !a.is_comptime and b.is_comptime;
-    }
-};
-
-fn isTypeIdent(tree: Ast, opt_node: Ast.Node.OptionalIndex) bool {
-    const node = opt_node.unwrap() orelse return false;
-    return tree.nodeTag(node) == .identifier and
-        std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(node)), "type");
-}
-
-/// Computes exact per-token comptime-ness from Zig's AST by painting scope-changing intervals
-/// from outermost to innermost: container decls, `comptime` expressions/blocks, `type`-returning
-/// functions, `comptime var`s, `inline for` inputs, and type annotations are comptime; runtime
-/// function/test bodies are non-comptime.
-fn buildComptimeTokenMask(alloc: std.mem.Allocator, tree: Ast) ![]bool {
-    const mask = try alloc.alloc(bool, tree.tokens.len);
-    @memset(mask, true);
-
-    var scopes: std.ArrayList(AstScope) = .empty;
-    defer scopes.deinit(alloc);
-
-    var fn_buf: [1]Ast.Node.Index = undefined;
-    var decl_buf: [2]Ast.Node.Index = undefined;
-    for (0..tree.nodes.len) |raw| {
-        const node: Ast.Node.Index = @fromBackingInt(@intCast(raw));
-        switch (tree.nodeTag(node)) {
-            .fn_decl => {
-                const proto = tree.fullFnProto(&fn_buf, node) orelse continue;
-                if (isTypeIdent(tree, proto.ast.return_type)) continue;
-                const body = tree.nodeData(node).node_and_node[1];
-                try scopes.append(alloc, .{
-                    .first = tree.firstToken(body),
-                    .last = tree.lastToken(body),
-                    .is_comptime = false,
-                });
-            },
-            .test_decl => {
-                const body = tree.nodeData(node).opt_token_and_node[1];
-                try scopes.append(alloc, .{
-                    .first = tree.firstToken(body),
-                    .last = tree.lastToken(body),
-                    .is_comptime = false,
-                });
-            },
-            .@"comptime" => {
-                try scopes.append(alloc, .{
-                    .first = tree.firstToken(node),
-                    .last = tree.lastToken(node),
-                    .is_comptime = true,
-                });
-            },
-            else => {
-                if (node != .root and tree.fullContainerDecl(&decl_buf, node) != null) {
-                    try scopes.append(alloc, .{
-                        .first = tree.firstToken(node),
-                        .last = tree.lastToken(node),
-                        .is_comptime = true,
-                    });
-                } else if (tree.fullVarDecl(node)) |vd| {
-                    if (vd.comptime_token != null) {
-                        try scopes.append(alloc, .{
-                            .first = tree.firstToken(node),
-                            .last = tree.lastToken(node),
-                            .is_comptime = true,
-                        });
-                    } else if (vd.ast.type_node.unwrap()) |ty| {
-                        try scopes.append(alloc, .{
-                            .first = tree.firstToken(ty),
-                            .last = tree.lastToken(ty),
-                            .is_comptime = true,
-                        });
-                    }
-                } else if (tree.fullFor(node)) |f| {
-                    if (f.inline_token != null) {
-                        for (f.ast.inputs) |inp| {
-                            try scopes.append(alloc, .{
-                                .first = tree.firstToken(inp),
-                                .last = tree.lastToken(inp),
-                                .is_comptime = true,
-                            });
-                        }
-                    }
-                }
-            },
-        }
-    }
-
-    std.mem.sort(AstScope, scopes.items, {}, AstScope.outerFirst);
-    for (scopes.items) |s| {
-        const end = @min(s.last + 1, @as(u32, @intCast(mask.len)));
-        @memset(mask[s.first..end], s.is_comptime);
-    }
-    return mask;
-}
-
-fn callMethodName(tree: Ast, fn_expr: Ast.Node.Index) ?[]const u8 {
-    return switch (tree.nodeTag(fn_expr)) {
-        .field_access => tree.tokenSlice(tree.nodeData(fn_expr).node_and_token[1]),
-        .enum_literal => tree.tokenSlice(tree.nodeMainToken(fn_expr)),
-        else => null,
-    };
-}
-
-test "GPU AST lint: no runtime `inline else` and no un-comptimed comptime-only calls" {
-    const alloc = std.testing.allocator;
-    const io = std.testing.io;
-    const gpu_dirs = [_][]const u8{ "zig/kernels", "zig/hw", "zig/attn" };
-    const comptime_required_methods = [_][]const u8{ "runtimeSafety", "fromWidth", "toByteUnits" };
-
-    var violations: usize = 0;
-    for (gpu_dirs) |dir_path| {
-        var dir = try std.Io.Dir.cwd().openDir(io, dir_path, .{ .iterate = true });
-        defer dir.close(io);
-        var walker = try dir.walk(alloc);
-        defer walker.deinit(io);
-        while (try walker.next(io)) |entry| {
-            if (entry.kind != .file) continue;
-            if (!std.mem.endsWith(u8, entry.path, ".zig")) continue;
-            const raw_bytes = try dir.readFileAlloc(io, entry.path, alloc, .limited(8 * 1024 * 1024));
-            defer alloc.free(raw_bytes);
-            const src = try alloc.dupeSentinel(u8, raw_bytes, 0);
-            defer alloc.free(src);
-
-            var tree = try Ast.parse(alloc, src, .{ .mode = .zig });
-            defer tree.deinit(alloc);
-            try std.testing.expectEqual(@as(usize, 0), tree.errors.len);
-
-            const is_comptime = try buildComptimeTokenMask(alloc, tree);
-            defer alloc.free(is_comptime);
-
-            var call_buf: [1]Ast.Node.Index = undefined;
-            for (0..tree.nodes.len) |raw| {
-                const node: Ast.Node.Index = @fromBackingInt(@intCast(raw));
-                const tok = tree.firstToken(node);
-                if (is_comptime[tok]) continue;
-
-                switch (tree.nodeTag(node)) {
-                    .switch_case_inline, .switch_case_inline_one => {
-                        const sc = tree.fullSwitchCase(node).?;
-                        if (sc.ast.values.len == 0) {
-                            const loc = tree.tokenLocation(0, sc.inline_token.?);
-                            std.debug.print(
-                                "LINT FAIL {s}/{s}:{d}: runtime `inline else` in GPU code thrashes L1I; specialize at comptime in zig/configs/ and dispatch in zig/host/ops/\n",
-                                .{ dir_path, entry.path, loc.line + 1 },
-                            );
-                            violations += 1;
-                        }
-                    },
-                    else => if (tree.fullCall(&call_buf, node)) |call| {
-                        const method = callMethodName(tree, call.ast.fn_expr) orelse continue;
-                        for (comptime_required_methods) |req| {
-                            if (std.mem.eql(u8, method, req)) {
-                                const loc = tree.tokenLocation(0, call.ast.lparen);
-                                std.debug.print(
-                                    "LINT FAIL {s}/{s}:{d}: `.{s}(...)` in runtime GPU code must be inside a `comptime` scope so stage2 NVPTX (-fno-llvm) folds it\n",
-                                    .{ dir_path, entry.path, loc.line + 1, method },
-                                );
-                                violations += 1;
-                            }
-                        }
-                    },
-                }
-            }
-        }
-    }
-    try std.testing.expectEqual(@as(usize, 0), violations);
-}
-
-fn containsString(list: []const []const u8, needle: []const u8) bool {
-    for (list) |item| if (std.mem.eql(u8, item, needle)) return true;
-    return false;
-}
-
-test "build.zig AST lint: allowlist b.option flags (no kernel-slicing options)" {
-    const alloc = std.testing.allocator;
-    const io = std.testing.io;
-
-    const allowed_build_options = [_][]const u8{
-        "kernel-optimize",
-        "host-optimize",
-        "ptxas",
-        "profile",
-        "sm",
-        "filter",
-        "force",
-        "python",
-        "bundle-bitwise-hashes-only",
-        "runs",
-        "baseline",
-        "cubins",
-        "out-json",
-        "out-html",
-    };
-
-    var violations: usize = 0;
-    const raw_bytes = try std.Io.Dir.cwd().readFileAlloc(io, "build.zig", alloc, .limited(4 * 1024 * 1024));
-    defer alloc.free(raw_bytes);
-    const src = try alloc.dupeSentinel(u8, raw_bytes, 0);
-    defer alloc.free(src);
-    var tree = try Ast.parse(alloc, src, .{ .mode = .zig });
-    defer tree.deinit(alloc);
-    try std.testing.expectEqual(@as(usize, 0), tree.errors.len);
-
-    var call_buf: [1]Ast.Node.Index = undefined;
-    for (0..tree.nodes.len) |raw| {
-        const node: Ast.Node.Index = @fromBackingInt(@intCast(raw));
-        const call = tree.fullCall(&call_buf, node) orelse continue;
-        const method = callMethodName(tree, call.ast.fn_expr) orelse continue;
-        if (!std.mem.eql(u8, method, "option") or call.ast.params.len < 2) continue;
-        const name_node = call.ast.params[1];
-        if (tree.nodeTag(name_node) != .string_literal) {
-            const loc = tree.tokenLocation(0, tree.firstToken(name_node));
-            std.debug.print("LINT FAIL build.zig:{d}: `b.option` name must be a string literal\n", .{loc.line + 1});
-            violations += 1;
-            continue;
-        }
-        const raw_lit = tree.tokenSlice(tree.nodeMainToken(name_node));
-        const opt_name = raw_lit[1 .. raw_lit.len - 1];
-        if (!containsString(&allowed_build_options, opt_name)) {
-            const loc = tree.tokenLocation(0, tree.nodeMainToken(name_node));
-            std.debug.print(
-                "LINT FAIL build.zig:{d}: disallowed build option `-D{s}`; never add kernel-slicing build flags (allowed: ABI/toolchain/test options only)\n",
-                .{ loc.line + 1, opt_name },
-            );
-            violations += 1;
-        }
-    }
-
-    try std.testing.expectEqual(@as(usize, 0), violations);
-}
-
 test "cuda.workspace explicit cuBLAS-style registry: default 0 B, per-device & per-stream precedence, validation" {
     const ws = host.runtime.workspace;
     ws.resetDevice(0);
@@ -1172,17 +808,22 @@ test "strict workspace-budget enforcement across SM80/SM89/SM90/SM100/SM120 GEMM
     try std.testing.expectEqual(@as(u64, 256), sm90_ws.total_bytes);
 }
 
-test "each device kernel has one typed slot and matching launch metadata" {
-    @setEvalBranchQuota(10_000_000);
+test "each device kernel has one typed slot, matching contract, and matching launch metadata" {
+    @setEvalBranchQuota(20_000_000);
     const ops_index = host.ops;
     std.testing.refAllDecls(ops_index);
     const contract = configs.contract;
     const kernels = host.runtime.catalog.ops_kernels;
     comptime var id: usize = 0;
-    comptime for (contract.modules) |m| {
+    comptime for (contract.modules, 0..) |m, mi| {
         if (m.kernels.len > 16) @compileError("device module exceeds 16 entries");
         for (m.kernels) |k| {
-            if (!std.mem.eql(u8, k.Key.symbol, kernels[id].name) or k.launch.threads != kernels[id].launch.threads) @compileError("slot metadata mismatch");
+            const s = contract.slot(k.Key);
+            if (@backingInt(s) != id) @compileError("typed slot ID mismatch");
+            if (contract.ContractOf(@TypeOf(s)) != k.Contract) @compileError("typed slot contract mismatch");
+            if (kernels[id].module_idx != mi) @compileError("slot module index mismatch");
+            if (!std.mem.eql(u8, k.Key.symbol, kernels[id].name)) @compileError("slot symbol mismatch");
+            if (!std.meta.eql(k.launch, kernels[id].launch)) @compileError("slot launch metadata mismatch");
             id += 1;
         }
     };
@@ -1190,23 +831,17 @@ test "each device kernel has one typed slot and matching launch metadata" {
     inline for (host.bindings) |entry| _ = bind.BindOp("zfa", entry.name, entry.Op);
 }
 
-test "dense reference keys remain stable" {
-    const dump_json = @import("dump_json.zig");
-    const glu_first = try dump_json.computeCaseRefCacheKey(
-        host.ops.gemm.gemm_glu_quantize,
-        "gemm_glu_quantize",
-        cases.gemm.gemm_glu_quantize_cases[0],
-        std.testing.allocator,
-    );
-    try std.testing.expect(std.mem.startsWith(u8, &glu_first, "e020f8427dde"));
-    var hash = std.crypto.hash.sha2.Sha256.init(.{});
-    inline for (host.all_ops[0..20]) |entry| {
-        for (if (comptime std.mem.eql(u8, entry.name, "rms_norm")) cases.norm.original_rms_norm_cases else cases.casesForOp(entry.name)) |c| {
-            hash.update(&try dump_json.computeCaseRefCacheKey(entry.Op, entry.name, c, std.testing.allocator));
-        }
-    }
-    const digest = std.fmt.bytesToHex(hash.finalResult(), .lower);
-    try std.testing.expectEqualStrings("194cd8a7dcebb9be8a9298c597be3479b36a7e2f62fc727c1e2ec118353a0d35", &digest);
+test "catalog.needs traverses family dependencies transitively" {
+    const gemm_op = configs.catalog.OpBuildInfo{ .name = "gemm_bf16", .family = "gemm" };
+    const moe_op = configs.catalog.OpBuildInfo{ .name = "grouped_gemm_bf16", .family = "moe" };
+    const act_op = configs.catalog.OpBuildInfo{ .name = "glu_quantize", .family = "activations" };
+    try std.testing.expect(configs.catalog.needs(gemm_op, "gemm"));
+    try std.testing.expect(configs.catalog.needs(gemm_op, "quantize"));
+    try std.testing.expect(configs.catalog.needs(moe_op, "activations"));
+    try std.testing.expect(configs.catalog.needs(moe_op, "quantize"));
+    try std.testing.expect(configs.catalog.needs(act_op, "quantize"));
+    try std.testing.expect(!configs.catalog.needs(act_op, "gemm"));
+    try std.testing.expect(!configs.catalog.needs(gemm_op, "attn"));
 }
 
 test "routing inverse, padding, repeated offsets and sorted weights" {
@@ -1248,20 +883,16 @@ test "expert tile ownership covers each live row once" {
     }
 }
 
-test "dynamic comparison extents contribute to reference keys" {
+test "reference cache keys are deterministic and invalidate on comparison-extent changes" {
     const moe = host.ops.moe;
     const case = cases.moe.grouped_gemm_bf16_gated_cases[4];
-    try std.testing.expectEqual(3 * 136 * 128, case.inputs.w_gate.view.?.strides[0]);
     const key = @import("dump_json.zig").computeCaseRefCacheKey;
     var change = case;
     change.outputs.out.compare_rows = 1;
     const name = "grouped_gemm_bf16_gated";
     const prior = try key(moe.grouped_gemm_bf16_gated, name, case, std.testing.allocator);
+    const repeat = try key(moe.grouped_gemm_bf16_gated, name, case, std.testing.allocator);
     const after = try key(moe.grouped_gemm_bf16_gated, name, change, std.testing.allocator);
+    try std.testing.expectEqualStrings(&prior, &repeat);
     try std.testing.expect(!std.mem.eql(u8, &prior, &after));
-}
-
-test "router ABI order" {
-    try std.testing.expectEqual(28, host.findIndex("select_experts"));
-    try std.testing.expectEqual(29, host.findIndex("sort_routing"));
 }

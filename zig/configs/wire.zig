@@ -151,10 +151,3 @@ pub fn Entry(comptime C: type, comptime key: anytype, comptime options: std.lang
         }
     };
 }
-
-pub fn withProfile(comptime C: type) type {
-    const info = @typeInfo(C).@"struct";
-    const names = info.field_names[0..info.field_names.len].* ++ [_][]const u8{"profile"};
-    const types = info.field_types[0..info.field_types.len].* ++ [_]type{u64};
-    return @Struct(.auto, null, &names, &types, &@splat(.{}));
-}

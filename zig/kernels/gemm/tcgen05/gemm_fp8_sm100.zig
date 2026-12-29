@@ -216,7 +216,7 @@ const Sizes = struct {
 /// leaves `layout.output()` dedicated and non-aliasing for all recipes.
 fn writeStageWeightScales(
     layout: Layout,
-    weight_scales: [*]addrspace(.global) const u32,
+    weight_scales: [*]allowzero addrspace(.global) const u32,
     first_block: u32,
     span: u32,
     sizes: Sizes,
@@ -241,7 +241,7 @@ fn produce(
     rank: u32,
     walk: Walk,
     maps: Maps,
-    weight_scales: [*]addrspace(.global) const u32,
+    weight_scales: [*]allowzero addrspace(.global) const u32,
     sizes: Sizes,
 ) void {
     var position: StagePosition = .{};
@@ -269,7 +269,7 @@ fn produceTile(
     rank: u32,
     tile: Tile,
     maps: Maps,
-    weight_scales: [*]addrspace(.global) const u32,
+    weight_scales: [*]allowzero addrspace(.global) const u32,
     sizes: Sizes,
     position_pointer: *StagePosition,
 ) void {
@@ -618,10 +618,10 @@ fn issueTile(
 }
 
 const Terms = struct {
-    row_scales: [*]addrspace(.global) const f32,
-    column_scales: [*]addrspace(.global) const @Vector(4, f32),
-    bias: [*]addrspace(.global) const Chunk,
-    residual: [*]addrspace(.global) const Chunk,
+    row_scales: [*]allowzero addrspace(.global) const f32,
+    column_scales: [*]allowzero addrspace(.global) const @Vector(4, f32),
+    bias: [*]allowzero addrspace(.global) const Chunk,
+    residual: [*]allowzero addrspace(.global) const Chunk,
     has_bias: bool,
     glu: Glu = undefined,
     qkv: Qkv = undefined,
@@ -631,7 +631,7 @@ const Terms = struct {
 const Glu = struct {
     codes: [*]addrspace(.global) Chunk,
     scales: [*]addrspace(.global) u16,
-    z: [*]addrspace(.global) Chunk,
+    z: [*]allowzero addrspace(.global) Chunk,
     hidden: u32,
     gate_first: bool,
     limit: f32,
@@ -642,8 +642,8 @@ const Glu = struct {
 const Qkv = struct {
     q: [*]addrspace(.global) Chunk,
     kv: [*]addrspace(.global) Chunk,
-    z: [*]addrspace(.global) Chunk,
-    qk_scales: [*]addrspace(.global) const f32,
+    z: [*]allowzero addrspace(.global) Chunk,
+    qk_scales: [*]addrspace(.global) const u16,
     rope: [*]addrspace(.global) const @Vector(2, f32),
     attn_dim: u32,
     rope_width: u32,
@@ -869,12 +869,13 @@ inline fn storeQkvHead(
     const chunks_per_plane: u64 = qkv.attn_dim / 8;
     const row_chunks: u64 = @as(u64, row) * chunks_per_plane;
     if (@intFromPtr(qkv.z) != 0) {
+        const z_ptr: [*]addrspace(.global) Chunk = @ptrCast(qkv.z);
         const z_base = 3 * row_chunks + column / 8;
-        const z_aligned32 = (@intFromPtr(qkv.z) & 31) == 0;
+        const z_aligned32 = (@intFromPtr(z_ptr) & 31) == 0;
         inline for (0..8) |p| {
             vec256.store(
                 .{ .operator = .cache_streaming },
-                qkv.z + z_base + p * 2,
+                z_ptr + z_base + p * 2,
                 .{ words[p * 8 ..][0..4].*, words[p * 8 + 4 ..][0..4].* },
                 z_aligned32,
             );
@@ -917,11 +918,12 @@ inline fn storeQkvHead(
     const mean = math.mulF32(.nearest_even, .{}, sum, inverse_head_dim);
     const root = math.rsqrtApproxF32(true, math.addF32(.nearest_even, .{}, mean, qkv.eps));
     const head = plane_column / configurations.qkv_head_dim;
-    const bf16_scales: [*]addrspace(.global) const u16 = @ptrCast(qkv.qk_scales);
     const scale = if (qkv.scales_bf16)
-        bf16.toF32(nvptx.cache.loadNonCoherent(.cache_all_levels, &bf16_scales[head]))
-    else
-        nvptx.cache.loadNonCoherent(.cache_all_levels, &qkv.qk_scales[head]);
+        bf16.toF32(nvptx.cache.loadNonCoherent(.cache_all_levels, &qkv.qk_scales[head]))
+    else blk: {
+        const f32_scales: [*]addrspace(.global) const f32 = @ptrCast(@alignCast(qkv.qk_scales));
+        break :blk nvptx.cache.loadNonCoherent(.cache_all_levels, &f32_scales[head]);
+    };
     const coefficient = bf16.round(math.mulF32(.nearest_even, .{}, scale, root));
     const out_ptr = if (plane == 0) qkv.q else qkv.kv;
     const out_base = if (plane == 0)
@@ -1091,7 +1093,7 @@ inline fn multiply(
     comptime operation: Operation,
     maps: Maps,
     y_map: *const TensorMap,
-    weight_scales: [*]addrspace(.global) const u32,
+    weight_scales: [*]allowzero addrspace(.global) const u32,
     terms: Terms,
     sizes: Sizes,
     tiles: [2]u32,

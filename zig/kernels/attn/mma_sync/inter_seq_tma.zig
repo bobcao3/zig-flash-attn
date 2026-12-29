@@ -91,7 +91,7 @@ pub fn Kernel(comptime head_dim: u32, comptime packs: bool, comptime scheduling:
         }
 
         pub fn run(params: Params, args: Args) void {
-            var trace: Trace = .init(params.profile);
+            var trace: Trace = .init(params.profiling_buf);
             defer trace.finish();
             trace.begin(.setup);
             const producer_warp = consumer_warps;

@@ -323,6 +323,7 @@ pub const OpsModuleEntry = struct {
     arch: u32,
     kernel_start: u16,
     kernel_len: u16,
+    has_profiling_zones: bool,
 };
 
 pub const OpsKernelEntry = struct {
@@ -346,11 +347,16 @@ pub const ops_modules: [ops_module_count]OpsModuleEntry = blk: {
     var mods: [ops_module_count]OpsModuleEntry = undefined;
     var k_cursor: usize = 0;
     for (configs.ops.modules, 0..) |m, mi| {
+        const has_zones = if (m.attention != null) blk_z: {
+            for (m.kernels) |k| if (k.Key.kind == .fwd) break :blk_z true;
+            break :blk_z false;
+        } else false;
         mods[mi] = .{
             .name = std.fmt.comptimePrint("{s}", .{m.name}),
             .arch = m.arch,
             .kernel_start = @intCast(k_cursor),
             .kernel_len = @intCast(m.kernels.len),
+            .has_profiling_zones = has_zones,
         };
         k_cursor += m.kernels.len;
     }

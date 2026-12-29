@@ -39,7 +39,7 @@ pub const QkRope = struct {
     z: wire.Read(@Vector(4, u32)),
     q: wire.Write(@Vector(4, u32)),
     kv: wire.Write(@Vector(4, u32)),
-    qk_scales: wire.Read(f32),
+    qk_scales: wire.Read(u16),
     scales_bf16: u32,
     rope: wire.Read(f32),
     rows: u32,

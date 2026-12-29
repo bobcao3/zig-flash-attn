@@ -54,9 +54,28 @@ pub const gemm_fp8 = struct {
         if ((scaling == .rowwise or scaling == .tensorwise) and (sa.element_type != .f32 or sb.element_type != .f32)) {
             return error.InvalidScaleDtype;
         }
+        if (scaling == .block128) {
+            const a_e8m0 = sa.element_type.isE8m0Compatible();
+            const b_e8m0 = sb.element_type.isE8m0Compatible();
+            if ((!a_e8m0 and sa.element_type != .f32) or (!b_e8m0 and sb.element_type != .f32) or a_e8m0 != b_e8m0) {
+                return error.InvalidScaleDtype;
+            }
+        }
+        if (scaling == .mxfp8 and (!sa.element_type.isE8m0Compatible() or !sb.element_type.isE8m0Compatible())) {
+            return error.InvalidScaleDtype;
+        }
         if (runtime) {
             if (args.up_scale) |us| {
                 if ((scaling == .rowwise or scaling == .tensorwise) and !us.dl.isF32()) {
+                    return error.InvalidScaleDtype;
+                }
+                if (scaling == .block128) {
+                    const up_e8m0 = us.dl.isE8m0();
+                    if ((!up_e8m0 and !us.dl.isF32()) or up_e8m0 != sa.element_type.isE8m0Compatible()) {
+                        return error.InvalidScaleDtype;
+                    }
+                }
+                if (scaling == .mxfp8 and !us.dl.isE8m0()) {
                     return error.InvalidScaleDtype;
                 }
             }

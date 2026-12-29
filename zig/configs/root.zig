@@ -1,3 +1,8 @@
+pub const profiling: bool = if (@hasDecl(@import("root"), "dependencies"))
+    false
+else
+    @import("profiling_opts").profiling;
+
 pub const swizzle = @import("swizzle.zig");
 pub const policy = @import("policy.zig");
 pub const sm80 = @import("attn/sm80.zig");

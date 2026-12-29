@@ -853,7 +853,6 @@ pub fn ColumnQuantizer(comptime element: Element, comptime rowwise: bool) type {
             }
 
             const input_v4: [*]addrspace(.global) const Words = @ptrCast(@alignCast(input));
-            const row_codes_v4: [*]addrspace(.global) Words = @ptrCast(@alignCast(row_codes));
             const col_codes_v4: [*]addrspace(.global) Words = @ptrCast(@alignCast(column_codes));
             const aligned32 = (@intFromPtr(input_v4) & 31) == 0;
 
@@ -868,6 +867,7 @@ pub fn ColumnQuantizer(comptime element: Element, comptime rowwise: bool) type {
                             const r_amax = fp8.maxNanOverLanes(fp8.amaxOfTwoBf16Chunks(p[0], p[1]), 2);
                             const r_scaling: fp8_swizzled.Scaling(.e8m0) = .init(r_amax);
                             if (row < rows) {
+                                const row_codes_v4: [*]addrspace(.global) Words = @ptrCast(@alignCast(row_codes));
                                 const c0 = fp8_swizzled.quantizeBf16Chunk(.e8m0, p[0], r_scaling);
                                 const c1 = fp8_swizzled.quantizeBf16Chunk(.e8m0, p[1], r_scaling);
                                 nvptx.cache.store(
@@ -1024,6 +1024,7 @@ pub fn ColumnQuantizer(comptime element: Element, comptime rowwise: bool) type {
                             const r_amax = fp8.maxNanOverLanes(fp8.amaxOf(vals), 2);
                             const r_scaling: fp8_swizzled.Scaling(.e8m0) = .init(r_amax);
                             if (row < rows) {
+                                const row_codes_v4: [*]addrspace(.global) Words = @ptrCast(@alignCast(row_codes));
                                 nvptx.cache.store(
                                     .{ .operator = .cache_streaming },
                                     &row_codes_v4[(@as(u64, row) * code_width + col) / 16],

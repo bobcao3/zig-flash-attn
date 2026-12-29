@@ -161,15 +161,13 @@ pub const randn = struct {
         };
     }
 
-    pub const supports_cpu = true;
-    pub const Exec = struct {
+    const Validated = struct {
         dtype: selection.RandnDtype,
         count: u64,
         dims: []const i64,
-        gpu: ?selection.RandnPlan,
     };
-    pub fn plan(env: host.PlanEnv, p: Params) !?Exec {
-        const out_dl = p.out.dl;
+
+    fn validateOut(out_dl: *const bind.DLTensor) !?Validated {
         if (out_dl.ndim < 0) return error.InvalidShape;
         const nd: usize = @intCast(out_dl.ndim);
         if (nd > 0 and out_dl.shape == null) return error.InvalidShape;
@@ -184,43 +182,46 @@ pub const randn = struct {
             count = std.math.mul(u64, count, @intCast(d)) catch return error.ShapeOverflow;
         }
         if (count == 0) return null;
-        if (!out_dl.isCpu() and !out_dl.isCuda()) return error.UnsupportedDevice;
         if (out_dl.data == null) return error.NullPointer;
-        const gpu = if (out_dl.isCpu()) null else try selection.selectRandn(env.dev, dtype, count);
+        return .{ .dtype = dtype, .count = count, .dims = dims };
+    }
+
+    pub fn runCpu(p: Params) !void {
+        const out_dl = p.out.dl;
+        if (!out_dl.isCpu()) return error.UnsupportedDevice;
+        const v = try validateOut(out_dl) orelse return;
+        const base: [*]u8 = @ptrFromInt(out_dl.addr());
+        fillCpu(v.dtype, base, v.dims, @bitCast(p.key), @floatCast(p.mean), @floatCast(p.std_dev));
+    }
+
+    pub const Exec = struct {
+        dtype: selection.RandnDtype,
+        count: u64,
+        dims: []const i64,
+        gpu: selection.RandnPlan,
+    };
+    pub fn plan(env: host.PlanEnv, p: Params) !?Exec {
+        const out_dl = p.out.dl;
+        if (!out_dl.isCuda()) return error.ExpectedCudaTensor;
+        const v = try validateOut(out_dl) orelse return null;
         return .{
-            .dtype = dtype,
-            .count = count,
-            .dims = dims,
-            .gpu = gpu,
+            .dtype = v.dtype,
+            .count = v.count,
+            .dims = v.dims,
+            .gpu = try selection.selectRandn(env.dev, v.dtype, v.count),
         };
     }
     pub fn run(ctx: host.Context, p: Params, exec: Exec) !void {
-        const dtype = exec.dtype;
-        const count = exec.count;
-        const dims = exec.dims;
-        const gpu = exec.gpu;
-        const out_dl = p.out.dl;
-        const key_u64: u64 = @bitCast(p.key);
-        const mean_f32: f32 = @floatCast(p.mean);
-        const std_f32: f32 = @floatCast(p.std_dev);
-
-        if (out_dl.isCpu()) {
-            if (out_dl.data == null) return error.NullPointer;
-            const base: [*]u8 = @ptrFromInt(out_dl.addr());
-            fillCpu(dtype, base, dims, key_u64, mean_f32, std_f32);
-            return;
-        }
-        const seed = configs.ops.randn.deriveSeed(key_u64, dims);
-        const choice = gpu.?;
-        try ctx.launch(choice.kernel, choice.launch, .{
-            .out = out_dl.addr(),
-            .count = count,
+        const seed = configs.ops.randn.deriveSeed(@bitCast(p.key), exec.dims);
+        try ctx.launch(exec.gpu.kernel, exec.gpu.launch, .{
+            .out = p.out.dl.addr(),
+            .count = exec.count,
             .k0 = seed.k0,
             .k1 = seed.k1,
             .n0 = seed.n0,
             .n1 = seed.n1,
-            .mean = mean_f32,
-            .std_dev = std_f32,
+            .mean = @as(f32, @floatCast(p.mean)),
+            .std_dev = @as(f32, @floatCast(p.std_dev)),
         });
     }
 };
@@ -468,15 +469,19 @@ test "elementwise occupancy follows the generation and working set" {
     try std.testing.expectError(error.UnsupportedArch, selection.selectAxpby(host.DeviceInfo.synthetic(75, 68), .bf16, 1024, true, true, false, false, false));
 }
 
-test "CPU randn needs no device and skips zero-length outputs" {
+test "CPU randn runs without a GPU device and skips zero-length outputs" {
     var dims = [_]i64{0};
-    var data: [4]f32 = undefined;
-    const tensor: bind.DLTensor = .{ .data = &data, .device = .{ .device_type = bind.kDLCPU, .device_id = 0 }, .ndim = 1, .dtype = .{ .code = bind.kDLFloat, .bits = 32, .lanes = 1 }, .shape = &dims, .strides = null, .byte_offset = 0 };
+    var data: [4]f32 = @splat(0);
+    var tensor: bind.DLTensor = .{ .data = &data, .device = .{ .device_type = bind.kDLCPU, .device_id = 0 }, .ndim = 1, .dtype = .{ .code = bind.kDLFloat, .bits = 32, .lanes = 1 }, .shape = &dims, .strides = null, .byte_offset = 0 };
     const p: RandnParams = .{ .out = .{ .dl = &tensor }, .key = 37, .mean = 0, .std_dev = 1 };
-    const env: host.PlanEnv = .{ .dev = .synthetic(0, 0) };
-    try std.testing.expect(try randn.plan(env, p) == null);
+    try randn.runCpu(p);
+    for (data) |v| try std.testing.expectEqual(@as(f32, 0), v);
     dims[0] = data.len;
-    const choice = (try randn.plan(env, p)).?;
-    try std.testing.expect(choice.gpu == null);
+    try randn.runCpu(p);
+    var second: [4]f32 = @splat(0);
+    tensor.data = &second;
+    try randn.runCpu(p);
+    try std.testing.expectEqualSlices(f32, &data, &second);
     try std.testing.expectEqual(@sizeOf(@TypeOf(data)), host.byteCounts(p).write_bytes);
+    try std.testing.expectError(error.ExpectedCudaTensor, randn.plan(.{ .dev = host.DeviceInfo.synthetic(89, 128) }, p));
 }

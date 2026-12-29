@@ -103,8 +103,10 @@ pub fn validateFamilies() void {
 }
 
 fn familyIndex(comptime name: []const u8) usize {
-    for (families, 0..) |f, i| if (std.mem.eql(u8, f.name, name)) return i;
-    unreachable;
+    comptime {
+        for (families, 0..) |f, i| if (std.mem.eql(u8, f.name, name)) return i;
+        unreachable;
+    }
 }
 
 fn checkFamilyAcyclic(comptime idx: usize, comptime visited: *[families.len]u8) void {
@@ -115,10 +117,19 @@ fn checkFamilyAcyclic(comptime idx: usize, comptime visited: *[families.len]u8) 
     visited[idx] = 2;
 }
 
+fn familyNeeds(comptime family_name: []const u8, target: []const u8) bool {
+    if (std.mem.eql(u8, family_name, target)) return true;
+    const f = comptime families[familyIndex(family_name)];
+    inline for (f.family_deps) |dep| {
+        if (familyNeeds(dep, target)) return true;
+    }
+    return false;
+}
+
 pub fn needs(op: OpBuildInfo, name: []const u8) bool {
     if (std.mem.eql(u8, op.family, name)) return true;
     inline for (families) |f| if (std.mem.eql(u8, op.family, f.name)) {
-        for (f.family_deps) |dep| if (std.mem.eql(u8, dep, name)) return true;
+        return familyNeeds(f.name, name);
     };
     return false;
 }

@@ -102,7 +102,7 @@ const Sizes = struct {
 /// The `fp8_block128` weight has one scale byte per unit, four K blocks to a 32-bit word. The warp
 /// writes 32 copies of the word, which a `tcgen05.cp` with `repeated_scale_rows` spreads over the
 /// 128 lanes.
-fn writeWeightWord(target: u32, weight_words: [*]addrspace(.global) const u32, index: u32) void {
+fn writeWeightWord(target: u32, weight_words: [*]allowzero addrspace(.global) const u32, index: u32) void {
     const lane = @workItemId(0) % 32;
     const word = weight_words[index];
     const pointer: [*]addrspace(.shared) u32 = @ptrFromInt(target);
@@ -117,7 +117,7 @@ fn produce(
     layout: Layout(recipe, tokens),
     range: UnitRange,
     maps: Maps,
-    weight_words: [*]addrspace(.global) const u32,
+    weight_words: [*]allowzero addrspace(.global) const u32,
     sizes: Sizes,
 ) void {
     const stages = Layout(recipe, tokens).stages;
@@ -217,11 +217,11 @@ fn issue(comptime recipe: Recipe, comptime tokens: u32, layout: Layout(recipe, t
 
 const Terms = struct {
     y: [*]addrspace(.global) u16,
-    workspace: [*]addrspace(.global) f32,
-    row_scales: [*]addrspace(.global) const f32,
-    column_scales: [*]addrspace(.global) const f32,
-    bias: [*]addrspace(.global) const u16,
-    residual: [*]addrspace(.global) const u16,
+    workspace: [*]allowzero addrspace(.global) f32,
+    row_scales: [*]allowzero addrspace(.global) const f32,
+    column_scales: [*]allowzero addrspace(.global) const f32,
+    bias: [*]allowzero addrspace(.global) const u16,
+    residual: [*]allowzero addrspace(.global) const u16,
 };
 
 /// Thread `l` of epilogue warp `w` owns the accumulator lane `32 w + l`, which holds output
@@ -253,9 +253,9 @@ fn drain(
         const column = tile * tile_rows + lane_row;
         const column_in_range = column < sizes.n;
         const rowwise = recipe == .fp8_rowwise and column_in_range;
-        const column_scale: f32 = if (rowwise) nvptx.cache.loadNonCoherent(.cache_all_levels, &terms.column_scales[column]) else 1;
+        const column_scale: f32 = if (rowwise) nvptx.cache.loadNonCoherent(.cache_all_levels, @as(*addrspace(.global) const f32, @ptrCast(&terms.column_scales[column]))) else 1;
         const has_bias = @intFromPtr(terms.bias) != 0;
-        const bias: f32 = if (has_bias and column_in_range) bf16.toF32(nvptx.cache.loadNonCoherent(.cache_all_levels, &terms.bias[column])) else 0;
+        const bias: f32 = if (has_bias and column_in_range) bf16.toF32(nvptx.cache.loadNonCoherent(.cache_all_levels, @as(*addrspace(.global) const u16, @ptrCast(&terms.bias[column])))) else 0;
         const partial_slot: u64 = 2 * @as(u64, @workGroupId(0)) + segment.slot;
         inline for (0..tokens / load_columns) |chunk_index| {
             const chunk: u32 = chunk_index;
@@ -274,12 +274,12 @@ fn drain(
                 const stored = token < sizes.m;
                 if (stored and !whole) {
                     const offset = decode_schedule.partialRowOffset(partial_slot, tokens, token, tile_rows) + lane_row;
-                    nvptx.cache.store(.{ .operator = .cache_streaming }, &terms.workspace[offset], value);
+                    nvptx.cache.store(.{ .operator = .cache_streaming }, @as(*addrspace(.global) f32, @ptrCast(&terms.workspace[offset])), value);
                 } else if (stored and column_in_range) {
                     var sum = value;
-                    if (recipe == .fp8_rowwise) sum = sum * nvptx.cache.loadNonCoherent(.cache_all_levels, &terms.row_scales[token]) * column_scale;
+                    if (recipe == .fp8_rowwise) sum = sum * nvptx.cache.loadNonCoherent(.cache_all_levels, @as(*addrspace(.global) const f32, @ptrCast(&terms.row_scales[token]))) * column_scale;
                     if (@intFromPtr(terms.residual) != 0) {
-                        sum += bf16.toF32(nvptx.cache.load(.{ .l1_eviction_priority = .no_allocate }, &terms.residual[token * sizes.residual_stride + column]));
+                        sum += bf16.toF32(nvptx.cache.load(.{ .l1_eviction_priority = .no_allocate }, @as(*addrspace(.global) const u16, @ptrCast(&terms.residual[token * sizes.residual_stride + column]))));
                     }
                     if (has_bias) sum += bias;
                     nvptx.cache.store(.{ .operator = .cache_streaming }, &terms.y[token * sizes.y_stride + column], nvptx.bf16FromF32(sum));
@@ -293,7 +293,7 @@ inline fn mmAbt(
     comptime recipe: Recipe,
     comptime tokens: u32,
     maps: Maps,
-    weight_words: [*]addrspace(.global) const u32,
+    weight_words: [*]allowzero addrspace(.global) const u32,
     terms: Terms,
     sizes: Sizes,
 ) void {

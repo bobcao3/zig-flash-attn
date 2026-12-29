@@ -54,13 +54,13 @@ pub const Params = struct {
     o_accum: u64 = 0,
     o_accum_splits: u32 = 0,
     num_sm: u32 = 0,
-    profile: u64 = 0,
+    profiling_buf: u64 = 0,
 };
 
 pub const Args = struct {};
 pub const names = names: {
     const fields = std.meta.fieldNames(Params);
-    std.debug.assert(std.mem.eql(u8, fields[fields.len - 1], "profile"));
+    std.debug.assert(std.mem.eql(u8, fields[fields.len - 1], "profiling_buf"));
     break :names fields[0 .. fields.len - 1];
 };
 pub const Trace = profile.Recorder(Zone, .{});

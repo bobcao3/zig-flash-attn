@@ -207,12 +207,12 @@ pub fn FlashAttnBwdPostprocessConvertDq(comptime options: flash_bwd_preprocess.O
             const fragment_order = options.fragment_ordered_dq_accum;
             const input: [*]addrspace(.global) const Accumulator = @ptrFromInt(dq_accum);
             const output: [*]addrspace(.global) Chunk = @ptrFromInt(dq);
-            const keys: [*]addrspace(.global) const i32 = @ptrFromInt(pivot_key);
-            const sums: [*]addrspace(.global) const f32 = @ptrFromInt(pivot_sum);
-            const key_words: [*]addrspace(.global) const Chunk = @ptrFromInt(k);
-            const query_words: [*]addrspace(.global) const Chunk = @ptrFromInt(q);
-            const key_gradients: [*]addrspace(.global) f32 = @ptrFromInt(dk_accum);
-            const key_states: [*]addrspace(.global) u32 = @ptrFromInt(dk_states);
+            const keys: [*]allowzero addrspace(.global) const i32 = @ptrFromInt(pivot_key);
+            const sums: [*]allowzero addrspace(.global) const f32 = @ptrFromInt(pivot_sum);
+            const key_words: [*]allowzero addrspace(.global) const Chunk = @ptrFromInt(k);
+            const query_words: [*]allowzero addrspace(.global) const Chunk = @ptrFromInt(q);
+            const key_gradients: [*]allowzero addrspace(.global) f32 = @ptrFromInt(dk_accum);
+            const key_states: [*]allowzero addrspace(.global) u32 = @ptrFromInt(dk_states);
             const kv_head = head / qhead_per_kvhead;
             const key_head_offset = kv_head * dk_accum_head_stride;
             const scatters = pivot_sum != 0;
@@ -376,6 +376,7 @@ pub fn FlashAttnBwdPostprocessConvertDq(comptime options: flash_bwd_preprocess.O
                 const flag_idx = (accum_rows_k - 1) * row_chunks + (row_chunks - 1);
                 key_states[flag_idx] = 1;
             }
+            const key_gradients_nz: [*]addrspace(.global) f32 = @ptrCast(key_gradients);
             var item: u32 = tid;
             while (item < postprocess_rows * row_chunks) : (item += auxiliary_threads) {
                 const tile_row = item / row_chunks;
@@ -401,43 +402,45 @@ pub fn FlashAttnBwdPostprocessConvertDq(comptime options: flash_bwd_preprocess.O
                     const key_row_offset =
                         batch * dk_accum_batch_stride + key_row * dk_accum_row_stride;
                     const flat_row = (key_row_offset + key_head_offset) / head_dim;
-                    const state = &key_states[flat_row * row_chunks + column];
-                    if (dk_states != 0 and nvptx.atomCas(.gpu, .monotonic, state, 0, 1) == 0) {
+                    if (dk_states != 0) {
+                        const state: *addrspace(.global) u32 = @ptrCast(&key_states[flat_row * row_chunks + column]);
+                        if (nvptx.atomCas(.gpu, .monotonic, state, 0, 1) == 0) {
+                            addAccumulatorRow(
+                                head_dim,
+                                fragment_order,
+                                .store,
+                                key_gradients_nz,
+                                key_head_offset,
+                                key_row_offset,
+                                column,
+                                sum,
+                            );
+                            _ = nvptx.atom(.gpu, .release, .exch, state, 2);
+                            continue;
+                        }
+                        while (nvptx.atom(.gpu, .acquire, .@"or", state, 0) != 2) {}
                         addAccumulatorRow(
                             head_dim,
                             fragment_order,
-                            .store,
-                            key_gradients,
+                            .compare_and_swap,
+                            key_gradients_nz,
                             key_head_offset,
                             key_row_offset,
                             column,
                             sum,
                         );
-                        _ = nvptx.atom(.gpu, .release, .exch, state, 2);
-                        continue;
+                    } else {
+                        addAccumulatorRow(
+                            head_dim,
+                            fragment_order,
+                            .reduce,
+                            key_gradients_nz,
+                            key_head_offset,
+                            key_row_offset,
+                            column,
+                            sum,
+                        );
                     }
-                    if (dk_states != 0) {
-                        while (nvptx.atom(.gpu, .acquire, .@"or", state, 0) != 2) {}
-                    }
-                    if (dk_states != 0) addAccumulatorRow(
-                        head_dim,
-                        fragment_order,
-                        .compare_and_swap,
-                        key_gradients,
-                        key_head_offset,
-                        key_row_offset,
-                        column,
-                        sum,
-                    ) else addAccumulatorRow(
-                        head_dim,
-                        fragment_order,
-                        .reduce,
-                        key_gradients,
-                        key_head_offset,
-                        key_row_offset,
-                        column,
-                        sum,
-                    );
                 }
             }
         }

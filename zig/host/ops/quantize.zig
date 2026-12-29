@@ -336,17 +336,19 @@ pub const quantize_fp8 = struct {
             .tensorwise => {
                 try eval.requireRank(args.x, 2);
                 const q_out = eval.matchingShape(args.x, eval.elementLit(.fp8_e4m3), .contiguous);
-                if (args.static_scale == null) {
+                if (args.static_scale) |ss| {
+                    try eval.requireSameCudaDevice(args.x, ss);
+                    try eval.requireElement(ss, .f32, error.InvalidScaleDtype);
                     return .{
                         .q_out = q_out,
-                        .scale_out = eval.buffer(&.{eval.constant(1)}, eval.elementLit(.f32), dev, .contiguous),
-                        .amax_scratch = eval.buffer(&.{eval.constant(1)}, eval.elementLit(.i32), dev, .contiguous),
+                        .scale_out = null,
+                        .amax_scratch = null,
                     };
                 }
                 return .{
                     .q_out = q_out,
-                    .scale_out = null,
-                    .amax_scratch = null,
+                    .scale_out = eval.buffer(&.{eval.constant(1)}, eval.elementLit(.f32), dev, .contiguous),
+                    .amax_scratch = eval.buffer(&.{eval.constant(1)}, eval.elementLit(.i32), dev, .contiguous),
                 };
             },
             .rowwise => {
@@ -457,10 +459,35 @@ pub const quantize_fp8 = struct {
         }
 
         const dynamic_tw = granularity == .tensorwise and p.static_scale == null;
+        if (granularity == .tensorwise) {
+            if (p.static_scale) |ss| {
+                if (!ss.dl.isCuda()) return error.ExpectedCudaTensor;
+                if (ss.dl.device.device_id != x.device.device_id) return error.DeviceMismatch;
+                if (!ss.dl.isF32()) return error.InvalidScaleDtype;
+                if (ss.dl.numel() != 1) return error.InvalidScaleShape;
+                if (ss.dl.data == null) return error.NullPointer;
+                if (!types.isAligned(ss.dl.addr(), 4)) return error.AlignmentRequired;
+            } else {
+                const sc_dl = (p.scale_out orelse return error.MissingScalesOut).dl;
+                if (!types.isAligned(sc_dl.addr(), 4)) return error.AlignmentRequired;
+                const amax_dl = (p.amax_scratch orelse return error.MissingAmaxScratch).dl;
+                if (!types.isAligned(amax_dl.addr(), 4)) return error.AlignmentRequired;
+            }
+        }
         const e8m0 = if (granularity == .tensorwise or granularity == .rowwise)
             false
         else
             (p.scale_out orelse return error.MissingScalesOut).dl.isE8m0();
+        if (granularity == .rowwise) {
+            const sc_dl = (p.scale_out orelse return error.MissingScalesOut).dl;
+            if (!sc_dl.isContiguous()) return error.ExpectedContiguous;
+            if (!types.isAligned(sc_dl.addr(), 4)) return error.AlignmentRequired;
+        } else if (granularity == .block128 or granularity == .tile128) {
+            const sc_dl = (p.scale_out orelse return error.MissingScalesOut).dl;
+            if (!e8m0 and !types.isAligned(sc_dl.addr(), 4)) return error.AlignmentRequired;
+        }
+        const q_align: u64 = if (granularity == .rowwise or (scale_layout == .swizzled_128x4 and granularity != .tensorwise)) 16 else 8;
+        if (!types.isAligned(p.q_out.dl.addr(), q_align)) return error.AlignmentRequired;
 
         const dev = env.dev;
         const choice = try selection.selectQuantizeFp8(dev, granularity, scale_layout, elem, e8m0, dynamic_tw, rows, width);
@@ -639,6 +666,14 @@ pub const quantize_mxfp8 = struct {
         if (width % selection.swizzled_chunk_values != 0) return error.InvalidWidthAlignment;
         if (!types.isAligned(x.addr(), 16)) return error.UnalignedInput;
         if (x.numel() > std.math.maxInt(u32)) return error.TensorTooLarge;
+        if (!types.isAligned(p.q_out.dl.addr(), 16)) return error.AlignmentRequired;
+        if (!types.isAligned(p.scale_out.dl.addr(), 4)) return error.AlignmentRequired;
+        if (axis == .dual) {
+            const col_q = (p.col_q_out orelse return error.MissingColumnValuesOut).dl;
+            const col_s = (p.col_scale_out orelse return error.MissingColumnScalesOut).dl;
+            if (!types.isAligned(col_q.addr(), 16)) return error.AlignmentRequired;
+            if (!types.isAligned(col_s.addr(), 4)) return error.AlignmentRequired;
+        }
 
         const dev = env.dev;
         const choice = try selection.selectQuantizeMxfp8(dev, axis, elem, matrices, rows, width);
@@ -709,4 +744,85 @@ test "amax launch caps waves by the thread limit" {
     try std.testing.expectEqual(@as(u32, 6 * 170), q120_tw.amax_launch.?.grid[0]);
     try std.testing.expect(q120_tw.launch.pdl);
     try std.testing.expectError(error.InvalidShapeAlignment, selection.selectQuantizeFp8(host.DeviceInfo.synthetic(89, 142), .tile128, .swizzled_128x4, .bf16, true, false, 130, 512));
+}
+
+test "quantize_fp8 rejects invalid static_scale, strided rowwise scales, and misaligned outputs" {
+    const dev = host.DeviceInfo.synthetic(89, 142);
+    const env: host.PlanEnv = .{ .dev = dev };
+    const mk = struct {
+        fn dl(addr: u64, et: bind.ElementType, sh: []i64, st: ?[]i64, dev_type: i32, dev_id: i32) bind.DLTensor {
+            return .{
+                .data = if (addr == 0) null else @ptrFromInt(addr),
+                .device = .{ .device_type = dev_type, .device_id = dev_id },
+                .ndim = @intCast(sh.len),
+                .dtype = et.toDL(),
+                .shape = sh.ptr,
+                .strides = if (st) |s| s.ptr else null,
+                .byte_offset = 0,
+            };
+        }
+    }.dl;
+    var x_sh = [_]i64{ 16, 128 };
+    var s1_sh = [_]i64{1};
+    var s2_sh = [_]i64{2};
+    var row_s_sh = [_]i64{ 16, 1 };
+    var row_s_st_bad = [_]i64{ 2, 1 };
+    var row_s_st_ok = [_]i64{ 1, 1 };
+
+    const x_dl = mk(0x10000, .bf16, &x_sh, null, bind.kDLCUDA, 0);
+    const q_dl = mk(0x20000, .fp8_e4m3, &x_sh, null, bind.kDLCUDA, 0);
+    const q_bad_align = mk(0x20004, .fp8_e4m3, &x_sh, null, bind.kDLCUDA, 0);
+
+    // Tensorwise static_scale validation: CPU, device mismatch, dtype, numel, null, alignment.
+    const ss_cpu = mk(0x30000, .f32, &s1_sh, null, bind.kDLCPU, 0);
+    const ss_dev1 = mk(0x30000, .f32, &s1_sh, null, bind.kDLCUDA, 1);
+    const ss_bf16 = mk(0x30000, .bf16, &s1_sh, null, bind.kDLCUDA, 0);
+    const ss_len2 = mk(0x30000, .f32, &s2_sh, null, bind.kDLCUDA, 0);
+    const ss_null = mk(0, .f32, &s1_sh, null, bind.kDLCUDA, 0);
+    const ss_unaligned = mk(0x30002, .f32, &s1_sh, null, bind.kDLCUDA, 0);
+    const ss_ok = mk(0x30000, .f32, &s1_sh, null, bind.kDLCUDA, 0);
+
+    const base_tw: QuantizeFp8Params = .{
+        .x = .{ .dl = &x_dl },
+        .granularity = .tensorwise,
+        .scale_layout = .linear,
+        .static_scale = .{ .dl = &ss_ok },
+        .q_out = .{ .dl = &q_dl },
+        .scale_out = null,
+        .amax_scratch = null,
+    };
+    try std.testing.expect((try quantize_fp8.plan(env, base_tw)) != null);
+    var bad = base_tw;
+    bad.static_scale = .{ .dl = &ss_cpu };
+    try std.testing.expectError(error.ExpectedCudaTensor, quantize_fp8.plan(env, bad));
+    bad.static_scale = .{ .dl = &ss_dev1 };
+    try std.testing.expectError(error.DeviceMismatch, quantize_fp8.plan(env, bad));
+    bad.static_scale = .{ .dl = &ss_bf16 };
+    try std.testing.expectError(error.InvalidScaleDtype, quantize_fp8.plan(env, bad));
+    bad.static_scale = .{ .dl = &ss_len2 };
+    try std.testing.expectError(error.InvalidScaleShape, quantize_fp8.plan(env, bad));
+    bad.static_scale = .{ .dl = &ss_null };
+    try std.testing.expectError(error.NullPointer, quantize_fp8.plan(env, bad));
+    bad.static_scale = .{ .dl = &ss_unaligned };
+    try std.testing.expectError(error.AlignmentRequired, quantize_fp8.plan(env, bad));
+
+    // Rowwise dense scale stride and 16-byte output alignment.
+    const sc_bad_stride = mk(0x40000, .f32, &row_s_sh, &row_s_st_bad, bind.kDLCUDA, 0);
+    const sc_ok = mk(0x40000, .f32, &row_s_sh, &row_s_st_ok, bind.kDLCUDA, 0);
+    const base_rw: QuantizeFp8Params = .{
+        .x = .{ .dl = &x_dl },
+        .granularity = .rowwise,
+        .scale_layout = .linear,
+        .static_scale = null,
+        .q_out = .{ .dl = &q_dl },
+        .scale_out = .{ .dl = &sc_ok },
+        .amax_scratch = null,
+    };
+    try std.testing.expect((try quantize_fp8.plan(env, base_rw)) != null);
+    var bad_rw = base_rw;
+    bad_rw.scale_out = .{ .dl = &sc_bad_stride };
+    try std.testing.expectError(error.ExpectedContiguous, quantize_fp8.plan(env, bad_rw));
+    bad_rw = base_rw;
+    bad_rw.q_out = .{ .dl = &q_bad_align };
+    try std.testing.expectError(error.AlignmentRequired, quantize_fp8.plan(env, bad_rw));
 }

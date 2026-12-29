@@ -61,7 +61,7 @@ fn rmsNormBenchCase(
     };
 }
 
-pub const original_rms_norm_cases: []const kc.KernelCase(launch.RmsNormParams) = &.{
+const base_rms_norm_cases: []const kc.KernelCase(launch.RmsNormParams) = &.{
     .{
         .id = "rms_norm_bf16_weight_bf16_a1_32x256",
         .min_sm_arch = 80,
@@ -453,7 +453,7 @@ fn modeName(comptime s: host.ops.norm.selection.VarlenNormScaling) []const u8 {
         else => "quantize_fp8_" ++ @tagName(s),
     };
 }
-pub const rms_norm_cases = original_rms_norm_cases ++ blk: {
+pub const rms_norm_cases = base_rms_norm_cases ++ blk: {
     var list: [scaling_modes.len * 2]kc.KernelCase(launch.RmsNormParams) = undefined;
     for (scaling_modes, 0..) |s, i| {
         for (0..2) |j| {

@@ -96,7 +96,7 @@ pub fn Kernel(comptime head_dim: u32, comptime packs: bool) type {
         var published: [layout.work_slots]tma_args.Published addrspace(.shared) = undefined;
 
         pub fn run(params: Params, args: Args) void {
-            var trace: Trace = .init(params.profile);
+            var trace: Trace = .init(params.profiling_buf);
             defer trace.finish();
             const producer_warp = consumer_warps;
             if (thread.warp() == producer_warp and elect.oneSync()) {

@@ -65,11 +65,14 @@ const FnCuInit = *const fn (u32) callconv(.c) CUresult;
 const FnCuDeviceGetAttribute = *const fn (*i32, i32, CUdevice) callconv(.c) CUresult;
 const FnCuDeviceGetName = *const fn ([*]u8, i32, CUdevice) callconv(.c) CUresult;
 const FnCuDevicePrimaryCtxRetain = *const fn (*CUcontext, CUdevice) callconv(.c) CUresult;
+const FnCuDevicePrimaryCtxRelease = *const fn (CUdevice) callconv(.c) CUresult;
 const FnCuCtxPushCurrent = *const fn (CUcontext) callconv(.c) CUresult;
 const FnCuCtxPopCurrent = *const fn (*CUcontext) callconv(.c) CUresult;
 const FnCuModuleLoad = *const fn (*CUmodule, [*:0]const u8) callconv(.c) CUresult;
 const FnCuModuleLoadData = *const fn (*CUmodule, *const anyopaque) callconv(.c) CUresult;
+const FnCuModuleUnload = *const fn (CUmodule) callconv(.c) CUresult;
 const FnCuModuleGetFunction = *const fn (*CUfunction, CUmodule, [*:0]const u8) callconv(.c) CUresult;
+const FnCuModuleGetGlobal = *const fn (*u64, *usize, CUmodule, [*:0]const u8) callconv(.c) CUresult;
 const FnCuFuncSetAttribute = *const fn (CUfunction, i32, i32) callconv(.c) CUresult;
 const FnCuOccupancy = *const fn (*i32, CUfunction, i32, usize) callconv(.c) CUresult;
 const FnCuLaunchKernel = *const fn (CUfunction, u32, u32, u32, u32, u32, u32, u32, CUstream, ?[*]?*anyopaque, ?[*]?*anyopaque) callconv(.c) CUresult;
@@ -96,11 +99,14 @@ pub const Driver = struct {
     cuDeviceGetAttribute: FnCuDeviceGetAttribute,
     cuDeviceGetName: ?FnCuDeviceGetName,
     cuDevicePrimaryCtxRetain: FnCuDevicePrimaryCtxRetain,
+    cuDevicePrimaryCtxRelease: ?FnCuDevicePrimaryCtxRelease,
     cuCtxPushCurrent: FnCuCtxPushCurrent,
     cuCtxPopCurrent: FnCuCtxPopCurrent,
     cuModuleLoad: FnCuModuleLoad,
     cuModuleLoadData: FnCuModuleLoadData,
+    cuModuleUnload: ?FnCuModuleUnload,
     cuModuleGetFunction: FnCuModuleGetFunction,
+    cuModuleGetGlobal: ?FnCuModuleGetGlobal,
     cuFuncSetAttribute: FnCuFuncSetAttribute,
     cuOccupancyMaxActiveBlocksPerMultiprocessor: FnCuOccupancy,
     cuLaunchKernel: FnCuLaunchKernel,
@@ -149,6 +155,7 @@ pub fn get() !*const Driver {
             init_state.store(3, .release);
             return error.CudaDriverSymbolMissing;
         },
+        .cuDevicePrimaryCtxRelease = sym(FnCuDevicePrimaryCtxRelease, lib, "cuDevicePrimaryCtxRelease_v2") orelse sym(FnCuDevicePrimaryCtxRelease, lib, "cuDevicePrimaryCtxRelease"),
         .cuCtxPushCurrent = sym(FnCuCtxPushCurrent, lib, "cuCtxPushCurrent_v2") orelse sym(FnCuCtxPushCurrent, lib, "cuCtxPushCurrent") orelse {
             init_state.store(3, .release);
             return error.CudaDriverSymbolMissing;
@@ -165,10 +172,12 @@ pub fn get() !*const Driver {
             init_state.store(3, .release);
             return error.CudaDriverSymbolMissing;
         },
+        .cuModuleUnload = sym(FnCuModuleUnload, lib, "cuModuleUnload"),
         .cuModuleGetFunction = sym(FnCuModuleGetFunction, lib, "cuModuleGetFunction") orelse {
             init_state.store(3, .release);
             return error.CudaDriverSymbolMissing;
         },
+        .cuModuleGetGlobal = sym(FnCuModuleGetGlobal, lib, "cuModuleGetGlobal_v2") orelse sym(FnCuModuleGetGlobal, lib, "cuModuleGetGlobal"),
         .cuFuncSetAttribute = sym(FnCuFuncSetAttribute, lib, "cuFuncSetAttribute") orelse {
             init_state.store(3, .release);
             return error.CudaDriverSymbolMissing;

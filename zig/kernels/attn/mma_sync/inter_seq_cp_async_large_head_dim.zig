@@ -62,7 +62,7 @@ pub fn Kernel(comptime head_dim: u32, comptime packs: bool) type {
         }
 
         pub fn run(params: Params, _: forward.Args) void {
-            var trace: Trace = .init(params.profile);
+            var trace: Trace = .init(params.profiling_buf);
             defer trace.finish();
             trace.begin(.setup);
             if (thread.warp() == 0) {

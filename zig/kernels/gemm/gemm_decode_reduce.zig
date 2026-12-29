@@ -82,14 +82,16 @@ pub fn Reduce(comptime recipe: Recipe, comptime epilogue: Epilogue) type {
             }
             if (recipe == .fp8_rowwise) {
                 const scale_w_quads: [*]addrspace(.global) const Quad = @ptrCast(@alignCast(scale_w));
+                const scale_a_nz: [*]addrspace(.global) const f32 = @ptrCast(scale_a);
                 const column_scales = nvptx.cache.loadNonCoherent(.cache_all_levels, &scale_w_quads[column / columns_per_thread]);
-                const row_scale = nvptx.cache.loadNonCoherent(.cache_all_levels, &scale_a[row]);
+                const row_scale = nvptx.cache.loadNonCoherent(.cache_all_levels, &scale_a_nz[row]);
                 sum = mulRounded(mulRounded(sum, @splat(row_scale)), column_scales);
             }
             if (epilogue == .residual) {
+                const residual_nz: [*]addrspace(.global) const @Vector(2, u32) = @ptrCast(residual);
                 const res = nvptx.cache.loadWithPolicy(
                     .{ .l1_eviction_priority = .no_allocate },
-                    &residual[(row * n + column) / columns_per_thread],
+                    &residual_nz[(row * n + column) / columns_per_thread],
                     evict_first,
                 );
                 sum = addRounded(sum, unpack(res));

@@ -7,7 +7,6 @@ const table = attn.inter_seq.table;
 const pre = attn.bwd_aux.preprocess;
 const post = attn.bwd_aux.postprocess;
 const common = attn.inter_seq.common;
-pub const profile = attn.profile;
 
 fn Main(comptime inst: cfg.attn.Instance, comptime role: cfg.attn.AttnKernelKind) type {
     const hd = inst.head_dim;
@@ -58,6 +57,9 @@ pub fn Body(comptime inst: cfg.attn.Instance, comptime role: cfg.attn.AttnKernel
             else => unreachable,
         };
     };
+    if (comptime role == .fwd and cfg.profiling) {
+        attn.profile.exportZones(attn.profile.Zone);
+    }
     const Kernel = Main(inst, role);
     const Params = if (persistent) common.Params else if (role == .fwd) attn.ForwardParams else attn.BackwardParams;
     const Args = if (!persistent) Kernel.Args else if (source.arch() == 80) common.Args else attn.inter_seq.tma_args.Args;

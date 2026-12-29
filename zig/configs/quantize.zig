@@ -58,8 +58,8 @@ pub const QuantizeHeld = struct {
 };
 pub const QuantizeColumn = struct {
     input: wire.KeyedRead,
-    row_codes: wire.Write(u16),
-    row_scales: wire.Write(u8),
+    row_codes: wire.OptionalWrite(u16),
+    row_scales: wire.OptionalWrite(u8),
     col_codes: wire.Write(u16),
     col_scales: wire.Write(u8),
     rows: u32,

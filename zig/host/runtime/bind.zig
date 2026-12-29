@@ -264,14 +264,25 @@ fn resolveOpWorkspace(
 pub fn execute(comptime Op: type, p: Op.Params, stream: CUstream) !void {
     const info = @typeInfo(Op.Params).@"struct";
     var dev: ?DeviceInfo = null;
+    var saw_cpu = false;
     inline for (info.field_names, info.field_types) |name, T| {
         if ((T == Tensor or T == MutTensor) and dev == null) {
             const dl = @field(p, name).dl;
-            if (dl.isCuda()) dev = try device.getInfo(dl.device.device_id) else if (!(@hasDecl(Op, "supports_cpu") and Op.supports_cpu and dl.isCpu())) return error.ExpectedCudaTensor;
+            if (dl.isCuda()) {
+                dev = try device.getInfo(dl.device.device_id);
+            } else if (comptime @hasDecl(Op, "runCpu")) {
+                if (dl.isCpu()) saw_cpu = true else return error.UnsupportedDevice;
+            } else {
+                return error.ExpectedCudaTensor;
+            }
         }
     }
-    const ws = try resolveOpWorkspace(Op, p, dev, stream, null);
-    const state = context.State{ .env = .{ .dev = dev orelse .synthetic(0, 0), .workspace = ws }, .stream = stream };
+    if (comptime @hasDecl(Op, "runCpu")) {
+        if (dev == null and saw_cpu) return Op.runCpu(p);
+    }
+    const d = dev orelse return error.ExpectedCudaTensor;
+    const ws = try resolveOpWorkspace(Op, p, d, stream, null);
+    const state = context.State{ .env = .{ .dev = d, .workspace = ws }, .stream = stream };
     try invoke(Op, p, &state);
 }
 pub fn invokeOnContext(comptime Op: type, p: Op.Params, parent: *const context.State) !void {

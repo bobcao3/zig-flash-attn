@@ -1253,7 +1253,7 @@ pub fn FlashAttnFwdSm80(
 
         pub fn run(params: ForwardParams, args: Args) void {
             var work = Work.init(params) orelse return;
-            var trace: Trace = .init(params.profile);
+            var trace: Trace = .init(params.profiling_buf);
             defer trace.finish();
             const more_runs = specialization.inter_sequence and
                 (work.tile.next_run < work.tile.record.key_run_count or

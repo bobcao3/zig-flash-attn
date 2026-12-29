@@ -1,11 +1,11 @@
 const std = @import("std");
 const nvptx = std.nvptx;
-const profile_opts = @import("profile_opts");
+const configs = @import("configs");
 const hw_base = @import("hw_base");
 
 const thread = hw_base.thread;
 
-pub const enabled = profile_opts.profile;
+pub const enabled = configs.profiling;
 
 pub const Zone = enum(u7) {
     tile,
@@ -94,9 +94,9 @@ pub fn exportZones(comptime ZoneEnum: type) void {
     if (enabled) @export(&ZoneTable(ZoneEnum).names, .{ .name = "profile_zones" });
 }
 
-/// Records the begin and end of the zones of one warp into the profile buffer at `address`. All
-/// 32 lanes of the warp call `begin`, `end` and `finish` together. Without the `profile` build
-/// option, every method compiles to nothing.
+/// Records the begin and end of the zones of one warp into the profiling buffer at `address`. All
+/// 32 lanes of the warp call `begin`, `end` and `finish` together. When `address == 0` or the
+/// `profiling` build option is false, recording is a no-op.
 pub fn Recorder(comptime ZoneEnum: type, comptime options: Options) type {
     comptime {
         std.debug.assert(@typeInfo(ZoneEnum).@"enum".tag_type == u7);
@@ -128,7 +128,7 @@ pub fn Recorder(comptime ZoneEnum: type, comptime options: Options) type {
         const Self = @This();
         const tick_mask = (1 << tick_bits) - 1;
 
-        control: *addrspace(.global) Control,
+        control: ?*addrspace(.global) Control,
         cursor: [*]addrspace(.global) u32,
         capacity: u32,
         chunk: u32,
@@ -138,6 +138,18 @@ pub fn Recorder(comptime ZoneEnum: type, comptime options: Options) type {
         slot: u32,
 
         pub fn init(address: u64) Self {
+            if (address == 0) {
+                return .{
+                    .control = null,
+                    .cursor = undefined,
+                    .capacity = 0,
+                    .chunk = 0,
+                    .next = 0,
+                    .count = 0,
+                    .lane = 0,
+                    .slot = 0,
+                };
+            }
             const control: *addrspace(.global) Control = @ptrFromInt(address);
             const lane = thread.lane();
             var first: u32 = 0;
@@ -166,11 +178,13 @@ pub fn Recorder(comptime ZoneEnum: type, comptime options: Options) type {
         }
 
         pub inline fn finish(self: *Self) void {
+            if (self.control == null) return;
             if (self.count != 0) self.close();
         }
 
         inline fn mark(self: *Self, comptime zone: ZoneEnum, comptime ends: bool) void {
             @setEvalBranchQuota(100_000);
+            if (self.control == null) return;
             if (std.debug.runtime_safety) std.debug.assert(nvptx.activemask() == 0xffff_ffff);
             const event: u32 = comptime @bitCast(Record{
                 .ticks = 0,
@@ -195,10 +209,11 @@ pub fn Recorder(comptime ZoneEnum: type, comptime options: Options) type {
         }
 
         inline fn close(self: *Self) void {
+            const control = self.control orelse return;
             if (options.sink == .lanes and self.lane < self.count) self.cursor[self.lane] = self.slot;
             if (self.lane != 0) return;
             const headers: [*]addrspace(.global) Header =
-                @ptrFromInt(@intFromPtr(self.control) + header_offset);
+                @ptrFromInt(@intFromPtr(control) + header_offset);
             headers[self.chunk] = .{
                 .clock = nvptx.clock64(),
                 .globaltimer = nvptx.globaltimer(),
@@ -212,22 +227,24 @@ pub fn Recorder(comptime ZoneEnum: type, comptime options: Options) type {
                 },
             };
             if (self.chunk == self.capacity) {
-                _ = nvptx.atom(.gpu, .monotonic, .add, &self.control.dropped, self.count);
+                _ = nvptx.atom(.gpu, .monotonic, .add, &control.dropped, self.count);
             }
         }
 
         inline fn claim(self: *Self) void {
+            const control = self.control orelse return;
             const claimed = nvptx.shflSync(.idx, u32, self.next, 0, comptime .fromWidth(.idx, 32), .all);
             if (self.lane == 0) {
-                self.next = nvptx.atom(.gpu, .monotonic, .add, &self.control.next_chunk, 1);
+                self.next = nvptx.atom(.gpu, .monotonic, .add, &control.next_chunk, 1);
             }
             self.use(claimed);
             self.count = 0;
         }
 
         inline fn use(self: *Self, claimed: u32) void {
+            const control = self.control orelse return;
             self.chunk = @min(claimed, self.capacity);
-            const records = @intFromPtr(self.control) + recordsOffset(self.capacity);
+            const records = @intFromPtr(control) + recordsOffset(self.capacity);
             self.cursor = @ptrFromInt(records + @as(u64, self.chunk) * chunk_records * @sizeOf(u32));
         }
     };
