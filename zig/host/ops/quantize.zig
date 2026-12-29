@@ -775,7 +775,6 @@ test "quantize_fp8 rejects invalid static_scale, strided rowwise scales, and mis
     const q_dl = mk(0x20000, .fp8_e4m3, &x_sh, null, host.layout.kDLCUDA, 0);
     const q_bad_align = mk(0x20004, .fp8_e4m3, &x_sh, null, host.layout.kDLCUDA, 0);
 
-    // Tensorwise static_scale validation: CPU, device mismatch, dtype, numel, null, alignment.
     const ss_cpu = mk(0x30000, .f32, &s1_sh, null, host.layout.kDLCPU, 0);
     const ss_dev1 = mk(0x30000, .f32, &s1_sh, null, host.layout.kDLCUDA, 1);
     const ss_bf16 = mk(0x30000, .bf16, &s1_sh, null, host.layout.kDLCUDA, 0);
@@ -808,7 +807,6 @@ test "quantize_fp8 rejects invalid static_scale, strided rowwise scales, and mis
     bad.static_scale = .{ .dl = &ss_unaligned };
     try std.testing.expectError(error.AlignmentRequired, quantize_fp8.plan(env, bad));
 
-    // Rowwise dense scale stride and 16-byte output alignment.
     const sc_bad_stride = mk(0x40000, .f32, &row_s_sh, &row_s_st_bad, host.layout.kDLCUDA, 0);
     const sc_ok = mk(0x40000, .f32, &row_s_sh, &row_s_st_ok, host.layout.kDLCUDA, 0);
     const base_rw: QuantizeFp8Params = .{

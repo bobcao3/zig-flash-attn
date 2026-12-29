@@ -6,7 +6,7 @@
 
 Run these commands from the repository root:
 
-- Pure-CPU invariants and AST lints without a GPU or Python use `zig build test-host`.
+- Pure-CPU invariants, layout/workspace bounds, and negative compile-error checks without a GPU or Python use `zig build test-host`.
 - Single-target kernel iteration uses `zig build ops -Dsm=<target>` or `zig build attn -Dsm=<target>`. Omit `-Dsm` to assemble all default targets.
 - GPU accuracy and PyTorch binding verification use `zig build test -Dfilter=<op_or_family>` and `zig build test-torch -Dfilter=<op_or_family>`. When `-Dsm` is omitted, `test`, `test-torch`, and `bench` auto-target the local GPU SM from `nvidia-smi` while `zig build`, `ops`, `attn`, `all`, and `test-bundle` remain full-matrix. Pass `-Dpython=<path>` when PyTorch is not in `python3`, and pass `-Dforce` to bypass cached GPU results.
 - After rebuilding the local self-hosted `zig` compiler in `../zig` without changing its commit version string, set fresh `ZIG_GLOBAL_CACHE_DIR` and `ZIG_LOCAL_CACHE_DIR` so Zig does not reuse stale PTX or cubins.
@@ -21,13 +21,13 @@ Run these commands from the repository root:
 
 [zig/configs/catalog.zig](zig/configs/catalog.zig) owns family membership, host and case paths, dependency edges and ABI order. Append a public op to `registered_ops`. The suffix of `operators` binds `gemm_glu_quantize_views` without a second standalone case set. Keep existing indices stable. The build generates `ops_index.zig` and `cases_index.zig` and derives reference inputs and cubin dependencies from this catalog.
 
-1. Define the physical parameter struct with [wire.zig](zig/configs/wire.zig) in the family config. Define a specialization key with a symbol and a device body. Put the key, contract, block policy and launch metadata in a [KernelSpec](zig/configs/contract.zig). Group at most 16 entries in each `DeviceModule` and declare its device package imports. GEMM and attention use `zig/configs/gemm/` and `zig/configs/attn/`.
-2. Implement the device body in `zig/kernels/`. [export_entry.zig](zig/kernels/export_entry.zig) exports every specialization using `wire.Entry`. Keep pointer direction, nullability and keyed element types explicit. Preserve addresses of by-value tensor map parameters.
-3. Implement `Params`, `Exec`, `layouts`, `plan` and `run` in `zig/host/ops/`. Select with typed keys and submit with `ctx.launch`. Use the named `host` module and declare inter-family imports in `family_deps`. Only `run` has CUDA capabilities. Follow [the host runtime guide](docs/host-architecture.md) and [binding rules](docs/pytorch-bindings.md) for workspace policies, dimensions and generated allocators.
+1. Define the kernel parameter struct in the family config with plain Zig pointers (`[*]const T`, `[*]T`, `[*]allowzero ...`, explicit `align(N)` where stricter than the element alignment) and [TensorMap](zig/configs/kernel_abi.zig). Define a specialization key with a symbol and a device body. Put the key, `KernelAbi`, block policy, and `LaunchMeta` in a [KernelSpec](zig/configs/device_module.zig). Group at most 16 entries in each `DeviceModule` and declare its device package imports. GEMM and attention use `zig/configs/gemm/` and `zig/configs/attn/`.
+2. Implement the device body in `zig/kernels/`. [export_entry.zig](zig/kernels/export_entry.zig) exports every specialization using `kernel_abi.Entry`, which projects plain Zig pointers to `addrspace(.global)` device pointers and preserves addresses of by-value tensor map parameters.
+3. Implement `Params`, `Exec`, `layouts`, `plan`, and `run` in `zig/host/ops/`. Select with typed `device_table.slot(Key)` handles (`device_table.Slots(...)`) and submit with `ctx.launch`. Use the named `host` module and declare inter-family imports in `family_deps`. Only `run` has CUDA capabilities. Follow [the host runtime guide](docs/host-architecture.md) and [binding rules](docs/pytorch-bindings.md) for workspace policies, dimensions, and generated allocators.
 
 ### Test registration
 
-Define `<op>_cases` in `tests/cases/<family>.zig` as `KernelCase(Op.Params)` entries. Include shape and input rules, output tolerances, at least one benchmark, and dynamic groups where applicable. Add a `ref_<op>` in `tests/torch/reference/<family>.py` and dispatch the public API in `tests/torch/runner.py`. Colocate CPU tests with the family. Keep cross-family, catalog, ABI and AST checks in [tests/host_tests.zig](tests/host_tests.zig). Run `zig build test-host` for these checks and the negative compilation tests.
+Define `<op>_cases` in `tests/cases/<family>.zig` as `KernelCase(Op.Params)` entries. Include shape and input rules, output tolerances, at least one benchmark, and dynamic groups where applicable. Add a `ref_<op>` in `tests/torch/reference/<family>.py` and dispatch the public API in `tests/torch/runner.py`. Colocate CPU tests with the family. Keep cross-family, catalog, and ABI checks in [tests/host_tests.zig](tests/host_tests.zig). Run `zig build test-host` for these checks and the negative compilation tests.
 
 ### Cached PyTorch reference system
 
@@ -47,11 +47,11 @@ Define `<op>_cases` in `tests/cases/<family>.zig` as `KernelCase(Op.Params)` ent
 
 | Rule | Enforced by |
 | --- | --- |
-| Never dispatch GPU epilogues, activations, or scale formats dynamically with `inline else` or runtime ABI flags. Specialize at compile time in `zig/configs/` and dispatch in `zig/host/ops/`. | Compile-time `@compileError` in [zig/configs/wire.zig](zig/configs/wire.zig) and `std.zig.Ast` lint in [tests/host_tests.zig](tests/host_tests.zig) |
-| Mark compile-time predicates and helpers (`if (comptime ...)`, `comptime ShuffleClamp.fromWidth(...)`, `comptime builtin.optimize.runtimeSafety()`) explicitly in GPU code because stage2 NVPTX (`-fno-llvm`) does not fold runtime calls. | Scope-aware `std.zig.Ast` lint in [tests/host_tests.zig](tests/host_tests.zig) and stdlib fixes in `std.nvptx` and `std.safety` |
-| Keep every `DeviceModule` at `<= 16` kernels by splitting heavy families across device modules so Zig and `ptxas` parallelize across cores. | Compile-time `@compileError` on `ops.modules` in [zig/configs/contract.zig](zig/configs/contract.zig) (`max_kernels_per_module = 16`) |
-| Follow the [docs/op-naming.md](docs/op-naming.md) verb-first dataflow grammar and derive host lookup names from `zig/configs/` builders. | Trigger above and legacy-token and case-ID checks in [tests/host_tests.zig](tests/host_tests.zig) |
-| Keep `build.zig`, `setup.py`, and `pyproject.toml` full-matrix. Never add kernel-slicing build flags or non-ABI `ZIGFA_*` environment variables. | `std.zig.Ast` `b.option` allowlist in [tests/host_tests.zig](tests/host_tests.zig) |
+| Never dispatch GPU epilogues, activations, or scale formats dynamically with `inline else` or runtime ABI flags. Specialize at compile time in `zig/configs/` and dispatch in `zig/host/ops/`. | Compile-time `@compileError` in [zig/configs/kernel_abi.zig](zig/configs/kernel_abi.zig) and code review |
+| Mark compile-time predicates and helpers (`if (comptime ...)`, `comptime ShuffleClamp.fromWidth(...)`, `comptime builtin.optimize.runtimeSafety()`) explicitly in GPU code because stage2 NVPTX (`-fno-llvm`) does not fold runtime calls. | Code review and stdlib fixes in `std.nvptx` and `std.safety` |
+| Keep every `DeviceModule` at `<= 16` kernels by splitting heavy families across device modules so Zig and `ptxas` parallelize across cores. | Compile-time `@compileError` in [zig/configs/device_module.zig](zig/configs/device_module.zig) (`max_kernels_per_module = 16`) |
+| Follow the [docs/op-naming.md](docs/op-naming.md) verb-first dataflow grammar and derive host lookup names from `zig/configs/` builders. | Trigger above and case-ID checks in [tests/host_tests.zig](tests/host_tests.zig) |
+| Keep `build.zig`, `setup.py`, and `pyproject.toml` full-matrix. Never add kernel-slicing build flags or non-ABI `ZIGFA_*` environment variables. | Code review |
 | Do not wrap single `std.nvptx` calls in one-line pass-through helpers such as `GpuMath`. Call `std.nvptx` directly so behavior stays explicit. | Code review |
 | Do not use `std.posix` ([ziglang/zig#31694](https://codeberg.org/ziglang/zig/issues/31694)). Use `std.Io`, `std.c`, or direct OS APIs instead. | Code review |
 | Manage [build.zig.zon](build.zig.zon) only with `zig fetch` and the Zig CLI. Do not edit it directly. | Code review |

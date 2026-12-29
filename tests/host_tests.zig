@@ -919,14 +919,12 @@ test "kernel_abi projects native Zig pointers and unifies polymorphic host slots
     const norm = configs.norm;
     const quant = configs.quantize;
 
-    // Polymorphic specializations share one canonical HostArgs and Slots enum.
     try std.testing.expect(ka.HostArgs(ew.Randn(f32)) == ka.HostArgs(ew.Randn(u16)));
     try std.testing.expect(ka.HostArgs(ew.Randn(u8)) == ew.RandnHost);
     try std.testing.expect(dm.Slots(ew.Randn(f32)) == dm.Slots(ew.Randn(u8)));
     try std.testing.expect(dm.Slots(ew.Randn(f32)) == dm.Slots(ew.RandnHost));
     try std.testing.expect(dm.Slots(quant.QuantizeColumn(u32, false)) == dm.Slots(quant.QuantizeColumn(u32, true)));
 
-    // Bidirectional RmsNorm.y_scales preserves const, allowzero, and element type on device.
     const bf16_scales = @typeInfo(@FieldType(ka.DeviceParams(norm.RmsNorm(.{ .output = .bf16 })), "y_scales")).pointer;
     try std.testing.expect(bf16_scales.attrs.@"allowzero");
     try std.testing.expectEqual(u8, bf16_scales.child);
@@ -941,26 +939,23 @@ test "kernel_abi projects native Zig pointers and unifies polymorphic host slots
     try std.testing.expect(!mx_scales.attrs.@"const");
     try std.testing.expectEqual(u8, mx_scales.child);
 
-    // QuantizeColumn specializes row_codes nullability cleanly by dual mode.
     const col_only = @typeInfo(@FieldType(ka.DeviceParams(quant.QuantizeColumn(u32, false)), "row_codes")).pointer;
     const dual = @typeInfo(@FieldType(ka.DeviceParams(quant.QuantizeColumn(u32, true)), "row_codes")).pointer;
     try std.testing.expect(col_only.attrs.@"allowzero");
     try std.testing.expect(!dual.attrs.@"allowzero");
 
-    // FP8 RmsNorm.y declares 8-byte alignment (@Vector(2, u32)); BF16 declares 16-byte (@Vector(4, u32)).
     try std.testing.expectEqual(@as(u64, 8), ka.pointerAlign(norm.RmsNorm(.{ .output = .fp8_rowwise }), "y"));
     try std.testing.expectEqual(@as(u64, 16), ka.pointerAlign(norm.RmsNorm(.{ .output = .bf16 }), "y"));
     try std.testing.expectEqual(@as(u64, 4), ka.pointerAlign(quant.QuantizeBlock(u8), "scales"));
     try std.testing.expectEqual(@as(u64, 16), ka.pointerAlign(quant.QuantizeBlock(f32), "scales"));
 }
 
-test "Cycle 1 review regressions: head-split bwd budget, swizzled scale alignment, gemm scale shape, rms_norm null scale, CPU randn tvmFfi, profiling registry" {
+test "host boundary regressions: head-split bwd budget, swizzled scale alignment, gemm scale shape, rms_norm null scale, CPU randn tvmFfi, profiling registry" {
     const attn_sel = host.ops.attn.selection;
     const dev80 = DeviceInfo.synthetic(80, 108);
     const dev89 = DeviceInfo.synthetic(89, 142);
     const dev90 = DeviceInfo.synthetic(90, 132);
 
-    // 1. Head-split backward tight workspace budget must reject non-2CTA head_split kernel instead of passing BF16 dk/dv to FP32 accum.
     const facts = attn_sel.ShapeFacts.init(false, 1, 2048, 2048, 8, 2, 64, 0, 0);
     const unbounded_idx = try attn_sel.selectAttnBwd(dev80, facts, attn_sel.Window.unbounded, std.math.maxInt(u64));
     const unbounded_info = host.runtime.device_table.attn_modules[unbounded_idx].launch;
@@ -973,7 +968,6 @@ test "Cycle 1 review regressions: head-split bwd budget, swizzled scale alignmen
         try std.testing.expect(fallback_info.head_split == 0 or fallback_info.cluster_ctas > 1);
     }
 
-    // 2. quantize_fp8 swizzled_128x4 enforces 4B E8M0 and 16B F32 scale alignment.
     var shape2 = [_]i64{ 128, 512 };
     var strides2 = [_]i64{ 512, 1 };
     var sc_shape = [_]i64{ 1, 1, 32, 16 };
@@ -1002,7 +996,6 @@ test "Cycle 1 review regressions: head-split bwd budget, swizzled scale alignmen
         .amax_scratch = null,
     }));
 
-    // 3. gemm_fp8 rejects 4D block128 a_scale paired with under-sized 1-element b_scale on SM90 and SM89.
     const tensor = HostEval.TensorDescriptor.init;
     const bad_gemm_args: bind.OutputLayoutArgs(HostEval, host.ops.gemm.GemmFp8Params) = .{
         .a = tensor(&.{ 128, 512 }, .fp8_e4m3),
@@ -1015,7 +1008,6 @@ test "Cycle 1 review regressions: head-split bwd budget, swizzled scale alignmen
     try std.testing.expectError(error.InvalidScaleShape, bind.resolveHostOutputLayouts(host.ops.gemm.gemm_fp8, dev90, bad_gemm_args));
     try std.testing.expectError(error.InvalidScaleShape, bind.resolveHostOutputLayouts(host.ops.gemm.gemm_fp8, dev89, bad_gemm_args));
 
-    // 4. rms_norm tensorwise rejects null fp8_scale_in.
     var s1 = [_]i64{1};
     var st1 = [_]i64{1};
     const null_sc: tl.DLTensor = .{ .data = null, .device = .{ .device_type = tl.kDLCUDA, .device_id = 0 }, .ndim = 1, .dtype = .{ .code = tl.kDLFloat, .bits = 32, .lanes = 1 }, .shape = &s1, .strides = &st1, .byte_offset = 0 };
@@ -1030,7 +1022,6 @@ test "Cycle 1 review regressions: head-split bwd budget, swizzled scale alignmen
         .scales_out = null,
     }));
 
-    // 5. BindOp("zfa", "randn", ...).tvmFfi executes CPU randn directly without touching CUDA stream or driver.
     const RandnBind = bind.BindOp("zfa", "randn", host.ops.elementwise.randn);
     var cpu_buf: [8]f32 = @splat(0.0);
     var cpu_shape = [_]i64{8};
@@ -1058,7 +1049,6 @@ test "Cycle 1 review regressions: head-split bwd budget, swizzled scale alignmen
     }
     try std.testing.expect(any_nonzero);
 
-    // 6. Caller-owned profiling buffer registry validates device and 16B alignment.
     const prof = host.runtime.profiling;
     try std.testing.expectError(error.InvalidDevice, prof.set(-1, 0x1000));
     try std.testing.expectError(error.AlignmentRequired, prof.set(0, 0x1008));

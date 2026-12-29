@@ -65,6 +65,8 @@ At runtime, all calls converge on the same launcher:
 | `?Tensor` | `Tensor?` | `?*const AtenTensorHandle` (`null` or `ptr.*`) | Unwrap `sivp: ?*StableIValue = @ptrFromInt(stack[i])`. When non-null, read `ath = @ptrFromInt(sivp.*)`, free `sivp` with `torch_delete_stable_ivalue`, and delete `ath` with `aoti_torch_delete_tensor_object`. |
 | `?MutTensor` | `Tensor(b!)?` | `?*const AtenTensorHandle` (`null` or `ptr.*`) | Same unwrap and cleanup as `?Tensor`. |
 | `i64` | `int` | `i64` (`int64_t`) | `@bitCast(stack[i])` as `i64`. |
+| `host.Dim` | `int` | `i64` (`int64_t`) | `@bitCast(stack[i])` as `i64` wrapped in `host.Dim` (keeps symbolic extent in allocator emission). |
+| `enum(i64)` | `int` | `i64` (`int64_t`) | Validated against closed enum tags before converting from `i64`. |
 | `f64` | `float` | `f64` (`double`) | `@bitCast(stack[i])` as `f64`. |
 | `bool` | `bool` | `i32` (`int32_t`, `0` or `1`) | `stack[i] != 0`. |
 | `-> ()` return | `-> ()` | Trailing `_: ?*anyopaque` (`void*`, always `nullptr`) | Write nothing to `stack`. |
@@ -77,7 +79,7 @@ At runtime, all calls converge on the same launcher:
 
 ## Python API and autograd rules
 
-- Allocate every output tensor and workspace buffer through the generated `allocate_<op>_outputs(...)` helper in `src/zigfa/_output_allocators.py`, then call `torch.ops.zfa.zfa_<op>.default(...)`. Do not hand-write `torch.empty*`, workspace sizing formulas, or symbolic fallbacks in `src/zigfa/{elementwise,norm,quantize,activations,gemm,attn}.py`. Under `torch.compile` and AOTInductor, Inductor lowers `torch.empty` to `empty_strided_cuda` or `aoti_torch_empty_strided` (bypassing `c10::Dispatcher`), reinplaces the mutating op, and reuses dead buffers across op sequences via `std::move`.
+- Allocate every output tensor and workspace buffer through the generated `allocate_<op>_outputs(...)` helper in `src/zigfa/_output_allocators.py`, then call `torch.ops.zfa.zfa_<op>.default(...)`. Do not hand-write `torch.empty*`, workspace sizing formulas, or symbolic fallbacks in `src/zigfa/{elementwise,norm,quantize,activations,gemm,moe,attn}.py`. Under `torch.compile` and AOTInductor, Inductor lowers `torch.empty` to `empty_strided_cuda` or `aoti_torch_empty_strided` (bypassing `c10::Dispatcher`), reinplaces the mutating op, and reuses dead buffers across op sequences via `std::move`.
 - Expose a plain Python function for inference-only ops.
 - Wrap forward and backward in one `torch.autograd.Function` for differentiable ops.
 - Allocate optional outputs only when requested by a static `bool` flag (such as `return_lse=True`) or required for backward (`torch.is_grad_enabled()` and any input has `requires_grad=True`). Provide `@typing.overload` signatures for `Literal[False]` and `Literal[True]`.
@@ -105,7 +107,7 @@ At runtime, all calls converge on the same launcher:
 
 ### From a catalog entry to a call
 
-[cdylib.zig](../zig/host/cdylib.zig) instantiates `BindOp("zfa", entry.name, entry.Op)` for every entry in `host.bindings`. [runtime/bind.zig](../zig/host/runtime/bind.zig) implements decoding, validation, launch and registration. [runtime/layout.zig](../zig/host/runtime/layout.zig) defines `DLTensor`, output descriptors and the host evaluator.
+[cdylib.zig](../zig/host/cdylib.zig) instantiates `BindOp("zfa", entry.name, entry.Op)` and triggers deferred `@export` calls (`exportAll`) for every entry in `host.bindings`, avoiding premature C-symbol export during host test imports. [runtime/bind.zig](../zig/host/runtime/bind.zig) implements decoding, validation, launch, and registration. [runtime/layout.zig](../zig/host/runtime/layout.zig) defines `DLTensor`, output descriptors, and the host evaluator.
 
 The generated allocator and the live validation pass both call the same layout function. The live pass checks every non-workspace output before planning. It skips device workspace selection, leaving the plan free to choose a schedule that fits the actual stream workspace. CPU-capable `randn` accepts a CPU output without a CUDA device lookup. See [elementwise.zig](../zig/host/ops/elementwise.zig) for a small operator and [fwd.zig](../zig/host/ops/attn/fwd.zig) for an operator with device-dependent workspace.
 
@@ -155,97 +157,83 @@ for _full_name, _, _cshim_decl in _ENTRIES:
 
 ### Python public wrappers
 
-Inference-only op:
+Inference-only op (from [`src/zigfa/norm.py`](../src/zigfa/norm.py)):
 
 ```python
-def rms_norm(x: torch.Tensor, weight: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
-    out = torch.empty_like(x)
-    torch.ops.zfa.zfa_rms_norm.default(x, weight, eps, out)
-    return out
+from ._output_allocators import allocate_rms_norm_outputs
+
+
+def rms_norm(
+	x: Tensor,
+	weight: Tensor | None = None,
+	*,
+	a: float | None = None,
+	eps: float = 1e-6,
+	out: Tensor | None = None,
+) -> Tensor:
+	_inference(x, weight, out)
+	eff_a = (1.0 if weight is None else 0.0) if a is None else float(a)
+	out, _ = allocate_rms_norm_outputs(x, weight=weight, fp8_scaling=0, out=out)
+	torch.ops.zfa.zfa_rms_norm.default(x, weight, None, eff_a, float(eps), 0, out, None)
+	return out
 ```
 
-Differentiable op with an optional `lse` return:
+Differentiable op with generated output and workspace allocators (from [`src/zigfa/attn.py`](../src/zigfa/attn.py)):
 
 ```python
-import math
-from typing import Literal, overload
-import torch
+from ._output_allocators import (
+	allocate_attn_bwd_outputs,
+	allocate_attn_fwd_outputs,
+)
 
 
-class _FlashAttnFn(torch.autograd.Function):
-    @staticmethod
-    def forward(ctx, q, k, v, softmax_scale, is_causal, need_lse):
-        out = torch.empty_like(q)
-        lse = (
-            torch.empty(
-                (q.shape[0], q.shape[2], q.shape[1]),
-                device=q.device,
-                dtype=torch.float32,
-            )
-            if need_lse
-            else None
-        )
-        torch.ops.zfa.zfa_flash_attn_fwd.default(
-            q, k, v, softmax_scale, is_causal, out, lse
-        )
-        if need_lse:
-            ctx.save_for_backward(q, k, v, out, lse)
-        ctx.softmax_scale = softmax_scale
-        ctx.is_causal = is_causal
-        return out, lse
+class _AttnFn(torch.autograd.Function):
+	@staticmethod
+	def forward(ctx, q, k, v, cu_q, cu_k, max_sq, max_sk, scale, window):
+		q, k, v = _ready(q), _ready(k), _ready(v)
+		out, lse, ws = allocate_attn_fwd_outputs(
+			q,
+			k,
+			v,
+			cu_seqlens_q=cu_q,
+			cu_seqlens_k=cu_k,
+			max_seqlen_q=max_sq,
+			max_seqlen_k=max_sk,
+			window_left=window[0],
+			window_right=window[1],
+		)
+		torch.ops.zfa.zfa_attn_fwd.default(
+			q, k, v, cu_q, cu_k, max_sq, max_sk, scale, window[0], window[1], out, lse, ws
+		)
+		ctx.save_for_backward(q, k, v, out, lse, cu_q, cu_k)
+		ctx.meta = (max_sq, max_sk, scale, window)
+		ctx.mark_non_differentiable(lse)
+		return out, lse
 
-    @staticmethod
-    def backward(ctx, dout, _dlse):
-        q, k, v, out, lse = ctx.saved_tensors
-        dout = dout.contiguous()
-        dq = torch.empty_like(q)
-        dk = torch.empty_like(k)
-        dv = torch.empty_like(v)
-        torch.ops.zfa.zfa_flash_attn_bwd.default(
-            dout, q, k, v, out, lse, ctx.softmax_scale, ctx.is_causal, dq, dk, dv
-        )
-        return dq, dk, dv, None, None, None
-
-
-@overload
-def flash_attn(
-    q: torch.Tensor,
-    k: torch.Tensor,
-    v: torch.Tensor,
-    *,
-    softmax_scale: float | None = None,
-    causal: bool = False,
-    return_lse: Literal[False] = False,
-) -> torch.Tensor: ...
-
-
-@overload
-def flash_attn(
-    q: torch.Tensor,
-    k: torch.Tensor,
-    v: torch.Tensor,
-    *,
-    softmax_scale: float | None = None,
-    causal: bool = False,
-    return_lse: Literal[True],
-) -> tuple[torch.Tensor, torch.Tensor]: ...
-
-
-def flash_attn(
-    q: torch.Tensor,
-    k: torch.Tensor,
-    v: torch.Tensor,
-    *,
-    softmax_scale: float | None = None,
-    causal: bool = False,
-    return_lse: bool = False,
-):
-    scale = (1.0 / math.sqrt(q.shape[-1])) if softmax_scale is None else float(softmax_scale)
-    need_lse = return_lse or (
-        torch.is_grad_enabled() and (q.requires_grad or k.requires_grad or v.requires_grad)
-    )
-    out, lse = _FlashAttnFn.apply(q, k, v, scale, causal, need_lse)
-    return (out, lse) if return_lse else out
+	@staticmethod
+	def backward(ctx, dout, _dlse):
+		q, k, v, out, lse, cu_q, cu_k = ctx.saved_tensors
+		max_sq, max_sk, scale, window = ctx.meta
+		dout = _ready(dout.contiguous())
+		lse = lse.contiguous()
+		dq, dk, dv, ws = allocate_attn_bwd_outputs(
+			q,
+			k,
+			v,
+			out,
+			dout,
+			lse,
+			cu_seqlens_q=cu_q,
+			cu_seqlens_k=cu_k,
+			max_seqlen_q=max_sq,
+			max_seqlen_k=max_sk,
+			window_left=window[0],
+			window_right=window[1],
+		)
+		torch.ops.zfa.zfa_attn_bwd.default(
+			q, k, v, out, dout, lse, cu_q, cu_k, max_sq, max_sk, scale, window[0], window[1], dq, dk, dv, ws
+		)
+		return dq, dk, dv, None, None, None, None, None, None
 ```
 
 ## Verification checklist

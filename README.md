@@ -198,11 +198,13 @@ You can invoke [`build.zig`](build.zig) directly without Python packaging. The b
 | `host` | Build `libzigfa.so` and generate `src/zigfa/_output_allocators.py`. |
 | `attn` | Build only the FlashAttention kernels and manifests. |
 | `ops` | Build only the GEMM, MoE, normalization, quantization, GLU, and elementwise kernels. |
-| `test-host` | Run CPU layout, multi-architecture workspace bound, and TUI unit tests without a GPU. |
-| `test` | Run per-op cached GPU accuracy verification. |
-| `test-torch` | Run per-op cached PyTorch eager, `cpp_wrapper`, and AOTInductor checks. |
+| `test-host` | Run CPU layout, multi-architecture workspace bound, negative compile-error, and TUI unit tests without a GPU. |
+| `test` | Run cached GPU accuracy verification with warm 1-process-per-GPU reference generation. |
+| `test-torch` | Run warm 1-process-per-GPU PyTorch eager, `cpp_wrapper`, and AOTInductor checks. |
 | `bench` | Run live speed-of-light calibration and cold-L2 GPU benchmarks. |
 | `test-bundle` | Package a self-contained `zig-out/test-bundle/` directory for remote GPU tests. |
+
+Pass `-Dprofiling=true` to compile FlashAttention forward cubins and `libzigfa.so` with warp-zone profiling enabled. The runtime verifies `profile_zones` parity when loading each attention cubin and rejects mismatched builds with `ProfilingAbiMismatch`.
 
 Run CPU host tests without a GPU:
 
@@ -219,7 +221,7 @@ zig build test-torch -Dfilter=gemm
 
 ## Target architectures
 
-When you omit `-Dsm`, [`build.zig`](build.zig) and [`zig/configs/contract.zig`](zig/configs/contract.zig) assemble default cubins for the following module groups:
+When you omit `-Dsm`, [`build.zig`](build.zig) and [`zig/configs/device_module.zig`](zig/configs/device_module.zig) assemble default cubins for the following module groups (`test`, `test-torch`, and `bench` auto-target the local GPU SM when `-Dsm` is omitted):
 
 | Module group | Modules | Default targets |
 | --- | --- | --- |

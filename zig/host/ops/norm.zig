@@ -41,7 +41,6 @@ pub const selection = struct {
         break :blk m;
     };
 
-    /// Comptime lookup table verifying every `norm_config` kernel exists in `device_kernels`.
     const kernel_table: [instances.len][max_sizes]?dt.Slots(configs.norm.RmsNormHost) = blk: {
         @setEvalBranchQuota(2_000_000);
         var table: [instances.len][max_sizes]?dt.Slots(configs.norm.RmsNormHost) = @splat(@splat(null));

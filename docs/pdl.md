@@ -68,7 +68,7 @@ In files that compile only for `sm_90a`, `sm_100f`, or `sm_120f`, call `nvptx.gr
 
 ### Match host launch flags to device support
 
-Set `LaunchConfig.pdl = gen.resources().has_pdl` in every host selector that launches a PDL kernel. The flag `has_pdl` in `zig/host/runtime/catalog.zig` is `false` on `sm80`, `sm86`, and `sm89`, and `true` on `sm90`, `sm100`, and `sm120`.
+Set `LaunchConfig.pdl = gen.resources().has_pdl` in every host selector that launches a PDL kernel. The flag `has_pdl` in `zig/host/runtime/device_table.zig` is `false` on `sm80`, `sm86`, and `sm89`, and `true` on `sm90`, `sm100`, and `sm120`.
 
 Apply the same rule to secondary launches (`Amax`, `Reduce`, and composed launches) and tail launches (`tail_launch` and `sm120` square tail bands). Never set `LaunchConfig.pdl = true` on `sm80`, `sm86`, or `sm89`. Never set `LaunchConfig.pdl = true` on a kernel that omits `ACQBULK`.
 

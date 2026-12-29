@@ -223,7 +223,7 @@ fn launch(comptime tiling: Tiling) ops.LaunchMeta {
 
 fn specKernels(comptime spec: ModuleSpec) []const ops.KernelSpec {
     const ts = tilingsOf(spec.kind);
-    const Contract: type = switch (spec.kind) {
+    const Abi: type = switch (spec.kind) {
         .store_bf16 => gemm.Sm80Bf16,
         .store_f32 => gemm.Sm80F32,
         .gated => gemm.Sm80Gated,
@@ -234,7 +234,7 @@ fn specKernels(comptime spec: ModuleSpec) []const ops.KernelSpec {
         list[i] = .{
             .Key = Key(spec.kind, spec.activation, tiling),
             .block = .required,
-            .KernelAbi = Contract,
+            .KernelAbi = Abi,
             .launch = launch(tiling),
         };
         i += 1;
@@ -243,7 +243,7 @@ fn specKernels(comptime spec: ModuleSpec) []const ops.KernelSpec {
         list[i] = .{
             .Key = fewRowsKey(spec.kind, spec.activation, shape),
             .block = .required,
-            .KernelAbi = Contract,
+            .KernelAbi = Abi,
             .launch = .{
                 .threads = shape.threads(),
                 .shared_bytes = shape.sharedBytes(),

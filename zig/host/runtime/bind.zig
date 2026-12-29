@@ -90,14 +90,15 @@ pub fn setLastError(msg: [*:0]const u8) void {
 
 const FnTvmEnvGetStream = *const fn (i32, i32) callconv(.c) ?*anyopaque;
 const FnTvmErrorSet = *const fn ([*:0]const u8, [*:0]const u8) callconv(.c) void;
-var tvm_syms_state: std.atomic.Value(u32) = .init(0); // 0=uninit, 1=loading, 2=ready
+const TvmSymsState = enum(u32) { uninit, loading, ready };
+var tvm_syms_state: std.atomic.Value(TvmSymsState) = .init(.uninit);
 var p_tvm_get_stream: ?FnTvmEnvGetStream = null;
 var p_tvm_err_set: ?FnTvmErrorSet = null;
 
 fn resolveTvmSyms() void {
-    if (tvm_syms_state.load(.acquire) == 2) return;
-    while (tvm_syms_state.cmpxchgWeak(0, 1, .acquire, .monotonic) != null) {
-        if (tvm_syms_state.load(.acquire) == 2) return;
+    if (tvm_syms_state.load(.acquire) == .ready) return;
+    while (tvm_syms_state.cmpxchgWeak(.uninit, .loading, .acquire, .monotonic) != null) {
+        if (tvm_syms_state.load(.acquire) == .ready) return;
         std.atomic.spinLoopHint();
     }
     if (dlsym(RTLD_DEFAULT, "TVMFFIEnvGetStream")) |p| {
@@ -106,7 +107,7 @@ fn resolveTvmSyms() void {
     if (dlsym(RTLD_DEFAULT, "TVMFFIErrorSetRaisedFromCStr")) |p| {
         p_tvm_err_set = @ptrCast(@alignCast(p));
     }
-    tvm_syms_state.store(2, .release);
+    tvm_syms_state.store(.ready, .release);
 }
 
 fn setTvmError(msg: [*:0]const u8) void {
