@@ -484,12 +484,19 @@ pub fn compareAgainstCache(
 ) !CompareResult {
     const meta = try readRefFieldMeta(gpa, io, cache_dir, field_name);
     if (meta.element_type != et) return error.InvalidRefMeta;
-    if (meta.nbytes != got_bytes.len) return error.BufferSizeMismatch;
+    const elem_size: usize = @intCast(et.byteSize());
+    if (meta.nbytes != got_bytes.len or got_bytes.len % elem_size != 0) return error.BufferSizeMismatch;
+    const n_elems: usize = got_bytes.len / elem_size;
+    if (shape.len > 0) {
+        var shape_elems: u64 = 1;
+        for (shape) |d| {
+            shape_elems = std.math.mul(u64, shape_elems, d) catch return error.BufferSizeMismatch;
+        }
+        if (shape_elems != n_elems) return error.BufferSizeMismatch;
+    }
 
     const effective_tol = if (is_split_k) (output_tol.on_split_k orelse output_tol.default) else output_tol.default;
     if (effective_tol == .bitwise and checkBitwiseHash(got_bytes, meta.sha256)) {
-        const elem_size: usize = @intCast(et.byteSize());
-        const n_elems: usize = got_bytes.len / elem_size;
         if (output_tol.require_finite and isFloatElement(et)) {
             for (0..n_elems) |i| {
                 const gb = readElementBits(et, got_bytes, i);
@@ -526,11 +533,10 @@ pub fn compareAgainstCache(
     }
 
     if (!meta.has_bin) {
-        const elem_size: usize = @intCast(et.byteSize());
         return .{
             .passed = false,
             .tolerance_label = toleranceName(effective_tol),
-            .total_elements = got_bytes.len / elem_size,
+            .total_elements = n_elems,
             .mismatch_count = 1,
             .non_finite_count = 0,
             .max_abs_diff = 0.0,

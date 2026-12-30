@@ -1,0 +1,1217 @@
+//! Behavioral, ABI/FFI, fixed-capacity table, and oracle boundary tests for `host.runtime`
+//! and `ref_compare`. Imported by `tests/host_tests.zig`.
+
+const std = @import("std");
+const host = @import("host");
+const tl = host.layout;
+const bind = host.bind;
+const cases = @import("cases_index");
+const dump_json = @import("dump_json.zig");
+const ref_compare = @import("ref_compare.zig");
+const hash_keys = @import("hash_keys.zig");
+const DeviceInfo = tl.DeviceInfo;
+
+fn makeDL(
+    addr: u64,
+    et: tl.ElementType,
+    shape: ?[]i64,
+    strides: ?[]i64,
+    dev_type: i32,
+    dev_id: i32,
+    byte_offset: u64,
+) tl.DLTensor {
+    return .{
+        .data = if (addr == 0) null else @ptrFromInt(addr),
+        .device = .{ .device_type = dev_type, .device_id = dev_id },
+        .ndim = if (shape) |s| @intCast(s.len) else 0,
+        .dtype = et.toDL(),
+        .shape = if (shape) |s| s.ptr else null,
+        .strides = if (strides) |st| st.ptr else null,
+        .byte_offset = byte_offset,
+    };
+}
+
+fn makeOutBuf(
+    dims: []const u64,
+    et: tl.ElementType,
+    rule: tl.StrideRule,
+    role: tl.BufferRole,
+) tl.HostLayoutEvaluator.OutputBuffer {
+    var ob: tl.HostLayoutEvaluator.OutputBuffer = .{
+        .role = role,
+        .stride_rule = rule,
+        .element_type = et,
+        .ndim = @intCast(dims.len),
+    };
+    for (dims, 0..) |d, i| ob.shape[i] = d;
+    return ob;
+}
+
+test "DLTensor arithmetic, contiguity, and OutputBuffer.validateDL cover all six stride rules and overflow edges" {
+    // 1. DLTensor.checkedNumel / checkedNbytes / checkedAddr / isContiguous negative & overflow boundaries.
+    var neg_dim = [_]i64{ 4, -2 };
+    const dl_neg_dim = makeDL(0x10000, .f32, &neg_dim, null, tl.kDLCUDA, 0, 0);
+    try std.testing.expectError(error.InvalidShape, dl_neg_dim.checkedNumel());
+    try std.testing.expectError(error.InvalidShape, dl_neg_dim.checkedNbytes());
+    try std.testing.expect(!dl_neg_dim.isContiguous());
+
+    var null_shape_dl = makeDL(0x10000, .f32, null, null, tl.kDLCUDA, 0, 0);
+    null_shape_dl.ndim = 2;
+    try std.testing.expectError(error.InvalidShape, null_shape_dl.checkedNumel());
+    try std.testing.expect(!null_shape_dl.isContiguous());
+
+    var neg_ndim_dl = makeDL(0x10000, .f32, null, null, tl.kDLCUDA, 0, 0);
+    neg_ndim_dl.ndim = -1;
+    try std.testing.expectError(error.InvalidRank, neg_ndim_dl.checkedNumel());
+    try std.testing.expect(!neg_ndim_dl.isContiguous());
+
+    var huge_shape = [_]i64{ std.math.maxInt(i64) / 2, 8 };
+    const dl_mul_ovf = makeDL(0x10000, .f32, &huge_shape, null, tl.kDLCUDA, 0, 0);
+    try std.testing.expectError(error.ShapeOverflow, dl_mul_ovf.checkedNumel());
+
+    var byte_ovf_shape = [_]i64{ std.math.maxInt(i64) / 2, 1 };
+    const dl_nbytes_ovf = makeDL(0x10000, .i64, &byte_ovf_shape, null, tl.kDLCUDA, 0, 0);
+    try std.testing.expectError(error.ShapeOverflow, dl_nbytes_ovf.checkedNbytes());
+
+    var sh2 = [_]i64{ 4, 8 };
+    var neg_st = [_]i64{ 8, -1 };
+    const dl_neg_st = makeDL(0x10000, .bf16, &sh2, &neg_st, tl.kDLCUDA, 0, 0);
+    try std.testing.expect(!dl_neg_st.isContiguous());
+
+    var huge_st_shape = [_]i64{ 2, std.math.maxInt(i64) / 2 };
+    var huge_st = [_]i64{ 1, 1 };
+    const dl_contig_ovf = makeDL(0x10000, .u8, &huge_st_shape, &huge_st, tl.kDLCUDA, 0, 0);
+    try std.testing.expect(!dl_contig_ovf.isContiguous());
+
+    const dl_addr_ok = makeDL(0x10000, .f32, &sh2, null, tl.kDLCUDA, 0, 64);
+    try std.testing.expectEqual(@as(u64, 0x10040), try dl_addr_ok.checkedAddr());
+    const dl_addr_ovf = makeDL(0x10000, .f32, &sh2, null, tl.kDLCUDA, 0, std.math.maxInt(u64) - 0x100);
+    try std.testing.expectError(error.AddressOverflow, dl_addr_ovf.checkedAddr());
+
+    // OutputBuffer.allocBytes checked overflow on custom strides.
+    var custom_ob = makeOutBuf(&.{ 1 << 34, 1 << 34 }, .f32, .row_major_strided, .output);
+    custom_ob.has_custom_strides = true;
+    custom_ob.strides[0] = 1 << 34;
+    custom_ob.strides[1] = 1;
+    try std.testing.expectError(error.ShapeOverflow, custom_ob.allocBytes());
+
+    // 2. .contiguous rule + e8m0 <-> u8 compatibility + device/null/overflow checks.
+    const ob_contig = makeOutBuf(&.{ 4, 8 }, .e8m0, .contiguous, .output);
+    var st_contig = [_]i64{ 8, 1 };
+    var st_gap = [_]i64{ 16, 1 };
+    const dl_u8_ok = makeDL(0x20000, .u8, &sh2, &st_contig, tl.kDLCUDA, 0, 0);
+    try ob_contig.validateDL(&dl_u8_ok);
+    const dl_u8_gap = makeDL(0x20000, .u8, &sh2, &st_gap, tl.kDLCUDA, 0, 0);
+    try std.testing.expectError(error.ExpectedContiguous, ob_contig.validateDL(&dl_u8_gap));
+    const dl_wrong_et = makeDL(0x20000, .bf16, &sh2, &st_contig, tl.kDLCUDA, 0, 0);
+    try std.testing.expectError(error.InvalidDtype, ob_contig.validateDL(&dl_wrong_et));
+    var dl_bad_lanes = dl_u8_ok;
+    dl_bad_lanes.dtype.lanes = 2;
+    try std.testing.expectError(error.UnsupportedDtype, ob_contig.validateDL(&dl_bad_lanes));
+    const dl_cpu = makeDL(0x20000, .u8, &sh2, &st_contig, tl.kDLCPU, 0, 0);
+    try std.testing.expectError(error.ExpectedCudaTensor, ob_contig.validateDL(&dl_cpu));
+    const dl_dev1 = makeDL(0x20000, .u8, &sh2, &st_contig, tl.kDLCUDA, 1, 0);
+    try std.testing.expectError(error.DeviceMismatch, ob_contig.validateDL(&dl_dev1));
+    const dl_null = makeDL(0, .u8, &sh2, &st_contig, tl.kDLCUDA, 0, 0);
+    try std.testing.expectError(error.NullPointer, ob_contig.validateDL(&dl_null));
+    const dl_ovf_contig = makeDL(0x20000, .u8, &sh2, &st_contig, tl.kDLCUDA, 0, std.math.maxInt(u64) - 0x10);
+    try std.testing.expectError(error.AddressOverflow, ob_contig.validateDL(&dl_ovf_contig));
+    const dl_neg_st_u8 = makeDL(0x20000, .u8, &sh2, &neg_st, tl.kDLCUDA, 0, 0);
+    try std.testing.expectError(error.InvalidStride, ob_contig.validateDL(&dl_neg_st_u8));
+
+    // Zero-element output permits null data pointer.
+    const ob_zero = makeOutBuf(&.{ 0, 8 }, .bf16, .contiguous, .output);
+    var sh_zero = [_]i64{ 0, 8 };
+    const dl_zero_null = makeDL(0, .bf16, &sh_zero, null, tl.kDLCUDA, 0, 0);
+    try ob_zero.validateDL(&dl_zero_null);
+
+    // 3. .row_major_strided (3D): allows padded penultimate stride, rejects inner stride != 1 or broken outer stride.
+    const ob_rms = makeOutBuf(&.{ 2, 4, 8 }, .bf16, .row_major_strided, .output);
+    var sh3 = [_]i64{ 2, 4, 8 };
+    var st3_padded = [_]i64{ 4 * 16, 16, 1 };
+    var st3_bad_inner = [_]i64{ 4 * 16, 16, 2 };
+    var st3_bad_outer = [_]i64{ 4 * 16 + 8, 16, 1 };
+    var st3_overlap = [_]i64{ 4 * 4, 4, 1 };
+    const dl_rms_ok = makeDL(0x20000, .bf16, &sh3, &st3_padded, tl.kDLCUDA, 0, 0);
+    try ob_rms.validateDL(&dl_rms_ok);
+    const dl_rms_bad_inner = makeDL(0x20000, .bf16, &sh3, &st3_bad_inner, tl.kDLCUDA, 0, 0);
+    try std.testing.expectError(error.InvalidStride, ob_rms.validateDL(&dl_rms_bad_inner));
+    const dl_rms_bad_outer = makeDL(0x20000, .bf16, &sh3, &st3_bad_outer, tl.kDLCUDA, 0, 0);
+    try std.testing.expectError(error.ExpectedContiguous, ob_rms.validateDL(&dl_rms_bad_outer));
+    const dl_rms_overlap = makeDL(0x20000, .bf16, &sh3, &st3_overlap, tl.kDLCUDA, 0, 0);
+    try std.testing.expectError(error.InvalidStride, ob_rms.validateDL(&dl_rms_overlap));
+
+    // 4. .col_major_2d: stride(0) == 1, stride(1) >= rows.
+    const ob_col = makeOutBuf(&.{ 4, 8 }, .f32, .col_major_2d, .output);
+    var st_col_ok = [_]i64{ 1, 6 };
+    var st_col_bad0 = [_]i64{ 2, 8 };
+    var st_col_bad1 = [_]i64{ 1, 3 };
+    const dl_col_ok = makeDL(0x20000, .f32, &sh2, &st_col_ok, tl.kDLCUDA, 0, 0);
+    try ob_col.validateDL(&dl_col_ok);
+    const dl_col_bad0 = makeDL(0x20000, .f32, &sh2, &st_col_bad0, tl.kDLCUDA, 0, 0);
+    try std.testing.expectError(error.InvalidStride, ob_col.validateDL(&dl_col_bad0));
+    const dl_col_bad1 = makeDL(0x20000, .f32, &sh2, &st_col_bad1, tl.kDLCUDA, 0, 0);
+    try std.testing.expectError(error.InvalidStride, ob_col.validateDL(&dl_col_bad1));
+
+    // 5. .last_axis_contiguous: accepts arbitrary outer gaps, rejects stride(last) != 1.
+    const ob_lac = makeOutBuf(&.{ 2, 4, 8 }, .bf16, .last_axis_contiguous, .output);
+    const dl_lac_ok = makeDL(0x20000, .bf16, &sh3, &st3_bad_outer, tl.kDLCUDA, 0, 0);
+    try ob_lac.validateDL(&dl_lac_ok);
+    const dl_lac_bad = makeDL(0x20000, .bf16, &sh3, &st3_bad_inner, tl.kDLCUDA, 0, 0);
+    try std.testing.expectError(error.InvalidStride, ob_lac.validateDL(&dl_lac_bad));
+
+    // 6. .trailing_singleton_or_1d: accepts contiguous [M], [M, 1], [B, S, 1]; rejects strided 1D/2D and negative dims.
+    const ob_ts = makeOutBuf(&.{ 2, 8, 1 }, .f32, .trailing_singleton_or_1d, .output);
+    var sh1_16 = [_]i64{16};
+    var st1_ok = [_]i64{1};
+    var st1_strided = [_]i64{2};
+    var sh2_16x1 = [_]i64{ 16, 1 };
+    var st2_16x1_ok = [_]i64{ 1, 1 };
+    var st2_16x1_strided = [_]i64{ 2, 1 };
+    var sh3_ts = [_]i64{ 2, 8, 1 };
+    var st3_ts_ok = [_]i64{ 8, 1, 1 };
+    var sh3_ts_bad = [_]i64{ 2, 4, 2 };
+    const dl_ts_1d_ok = makeDL(0x20000, .f32, &sh1_16, &st1_ok, tl.kDLCUDA, 0, 0);
+    try ob_ts.validateDL(&dl_ts_1d_ok);
+    const dl_ts_1d_strided = makeDL(0x20000, .f32, &sh1_16, &st1_strided, tl.kDLCUDA, 0, 0);
+    try std.testing.expectError(error.ExpectedContiguous, ob_ts.validateDL(&dl_ts_1d_strided));
+    const dl_ts_2d_ok = makeDL(0x20000, .f32, &sh2_16x1, &st2_16x1_ok, tl.kDLCUDA, 0, 0);
+    try ob_ts.validateDL(&dl_ts_2d_ok);
+    const dl_ts_2d_strided = makeDL(0x20000, .f32, &sh2_16x1, &st2_16x1_strided, tl.kDLCUDA, 0, 0);
+    try std.testing.expectError(error.ExpectedContiguous, ob_ts.validateDL(&dl_ts_2d_strided));
+    const dl_ts_3d_ok = makeDL(0x20000, .f32, &sh3_ts, &st3_ts_ok, tl.kDLCUDA, 0, 0);
+    try ob_ts.validateDL(&dl_ts_3d_ok);
+    const dl_ts_3d_bad = makeDL(0x20000, .f32, &sh3_ts_bad, null, tl.kDLCUDA, 0, 0);
+    try std.testing.expectError(error.ShapeMismatch, ob_ts.validateDL(&dl_ts_3d_bad));
+    const dl_ts_neg = makeDL(0x20000, .f32, &neg_dim, null, tl.kDLCUDA, 0, 0);
+    try std.testing.expectError(error.InvalidShape, ob_ts.validateDL(&dl_ts_neg));
+    const dl_ts_r0 = makeDL(0x20000, .f32, null, null, tl.kDLCUDA, 0, 0);
+    try std.testing.expectError(error.InvalidRank, ob_ts.validateDL(&dl_ts_r0));
+    const dl_ts_ovf = makeDL(0x20000, .f32, &sh1_16, &st1_ok, tl.kDLCUDA, 0, std.math.maxInt(u64) - 4);
+    try std.testing.expectError(error.AddressOverflow, ob_ts.validateDL(&dl_ts_ovf));
+
+    // 7. .byte_capacity_at_least / .workspace: capacity, contiguity, zero-byte null, and address overflow.
+    const ob_ws = makeOutBuf(&.{1024}, .u8, .byte_capacity_at_least, .workspace);
+    var ws_sh_ok = [_]i64{1024};
+    var ws_sh_small = [_]i64{1023};
+    var ws_sh_2d = [_]i64{ 4, 256 };
+    var ws_st_gap = [_]i64{ 512, 1 };
+    const dl_ws_ok = makeDL(0x30000, .u8, &ws_sh_ok, null, tl.kDLCUDA, 0, 0);
+    try ob_ws.validateDL(&dl_ws_ok);
+    const dl_ws_small = makeDL(0x30000, .u8, &ws_sh_small, null, tl.kDLCUDA, 0, 0);
+    try std.testing.expectError(error.WorkspaceTooSmall, ob_ws.validateDL(&dl_ws_small));
+    const dl_ws_gap = makeDL(0x30000, .u8, &ws_sh_2d, &ws_st_gap, tl.kDLCUDA, 0, 0);
+    try std.testing.expectError(error.ExpectedContiguous, ob_ws.validateDL(&dl_ws_gap));
+    const dl_ws_null = makeDL(0, .u8, &ws_sh_ok, null, tl.kDLCUDA, 0, 0);
+    try std.testing.expectError(error.NullPointer, ob_ws.validateDL(&dl_ws_null));
+    const dl_ws_ovf = makeDL(0x30000, .u8, &ws_sh_ok, null, tl.kDLCUDA, 0, std.math.maxInt(u64) - 8);
+    try std.testing.expectError(error.AddressOverflow, ob_ws.validateDL(&dl_ws_ovf));
+    const ob_ws_zero = makeOutBuf(&.{0}, .u8, .byte_capacity_at_least, .workspace);
+    const dl_ws_zero_null = makeDL(0, .u8, &ws_sh_small, null, tl.kDLCUDA, 0, 0);
+    try ob_ws_zero.validateDL(&dl_ws_zero_null);
+}
+
+test "bind.tvmFfi and abiWorkCounts reject malformed arguments, trailing stream tags, and bad enums" {
+    const RandnBind = bind.BindOp("zfa", "randn", host.ops.elementwise.randn);
+    const QuantBind = bind.BindOp("zfa", "quantize_fp8", host.ops.quantize.quantize_fp8);
+    const GluBind = bind.BindOp("zfa", "glu_quantize", host.ops.activations.glu_quantize);
+
+    const canary: f32 = -777.5;
+    var cpu_buf: [8]f32 = @splat(canary);
+    var sh = [_]i64{8};
+    var dl_cpu = makeDL(@intFromPtr(&cpu_buf), .f32, &sh, null, tl.kDLCPU, 0, 0);
+    var res: bind.TVMFFIAny = .{ .type_index = bind.kTVMFFINone, .zero_padding = 0, .payload = .{ .v_uint64 = 0 } };
+
+    // Int->float coercion and trailing kTVMFFINone / kTVMFFIOpaquePtr stream args are accepted.
+    var valid_none_stream = [_]bind.TVMFFIAny{
+        .{ .type_index = bind.kTVMFFIDLTensorPtr, .zero_padding = 0, .payload = .{ .v_ptr = &dl_cpu } },
+        .{ .type_index = bind.kTVMFFIInt, .zero_padding = 0, .payload = .{ .v_int64 = 99 } },
+        .{ .type_index = bind.kTVMFFIInt, .zero_padding = 0, .payload = .{ .v_int64 = 0 } },
+        .{ .type_index = bind.kTVMFFIInt, .zero_padding = 0, .payload = .{ .v_int64 = 1 } },
+        .{ .type_index = bind.kTVMFFINone, .zero_padding = 0, .payload = .{ .v_uint64 = 0 } },
+    };
+    try std.testing.expectEqual(@as(c_int, 0), RandnBind.tvmFfi(null, &valid_none_stream, 5, &res));
+    for (cpu_buf) |v| {
+        try std.testing.expect(std.math.isFinite(v));
+        try std.testing.expect(v != canary);
+    }
+
+    var work: tl.WorkCounts = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), RandnBind.abiWorkCounts(&valid_none_stream, 4, &work));
+    try std.testing.expectEqual(@as(u64, @sizeOf(@TypeOf(cpu_buf))), work.write_bytes);
+
+    // Malformed trailing stream arg (int instead of opaque ptr or None) -> ExpectedStream.
+    var bad_stream = valid_none_stream;
+    bad_stream[4] = .{ .type_index = bind.kTVMFFIInt, .zero_padding = 0, .payload = .{ .v_int64 = 42 } };
+    try std.testing.expectEqual(@as(c_int, -1), RandnBind.tvmFfi(null, &bad_stream, 5, &res));
+    try std.testing.expectEqualStrings("ExpectedStream", std.mem.span(bind.lastError()));
+
+    // Wrong arg counts (N - 1 and N + 2) -> InvalidArgCount.
+    try std.testing.expectEqual(@as(c_int, -1), RandnBind.tvmFfi(null, &valid_none_stream, 3, &res));
+    try std.testing.expectEqualStrings("InvalidArgCount", std.mem.span(bind.lastError()));
+    try std.testing.expectEqual(@as(c_int, -1), RandnBind.tvmFfi(null, &valid_none_stream, 6, &res));
+    try std.testing.expectEqualStrings("InvalidArgCount", std.mem.span(bind.lastError()));
+
+    // Null required tensor pointer and wrong tag -> ExpectedTensor.
+    var bad_tensor = valid_none_stream;
+    bad_tensor[0].payload.v_ptr = null;
+    try std.testing.expectEqual(@as(c_int, -1), RandnBind.tvmFfi(null, &bad_tensor, 4, &res));
+    try std.testing.expectEqualStrings("ExpectedTensor", std.mem.span(bind.lastError()));
+    bad_tensor[0] = .{ .type_index = bind.kTVMFFIInt, .zero_padding = 0, .payload = .{ .v_int64 = 1 } };
+    try std.testing.expectEqual(@as(c_int, -1), RandnBind.tvmFfi(null, &bad_tensor, 4, &res));
+    try std.testing.expectEqualStrings("ExpectedTensor", std.mem.span(bind.lastError()));
+
+    // Non-int for int param -> ExpectedInt; non-float/non-int for float param -> ExpectedFloat.
+    var bad_int = valid_none_stream;
+    bad_int[1] = .{ .type_index = bind.kTVMFFIFloat, .zero_padding = 0, .payload = .{ .v_float64 = 1.0 } };
+    try std.testing.expectEqual(@as(c_int, -1), RandnBind.tvmFfi(null, &bad_int, 4, &res));
+    try std.testing.expectEqualStrings("ExpectedInt", std.mem.span(bind.lastError()));
+
+    var bad_float = valid_none_stream;
+    bad_float[2] = .{ .type_index = bind.kTVMFFINone, .zero_padding = 0, .payload = .{ .v_uint64 = 0 } };
+    try std.testing.expectEqual(@as(c_int, -1), RandnBind.tvmFfi(null, &bad_float, 4, &res));
+    try std.testing.expectEqualStrings("ExpectedFloat", std.mem.span(bind.lastError()));
+
+    // Enum and optional-tensor validation via QuantBind (x, granularity, scale_layout, static_scale, q_out, scale_out, amax_scratch).
+    var q_sh = [_]i64{ 16, 128 };
+    var dl_cuda = makeDL(0x10000, .bf16, &q_sh, null, tl.kDLCUDA, 0, 0);
+    var q_args = [_]bind.TVMFFIAny{
+        .{ .type_index = bind.kTVMFFIDLTensorPtr, .zero_padding = 0, .payload = .{ .v_ptr = &dl_cuda } },
+        .{ .type_index = bind.kTVMFFIInt, .zero_padding = 0, .payload = .{ .v_int64 = 99 } }, // bad enum
+        .{ .type_index = bind.kTVMFFIInt, .zero_padding = 0, .payload = .{ .v_int64 = 0 } },
+        .{ .type_index = bind.kTVMFFINone, .zero_padding = 0, .payload = .{ .v_uint64 = 0 } },
+        .{ .type_index = bind.kTVMFFIDLTensorPtr, .zero_padding = 0, .payload = .{ .v_ptr = &dl_cuda } },
+        .{ .type_index = bind.kTVMFFINone, .zero_padding = 0, .payload = .{ .v_uint64 = 0 } },
+        .{ .type_index = bind.kTVMFFINone, .zero_padding = 0, .payload = .{ .v_uint64 = 0 } },
+    };
+    try std.testing.expectEqual(@as(c_int, -1), QuantBind.abiWorkCounts(&q_args, 7, &work));
+    try std.testing.expectEqualStrings("InvalidEnumValue", std.mem.span(bind.lastError()));
+
+    q_args[1].payload.v_int64 = 0; // valid enum
+    q_args[3] = .{ .type_index = bind.kTVMFFIInt, .zero_padding = 0, .payload = .{ .v_int64 = 7 } }; // bad opt_tensor
+    try std.testing.expectEqual(@as(c_int, -1), QuantBind.abiWorkCounts(&q_args, 7, &work));
+    try std.testing.expectEqualStrings("ExpectedOptionalTensor", std.mem.span(bind.lastError()));
+
+    q_args[3] = .{ .type_index = bind.kTVMFFIDLTensorPtr, .zero_padding = 0, .payload = .{ .v_ptr = null } };
+    try std.testing.expectEqual(@as(c_int, -1), QuantBind.abiWorkCounts(&q_args, 7, &work));
+    try std.testing.expectEqualStrings("ExpectedOptionalTensor", std.mem.span(bind.lastError()));
+
+    // Bool validation via GluBind (z, format, activation, gate_first, clamp_limit, hidden, h_out, h_scale_out, workspace).
+    var glu_args = [_]bind.TVMFFIAny{
+        .{ .type_index = bind.kTVMFFIDLTensorPtr, .zero_padding = 0, .payload = .{ .v_ptr = &dl_cuda } },
+        .{ .type_index = bind.kTVMFFIInt, .zero_padding = 0, .payload = .{ .v_int64 = 0 } },
+        .{ .type_index = bind.kTVMFFIInt, .zero_padding = 0, .payload = .{ .v_int64 = 0 } },
+        .{ .type_index = bind.kTVMFFIFloat, .zero_padding = 0, .payload = .{ .v_float64 = 1.0 } }, // bad bool
+        .{ .type_index = bind.kTVMFFIFloat, .zero_padding = 0, .payload = .{ .v_float64 = 0.0 } },
+        .{ .type_index = bind.kTVMFFIInt, .zero_padding = 0, .payload = .{ .v_int64 = 64 } },
+        .{ .type_index = bind.kTVMFFIDLTensorPtr, .zero_padding = 0, .payload = .{ .v_ptr = &dl_cuda } },
+        .{ .type_index = bind.kTVMFFIDLTensorPtr, .zero_padding = 0, .payload = .{ .v_ptr = &dl_cuda } },
+        .{ .type_index = bind.kTVMFFINone, .zero_padding = 0, .payload = .{ .v_uint64 = 0 } },
+    };
+    try std.testing.expectEqual(@as(c_int, -1), GluBind.abiWorkCounts(&glu_args, 9, &work));
+    try std.testing.expectEqualStrings("ExpectedBool", std.mem.span(bind.lastError()));
+}
+
+test "bind.Abi.fillDL checks all seven AOTI getters, device tags, and boxed frees owned handles on failure" {
+    const Mock = struct {
+        var data_ptr: ?*anyopaque = null;
+        var dim_val: i64 = 1;
+        var sizes_val: [2]i64 = .{ 4, 1 };
+        var strides_val: [2]i64 = .{ 1, 1 };
+        var dtype_val: i32 = 6;
+        var dev_type_val: i32 = 0;
+        var dev_idx_val: i32 = 0;
+
+        var fail_getter: u8 = 0; // 1..7 for each getter, 8 for get_stream
+        var deleted_count: usize = 0;
+        var check_failures: usize = 0;
+
+        fn reset() void {
+            fail_getter = 0;
+            deleted_count = 0;
+            check_failures = 0;
+        }
+
+        fn getDataPtr(_: bind.AtenTensorHandle, out: *?*anyopaque) callconv(.c) bind.AOTITorchError {
+            if (fail_getter == 1) return 1;
+            out.* = data_ptr;
+            return 0;
+        }
+        fn getDim(_: bind.AtenTensorHandle, out: *i64) callconv(.c) bind.AOTITorchError {
+            if (fail_getter == 2) return 1;
+            out.* = dim_val;
+            return 0;
+        }
+        fn getSizes(_: bind.AtenTensorHandle, out: *?[*]i64) callconv(.c) bind.AOTITorchError {
+            if (fail_getter == 3) return 1;
+            out.* = &sizes_val;
+            return 0;
+        }
+        fn getStrides(_: bind.AtenTensorHandle, out: *?[*]i64) callconv(.c) bind.AOTITorchError {
+            if (fail_getter == 4) return 1;
+            out.* = &strides_val;
+            return 0;
+        }
+        fn getDtype(_: bind.AtenTensorHandle, out: *i32) callconv(.c) bind.AOTITorchError {
+            if (fail_getter == 5) return 1;
+            out.* = dtype_val;
+            return 0;
+        }
+        fn getDevType(_: bind.AtenTensorHandle, out: *i32) callconv(.c) bind.AOTITorchError {
+            if (fail_getter == 6) return 1;
+            out.* = dev_type_val;
+            return 0;
+        }
+        fn getDevIdx(_: bind.AtenTensorHandle, out: *i32) callconv(.c) bind.AOTITorchError {
+            if (fail_getter == 7) return 1;
+            out.* = dev_idx_val;
+            return 0;
+        }
+        fn getStream(_: i32, out: *?*anyopaque) callconv(.c) bind.AOTITorchError {
+            if (fail_getter == 8) return 1;
+            out.* = null;
+            return 0;
+        }
+        fn delTensor(_: bind.AtenTensorHandle) callconv(.c) bind.AOTITorchError {
+            deleted_count += 1;
+            return 0;
+        }
+        fn delSiv(_: *bind.StableIValue) callconv(.c) bind.AOTITorchError {
+            return 0;
+        }
+        fn check(cond: bool, _: [*:0]const u8, _: [*:0]const u8, _: u32, _: [*:0]const u8) callconv(.c) void {
+            if (!cond) check_failures += 1;
+        }
+    };
+
+    bind.Abi.get_data_ptr = &Mock.getDataPtr;
+    bind.Abi.get_dim = &Mock.getDim;
+    bind.Abi.get_sizes = &Mock.getSizes;
+    bind.Abi.get_strides = &Mock.getStrides;
+    bind.Abi.get_dtype = &Mock.getDtype;
+    bind.Abi.get_dev_type = &Mock.getDevType;
+    bind.Abi.get_dev_idx = &Mock.getDevIdx;
+    bind.Abi.get_stream = &Mock.getStream;
+    bind.Abi.del_tensor = &Mock.delTensor;
+    bind.Abi.del_siv = &Mock.delSiv;
+    bind.Abi.check = &Mock.check;
+    bind.Abi.dev_cpu = 0;
+    bind.Abi.dev_cuda = 1;
+    bind.Abi.dtype_f32 = 6;
+    bind.Abi.dtype_bf16 = 15;
+    bind.Abi.dtype_f16 = 5;
+    bind.Abi.dtype_fp8_e4m3fn = 24;
+    bind.Abi.dtype_fp8_e5m2 = 23;
+    bind.Abi.dtype_fp8_e8m0fnu = 44;
+    bind.Abi.dtype_i32 = 3;
+    bind.Abi.dtype_i64 = 4;
+    bind.Abi.dtype_u8 = 0;
+    bind.Abi.dtype_bool = 11;
+
+    const canary: f32 = -555.25;
+    var cpu_buf: [4]f32 = @splat(canary);
+    Mock.data_ptr = @ptrCast(&cpu_buf);
+    Mock.dim_val = 1;
+    Mock.sizes_val = .{ 4, 1 };
+    Mock.strides_val = .{ 1, 1 };
+    Mock.dtype_val = bind.Abi.dtype_f32;
+    Mock.dev_type_val = bind.Abi.dev_cpu;
+    Mock.dev_idx_val = 0;
+    Mock.reset();
+
+    // Happy path: CPU and CUDA device mapping.
+    var dl: tl.DLTensor = undefined;
+    try bind.Abi.fillDL(@ptrFromInt(0x1000), &dl);
+    try std.testing.expectEqual(tl.kDLCPU, dl.device.device_type);
+    try std.testing.expect(dl.isF32());
+    try std.testing.expectEqual(@as(i32, 1), dl.ndim);
+
+    Mock.dev_type_val = bind.Abi.dev_cuda;
+    Mock.dev_idx_val = 2;
+    try bind.Abi.fillDL(@ptrFromInt(0x1000), &dl);
+    try std.testing.expectEqual(tl.kDLCUDA, dl.device.device_type);
+    try std.testing.expectEqual(@as(i32, 2), dl.device.device_id);
+
+    // Unknown device type (e.g. MPS/XPU) MUST map to -1, never kDLCPU.
+    Mock.dev_type_val = 13;
+    try bind.Abi.fillDL(@ptrFromInt(0x1000), &dl);
+    try std.testing.expectEqual(@as(i32, -1), dl.device.device_type);
+    try std.testing.expect(!dl.isCpu());
+    try std.testing.expect(!dl.isCuda());
+
+    // Negative and >maxInt(i32) dim rejected with InvalidRank.
+    Mock.dev_type_val = bind.Abi.dev_cpu;
+    Mock.dim_val = -1;
+    try std.testing.expectError(error.InvalidRank, bind.Abi.fillDL(@ptrFromInt(0x1000), &dl));
+    Mock.dim_val = @as(i64, std.math.maxInt(i32)) + 1;
+    try std.testing.expectError(error.InvalidRank, bind.Abi.fillDL(@ptrFromInt(0x1000), &dl));
+    Mock.dim_val = 1;
+
+    // Each of the 7 getters failing returns AotiGetterFailed.
+    for (1..8) |which| {
+        Mock.fail_getter = @intCast(which);
+        try std.testing.expectError(error.AotiGetterFailed, bind.Abi.fillDL(@ptrFromInt(0x1000), &dl));
+    }
+
+    // Drive boxed() end-to-end on RandnBind: success path, fillDL failure, and get_stream failure.
+    const RandnBind = bind.BindOp("zfa", "randn", host.ops.elementwise.randn);
+    var stack = [_]bind.StableIValue{
+        0x1000, // fake AtenTensorHandle
+        1234, // key
+        @bitCast(@as(f64, 0.0)), // mean
+        @bitCast(@as(f64, 1.0)), // std_dev
+    };
+
+    // 1. CPU success: fills output, releases tensor handle once, zero check failures.
+    Mock.reset();
+    Mock.dev_type_val = bind.Abi.dev_cpu;
+    RandnBind.boxed(&stack, 4, 0);
+    try std.testing.expectEqual(@as(usize, 1), Mock.deleted_count);
+    try std.testing.expectEqual(@as(usize, 0), Mock.check_failures);
+    for (cpu_buf) |v| {
+        try std.testing.expect(std.math.isFinite(v));
+        try std.testing.expect(v != canary);
+    }
+
+    // 2. Getter failure: still releases owned tensor handle and calls Abi.check(false, ...).
+    Mock.reset();
+    Mock.fail_getter = 3;
+    RandnBind.boxed(&stack, 4, 0);
+    try std.testing.expectEqual(@as(usize, 1), Mock.deleted_count);
+    try std.testing.expectEqual(@as(usize, 1), Mock.check_failures);
+    try std.testing.expectEqualStrings("AotiGetterFailed", std.mem.span(bind.lastError()));
+
+    // 3. CUDA get_stream failure: still releases owned tensor handle and reports AotiGetStreamFailed.
+    Mock.reset();
+    Mock.dev_type_val = bind.Abi.dev_cuda;
+    Mock.fail_getter = 8;
+    RandnBind.boxed(&stack, 4, 0);
+    try std.testing.expectEqual(@as(usize, 1), Mock.deleted_count);
+    try std.testing.expectEqual(@as(usize, 1), Mock.check_failures);
+    try std.testing.expectEqualStrings("AotiGetStreamFailed", std.mem.span(bind.lastError()));
+}
+
+test "bind.abiWorkspaceBytes matches host layouts and rejects truncated, trailing, and malformed flat args" {
+    const GemmBf16Bind = bind.BindOp("zfa", "gemm_bf16", host.ops.gemm.gemm_bf16);
+    const dev = DeviceInfo.synthetic(89, 142);
+
+    // GemmBf16Params: a, b, b_up(?), bias(?), bias_up(?), residual(?), activation(enum), out, workspace(?)
+    const et_bf16: i64 = @backingInt(tl.ElementType.bf16);
+    const valid = [_]i64{
+        et_bf16, 2, 1124, 4096, // a: [1124, 4096] bf16
+        et_bf16, 2, 4096, 4096, // b: [4096, 4096] bf16
+        0, 0, // b_up: null
+        0, 0, // bias: null
+        0, 0, // bias_up: null
+        0, 0, // residual: null
+        0, // activation: .none
+        0, // out: .default
+        0, // workspace: .default
+    };
+
+    const expected_layouts = try GemmBf16Bind.resolveLayouts(dev, .{
+        .a = tl.HostLayoutEvaluator.TensorDescriptor.init(&.{ 1124, 4096 }, .bf16),
+        .b = tl.HostLayoutEvaluator.TensorDescriptor.init(&.{ 4096, 4096 }, .bf16),
+        .activation = .none,
+    });
+    const expected_ws: u64 = if (expected_layouts.workspace) |w| try w.nbytes() else 0;
+    const got_ws = GemmBf16Bind.abiWorkspaceBytes(dev, 0, &valid, valid.len);
+    try std.testing.expectEqual(expected_ws, got_ws);
+
+    // Every truncated prefix fails with InvalidArgCount.
+    for (0..valid.len) |prefix| {
+        try std.testing.expectEqual(std.math.maxInt(u64), GemmBf16Bind.abiWorkspaceBytes(dev, 0, &valid, @intCast(prefix)));
+        try std.testing.expectEqualStrings("InvalidArgCount", std.mem.span(bind.lastError()));
+    }
+
+    // Trailing garbage word fails with InvalidArgCount.
+    var with_extra: [valid.len + 1]i64 = undefined;
+    @memcpy(with_extra[0..valid.len], &valid);
+    with_extra[valid.len] = 0;
+    try std.testing.expectEqual(std.math.maxInt(u64), GemmBf16Bind.abiWorkspaceBytes(dev, 0, &with_extra, with_extra.len));
+    try std.testing.expectEqualStrings("InvalidArgCount", std.mem.span(bind.lastError()));
+
+    // Null args_ptr with args_len > 0 -> NullArgs.
+    try std.testing.expectEqual(std.math.maxInt(u64), GemmBf16Bind.abiWorkspaceBytes(dev, 0, null, 1));
+    try std.testing.expectEqualStrings("NullArgs", std.mem.span(bind.lastError()));
+
+    // Absent optional tensor with non-zero rank -> InvalidRank.
+    var bad_opt_nd = valid;
+    bad_opt_nd[9] = 2; // b_up: (et=0, nd=2)
+    try std.testing.expectEqual(std.math.maxInt(u64), GemmBf16Bind.abiWorkspaceBytes(dev, 0, &bad_opt_nd, bad_opt_nd.len));
+    try std.testing.expectEqualStrings("InvalidRank", std.mem.span(bind.lastError()));
+
+    // Unsupported dtype tag -> UnsupportedDtype.
+    var bad_et = valid;
+    bad_et[0] = 99;
+    try std.testing.expectEqual(std.math.maxInt(u64), GemmBf16Bind.abiWorkspaceBytes(dev, 0, &bad_et, bad_et.len));
+    try std.testing.expectEqualStrings("UnsupportedDtype", std.mem.span(bind.lastError()));
+
+    // Negative shape dim -> InvalidShape.
+    var bad_dim = valid;
+    bad_dim[2] = -4;
+    try std.testing.expectEqual(std.math.maxInt(u64), GemmBf16Bind.abiWorkspaceBytes(dev, 0, &bad_dim, bad_dim.len));
+    try std.testing.expectEqualStrings("InvalidShape", std.mem.span(bind.lastError()));
+
+    // Rank exceeding max_ndim -> InvalidRank.
+    var bad_rank = valid;
+    bad_rank[1] = @intCast(tl.max_ndim + 1);
+    try std.testing.expectEqual(std.math.maxInt(u64), GemmBf16Bind.abiWorkspaceBytes(dev, 0, &bad_rank, bad_rank.len));
+    try std.testing.expectEqualStrings("InvalidRank", std.mem.span(bind.lastError()));
+
+    // Invalid enum value -> InvalidEnumValue.
+    var bad_enum = valid;
+    bad_enum[16] = 999;
+    try std.testing.expectEqual(std.math.maxInt(u64), GemmBf16Bind.abiWorkspaceBytes(dev, 0, &bad_enum, bad_enum.len));
+    try std.testing.expectEqualStrings("InvalidEnumValue", std.mem.span(bind.lastError()));
+
+    // Invalid OutputPresence hint -> InvalidHint.
+    var bad_hint = valid;
+    bad_hint[17] = 3;
+    try std.testing.expectEqual(std.math.maxInt(u64), GemmBf16Bind.abiWorkspaceBytes(dev, 0, &bad_hint, bad_hint.len));
+    try std.testing.expectEqualStrings("InvalidHint", std.mem.span(bind.lastError()));
+}
+
+test "workspace stream table saturation, slot reuse, clear idempotency, and validateExplicit edges" {
+    const ws = host.runtime.workspace;
+    ws.resetDevice(0);
+    defer ws.resetDevice(0);
+
+    try ws.set(0, 0x100000, 1024);
+
+    // Fill all 32 per-stream slots.
+    for (0..ws.max_stream_slots) |i| {
+        const s: ?*anyopaque = @ptrFromInt(0x10000 + i * 0x100);
+        try ws.setForStream(0, s, 0x200000 + @as(u64, @intCast(i)) * 0x1000, 4096 + @as(u64, @intCast(i)) * 16);
+    }
+
+    // Updating an existing stream succeeds while table is at capacity.
+    const first_stream: ?*anyopaque = @ptrFromInt(0x10000);
+    try ws.setForStream(0, first_stream, 0x900000, 8192);
+    try std.testing.expectEqual(@as(u64, 8192), ws.get(0, first_stream).bytes);
+
+    // 33rd distinct stream fails with WorkspaceStreamTableFull.
+    const extra_stream: ?*anyopaque = @ptrFromInt(0x99900);
+    try std.testing.expectError(error.WorkspaceStreamTableFull, ws.setForStream(0, extra_stream, 0x800000, 4096));
+
+    // Clearing one stream frees a slot and double-clear is idempotent.
+    const mid_stream: ?*anyopaque = @ptrFromInt(0x10000 + 15 * 0x100);
+    try ws.clearForStream(0, mid_stream);
+    try ws.clearForStream(0, mid_stream);
+    try std.testing.expectEqual(@as(u64, 1024), ws.get(0, mid_stream).bytes);
+
+    // Now the 33rd stream fits cleanly.
+    try ws.setForStream(0, extra_stream, 0x800000, 16384);
+    try std.testing.expectEqual(@as(u64, 16384), ws.get(0, extra_stream).bytes);
+
+    // clearForStream(dev, null) clears device default without removing per-stream overrides.
+    try ws.clearForStream(0, null);
+    try std.testing.expectEqual(@as(u64, 0), ws.get(0, null).bytes);
+    try std.testing.expectEqual(@as(u64, 16384), ws.get(0, extra_stream).bytes);
+
+    // validateExplicit boundaries: CPU, wrong device, 0-byte null data, non-zero null, overflow.
+    var sh1 = [_]i64{64};
+    var sh0 = [_]i64{0};
+    var sh_neg = [_]i64{-1};
+    const dl_cpu = makeDL(0x40000, .u8, &sh1, null, tl.kDLCPU, 0, 0);
+    try std.testing.expectError(error.ExpectedCudaTensor, ws.validateExplicit(0, .{ .dl = &dl_cpu }));
+    const dl_dev1 = makeDL(0x40000, .u8, &sh1, null, tl.kDLCUDA, 1, 0);
+    try std.testing.expectError(error.DeviceMismatch, ws.validateExplicit(0, .{ .dl = &dl_dev1 }));
+    const dl_zero = makeDL(0, .u8, &sh0, null, tl.kDLCUDA, 0, 0);
+    try std.testing.expectEqual(@as(u64, 0), (try ws.validateExplicit(0, .{ .dl = &dl_zero })).bytes);
+    const dl_null = makeDL(0, .u8, &sh1, null, tl.kDLCUDA, 0, 0);
+    try std.testing.expectError(error.NullPointer, ws.validateExplicit(0, .{ .dl = &dl_null }));
+    const dl_ovf = makeDL(0x40000, .u8, &sh1, null, tl.kDLCUDA, 0, std.math.maxInt(u64) - 8);
+    try std.testing.expectError(error.AddressOverflow, ws.validateExplicit(0, .{ .dl = &dl_ovf }));
+    const dl_neg = makeDL(0x40000, .u8, &sh_neg, null, tl.kDLCUDA, 0, 0);
+    try std.testing.expectError(error.ExpectedContiguous, ws.validateExplicit(0, .{ .dl = &dl_neg }));
+}
+
+test "registry manifest parsers handle empty files, CRLF, whitespace, and exact module boundaries" {
+    const reg = host.runtime.registry;
+    try std.testing.expect(!reg.opsManifestAllows("", "axpby_sm80"));
+    try std.testing.expect(!reg.kernelsManifestAllows("", "flash_fwd_sm80_hd64"));
+    try std.testing.expect(!reg.opsManifestAllows("# comment only\r\n  \r\n", "axpby_sm80"));
+
+    const crlf_ops = "# targets foo_sm80\r\n# targets foo_sm80_extra\tsm_89\r\n# targets bar_sm80 sm_89 sm_90\r\n";
+    try std.testing.expect(!reg.opsManifestAllows(crlf_ops, "foo_sm80"));
+    try std.testing.expect(reg.opsManifestAllows(crlf_ops, "foo_sm80_extra"));
+    try std.testing.expect(reg.opsManifestAllows(crlf_ops, "bar_sm80"));
+    try std.testing.expect(!reg.opsManifestAllows(crlf_ops, "bar"));
+
+    const crlf_kern = "  # comment\r\n\tflash_fwd_sm80_hd64\t128\r\nflash_fwd_sm80_hd64_varlen 128\r\n";
+    try std.testing.expect(reg.kernelsManifestAllows(crlf_kern, "flash_fwd_sm80_hd64"));
+    try std.testing.expect(!reg.kernelsManifestAllows(crlf_kern, "flash_fwd_sm80"));
+}
+
+test "elementwise.fillCpuCAbi enforces C ABI return codes and fills all five dtypes deterministically" {
+    const ew = host.ops.elementwise;
+    var sh = [_]i64{ 2, 4 };
+    var out_buf: [64]u8 = @splat(0xA5);
+
+    // -1: unsupported dtype code or bit width.
+    try std.testing.expectEqual(@as(c_int, -1), ew.fillCpuCAbi(&out_buf, tl.kDLInt, 32, 2, &sh, 1, 0.0, 1.0));
+    try std.testing.expectEqual(@as(c_int, -1), ew.fillCpuCAbi(&out_buf, tl.kDLFloat, 64, 2, &sh, 1, 0.0, 1.0));
+
+    // -2: null shape with ndim > 0, negative dim, or product overflow.
+    try std.testing.expectEqual(@as(c_int, -2), ew.fillCpuCAbi(&out_buf, tl.kDLFloat, 32, 2, null, 1, 0.0, 1.0));
+    var neg_sh = [_]i64{ 4, -1 };
+    try std.testing.expectEqual(@as(c_int, -2), ew.fillCpuCAbi(&out_buf, tl.kDLFloat, 32, 2, &neg_sh, 1, 0.0, 1.0));
+    var ovf_sh = [_]i64{ std.math.maxInt(i64) / 2, 8 };
+    try std.testing.expectEqual(@as(c_int, -2), ew.fillCpuCAbi(&out_buf, tl.kDLFloat, 32, 2, &ovf_sh, 1, 0.0, 1.0));
+
+    // -3: null output buffer for non-empty shape.
+    try std.testing.expectEqual(@as(c_int, -3), ew.fillCpuCAbi(null, tl.kDLFloat, 32, 2, &sh, 1, 0.0, 1.0));
+
+    // 0: zero-element shape succeeds even with null output pointer; 0-D scalar fills 1 element.
+    var zero_sh = [_]i64{ 0, 4 };
+    try std.testing.expectEqual(@as(c_int, 0), ew.fillCpuCAbi(null, tl.kDLFloat, 32, 2, &zero_sh, 1, 0.0, 1.0));
+    var scalar: f32 = -999.25;
+    try std.testing.expectEqual(@as(c_int, 0), ew.fillCpuCAbi(&scalar, tl.kDLFloat, 32, 0, null, 7, 0.0, 1.0));
+    try std.testing.expect(std.math.isFinite(scalar) and scalar != -999.25);
+
+    // All 5 supported dtypes overwrite canary deterministically and depend on key.
+    const dtypes = [_]struct { code: u8, bits: u8, elem_bytes: usize }{
+        .{ .code = tl.kDLFloat, .bits = 32, .elem_bytes = 4 },
+        .{ .code = tl.kDLBfloat, .bits = 16, .elem_bytes = 2 },
+        .{ .code = tl.kDLFloat, .bits = 16, .elem_bytes = 2 },
+        .{ .code = tl.kDLFloat8_e4m3fn, .bits = 8, .elem_bytes = 1 },
+        .{ .code = tl.kDLFloat8_e5m2, .bits = 8, .elem_bytes = 1 },
+    };
+    for (dtypes) |dt_spec| {
+        const nbytes = 8 * dt_spec.elem_bytes;
+        var buf1: [32]u8 = @splat(0xA5);
+        var buf2: [32]u8 = @splat(0x5A);
+        var buf3: [32]u8 = @splat(0xA5);
+        try std.testing.expectEqual(@as(c_int, 0), ew.fillCpuCAbi(&buf1, dt_spec.code, dt_spec.bits, 2, &sh, 42, 0.0, 1.0));
+        try std.testing.expectEqual(@as(c_int, 0), ew.fillCpuCAbi(&buf2, dt_spec.code, dt_spec.bits, 2, &sh, 42, 0.0, 1.0));
+        try std.testing.expectEqual(@as(c_int, 0), ew.fillCpuCAbi(&buf3, dt_spec.code, dt_spec.bits, 2, &sh, 43, 0.0, 1.0));
+        try std.testing.expectEqualSlices(u8, buf1[0..nbytes], buf2[0..nbytes]);
+        try std.testing.expect(!std.mem.eql(u8, buf1[0..nbytes], buf3[0..nbytes]));
+        // Untouched tail bytes remain canary.
+        for (buf1[nbytes..]) |b| try std.testing.expectEqual(@as(u8, 0xA5), b);
+    }
+}
+
+test "ref_compare edge values, cache fast path, malformed metadata, and allocation failure cleanup" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    // 1. atol_rtol exact boundary & max_outlier_fraction.
+    const shape10 = [_]u64{ 2, 5 };
+    var ref10 = [_]f32{ 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0 };
+    var got10 = ref10;
+    got10[0] = 1.0 + 0.01 + 0.001 * 1.0; // within atol=0.01, rtol=0.001
+    got10[7] = 8.0 + 0.5; // 1 outlier out of 10 (fraction = 0.10)
+    {
+        var r_pass = try ref_compare.compareBuffers(gpa, .f32, &shape10, std.mem.sliceAsBytes(&got10), std.mem.sliceAsBytes(&ref10), .{
+            .default = .{ .atol_rtol = .{ .atol = 0.0101, .rtol = 0.001, .max_outlier_fraction = 0.10 } },
+        }, false);
+        defer r_pass.deinit(gpa);
+        try std.testing.expect(r_pass.passed);
+        try std.testing.expectEqual(@as(u64, 1), r_pass.mismatch_count);
+
+        var r_fail = try ref_compare.compareBuffers(gpa, .f32, &shape10, std.mem.sliceAsBytes(&got10), std.mem.sliceAsBytes(&ref10), .{
+            .default = .{ .atol_rtol = .{ .atol = 0.0101, .rtol = 0.001, .max_outlier_fraction = 0.05 } },
+        }, false);
+        defer r_fail.deinit(gpa);
+        try std.testing.expect(!r_fail.passed);
+        try std.testing.expectEqual(@as(?u64, 7), r_fail.first_bad_index);
+        try std.testing.expectEqual(@as(u64, 1), r_fail.first_bad_coords[0]);
+        try std.testing.expectEqual(@as(u64, 2), r_fail.first_bad_coords[1]);
+        try std.testing.expect(r_fail.heatmap != null);
+        try std.testing.expect(r_fail.heatmap.?.max_val > 0.4);
+    }
+
+    // 2. NaN, Inf, and signed zero semantics with require_finite true vs false.
+    const shape2 = [_]u64{2};
+    const nan_pair = [_]f32{ std.math.nan(f32), 1.0 };
+    const fin_pair = [_]f32{ 1.0, 1.0 };
+    const inf_pair = [_]f32{ std.math.inf(f32), 1.0 };
+    const neg_inf_pair = [_]f32{ -std.math.inf(f32), 1.0 };
+    const pos_zero = [_]f32{ 0.0, 1.0 };
+    const neg_zero = [_]f32{ -0.0, 1.0 };
+
+    {
+        var r_nan_req = try ref_compare.compareBuffers(gpa, .f32, &shape2, std.mem.sliceAsBytes(&nan_pair), std.mem.sliceAsBytes(&nan_pair), .{ .default = .bitwise, .require_finite = true }, false);
+        defer r_nan_req.deinit(gpa);
+        try std.testing.expect(!r_nan_req.passed);
+        try std.testing.expectEqual(@as(u64, 1), r_nan_req.non_finite_count);
+
+        var r_nan_allow = try ref_compare.compareBuffers(gpa, .f32, &shape2, std.mem.sliceAsBytes(&nan_pair), std.mem.sliceAsBytes(&nan_pair), .{ .default = .bitwise, .require_finite = false }, false);
+        defer r_nan_allow.deinit(gpa);
+        try std.testing.expect(r_nan_allow.passed);
+
+        var r_nan_vs_fin = try ref_compare.compareBuffers(gpa, .f32, &shape2, std.mem.sliceAsBytes(&nan_pair), std.mem.sliceAsBytes(&fin_pair), .{ .default = .{ .ulp = .{ .max_ulp = 10 } }, .require_finite = false }, false);
+        defer r_nan_vs_fin.deinit(gpa);
+        try std.testing.expect(!r_nan_vs_fin.passed);
+
+        var r_inf_req = try ref_compare.compareBuffers(gpa, .f32, &shape2, std.mem.sliceAsBytes(&inf_pair), std.mem.sliceAsBytes(&inf_pair), .{ .default = .{ .atol_rtol = .{ .atol = 1.0, .rtol = 1.0 } }, .require_finite = true }, false);
+        defer r_inf_req.deinit(gpa);
+        try std.testing.expect(!r_inf_req.passed);
+
+        var r_inf_sign = try ref_compare.compareBuffers(gpa, .f32, &shape2, std.mem.sliceAsBytes(&inf_pair), std.mem.sliceAsBytes(&neg_inf_pair), .{ .default = .{ .ulp = .{ .max_ulp = 10 } }, .require_finite = false }, false);
+        defer r_inf_sign.deinit(gpa);
+        try std.testing.expect(!r_inf_sign.passed);
+
+        // +0.0 vs -0.0: fails bitwise, passes 0-ULP and 0-atol.
+        var r_z_bit = try ref_compare.compareBuffers(gpa, .f32, &shape2, std.mem.sliceAsBytes(&pos_zero), std.mem.sliceAsBytes(&neg_zero), .{ .default = .bitwise }, false);
+        defer r_z_bit.deinit(gpa);
+        try std.testing.expect(!r_z_bit.passed);
+
+        var r_z_ulp = try ref_compare.compareBuffers(gpa, .f32, &shape2, std.mem.sliceAsBytes(&pos_zero), std.mem.sliceAsBytes(&neg_zero), .{ .default = .{ .ulp = .{ .max_ulp = 0 } } }, false);
+        defer r_z_ulp.deinit(gpa);
+        try std.testing.expect(r_z_ulp.passed);
+    }
+
+    // 3. Multi-dtype decoding (bf16, f16, fp8_e4m3, fp8_e5m2, e8m0), 0-element buffers, on_split_k, and size mismatches.
+    const bf_a = [_]u16{ 0x3f80, 0x4000 }; // 1.0, 2.0
+    const bf_b = [_]u16{ 0x3f81, 0x4000 }; // 1 ULP diff
+    var r_bf = try ref_compare.compareBuffers(gpa, .bf16, &shape2, std.mem.sliceAsBytes(&bf_a), std.mem.sliceAsBytes(&bf_b), .{
+        .default = .bitwise,
+        .on_split_k = .{ .ulp = .{ .max_ulp = 1 } },
+    }, true);
+    defer r_bf.deinit(gpa);
+    try std.testing.expect(r_bf.passed);
+    try std.testing.expectEqual(@as(u64, 1), r_bf.max_ulp_diff);
+
+    const f16_a = [_]f16{ 1.0, -2.0 };
+    const f16_b = [_]f16{ 1.0, -2.0 };
+    var r_f16 = try ref_compare.compareBuffers(gpa, .f16, &shape2, std.mem.sliceAsBytes(&f16_a), std.mem.sliceAsBytes(&f16_b), .{ .default = .bitwise }, false);
+    defer r_f16.deinit(gpa);
+    try std.testing.expect(r_f16.passed);
+
+    const fp8_a = [_]u8{ 0x38, 0x40 }; // 1.0, 2.0 in E4M3
+    const fp8_b = [_]u8{ 0x39, 0x40 }; // 1.125, 2.0 (1 ULP)
+    var r_e4m3 = try ref_compare.compareBuffers(gpa, .fp8_e4m3, &shape2, &fp8_a, &fp8_b, .{ .default = .{ .ulp = .{ .max_ulp = 1 } } }, false);
+    defer r_e4m3.deinit(gpa);
+    try std.testing.expect(r_e4m3.passed);
+
+    const e5m2_a = [_]u8{ 0x3c, 0x40 }; // 1.0, 2.0 in E5M2
+    const e5m2_b = [_]u8{ 0x3d, 0x40 }; // 1.25, 2.0 (1 ULP)
+    var r_e5m2 = try ref_compare.compareBuffers(gpa, .fp8_e5m2, &shape2, &e5m2_a, &e5m2_b, .{ .default = .{ .ulp = .{ .max_ulp = 1 } } }, false);
+    defer r_e5m2.deinit(gpa);
+    try std.testing.expect(r_e5m2.passed);
+
+    const e8m0_a = [_]u8{ 127, 128 };
+    const e8m0_nan = [_]u8{ 127, 255 };
+    var r_e8m0 = try ref_compare.compareBuffers(gpa, .e8m0, &shape2, &e8m0_nan, &e8m0_a, .{ .default = .{ .ulp = .{ .max_ulp = 255 } }, .require_finite = true }, false);
+    defer r_e8m0.deinit(gpa);
+    try std.testing.expect(!r_e8m0.passed);
+
+    const empty_shape = [_]u64{ 0, 4 };
+    var r_empty = try ref_compare.compareBuffers(gpa, .f32, &empty_shape, &.{}, &.{}, .{ .default = .{ .atol_rtol = .{ .atol = 0.0, .rtol = 0.0 } } }, false);
+    defer r_empty.deinit(gpa);
+    try std.testing.expect(r_empty.passed);
+
+    const wrong_shape = [_]u64{ 3, 4 };
+    try std.testing.expectError(error.BufferSizeMismatch, ref_compare.compareBuffers(gpa, .f32, &wrong_shape, std.mem.sliceAsBytes(&fin_pair), std.mem.sliceAsBytes(&fin_pair), .{ .default = .bitwise }, false));
+    try std.testing.expectError(error.BufferSizeMismatch, ref_compare.compareBuffers(gpa, .f32, &shape2, &.{ 1, 2, 3 }, &.{ 1, 2, 3 }, .{ .default = .bitwise }, false));
+
+    // 4. compareAgainstCache & readRefFieldMeta with tmpDir: bitwise hash-only fast path, .bin fallback, malformed JSON.
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cache_dir = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer gpa.free(cache_dir);
+
+    const ref_bytes = std.mem.sliceAsBytes(&ref10);
+    const sha_hex = hash_keys.sha256Hex(ref_bytes);
+    const nan_sha = hash_keys.sha256Hex(std.mem.sliceAsBytes(&nan_pair));
+    const meta_json = try std.fmt.allocPrint(gpa,
+        \\{{"outputs":{{
+        \\  "out_hash_only":{{"sha256":"{s}","nbytes":{d},"element_type":"f32","has_bin":false}},
+        \\  "out_with_bin":{{"sha256":"{s}","nbytes":{d},"element_type":"f32","has_bin":true}},
+        \\  "out_nan":{{"sha256":"{s}","nbytes":{d},"element_type":"f32","has_bin":false}},
+        \\  "bad_nbytes":{{"sha256":"{s}","nbytes":-4,"element_type":"f32"}},
+        \\  "bad_sha":{{"sha256":"short","nbytes":4,"element_type":"f32"}},
+        \\  "bad_type":{{"sha256":123,"nbytes":4,"element_type":"f32"}},
+        \\  "bad_has_bin":{{"sha256":"{s}","nbytes":4,"element_type":"f32","has_bin":"yes"}}
+        \\}}}}
+    , .{ sha_hex, ref_bytes.len, sha_hex, ref_bytes.len, nan_sha, 8, sha_hex, sha_hex });
+    defer gpa.free(meta_json);
+    try tmp.dir.writeFile(io, .{ .sub_path = "meta.json", .data = meta_json });
+    try tmp.dir.writeFile(io, .{ .sub_path = "out_with_bin.bin", .data = ref_bytes });
+
+    // Bitwise SHA-256 fast path succeeds without any .bin file on disk.
+    var c_fast = try ref_compare.compareAgainstCache(gpa, io, cache_dir, "out_hash_only", .f32, &shape10, ref_bytes, .{ .default = .bitwise }, false);
+    defer c_fast.deinit(gpa);
+    try std.testing.expect(c_fast.passed);
+
+    // Bitwise SHA-256 fast path still rejects NaN when require_finite = true.
+    var c_nan = try ref_compare.compareAgainstCache(gpa, io, cache_dir, "out_nan", .f32, &shape2, std.mem.sliceAsBytes(&nan_pair), .{ .default = .bitwise, .require_finite = true }, false);
+    defer c_nan.deinit(gpa);
+    try std.testing.expect(!c_nan.passed);
+
+    // Hash mismatch with has_bin = false reports hash_only_mismatch without failing on missing .bin.
+    var c_hash_miss = try ref_compare.compareAgainstCache(gpa, io, cache_dir, "out_hash_only", .f32, &shape10, std.mem.sliceAsBytes(&got10), .{ .default = .bitwise }, false);
+    defer c_hash_miss.deinit(gpa);
+    try std.testing.expect(!c_hash_miss.passed);
+    try std.testing.expect(c_hash_miss.hash_only_mismatch);
+
+    // Mismatched dtype or shape rejected cleanly.
+    try std.testing.expectError(error.InvalidRefMeta, ref_compare.compareAgainstCache(gpa, io, cache_dir, "out_hash_only", .bf16, &shape10, ref_bytes, .{ .default = .bitwise }, false));
+    try std.testing.expectError(error.BufferSizeMismatch, ref_compare.compareAgainstCache(gpa, io, cache_dir, "out_hash_only", .f32, &wrong_shape, ref_bytes, .{ .default = .bitwise }, false));
+
+    // Malformed metadata fields rejected cleanly without panicking on JSON union tags.
+    try std.testing.expectError(error.MissingRefField, ref_compare.readRefFieldMeta(gpa, io, cache_dir, "nonexistent"));
+    try std.testing.expectError(error.InvalidRefMeta, ref_compare.readRefFieldMeta(gpa, io, cache_dir, "bad_nbytes"));
+    try std.testing.expectError(error.InvalidRefMeta, ref_compare.readRefFieldMeta(gpa, io, cache_dir, "bad_sha"));
+    try std.testing.expectError(error.InvalidRefMeta, ref_compare.readRefFieldMeta(gpa, io, cache_dir, "bad_type"));
+    try std.testing.expectError(error.InvalidRefMeta, ref_compare.readRefFieldMeta(gpa, io, cache_dir, "bad_has_bin"));
+
+    // 5. Allocation failure injection on readRefFieldMeta, failing compareBuffers (heatmap), and compareAgainstCache (.bin + heatmap).
+    const AllocCtx = struct {
+        io: std.Io,
+        cache_dir: []const u8,
+        shape: []const u64,
+        got: []const u8,
+        ref: []const u8,
+    };
+    const ctx: AllocCtx = .{
+        .io = io,
+        .cache_dir = cache_dir,
+        .shape = &shape10,
+        .got = std.mem.sliceAsBytes(&got10),
+        .ref = ref_bytes,
+    };
+    try std.testing.checkAllAllocationFailures(gpa, struct {
+        fn run(a: std.mem.Allocator, c: AllocCtx) !void {
+            _ = try ref_compare.readRefFieldMeta(a, c.io, c.cache_dir, "out_with_bin");
+            var r_hm = try ref_compare.compareBuffers(a, .f32, c.shape, c.got, c.ref, .{ .default = .bitwise }, false);
+            defer r_hm.deinit(a);
+            try std.testing.expect(!r_hm.passed);
+            var r_cache = try ref_compare.compareAgainstCache(a, c.io, c.cache_dir, "out_with_bin", .f32, c.shape, c.got, .{ .default = .bitwise }, false);
+            defer r_cache.deinit(a);
+            try std.testing.expect(!r_cache.passed);
+        }
+    }.run, .{ctx});
+}
+
+test "all registered ops validate and plan cleanly on canonical cases and reject invalid tensor boundaries" {
+    @setEvalBranchQuota(200_000);
+    const kc = cases.kc;
+
+    inline for (host.all_ops) |entry| {
+        const Op = entry.Op;
+        const Params = Op.Params;
+        const s_info = @typeInfo(Params).@"struct";
+        const N = s_info.field_names.len;
+        const op_cases = cases.casesForOp(entry.name);
+
+        // Pick the first non-empty CUDA-resident case so every op is exercised on non-trivial GPU tensor boundaries.
+        const case_idx: usize = blk: {
+            for (op_cases, 0..) |c, ci| {
+                var ok = true;
+                inline for (s_info.field_names, s_info.field_types) |fname, ft| {
+                    switch (comptime tl.ParamKind.fromZigType(ft)) {
+                        .tensor => {
+                            const inp = @field(c.inputs, fname);
+                            if (inp.is_cpu) ok = false;
+                            for (inp.axes) |ax| if (ax.extent == 0) {
+                                ok = false;
+                            };
+                        },
+                        .opt_tensor => if (@field(c.inputs, fname)) |inp| {
+                            if (inp.is_cpu) ok = false;
+                            for (inp.axes) |ax| if (ax.extent == 0) {
+                                ok = false;
+                            };
+                        },
+                        .mut_tensor, .opt_mut_tensor => {
+                            const spec = @field(c.outputs, fname);
+                            if (spec.is_cpu) ok = false;
+                            if (spec.axes) |axes| {
+                                for (axes) |ax| if (ax.extent == 0) {
+                                    ok = false;
+                                };
+                            }
+                        },
+                        else => {},
+                    }
+                }
+                if (ok) break :blk ci;
+            }
+            break :blk 0;
+        };
+        const c = op_cases[case_idx];
+        const dev = DeviceInfo.synthetic(c.min_sm_arch, 128);
+        const layouts = try dump_json.resolveCaseLayouts(Op, c);
+
+        var dls: [N]tl.DLTensor = undefined;
+        var shapes: [N][tl.max_ndim]i64 = @splat(@splat(0));
+        var strides: [N][tl.max_ndim]i64 = @splat(@splat(0));
+        var has_dl: [N]bool = @splat(false);
+        var is_nonempty: [N]bool = @splat(false);
+        var base_addr: u64 = 0x1000_0000;
+        var ws_bytes: u64 = 128 * 1024 * 1024;
+        var ws_ptr: u64 = 0x8000_0000;
+
+        var params: Params = undefined;
+        inline for (s_info.field_names, s_info.field_types, 0..) |fname, ft, i| {
+            const k = comptime tl.ParamKind.fromZigType(ft);
+            switch (k) {
+                .tensor => {
+                    const inp: kc.TensorInput = @field(c.inputs, fname);
+                    var numel: u64 = 1;
+                    for (inp.axes, 0..) |ax, d| {
+                        shapes[i][d] = @intCast(ax.extent);
+                        numel *= ax.extent;
+                    }
+                    const st_ptr: ?[*]i64 = if (inp.stride_override) |so| blk_st: {
+                        for (so, 0..) |s_v, d| strides[i][d] = @intCast(s_v);
+                        break :blk_st &strides[i];
+                    } else null;
+                    dls[i] = .{
+                        .data = @ptrFromInt(base_addr),
+                        .device = .{ .device_type = if (inp.is_cpu) tl.kDLCPU else tl.kDLCUDA, .device_id = 0 },
+                        .ndim = @intCast(inp.axes.len),
+                        .dtype = inp.element_type.toDL(),
+                        .shape = &shapes[i],
+                        .strides = st_ptr,
+                        .byte_offset = 0,
+                    };
+                    base_addr += 0x100_0000;
+                    has_dl[i] = true;
+                    is_nonempty[i] = numel > 0;
+                    @field(params, fname) = .{ .dl = &dls[i] };
+                },
+                .opt_tensor => {
+                    if (@field(c.inputs, fname)) |inp| {
+                        var numel: u64 = 1;
+                        for (inp.axes, 0..) |ax, d| {
+                            shapes[i][d] = @intCast(ax.extent);
+                            numel *= ax.extent;
+                        }
+                        const st_ptr: ?[*]i64 = if (inp.stride_override) |so| blk_st: {
+                            for (so, 0..) |s_v, d| strides[i][d] = @intCast(s_v);
+                            break :blk_st &strides[i];
+                        } else null;
+                        dls[i] = .{
+                            .data = @ptrFromInt(base_addr),
+                            .device = .{ .device_type = if (inp.is_cpu) tl.kDLCPU else tl.kDLCUDA, .device_id = 0 },
+                            .ndim = @intCast(inp.axes.len),
+                            .dtype = inp.element_type.toDL(),
+                            .shape = &shapes[i],
+                            .strides = st_ptr,
+                            .byte_offset = 0,
+                        };
+                        base_addr += 0x100_0000;
+                        has_dl[i] = true;
+                        is_nonempty[i] = numel > 0;
+                        @field(params, fname) = .{ .dl = &dls[i] };
+                    } else {
+                        @field(params, fname) = null;
+                    }
+                },
+                .mut_tensor => {
+                    const ob: tl.HostLayoutEvaluator.OutputBuffer = @field(layouts, fname);
+                    const numel = try ob.numel();
+                    for (0..ob.ndim) |d| shapes[i][d] = @intCast(ob.shape[d]);
+                    const st_ptr: ?[*]i64 = if (ob.has_custom_strides) blk_st: {
+                        for (0..ob.ndim) |d| strides[i][d] = @intCast(ob.strides[d]);
+                        break :blk_st &strides[i];
+                    } else null;
+                    dls[i] = .{
+                        .data = @ptrFromInt(base_addr),
+                        .device = ob.device,
+                        .ndim = ob.ndim,
+                        .dtype = ob.element_type.toDL(),
+                        .shape = &shapes[i],
+                        .strides = st_ptr,
+                        .byte_offset = 0,
+                    };
+                    if (ob.role == .workspace) {
+                        ws_ptr = base_addr;
+                        ws_bytes = @max(ws_bytes, try ob.nbytes());
+                    }
+                    base_addr += 0x100_0000;
+                    has_dl[i] = true;
+                    is_nonempty[i] = numel > 0;
+                    @field(params, fname) = .{ .dl = &dls[i] };
+                },
+                .opt_mut_tensor => {
+                    if (@field(layouts, fname)) |ob| {
+                        const numel = try ob.numel();
+                        for (0..ob.ndim) |d| shapes[i][d] = @intCast(ob.shape[d]);
+                        const st_ptr: ?[*]i64 = if (ob.has_custom_strides) blk_st: {
+                            for (0..ob.ndim) |d| strides[i][d] = @intCast(ob.strides[d]);
+                            break :blk_st &strides[i];
+                        } else null;
+                        dls[i] = .{
+                            .data = @ptrFromInt(base_addr),
+                            .device = ob.device,
+                            .ndim = ob.ndim,
+                            .dtype = ob.element_type.toDL(),
+                            .shape = &shapes[i],
+                            .strides = st_ptr,
+                            .byte_offset = 0,
+                        };
+                        if (ob.role == .workspace) {
+                            ws_ptr = base_addr;
+                            ws_bytes = @max(ws_bytes, try ob.nbytes());
+                        }
+                        base_addr += 0x100_0000;
+                        has_dl[i] = true;
+                        is_nonempty[i] = numel > 0;
+                        @field(params, fname) = .{ .dl = &dls[i] };
+                    } else {
+                        @field(params, fname) = null;
+                    }
+                },
+                .int => @field(params, fname) = if (comptime ft == tl.Dim) @fromBackingInt(@field(c.inputs, fname)) else @field(c.inputs, fname),
+                .int_enum, .float, .bool => @field(params, fname) = @field(c.inputs, fname),
+            }
+        }
+
+        const env: host.runtime.context.PlanEnv = .{ .dev = dev, .workspace = .{ .ptr = ws_ptr, .bytes = ws_bytes } };
+
+        // 1. Canonical case must pass both output validation and Op.plan cleanly.
+        try bind.validateOutputBuffers(Op, dev, params);
+        const planned = try Op.plan(env, params);
+        try std.testing.expect(planned != null);
+
+        // 2. Mutate every non-empty required MutTensor output: null data, CPU device, wrong device_id, wrong shape/dtype.
+        inline for (s_info.field_names, s_info.field_types, 0..) |fname, ft, i| {
+            const k = comptime tl.ParamKind.fromZigType(ft);
+            if (k == .mut_tensor and has_dl[i] and is_nonempty[i]) {
+                const ob: tl.HostLayoutEvaluator.OutputBuffer = @field(layouts, fname);
+                if (ob.role != .workspace) {
+                    const orig = dls[i];
+                    defer dls[i] = orig;
+
+                    // Null data pointer rejected by validateOutputBuffers.
+                    dls[i].data = null;
+                    try std.testing.expectError(error.NullPointer, bind.validateOutputBuffers(Op, dev, params));
+                    dls[i] = orig;
+
+                    // CPU tensor rejected by validateOutputBuffers (or Op.plan for randn which accepts CPU in layouts).
+                    dls[i].device.device_type = tl.kDLCPU;
+                    const cpu_res: ?anyerror = blk_cpu: {
+                        bind.validateOutputBuffers(Op, dev, params) catch |err| break :blk_cpu err;
+                        _ = Op.plan(env, params) catch |err| break :blk_cpu err;
+                        break :blk_cpu null;
+                    };
+                    try std.testing.expect(cpu_res != null);
+                    dls[i] = orig;
+
+                    // Wrong device ID rejected by validateOutputBuffers (or Op.plan when single-tensor randn).
+                    if (!std.mem.eql(u8, entry.name, "randn")) {
+                        dls[i].device.device_id = 1;
+                        try std.testing.expectError(error.DeviceMismatch, bind.validateOutputBuffers(Op, dev, params));
+                        dls[i] = orig;
+
+                        // Wrong output dtype rejected (skip caller-selected dtype outputs).
+                        const alt_et: tl.ElementType = if (ob.element_type == .i64) .bf16 else .i64;
+                        const spec = @field(c.outputs, fname);
+                        if (spec.element_type == null and spec.axes == null) {
+                            dls[i].dtype = alt_et.toDL();
+                            const dt_err = bind.validateOutputBuffers(Op, dev, params);
+                            try std.testing.expect(std.meta.isError(dt_err));
+                            dls[i] = orig;
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. Mutate every non-empty required Tensor input: CPU device and null data pointer must be rejected.
+        inline for (s_info.field_names, s_info.field_types, 0..) |_, ft, i| {
+            const k = comptime tl.ParamKind.fromZigType(ft);
+            if (k == .tensor and has_dl[i] and is_nonempty[i]) {
+                const orig = dls[i];
+                defer dls[i] = orig;
+
+                dls[i].device.device_type = tl.kDLCPU;
+                const cpu_err: ?anyerror = blk_in_cpu: {
+                    bind.validateOutputBuffers(Op, dev, params) catch |err| break :blk_in_cpu err;
+                    _ = Op.plan(env, params) catch |err| break :blk_in_cpu err;
+                    break :blk_in_cpu null;
+                };
+                try std.testing.expect(cpu_err != null);
+                dls[i] = orig;
+
+                dls[i].data = null;
+                const null_err: ?anyerror = blk_in_null: {
+                    bind.validateOutputBuffers(Op, dev, params) catch |err| break :blk_in_null err;
+                    _ = Op.plan(env, params) catch |err| break :blk_in_null err;
+                    break :blk_in_null null;
+                };
+                try std.testing.expectEqual(@as(?anyerror, error.NullPointer), null_err);
+                dls[i] = orig;
+
+                // Address overflow on non-empty input tensor rejected centrally.
+                dls[i].byte_offset = std.math.maxInt(u64) - 8;
+                try std.testing.expectError(error.AddressOverflow, bind.validateOutputBuffers(Op, dev, params));
+                dls[i] = orig;
+
+                // Negative stride on non-empty input tensor rejected centrally.
+                if (orig.ndim > 0) {
+                    var neg_st: [tl.max_ndim]i64 = @splat(1);
+                    neg_st[0] = -1;
+                    dls[i].strides = &neg_st;
+                    try std.testing.expectError(error.InvalidStride, bind.validateOutputBuffers(Op, dev, params));
+                    dls[i] = orig;
+                }
+            }
+        }
+    }
+}
+
+test "gemm_fp8.plan enforces 16B alignment on 4D E8M0 atoms and arch-specific 2D E8M0 b_scale alignment" {
+    const dev89 = DeviceInfo.synthetic(89, 142);
+    const dev100 = DeviceInfo.synthetic(100, 148);
+    var a_sh = [_]i64{ 128, 512 };
+    var b_sh = [_]i64{ 256, 512 };
+    var out_sh = [_]i64{ 128, 256 };
+    var atom4_sh = [_]i64{ 1, 1, 32, 16 };
+    var b_atom4_sh = [_]i64{ 2, 1, 32, 16 };
+    var b_2d_sc_sh = [_]i64{ 2, 4 };
+
+    const a_dl = makeDL(0x10000, .fp8_e4m3, &a_sh, null, tl.kDLCUDA, 0, 0);
+    const b_dl = makeDL(0x20000, .fp8_e4m3, &b_sh, null, tl.kDLCUDA, 0, 0);
+    const out_dl = makeDL(0x30000, .bf16, &out_sh, null, tl.kDLCUDA, 0, 0);
+
+    // 4D E8M0 atom (MXFP8) requires 16-byte alignment through gemm_fp8.plan.
+    const bad_a_atom = makeDL(0x40004, .e8m0, &atom4_sh, null, tl.kDLCUDA, 0, 0);
+    const ok_b_atom = makeDL(0x50000, .e8m0, &b_atom4_sh, null, tl.kDLCUDA, 0, 0);
+    try std.testing.expectError(error.AlignmentRequired, host.ops.gemm.gemm_fp8.plan(.{ .dev = dev89 }, .{
+        .a = .{ .dl = &a_dl },
+        .b = .{ .dl = &b_dl },
+        .b_up = null,
+        .a_scale = .{ .dl = &bad_a_atom },
+        .b_scale = .{ .dl = &ok_b_atom },
+        .up_scale = null,
+        .bias = null,
+        .bias_up = null,
+        .residual = null,
+        .activation = .none,
+        .fast_accum = false,
+        .out = .{ .dl = &out_dl },
+        .workspace = null,
+    }));
+
+    // 4D swizzled E8M0 a_scale + 2D E8M0 block128 b_scale: SM89 accepts 1-byte alignment; SM100 requires 4-byte alignment.
+    const a_sc_4d = makeDL(0x60000, .e8m0, &atom4_sh, null, tl.kDLCUDA, 0, 0);
+    const b_sc_1b = makeDL(0x70001, .e8m0, &b_2d_sc_sh, null, tl.kDLCUDA, 0, 0);
+    const b_sc_4b = makeDL(0x70004, .e8m0, &b_2d_sc_sh, null, tl.kDLCUDA, 0, 0);
+    const base_2d: host.ops.gemm.GemmFp8Params = .{
+        .a = .{ .dl = &a_dl },
+        .b = .{ .dl = &b_dl },
+        .b_up = null,
+        .a_scale = .{ .dl = &a_sc_4d },
+        .b_scale = .{ .dl = &b_sc_1b },
+        .up_scale = null,
+        .bias = null,
+        .bias_up = null,
+        .residual = null,
+        .activation = .none,
+        .fast_accum = false,
+        .out = .{ .dl = &out_dl },
+        .workspace = null,
+    };
+    try std.testing.expect((try host.ops.gemm.gemm_fp8.plan(.{ .dev = dev89 }, base_2d)) != null);
+    try std.testing.expectError(error.AlignmentRequired, host.ops.gemm.gemm_fp8.plan(.{ .dev = dev100 }, base_2d));
+    var ok_100 = base_2d;
+    ok_100.b_scale = .{ .dl = &b_sc_4b };
+    try std.testing.expect((try host.ops.gemm.gemm_fp8.plan(.{ .dev = dev100 }, ok_100)) != null);
+}

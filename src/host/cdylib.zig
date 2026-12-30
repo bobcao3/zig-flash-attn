@@ -75,30 +75,7 @@ export fn zig_randn_cpu(
     mean: f32,
     std_dev: f32,
 ) callconv(.c) c_int {
-    const dtype: rng.Dtype = if (dtype_code == bind.kDLFloat and dtype_bits == 32)
-        .f32
-    else if (dtype_code == bind.kDLBfloat and dtype_bits == 16)
-        .bf16
-    else if (dtype_code == bind.kDLFloat and dtype_bits == 16)
-        .f16
-    else if (dtype_code == bind.kDLFloat8_e4m3fn and dtype_bits == 8)
-        .fp8_e4m3
-    else if (dtype_code == bind.kDLFloat8_e5m2 and dtype_bits == 8)
-        .fp8_e5m2
-    else
-        return -1;
-
-    if (ndim > 0 and shape == null) return -2;
-    const dims: []const i64 = if (ndim == 0) &.{} else shape.?[0..ndim];
-    var count: u64 = 1;
-    for (dims) |d| {
-        if (d < 0) return -2;
-        count = std.math.mul(u64, count, @intCast(d)) catch return -2;
-    }
-    if (count == 0) return 0;
-    const ptr = out_data orelse return -3;
-    rng.fillCpu(dtype, @ptrCast(ptr), dims, key, mean, std_dev);
-    return 0;
+    return rng.fillCpuCAbi(out_data, dtype_code, dtype_bits, ndim, shape, key, mean, std_dev);
 }
 
 export fn zig_device_props(

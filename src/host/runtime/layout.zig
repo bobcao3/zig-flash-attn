@@ -686,6 +686,7 @@ const Descriptors = struct {
             }
 
             if (self.role == .workspace or self.stride_rule == .byte_capacity_at_least) {
+                if (!dl.isContiguous()) return error.ExpectedContiguous;
                 const req_bytes = try self.nbytes();
                 const dl_bytes = try dl.checkedNbytes();
                 if (dl_bytes < req_bytes) return error.WorkspaceTooSmall;

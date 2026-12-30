@@ -128,6 +128,9 @@ pub fn operator(comptime source: type, comptime name: []const u8) type {
 }
 
 fn family(comptime name: []const u8, comptime host_source: []const u8, comptime cfg: type, comptime deps: []const []const u8) Family {
+    if (!@hasDecl(cfg, "device_spec") or !@hasDecl(cfg, "kernel_abi")) {
+        @compileError("family config '" ++ name ++ "' must pub-export device_spec and kernel_abi for export_entry.zig");
+    }
     return .{
         .name = name,
         .host_source = host_source,

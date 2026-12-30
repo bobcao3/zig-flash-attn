@@ -197,6 +197,20 @@ pub fn resolveHostOutputLayouts(
     return layouts;
 }
 
+fn validateInputDL(dl: *const DLTensor) !void {
+    const n = try dl.checkedNumel();
+    if (dl.strides) |s| {
+        const nd: usize = @intCast(dl.ndim);
+        for (0..nd) |i| {
+            if (s[i] < 0) return error.InvalidStride;
+        }
+    }
+    if (n > 0) {
+        if (dl.data == null) return error.NullPointer;
+        _ = try dl.checkedAddr();
+    }
+}
+
 pub fn validateOutputBuffers(
     comptime Op: type,
     dev: DeviceInfo,
@@ -210,6 +224,8 @@ pub fn validateOutputBuffers(
     inline for (s_info.field_names, s_info.field_types) |name, T| {
         if (comptime std.mem.eql(u8, name, "workspace")) continue;
         switch (comptime ParamKind.fromZigType(T)) {
+            .tensor => try validateInputDL(@field(params, name).dl),
+            .opt_tensor => if (@field(params, name)) |t| try validateInputDL(t.dl),
             .mut_tensor => try @field(layouts, name).validateDL(@field(params, name).dl),
             .opt_mut_tensor => {
                 const out = @field(params, name);

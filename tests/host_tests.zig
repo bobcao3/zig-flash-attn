@@ -16,6 +16,10 @@ const hash_keys = @import("hash_keys.zig");
 const ref_compare = @import("ref_compare.zig");
 const cases = @import("cases_index");
 
+comptime {
+    _ = @import("runtime_abi_tests.zig");
+}
+
 const test_arches = [_]u32{ 80, 86, 89, 90, 100, 120 };
 
 const unlimited_ws: u64 = std.math.maxInt(u64);
