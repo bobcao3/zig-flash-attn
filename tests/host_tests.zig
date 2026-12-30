@@ -965,6 +965,9 @@ test "kernel_abi projects native Zig pointers and unifies polymorphic host slots
 
     try std.testing.expectEqual(@as(u64, 8), ka.pointerAlign(norm.RmsNorm(.{ .output = .fp8_rowwise }), "y"));
     try std.testing.expectEqual(@as(u64, 16), ka.pointerAlign(norm.RmsNorm(.{ .output = .bf16 }), "y"));
+    try std.testing.expectEqual(@as(u64, 8), ka.pointerAlign(configs.gemm.Reduce, "bias"));
+    try std.testing.expectEqual(@as(u64, 8), ka.pointerAlign(configs.gemm.Sm120Split(.mxfp8), "partials"));
+    try std.testing.expectEqual(@as(u64, 16), ka.pointerAlign(configs.moe.GroupedMxfp8(true), "out"));
     try std.testing.expectEqual(@as(u64, 4), ka.pointerAlign(quant.QuantizeBlock(u8), "scales"));
     try std.testing.expectEqual(@as(u64, 16), ka.pointerAlign(quant.QuantizeBlock(f32), "scales"));
 }

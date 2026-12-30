@@ -65,8 +65,18 @@ pub fn HostArgs(comptime P: type) type {
     }
 }
 
+/// Physical NVPTX alignment in bytes for a kernel ABI pointer field.
+/// Explicit pointer alignments (`[*]align(N) T`) are honored verbatim; otherwise
+/// natural NVPTX element/vector alignment is used (PTX ISA 9.7.8.7) so host
+/// stage2 x86-64 (`.debug`) and LLVM (`.fast`) agree on 8-byte vectors like `@Vector(2, u32)`.
 pub fn pointerAlign(comptime P: type, comptime field_name: []const u8) u64 {
-    return @typeInfo(@FieldType(P, field_name)).pointer.alignment().toByteUnits();
+    const ptr = @typeInfo(@FieldType(P, field_name)).pointer;
+    if (ptr.attrs.@"align") |explicit| return explicit;
+    return switch (@typeInfo(ptr.child)) {
+        .vector => |v| std.math.ceilPowerOfTwoAssert(u64, (@as(u64, @bitSizeOf(v.child)) * v.len + 7) / 8),
+        .int, .float => std.math.ceilPowerOfTwoAssert(u64, (@as(u64, @bitSizeOf(ptr.child)) + 7) / 8),
+        else => @alignOf(ptr.child),
+    };
 }
 
 pub fn DeviceParams(comptime P: type) type {
