@@ -972,6 +972,63 @@ test "kernel_abi projects native Zig pointers and unifies polymorphic host slots
     try std.testing.expectEqual(@as(u64, 16), ka.pointerAlign(quant.QuantizeBlock(f32), "scales"));
 }
 
+test "registry manifest filtering accepts active modules, rejects stale ones, and allows unmanaged dirs" {
+    const reg = host.runtime.registry;
+    const ops_txt =
+        \\# kernel module arch
+        \\# options -Dsm=sm_89
+        \\# targets axpby_sm80 sm_89
+        \\axpby_bf16 axpby_sm80 80 64
+        \\# targets gemm_fp8_sm100
+        \\gemm_fp8_sm100_k gemm_fp8_sm100 100 128
+        \\
+    ;
+    const kernels_txt =
+        \\# name block_m
+        \\flash_fwd_sm80_hd64 128
+        \\
+    ;
+    try std.testing.expect(reg.opsManifestAllows(ops_txt, "axpby_sm80"));
+    try std.testing.expect(!reg.opsManifestAllows(ops_txt, "gemm_fp8_sm100"));
+    try std.testing.expect(!reg.opsManifestAllows(ops_txt, "unknown_mod"));
+    try std.testing.expect(reg.kernelsManifestAllows(kernels_txt, "flash_fwd_sm80_hd64"));
+    try std.testing.expect(!reg.kernelsManifestAllows(kernels_txt, "flash_fwd_sm120_hd64"));
+
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    // Install-prefix layout (`<prefix>/ops.manifest`, `<prefix>/kernels.manifest`, `<prefix>/cubin/`).
+    try tmp.dir.createDirPath(io, "prefix/cubin");
+    try tmp.dir.writeFile(io, .{ .sub_path = "prefix/ops.manifest", .data = ops_txt });
+    try tmp.dir.writeFile(io, .{ .sub_path = "prefix/kernels.manifest", .data = kernels_txt });
+    const prefix_cubin = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}/prefix/cubin", .{tmp.sub_path});
+    defer std.testing.allocator.free(prefix_cubin);
+
+    try reg.checkManifestAllowsPath(prefix_cubin, "axpby_sm80", false);
+    try std.testing.expectError(error.CubinLoadFailed, reg.checkManifestAllowsPath(prefix_cubin, "gemm_fp8_sm100", false));
+    try reg.checkManifestAllowsPath(prefix_cubin, "flash_fwd_sm80_hd64", true);
+    try std.testing.expectError(error.CubinLoadFailed, reg.checkManifestAllowsPath(prefix_cubin, "flash_fwd_sm120_hd64", true));
+
+    // Wheel layout (manifests inside `<cubin_dir>/`).
+    try tmp.dir.createDirPath(io, "wheel");
+    try tmp.dir.writeFile(io, .{ .sub_path = "wheel/ops.manifest", .data = ops_txt });
+    const wheel_cubin = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}/wheel", .{tmp.sub_path});
+    defer std.testing.allocator.free(wheel_cubin);
+
+    try reg.checkManifestAllowsPath(wheel_cubin, "axpby_sm80", false);
+    try std.testing.expectError(error.CubinLoadFailed, reg.checkManifestAllowsPath(wheel_cubin, "gemm_fp8_sm100", false));
+    // Attention manifest absent in `wheel/` -> attention domain remains unmanaged.
+    try reg.checkManifestAllowsPath(wheel_cubin, "flash_fwd_sm120_hd64", true);
+
+    // Unmanaged staging directory (no manifests in dir or parent).
+    try tmp.dir.createDirPath(io, "staged");
+    const staged_cubin = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}/staged", .{tmp.sub_path});
+    defer std.testing.allocator.free(staged_cubin);
+    try reg.checkManifestAllowsPath(staged_cubin, "gemm_fp8_sm100", false);
+    try reg.checkManifestAllowsPath(staged_cubin, "flash_fwd_sm120_hd64", true);
+}
+
 test "host boundary regressions: head-split bwd budget, swizzled scale alignment, gemm scale shape, rms_norm null scale, CPU randn tvmFfi, profiling registry" {
     const attn_sel = host.ops.attn.selection;
     const dev80 = DeviceInfo.synthetic(80, 108);

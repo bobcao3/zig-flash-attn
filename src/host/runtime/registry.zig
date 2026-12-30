@@ -126,8 +126,83 @@ pub fn primaryContext(device_id: i32) !driver.CUcontext {
     return ensurePrimaryCtx(cache, drv, device_id);
 }
 
+pub fn kernelsManifestAllows(content: []const u8, module_name: []const u8) bool {
+    var lines = std.mem.splitScalar(u8, content, '\n');
+    while (lines.next()) |raw| {
+        const line = std.mem.trim(u8, raw, " \t\r");
+        if (line.len == 0 or line[0] == '#') continue;
+        var toks = std.mem.tokenizeAny(u8, line, " \t");
+        const name = toks.next() orelse continue;
+        if (std.mem.eql(u8, name, module_name)) return true;
+    }
+    return false;
+}
+
+pub fn opsManifestAllows(content: []const u8, module_name: []const u8) bool {
+    var lines = std.mem.splitScalar(u8, content, '\n');
+    while (lines.next()) |raw| {
+        const line = std.mem.trim(u8, raw, " \t\r");
+        if (!std.mem.startsWith(u8, line, "# targets ")) continue;
+        var toks = std.mem.tokenizeAny(u8, line, " \t");
+        _ = toks.next() orelse continue; // "#"
+        _ = toks.next() orelse continue; // "targets"
+        const name = toks.next() orelse continue;
+        if (std.mem.eql(u8, name, module_name)) {
+            return toks.next() != null;
+        }
+    }
+    return false;
+}
+
+fn readOptionalFileC(path_z: [*:0]const u8) !?[]u8 {
+    const fp = std.c.fopen(path_z, "rb") orelse return null;
+    defer _ = std.c.fclose(fp);
+    var buf: std.ArrayList(u8) = .empty;
+    errdefer buf.deinit(std.heap.c_allocator);
+    var chunk: [4096]u8 = undefined;
+    const max_manifest_bytes = 8 * 1024 * 1024;
+    while (true) {
+        const n = std.c.fread(&chunk, 1, chunk.len, fp);
+        if (n == 0) break;
+        if (buf.items.len + n > max_manifest_bytes) return error.CubinLoadFailed;
+        try buf.appendSlice(std.heap.c_allocator, chunk[0..n]);
+        if (n < chunk.len) break;
+    }
+    return try buf.toOwnedSlice(std.heap.c_allocator);
+}
+
+fn openManagedManifest(dir: []const u8, filename: []const u8) !?[]u8 {
+    var path_buf: [max_path_len]u8 = undefined;
+    // Wheel layout: `<cubin_dir>/<manifest>`
+    const direct = std.fmt.bufPrint(path_buf[0 .. max_path_len - 1], "{s}/{s}", .{ dir, filename }) catch return error.PathTooLong;
+    path_buf[direct.len] = 0;
+    if (try readOptionalFileC(@ptrCast(&path_buf))) |data| return data;
+
+    // Install prefix layout: `<cubin_dir>/../<manifest>`
+    const trimmed = std.mem.trimEnd(u8, dir, "/");
+    const parent = std.fs.path.dirname(trimmed);
+    const parent_path = if (parent) |p|
+        std.fmt.bufPrint(path_buf[0 .. max_path_len - 1], "{s}/{s}", .{ p, filename }) catch return error.PathTooLong
+    else
+        std.fmt.bufPrint(path_buf[0 .. max_path_len - 1], "{s}", .{filename}) catch return error.PathTooLong;
+    path_buf[parent_path.len] = 0;
+    return readOptionalFileC(@ptrCast(&path_buf));
+}
+
+pub fn checkManifestAllowsPath(dir: []const u8, module_name: []const u8, is_attn: bool) !void {
+    const filename = if (is_attn) "kernels.manifest" else "ops.manifest";
+    const data = try openManagedManifest(dir, filename) orelse return;
+    defer std.heap.c_allocator.free(data);
+    const allowed = if (is_attn)
+        kernelsManifestAllows(data, module_name)
+    else
+        opsManifestAllows(data, module_name);
+    if (!allowed) return error.CubinLoadFailed;
+}
+
 fn loadModuleFile(drv: *const driver.Driver, module_entry: dt.DeviceModuleEntry) !driver.CUmodule {
     const dir = try getCubinDir();
+    try checkManifestAllowsPath(dir, module_entry.name, module_entry.is_attn);
     var path_buf: [max_path_len]u8 = undefined;
     const path = std.fmt.bufPrint(path_buf[0 .. max_path_len - 1], "{s}/{s}.cubin", .{ dir, module_entry.name }) catch return error.PathTooLong;
     path_buf[path.len] = 0;

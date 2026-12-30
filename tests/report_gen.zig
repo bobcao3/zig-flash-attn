@@ -612,14 +612,73 @@ fn collectJsonlFiles(arena: Allocator, io: std.Io, path: []const u8, out: *std.A
     }
 }
 
+fn readOptionalManifest(arena: Allocator, io: std.Io, cubins_dir: []const u8, filename: []const u8) !?[]u8 {
+    const direct = try std.fs.path.join(arena, &.{ cubins_dir, filename });
+    if (std.Io.Dir.cwd().readFileAlloc(io, direct, arena, .limited(8 * 1024 * 1024))) |data| {
+        return data;
+    } else |_| {}
+
+    const trimmed = std.mem.trimEnd(u8, cubins_dir, "/");
+    const parent_path = if (std.fs.path.dirname(trimmed)) |p|
+        try std.fs.path.join(arena, &.{ p, filename })
+    else
+        filename;
+    if (std.Io.Dir.cwd().readFileAlloc(io, parent_path, arena, .limited(8 * 1024 * 1024))) |data| {
+        return data;
+    } else |_| {}
+    return null;
+}
+
 fn hashCubinDir(arena: Allocator, io: std.Io, cubins_dir: []const u8) !std.StringHashMapUnmanaged([]const u8) {
     var map: std.StringHashMapUnmanaged([]const u8) = .empty;
     var dir = std.Io.Dir.cwd().openDir(io, cubins_dir, .{ .iterate = true }) catch return map;
     defer dir.close(io);
+
+    const ops_manifest = try readOptionalManifest(arena, io, cubins_dir, "ops.manifest");
+    const kernels_manifest = try readOptionalManifest(arena, io, cubins_dir, "kernels.manifest");
+
+    var ops_known: std.StringHashMapUnmanaged(void) = .empty;
+    var ops_active: std.StringHashMapUnmanaged(void) = .empty;
+    if (ops_manifest) |content| {
+        var lines = std.mem.splitScalar(u8, content, '\n');
+        while (lines.next()) |raw| {
+            const line = std.mem.trim(u8, raw, " \t\r");
+            if (!std.mem.startsWith(u8, line, "# targets ")) continue;
+            var toks = std.mem.tokenizeAny(u8, line, " \t");
+            _ = toks.next() orelse continue; // "#"
+            _ = toks.next() orelse continue; // "targets"
+            const name = toks.next() orelse continue;
+            try ops_known.put(arena, name, {});
+            if (toks.next() != null) try ops_active.put(arena, name, {});
+        }
+    }
+
+    var attn_active: std.StringHashMapUnmanaged(void) = .empty;
+    if (kernels_manifest) |content| {
+        var lines = std.mem.splitScalar(u8, content, '\n');
+        while (lines.next()) |raw| {
+            const line = std.mem.trim(u8, raw, " \t\r");
+            if (line.len == 0 or line[0] == '#') continue;
+            var toks = std.mem.tokenizeAny(u8, line, " \t");
+            const name = toks.next() orelse continue;
+            try attn_active.put(arena, name, {});
+        }
+    }
+
     var it = dir.iterate();
     while (try it.next(io)) |entry| {
         if (entry.kind != .file or !std.mem.endsWith(u8, entry.name, ".cubin")) continue;
         const stem = entry.name[0 .. entry.name.len - ".cubin".len];
+        if (!std.mem.eql(u8, stem, "sol_bw")) {
+            if (ops_manifest != null and ops_known.contains(stem)) {
+                if (!ops_active.contains(stem)) continue;
+            } else if (kernels_manifest != null) {
+                const is_attn_domain = ops_manifest != null or
+                    std.mem.startsWith(u8, stem, "flash_") or
+                    std.mem.startsWith(u8, stem, "inter_seq_");
+                if (is_attn_domain and !attn_active.contains(stem)) continue;
+            }
+        }
         const data = dir.readFileAlloc(io, entry.name, arena, .limited(256 * 1024 * 1024)) catch continue;
         defer arena.free(data);
         const hex = hash_keys.sha256Hex(data);
@@ -1156,4 +1215,49 @@ test "report_gen flags stale cubin hash only for affected arch and op" {
     try std.testing.expectEqual(Freshness.unchanged_sass, classifyFreshness("gemm_fp8", 89, &run_h, &cur_h, 1));
     // FlashAttention cubin names start with `flash_fwd_`.
     try std.testing.expectEqual(Freshness.stale, classifyFreshness("attn_fwd", 89, &run_h, &cur_h, 0));
+}
+
+test "hashCubinDir filters managed cubin directories by manifests and preserves unmanaged staging dirs" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    // 1. Managed install-prefix layout: manifests live in parent dir alongside `cubin/`.
+    try tmp.dir.createDirPath(io, "managed/cubin");
+    try tmp.dir.writeFile(io, .{ .sub_path = "managed/cubin/axpby_sm80.cubin", .data = "active-op" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "managed/cubin/gemm_fp8_sm100.cubin", .data = "stale-op" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "managed/cubin/flash_fwd_sm80_hd64.cubin", .data = "active-attn" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "managed/cubin/flash_fwd_sm120_hd64.cubin", .data = "stale-attn" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "managed/cubin/sol_bw.cubin", .data = "sol" });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "managed/ops.manifest",
+        .data = "# kernel module arch\n# options -Dsm=sm_89\n# targets axpby_sm80 sm_89\n# targets gemm_fp8_sm100\n",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "managed/kernels.manifest",
+        .data = "# name block_m\nflash_fwd_sm80_hd64 128\n",
+    });
+
+    const managed_dir = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/managed/cubin", .{tmp.sub_path});
+    const managed_hashes = try hashCubinDir(a, io, managed_dir);
+    try std.testing.expectEqual(@as(usize, 3), managed_hashes.count());
+    try std.testing.expect(managed_hashes.contains("axpby_sm80"));
+    try std.testing.expect(managed_hashes.contains("flash_fwd_sm80_hd64"));
+    try std.testing.expect(managed_hashes.contains("sol_bw"));
+    try std.testing.expect(!managed_hashes.contains("gemm_fp8_sm100"));
+    try std.testing.expect(!managed_hashes.contains("flash_fwd_sm120_hd64"));
+
+    // 2. Unmanaged staging directory (no manifests): hashes every `.cubin` file.
+    try tmp.dir.createDirPath(io, "unmanaged");
+    try tmp.dir.writeFile(io, .{ .sub_path = "unmanaged/gemm_fp8_sm100.cubin", .data = "staged" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "unmanaged/flash_fwd_sm120_hd64.cubin", .data = "staged-attn" });
+    const unmanaged_dir = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/unmanaged", .{tmp.sub_path});
+    const unmanaged_hashes = try hashCubinDir(a, io, unmanaged_dir);
+    try std.testing.expectEqual(@as(usize, 2), unmanaged_hashes.count());
+    try std.testing.expect(unmanaged_hashes.contains("gemm_fp8_sm100"));
+    try std.testing.expect(unmanaged_hashes.contains("flash_fwd_sm120_hd64"));
 }

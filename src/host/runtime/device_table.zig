@@ -323,6 +323,7 @@ pub const DeviceModuleEntry = struct {
     arch: u32,
     kernel_start: u16,
     kernel_len: u16,
+    is_attn: bool,
     has_profiling_zones: bool,
 };
 
@@ -356,6 +357,7 @@ pub const device_modules: [device_module_count]DeviceModuleEntry = blk: {
             .arch = m.arch,
             .kernel_start = @intCast(k_cursor),
             .kernel_len = @intCast(m.kernels.len),
+            .is_attn = m.attention != null,
             .has_profiling_zones = has_zones,
         };
         k_cursor += m.kernels.len;
