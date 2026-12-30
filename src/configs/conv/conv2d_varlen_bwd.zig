@@ -90,7 +90,7 @@ pub const WeightPackKey = struct {
     pub const symbol = weightPackKernelName();
     pub fn Body(comptime pkg: type) type {
         return struct {
-            pub const run = pkg.weight_pack_bwd.weightPack3x3;
+            pub const run = pkg.weightPack3x3;
         };
     }
 };
@@ -99,7 +99,7 @@ pub const GradWeightReduceKey = struct {
     pub const symbol = gradWeightReduceKernelName();
     pub fn Body(comptime pkg: type) type {
         return struct {
-            pub const run = pkg.weight_pack_bwd.gradWeightReduce;
+            pub const run = pkg.gradWeightReduce;
         };
     }
 };
@@ -113,7 +113,7 @@ pub fn GradWeightKey(
         pub const symbol = gradWeightKernelName(a_layout, out_layout, tiling);
         pub fn Body(comptime pkg: type) type {
             return struct {
-                pub const run = pkg.conv2d_varlen_grad_weight_sm80.GradWeight(a_layout, out_layout, tiling).run;
+                pub const run = pkg.GradWeight(a_layout, out_layout, tiling).run;
             };
         }
     };
@@ -174,14 +174,14 @@ pub const modules: []const ops.DeviceModule = blk: {
     var list: [1 + layouts.len]ops.DeviceModule = undefined;
     list[0] = .{
         .name = prep_module_name,
-        .package = conv.package,
+        .package = conv.weight_pack_bwd_pkg,
         .arch = 80,
         .kernels = prep_kernels,
     };
     for (layouts, 0..) |out_layout, idx| {
         list[1 + idx] = .{
             .name = gradWeightModuleName(out_layout),
-            .package = conv.package,
+            .package = conv.grad_weight_pkg,
             .arch = 80,
             .kernels = gradWeightKernels(out_layout),
         };

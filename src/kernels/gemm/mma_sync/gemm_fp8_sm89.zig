@@ -12,12 +12,11 @@ const configs = @import("configs");
 const hw_base = @import("hw_base");
 const bf16 = hw_base.bf16;
 const fp8 = @import("hw_fp8");
-const activations = @import("activations");
-const glu_math = activations.glu;
-const epilogue = activations.pointwise;
+const glu_math = @import("glu");
+const epilogue = @import("pointwise");
 const fp8_swizzled = fp8.swizzled;
 const warp_functions = hw_base.warp;
-const quad_store = @import("gemm_common").quad_store;
+const quad_transpose = @import("quad_transpose");
 const configurations = configs.gemm_fp8_sm89;
 pub const decode = @import("gemm_decode_sm89.zig");
 
@@ -78,6 +77,7 @@ pub const Epilogue = struct {
     activation: epilogue.Activation = .none,
     glu_activation: GluActivation = .swiglu,
     grouped: bool = false,
+    QkvStore: type = void,
 };
 
 pub fn Gemm(
@@ -2108,7 +2108,7 @@ pub fn Gemm(
                 if (variant.scaling == .rowwise) warp.applyScales(problem, tile, sums);
                 if (kind == .qk_rms_norm_rope) {
                     const warp_id = (warp.m / warp_m) * warps_n + warp.n;
-                    quad_store.storeQkv(
+                    epilogue_spec.QkvStore.storeQkv(
                         .dedicated,
                         a_fragments,
                         output.qkv,
@@ -2195,8 +2195,8 @@ pub fn Gemm(
                         up_pair.* = zPair(row_fragments[j], h);
                         gate_pair.* = zPair(row_fragments[j + half_fragments], h);
                     }
-                    const up = quad_store.transposeQuad(up_pairs, quad);
-                    const gate = quad_store.transposeQuad(gate_pairs, quad);
+                    const up = quad_transpose.transposeQuad(up_pairs, quad);
+                    const gate = quad_transpose.transposeQuad(gate_pairs, quad);
                     const tile_row = warp.m + fragmentRow(i, h, warp.lane);
                     const row = if (variant.scaling == .rowwise)
                         tile.m_offset + warp.m + fragmentRow(i, h, warp.lane)
@@ -2368,7 +2368,7 @@ pub fn Gemm(
                             inline for (&words, group_index * 4..) |*word, j| {
                                 if (j < half_fragments) word.* = pairs[j];
                             }
-                            var chunk = quad_store.transposeQuad(words, quad);
+                            var chunk = quad_transpose.transposeQuad(words, quad);
                             const fragment = @as(u32, group_index) * 4 + quad;
                             const column = first_column + fragment * 8;
                             if (fragment < half_fragments and row < problem.m and

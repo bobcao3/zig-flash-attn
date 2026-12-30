@@ -15,7 +15,7 @@ const fp8 = @import("hw_fp8");
 const fp8_swizzled = fp8.swizzled;
 const vec256 = hw_base.vec256;
 const warp = hw_base.warp;
-const glu_activations = @import("glu.zig");
+const glu_activations = @import("glu");
 const configurations = configs.glu_quantize;
 
 const Activation = configurations.Activation;

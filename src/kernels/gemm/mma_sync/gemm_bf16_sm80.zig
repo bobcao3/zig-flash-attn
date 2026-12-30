@@ -8,7 +8,7 @@ const cp_async = nvptx.cp_async;
 const configs = @import("configs");
 const hw_base = @import("hw_base");
 const bf16 = hw_base.bf16;
-const epilogue = @import("activations").pointwise;
+const epilogue = @import("pointwise");
 const configurations = configs.gemm_bf16_sm80;
 
 const segments = @import("segments.zig");
@@ -248,7 +248,7 @@ inline fn storeChunk(
     column: u32,
 ) void {
     var chunk = if (comptime grouped and kind == .gated) blk: {
-        const glu = @import("activations").glu;
+        const glu = @import("glu");
         var v: Chunk = undefined;
         inline for (0..4) |i| {
             const u = bf16.unpack(values[i]);

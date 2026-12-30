@@ -11,17 +11,16 @@ const configs = @import("configs");
 const hw_base = @import("hw_base");
 const hw_async = @import("hw_async");
 const hw_wgmma = @import("hw_wgmma");
-const gemm_common = @import("gemm_common");
 const configurations = configs.gemm_fp8_sm90;
 const bf16 = hw_base.bf16;
 const bulk = hw_async.bulk;
 const cluster = hw_async.cluster;
 const fp8 = @import("hw_fp8");
 const fp8_swizzled = fp8.swizzled;
-const glu_math = @import("activations").glu;
+const glu_math = @import("glu");
 const mbarrier = hw_async.mbarrier;
 const pipeline = hw_async.pipeline;
-const quad_store = gemm_common.quad_store;
+const quad_transpose = @import("quad_transpose");
 const tma = hw_async.tma_nd;
 const wgmma = hw_wgmma.fp8;
 
@@ -610,8 +609,8 @@ pub fn Kernel(comptime variant: Variant) type {
             hi: [4]u32,
         ) void {
             if (problem.z == 0) return;
-            const lo_chunk = quad_store.transposeQuad(lo, quad);
-            const hi_chunk = quad_store.transposeQuad(hi, quad);
+            const lo_chunk = quad_transpose.transposeQuad(lo, quad);
+            const hi_chunk = quad_transpose.transposeQuad(hi, quad);
             if (fragment_row >= problem.m) return;
             const z: [*]addrspace(.global) u32 = @ptrFromInt(problem.z);
             const word = (@as(u64, fragment_row) * 2 * problem.hidden + group_column + 8 * quad) / 2;
@@ -630,7 +629,7 @@ pub fn Kernel(comptime variant: Variant) type {
         ) void {
             const codes: [*]addrspace(.global) u32 = @ptrCast(problem.y);
             inline for (0..n / 128) |group| {
-                const pairs = quad_store.transposeQuad(words[4 * group ..][0..4].*, quad);
+                const pairs = quad_transpose.transposeQuad(words[4 * group ..][0..4].*, quad);
                 const chunk: bf16.Chunk = .{
                     (pairs[0] & 0xffff) | (pairs[1] << 16),
                     (pairs[2] & 0xffff) | (pairs[3] << 16),
@@ -788,7 +787,7 @@ pub fn Kernel(comptime variant: Variant) type {
                         );
                     }
                     storeZ(problem, fragment_row, group_column, quad, lo_words, hi_words);
-                    const h = quad_store.transposeQuad(h_words, quad);
+                    const h = quad_transpose.transposeQuad(h_words, quad);
                     if (fragment_row < problem.m) {
                         const word = (@as(u64, fragment_row) * problem.hidden + group_column + 8 * quad) / 2;
                         nvptx.cache.store(.{ .operator = .cache_streaming }, @as(*addrspace(.global) bf16.Chunk, @ptrCast(@alignCast(problem.y + word))), h);
@@ -882,7 +881,7 @@ pub fn Kernel(comptime variant: Variant) type {
                     inline for (0..chunk_steps / 4) |group| {
                         const step = index * chunk_steps + 4 * group;
                         if (aligned and tile_column + 8 * (step + 4) <= problem.n) {
-                            const chunk = quad_store.transposeQuad(words[4 * group ..][0..4].*, quad);
+                            const chunk = quad_transpose.transposeQuad(words[4 * group ..][0..4].*, quad);
                             const word = (row_start + 8 * (step + quad)) / 2;
                             if (fragment_row < problem.m) {
                                 nvptx.cache.store(.{ .operator = .cache_streaming }, @as(*addrspace(.global) bf16.Chunk, @ptrCast(@alignCast(problem.y + word))), chunk);

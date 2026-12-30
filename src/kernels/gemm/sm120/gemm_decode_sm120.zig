@@ -12,14 +12,13 @@ const configs = @import("configs");
 const hw_base = @import("hw_base");
 const hw_async = @import("hw_async");
 const mma = @import("hw_mma_sm120");
-const gemm_common = @import("gemm_common");
 const configurations = configs.gemm_decode_sm120;
 const tma = hw_async.tma_nd;
 const pipeline = hw_async.pipeline;
 const mbarrier = hw_async.mbarrier;
 const bf16 = hw_base.bf16;
 const fp8_swizzled = @import("hw_fp8").swizzled;
-const decode_schedule = gemm_common.decode_schedule;
+const decode_schedule = @import("decode_schedule");
 
 const Recipe = configurations.Recipe;
 const Chunk = bf16.Chunk;

@@ -82,11 +82,25 @@ pub const Conv2dVarlenGradWeightReduce = struct {
     numel: u32,
 };
 
-const act = ops.DeviceImport{ .name = "activations", .path = "src/kernels/activations/root.zig", .imports = &.{ ops.hw, ops.hw_fp8 } };
-pub const package = ops.DeviceImport{
-    .name = "conv",
-    .path = "src/kernels/conv/root.zig",
-    .imports = &.{ ops.hw, act },
+pub const pixel_shuffle_pkg = ops.DeviceImport{
+    .name = "pixel_shuffle",
+    .path = "src/kernels/conv/pixel_shuffle.zig",
+    .imports = &.{ops.hw},
+};
+pub const conv2d_varlen_pkg = ops.DeviceImport{
+    .name = "conv2d_varlen_sm80",
+    .path = "src/kernels/conv/conv2d_varlen_sm80.zig",
+    .imports = &.{ ops.hw, ops.pointwise },
+};
+pub const weight_pack_bwd_pkg = ops.DeviceImport{
+    .name = "weight_pack_bwd",
+    .path = "src/kernels/conv/weight_pack_bwd.zig",
+    .imports = &.{ops.hw},
+};
+pub const grad_weight_pkg = ops.DeviceImport{
+    .name = "conv2d_varlen_grad_weight_sm80",
+    .path = "src/kernels/conv/conv2d_varlen_grad_weight_sm80.zig",
+    .imports = &.{ops.hw},
 };
 
 pub const pixel_shuffle_varlen = @import("conv/pixel_shuffle_varlen.zig");

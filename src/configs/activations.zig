@@ -102,14 +102,13 @@ pub const glu_quantize = struct {
         return struct {
             pub const symbol = kernelName(format, activation);
             pub fn Body(comptime pkg: type) type {
-                const impl = pkg.glu_quantize;
                 return struct {
                     pub const run = switch (format) {
-                        .mxfp8 => impl.BlockGlu(activation, 32, .e8m0).kernel,
-                        .block128_e8m0 => impl.BlockGlu(activation, 128, .e8m0).kernel,
-                        .block128_f32 => impl.BlockGlu(activation, 128, .f32).kernel,
-                        .rowwise => impl.RowGlu(activation).kernel,
-                        else => impl.RowGluQuant(activation, threadsOf(format), if (format == .rowwise_one_pass) row_chunks else 1).kernel,
+                        .mxfp8 => pkg.BlockGlu(activation, 32, .e8m0).kernel,
+                        .block128_e8m0 => pkg.BlockGlu(activation, 128, .e8m0).kernel,
+                        .block128_f32 => pkg.BlockGlu(activation, 128, .f32).kernel,
+                        .rowwise => pkg.RowGlu(activation).kernel,
+                        else => pkg.RowGluQuant(activation, threadsOf(format), if (format == .rowwise_one_pass) row_chunks else 1).kernel,
                     };
                 };
             }
@@ -137,7 +136,7 @@ pub const glu_quantize = struct {
     pub const modules: []const ops.DeviceModule = &.{.{
         .name = "glu_quantize_sm89",
 
-        .package = .{ .name = "activations", .path = "src/kernels/activations/root.zig", .imports = &.{ ops.hw, ops.hw_fp8 } },
+        .package = .{ .name = "glu_quantize", .path = "src/kernels/activations/glu_quantize.zig", .imports = &.{ ops.hw, ops.hw_fp8, ops.glu } },
         .arch = 89,
         .kernels = kernels(),
     }};
@@ -179,7 +178,7 @@ pub const glu_bwd = struct {
 
             pub fn Body(comptime pkg: type) type {
                 return struct {
-                    pub const run = if (outputs == .operands) pkg.glu_bwd.GluBackward(activation).operands else pkg.glu_bwd.GluBackward(activation).bf16Outputs;
+                    pub const run = if (outputs == .operands) pkg.GluBackward(activation).operands else pkg.GluBackward(activation).bf16Outputs;
                 };
             }
         };
@@ -195,7 +194,7 @@ pub const glu_bwd = struct {
     pub const modules: []const ops.DeviceModule = &.{.{
         .name = "glu_bwd_sm89",
 
-        .package = .{ .name = "activations", .path = "src/kernels/activations/root.zig", .imports = &.{ ops.hw, ops.hw_fp8 } },
+        .package = .{ .name = "glu_bwd", .path = "src/kernels/activations/glu_bwd.zig", .imports = &.{ ops.hw, ops.hw_fp8, ops.glu } },
         .arch = 89,
         .kernels = kernels(),
     }};

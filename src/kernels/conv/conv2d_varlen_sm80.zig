@@ -18,7 +18,7 @@ const configs = @import("configs");
 const hw_base = @import("hw_base");
 const bf16 = hw_base.bf16;
 const cuda_math = hw_base.cuda_math;
-const pointwise = @import("activations").pointwise;
+const pointwise = @import("pointwise");
 
 const configurations = configs.conv2d_varlen;
 const ConvLayout = configurations.ConvLayout;

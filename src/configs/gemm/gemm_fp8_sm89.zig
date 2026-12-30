@@ -359,7 +359,7 @@ pub fn gemmKey(
                 pub const run = switch (kind) {
                     .store => impl.Gemm(variant, kind, .{ .activation = activation }, tiling).storeKernel,
                     .gated => impl.Gemm(variant, kind, .{ .activation = activation }, tiling).gatedKernel,
-                    .qk_rms_norm_rope => impl.Gemm(variant, kind, .{}, tiling).qkRmsNormRopeKernel,
+                    .qk_rms_norm_rope => impl.Gemm(variant, kind, .{ .QkvStore = pkg.qkv_store }, tiling).qkRmsNormRopeKernel,
                     else => unreachable,
                 };
             };

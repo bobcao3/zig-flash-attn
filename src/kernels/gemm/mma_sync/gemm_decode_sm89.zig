@@ -14,7 +14,7 @@ const hw_base = @import("hw_base");
 const bf16 = hw_base.bf16;
 const fp8 = @import("hw_fp8");
 const fp8_swizzled = fp8.swizzled;
-const epilogue = @import("activations").pointwise;
+const epilogue = @import("pointwise");
 const warp_functions = hw_base.warp;
 const configurations = configs.gemm_fp8_sm89;
 

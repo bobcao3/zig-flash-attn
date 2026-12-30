@@ -164,6 +164,10 @@ pub const wgmma = DeviceImport{ .name = "hw_wgmma", .path = "src/hw/wgmma/root.z
 pub const tcgen05 = DeviceImport{ .name = "hw_tcgen05", .path = "src/hw/tcgen05/root.zig", .imports = &.{hw} };
 pub const mma120 = DeviceImport{ .name = "hw_mma_sm120", .path = "src/hw/mma_sm120/mma_sm120.zig" };
 
+pub const pointwise = DeviceImport{ .name = "pointwise", .path = "src/kernels/activations/pointwise.zig", .imports = &.{hw} };
+pub const glu = DeviceImport{ .name = "glu", .path = "src/kernels/activations/glu.zig", .imports = &.{hw} };
+pub const qk_rms_norm_rope = DeviceImport{ .name = "qk_rms_norm_rope", .path = "src/kernels/norm/qk_rms_norm_rope.zig", .imports = &.{hw} };
+
 pub const DeviceModule = struct {
     name: []const u8,
     package: DeviceImport,

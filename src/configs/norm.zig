@@ -5,6 +5,11 @@ pub const smem_layout = @import("smem_layout.zig");
 pub const tile_order = @import("tile_order.zig");
 
 const ops = device_spec;
+const rms_norm_pkg = ops.DeviceImport{
+    .name = "rms_norm",
+    .path = "src/kernels/norm/rms_norm.zig",
+    .imports = &.{ ops.hw, ops.hw_fp8 },
+};
 fn RmsNormScalePtr(comptime output: rms_norm.Output) type {
     return switch (output) {
         .bf16, .f32 => [*]allowzero u8,
@@ -196,7 +201,7 @@ pub const rms_norm = struct {
             pub const symbol = kernelName(options, size);
             pub fn Body(comptime pkg: type) type {
                 return struct {
-                    pub const run = pkg.rms_norm.RmsNorm(options, size).kernel;
+                    pub const run = pkg.RmsNorm(options, size).kernel;
                 };
             }
         };
@@ -243,7 +248,7 @@ pub const rms_norm = struct {
             list[index] = .{
                 .name = std.fmt.comptimePrint("{s}_sm{d}", .{ instanceName(options), module_arch }),
 
-                .package = .{ .name = "norm", .path = "src/kernels/norm/root.zig", .imports = &.{ ops.hw, ops.hw_fp8 } },
+                .package = rms_norm_pkg,
 
                 .arch = module_arch,
                 .kernels = &final,
@@ -274,7 +279,7 @@ pub const rms_norm_varlen = struct {
             pub const symbol = kernelName(options, size);
             pub fn Body(comptime pkg: type) type {
                 return struct {
-                    pub const run = pkg.rms_norm.Mapped(options, size, .varlen).varlenKernel;
+                    pub const run = pkg.Mapped(options, size, .varlen).varlenKernel;
                 };
             }
         };
@@ -305,7 +310,7 @@ pub const rms_norm_varlen = struct {
             list[index] = .{
                 .name = std.fmt.comptimePrint("{s}_sm{d}", .{ instanceName(options), module_arch }),
 
-                .package = .{ .name = "norm", .path = "src/kernels/norm/root.zig", .imports = &.{ ops.hw, ops.hw_fp8 } },
+                .package = rms_norm_pkg,
 
                 .arch = module_arch,
                 .kernels = &final,
@@ -325,7 +330,7 @@ pub const qk_rms_norm_rope = struct {
 
             pub fn Body(comptime pkg: type) type {
                 return struct {
-                    pub const run = pkg.qk_rms_norm_rope.QkRmsNormRope(head_dim, threads).kernel;
+                    pub const run = pkg.QkRmsNormRope(head_dim, threads).kernel;
                 };
             }
         };
@@ -337,7 +342,7 @@ pub const qk_rms_norm_rope = struct {
     pub const modules: []const ops.DeviceModule = &.{.{
         .name = "qk_rms_norm_rope_sm89",
 
-        .package = .{ .name = "norm", .path = "src/kernels/norm/root.zig", .imports = &.{ ops.hw, ops.hw_fp8 } },
+        .package = ops.qk_rms_norm_rope,
         .arch = 89,
         .kernels = kernels(),
     }};

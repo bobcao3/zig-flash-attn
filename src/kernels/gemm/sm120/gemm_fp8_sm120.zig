@@ -8,7 +8,6 @@ const configs = @import("configs");
 const hw_base = @import("hw_base");
 const hw_async = @import("hw_async");
 const mma = @import("hw_mma_sm120");
-const gemm_common = @import("gemm_common");
 const configurations = configs.gemm_fp8_sm120;
 const raster = configs.tile_order;
 const tma = hw_async.tma_nd;
@@ -18,8 +17,9 @@ const bf16 = hw_base.bf16;
 const fp8 = @import("hw_fp8");
 const fp8_swizzled = fp8.swizzled;
 const warp_ops = hw_base.warp;
-const glu_math = @import("activations").glu;
-const quad_store = gemm_common.quad_store;
+const glu_math = @import("glu");
+const quad_transpose = @import("quad_transpose");
+const qkv_store = @import("qkv_store");
 
 const Recipe = configurations.Recipe;
 const Tile = configurations.Tile;
@@ -492,7 +492,7 @@ pub fn Gemm(comptime tile: Tile, comptime epilogue: Epilogue) type {
                         storeGlu(p, base, row0, column0, warp, lane, &sums);
                     } else if (epilogue == .qk_rms_norm_rope) {
                         comptime std.debug.assert(head_dim == 128);
-                        quad_store.storeQkv(.pipeline, m_tiles, p, @ptrFromInt(base), row0, column0, warp, lane, &sums);
+                        qkv_store.storeQkv(.pipeline, m_tiles, p, @ptrFromInt(base), row0, column0, warp, lane, &sums);
                     } else if (split_k and p.partials != 0) {
                         storePartial(p, row0, column0, lane, &sums);
                     } else {
@@ -563,8 +563,8 @@ pub fn Gemm(comptime tile: Tile, comptime epilogue: Epilogue) type {
                             );
                         }
                     }
-                    const lo_chunk = quad_store.transposeQuad(lo_pairs, quad);
-                    const hi_chunk = quad_store.transposeQuad(hi_pairs, quad);
+                    const lo_chunk = quad_transpose.transposeQuad(lo_pairs, quad);
+                    const hi_chunk = quad_transpose.transposeQuad(hi_pairs, quad);
                     const column = column0 + quad * 8;
                     if (p.z != 0 and row < p.m) {
                         if (p.z % 16 == 0 and p.hidden % 8 == 0) {
@@ -629,7 +629,7 @@ pub fn Gemm(comptime tile: Tile, comptime epilogue: Epilogue) type {
 
                 /// Writes the pack of the 32 columns of `h` that start at `column0`, or the BF16
                 /// `h` for the rowwise recipe, whose row scales need whole rows of `h`. After
-                /// `quad_store.transposeQuad`, the four work items of a row hold the 32 values of
+                /// `quad_transpose.transposeQuad`, the four work items of a row hold the 32 values of
                 /// an MXFP8 scale block (8 contiguous columns each). A block128 block spans the
                 /// four warps of a warp row, which exchange their BF16 `u16` amaxes through the
                 /// first 1 KB of the ring buffer while keeping packed BF16 chunks in registers. A
@@ -846,7 +846,7 @@ pub fn Gemm(comptime tile: Tile, comptime epilogue: Epilogue) type {
                                         words[k] = bf16.pack(x[0], x[1]);
                                     }
                                 }
-                                const chunk = quad_store.transposeQuad(words, quad);
+                                const chunk = quad_transpose.transposeQuad(words, quad);
                                 if (row < p.m) {
                                     const out_column = column0 + (@as(u32, g * 4) + quad) * 8;
                                     if (aligned_chunks) {

@@ -40,7 +40,7 @@ pub fn Key(comptime dir: Direction, comptime grid_mode: GridMode, comptime vec_m
         pub const symbol = kernelName(dir, grid_mode, vec_mode);
         pub fn Body(comptime pkg: type) type {
             return struct {
-                pub const run = pkg.pixel_shuffle.PixelShuffle(dir, grid_mode, vec_mode).kernel;
+                pub const run = pkg.PixelShuffle(dir, grid_mode, vec_mode).kernel;
             };
         }
     };
@@ -71,7 +71,7 @@ fn spec(comptime dir: Direction, comptime grid_mode: GridMode, comptime vec_mode
 
 pub const modules: []const ops.DeviceModule = &.{.{
     .name = "pixel_shuffle_varlen_sm80",
-    .package = conv.package,
+    .package = conv.pixel_shuffle_pkg,
     .arch = 80,
     .kernels = &.{
         spec(.to_fine, .uniform, .vec8),

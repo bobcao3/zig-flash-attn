@@ -137,7 +137,7 @@ pub fn Key(
         pub const symbol = kernelName(a_layout, out_layout, activation, tiling);
         pub fn Body(comptime pkg: type) type {
             return struct {
-                pub const run = pkg.conv2d_varlen_sm80.Conv3x3(a_layout, out_layout, activation, tiling).kernel;
+                pub const run = pkg.Conv3x3(a_layout, out_layout, activation, tiling).kernel;
             };
         }
     };
@@ -188,7 +188,7 @@ pub const modules: []const ops.DeviceModule = modules: {
     for (module_specs, 0..) |spec, index| {
         list[index] = .{
             .name = moduleName(spec),
-            .package = conv.package,
+            .package = conv.conv2d_varlen_pkg,
             .arch = 80,
             .kernels = specKernels(spec),
         };

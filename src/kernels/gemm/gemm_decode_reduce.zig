@@ -5,10 +5,9 @@ const std = @import("std");
 const nvptx = std.nvptx;
 const configs = @import("configs");
 const hw_base = @import("hw_base");
-const gemm_common = @import("gemm_common");
 const pair = hw_base.pair;
 const bf16 = hw_base.bf16;
-const decode_schedule = gemm_common.decode_schedule;
+const decode_schedule = @import("decode_schedule");
 const configurations = configs.gemm_decode_reduce;
 
 const Recipe = configurations.Recipe;

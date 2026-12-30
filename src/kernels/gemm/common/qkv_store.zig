@@ -1,31 +1,10 @@
-//! Shared MMA quad-transpose and coalesced `.cs` store helpers for `m16n8k32` / `wgmma`
-//! 4-lane quad accumulator fragments across SM89, SM90, and SM120.
+//! Shared fused QKV RMSNorm + RoPE store epilogue for `m16n8k32` MMA GEMMs on SM89 and SM120.
 
 const nvptx = @import("std").nvptx;
-const qk_rope = @import("norm").qk_rms_norm_rope;
+const qk_rope = @import("qk_rms_norm_rope");
+const quad_transpose = @import("quad_transpose");
 const hw_base = @import("hw_base");
 const bf16 = hw_base.bf16;
-const warp = hw_base.warp;
-
-/// Transposes four packed BF16x2 words across a 4-lane quad: lane `q` receives word `q` from
-/// each lane `0..3` of the quad, forming one contiguous 16-byte `bf16.Chunk` of 8 columns.
-pub inline fn transposeQuad(words: [4]u32, quad: u32) bf16.Chunk {
-    const upper = quad >= 2;
-    var pairs = words;
-    inline for (0..2) |word| {
-        const sent = if (upper) words[word] else words[word + 2];
-        const got = warp.shuffleXor(sent, 2);
-        if (upper) pairs[word] = got else pairs[word + 2] = got;
-    }
-    const odd = (quad & 1) != 0;
-    inline for (0..2) |pair_idx| {
-        const base = 2 * pair_idx;
-        const sent = if (odd) pairs[base] else pairs[base + 1];
-        const got = warp.shuffleXor(sent, 1);
-        if (odd) pairs[base] = got else pairs[base + 1] = got;
-    }
-    return pairs;
-}
 
 const Scratch = enum { dedicated, pipeline };
 
@@ -45,7 +24,7 @@ inline fn packHeadRow(
             // Match the zero bias added by SM89's regular GEMM store.
             word.* = if (scratch == .dedicated) bf16.pack(lo + 0.0, hi + 0.0) else bf16.pack(lo, hi);
         }
-        chunk.* = transposeQuad(words, quad);
+        chunk.* = quad_transpose.transposeQuad(words, quad);
     }
     return chunks;
 }
