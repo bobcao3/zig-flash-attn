@@ -561,7 +561,41 @@ pub const modules: []const ops.DeviceModule = gemm_bf16_sm80.modules ++ gemm_fp8
 pub const decode_schedule = ops.DeviceImport{ .name = "decode_schedule", .path = "src/kernels/gemm/common/decode_schedule.zig" };
 pub const quad_transpose = ops.DeviceImport{ .name = "quad_transpose", .path = "src/kernels/gemm/common/quad_transpose.zig", .imports = &.{ops.hw} };
 pub const qkv_store = ops.DeviceImport{ .name = "qkv_store", .path = "src/kernels/gemm/common/qkv_store.zig", .imports = &.{ ops.hw, quad_transpose, ops.qk_rms_norm_rope } };
-pub const mma_sync = ops.DeviceImport{ .name = "gemm_mma_sync", .path = "src/kernels/gemm/mma_sync/root.zig", .imports = &.{ ops.hw, ops.hw_fp8, quad_transpose, qkv_store, ops.pointwise, ops.glu } };
+pub const bf16_sm80 = ops.DeviceImport{
+    .name = "gemm_bf16_sm80",
+    .path = "src/kernels/gemm/mma_sync/gemm_bf16_sm80.zig",
+    .imports = &.{ ops.hw, ops.pointwise, ops.glu },
+};
+pub const fp8_sm89 = ops.DeviceImport{
+    .name = "gemm_fp8_sm89",
+    .path = "src/kernels/gemm/mma_sync/gemm_fp8_sm89.zig",
+    .imports = &.{ ops.hw, ops.hw_fp8, quad_transpose, ops.pointwise, ops.glu },
+};
+const decode_sm89 = ops.DeviceImport{
+    .name = "gemm_decode_sm89",
+    .path = "src/kernels/gemm/mma_sync/gemm_decode_sm89.zig",
+    .imports = &.{ ops.hw, ops.hw_fp8, ops.pointwise },
+};
+const few_rows_mxfp8_sm89 = ops.DeviceImport{
+    .name = "few_rows_mxfp8_sm89",
+    .path = "src/kernels/gemm/mma_sync/few_rows_mxfp8_sm89.zig",
+    .imports = &.{ ops.hw, ops.hw_fp8, ops.pointwise },
+};
+pub const fp8_sm89_store_decode = ops.DeviceImport{
+    .name = "gemm_fp8_sm89_store_decode",
+    .path = "src/kernels/gemm/mma_sync/gemm_fp8_sm89_store_decode.zig",
+    .imports = &.{ fp8_sm89, decode_sm89 },
+};
+pub const fp8_sm89_store_few_rows = ops.DeviceImport{
+    .name = "gemm_fp8_sm89_store_few_rows",
+    .path = "src/kernels/gemm/mma_sync/gemm_fp8_sm89_store_few_rows.zig",
+    .imports = &.{ fp8_sm89, few_rows_mxfp8_sm89 },
+};
+pub const fp8_sm89_qkv = ops.DeviceImport{
+    .name = "gemm_fp8_sm89_qkv",
+    .path = "src/kernels/gemm/mma_sync/gemm_fp8_sm89_qkv.zig",
+    .imports = &.{ fp8_sm89, qkv_store },
+};
 pub const wgmma = ops.DeviceImport{ .name = "gemm_wgmma", .path = "src/kernels/gemm/wgmma/root.zig", .imports = &.{ ops.hw, ops.hw_fp8, ops.async_hw, ops.wgmma, decode_schedule, quad_transpose, ops.glu } };
 pub const tcgen05 = ops.DeviceImport{ .name = "gemm_tcgen05", .path = "src/kernels/gemm/tcgen05/root.zig", .imports = &.{ ops.hw, ops.hw_fp8, ops.async_hw, ops.tcgen05, decode_schedule, ops.glu, ops.qk_rms_norm_rope } };
 pub const sm120 = ops.DeviceImport{ .name = "gemm_sm120", .path = "src/kernels/gemm/sm120/root.zig", .imports = &.{ ops.hw, ops.hw_fp8, ops.async_hw, ops.mma120, decode_schedule, quad_transpose, qkv_store, ops.glu } };

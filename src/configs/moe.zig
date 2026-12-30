@@ -223,8 +223,8 @@ pub const moe = struct {
                             .dispatch_tokens_bf16 => pkg.dispatchTokensBf16,
                             .dispatch_tokens_mxfp8 => pkg.dispatchTokensMxfp8,
                             .combine_tokens_bf16 => pkg.combineTokensBf16,
-                            .grouped_gemm_bf16, .grouped_gemm_bf16_gated => pkg.gemm_bf16_sm80.TileBody(if (s.kind == .grouped_gemm_bf16) .store_bf16 else .gated, if (s.kind == .grouped_gemm_bf16) .none else if (s.activation == .swiglu) .silu else .gelu_tanh, bf_tile, true).groupedKernel,
-                            else => pkg.gemm_fp8_sm89.Gemm(.{ .scaling = .mxfp8 }, if (s.kind == .grouped_gemm_mxfp8) .store else .glu, .{ .grouped = true, .glu_activation = s.activation }, mxTile(s.kind)).groupedKernel,
+                            .grouped_gemm_bf16, .grouped_gemm_bf16_gated => pkg.TileBody(if (s.kind == .grouped_gemm_bf16) .store_bf16 else .gated, if (s.kind == .grouped_gemm_bf16) .none else if (s.activation == .swiglu) .silu else .gelu_tanh, bf_tile, true).groupedKernel,
+                            else => pkg.Gemm(.{ .scaling = .mxfp8 }, if (s.kind == .grouped_gemm_mxfp8) .store else .glu, .{ .grouped = true, .glu_activation = s.activation }, mxTile(s.kind)).groupedKernel,
                         };
                     };
                 }
@@ -282,12 +282,21 @@ pub const moe = struct {
             const sm = std.fmt.comptimePrint("sm{d}", .{spec.arch()});
 
             const kernel = ops.KernelSpec{ .Key = spec.Key(), .block = .required, .min_blocks = if (!token and spec.arch() == 89) 1 else null, .KernelAbi = spec.KernelAbi(), .launch = spec.launch() };
+            const pkg = switch (spec.kind) {
+                .dispatch_tokens_bf16, .combine_tokens_bf16, .dispatch_tokens_mxfp8 => ops.DeviceImport{
+                    .name = "moe",
+                    .path = "src/kernels/moe/root.zig",
+                    .imports = &.{ops.hw},
+                },
+                .grouped_gemm_bf16, .grouped_gemm_bf16_gated => gemm_cfg.bf16_sm80,
+                .grouped_gemm_mxfp8, .grouped_gemm_mxfp8_glu_quantize => gemm_cfg.fp8_sm89,
+            };
             list[i] = .{
                 .name = spec.name() ++ "_" ++ sm,
 
                 .arch = spec.arch(),
                 .targets = null,
-                .package = if (token) .{ .name = "moe", .path = "src/kernels/moe/root.zig", .imports = &.{ops.hw} } else gemm_cfg.mma_sync,
+                .package = pkg,
 
                 .kernels = &.{kernel},
             };

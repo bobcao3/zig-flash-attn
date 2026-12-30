@@ -143,9 +143,8 @@ pub fn fewRowsKey(comptime kind: Kind, comptime activation: Activation, comptime
         pub const symbol = fewRowsName(kind, activation, shape);
 
         pub fn Body(comptime pkg: type) type {
-            const impl = pkg.gemm_bf16_sm80;
             return struct {
-                pub const run = impl.Entry(kind, impl.FewRowsGemm(kind, activation, shape)).kernel;
+                pub const run = pkg.Entry(kind, pkg.FewRowsGemm(kind, activation, shape)).kernel;
             };
         }
     };
@@ -183,9 +182,8 @@ pub fn Key(comptime kind: Kind, comptime activation: Activation, comptime tiling
         pub const symbol = kernelName(kind, activation, tiling);
 
         pub fn Body(comptime pkg: type) type {
-            const impl = pkg.gemm_bf16_sm80;
             return struct {
-                pub const run = impl.Entry(kind, impl.Tiled(kind, activation, tiling)).kernel;
+                pub const run = pkg.Entry(kind, pkg.Tiled(kind, activation, tiling)).kernel;
             };
         }
     };
@@ -266,7 +264,7 @@ pub const modules: []const ops.DeviceModule = modules: {
         list[index] = .{
             .name = moduleName(spec),
 
-            .package = gemm.mma_sync,
+            .package = gemm.bf16_sm80,
 
             .arch = 80,
             .kernels = specKernels(spec),

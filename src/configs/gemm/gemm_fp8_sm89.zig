@@ -317,9 +317,8 @@ pub fn mxfp8FewRowsKey(comptime activation: Activation) type {
         pub const symbol = mxfp8FewRowsName(activation);
 
         pub fn Body(comptime pkg: type) type {
-            const impl = pkg.gemm_fp8_sm89;
             return struct {
-                pub const run = impl.FewRowsMxfp8(activation).storeKernel;
+                pub const run = pkg.few_rows.FewRowsMxfp8(activation).storeKernel;
             };
         }
     };
@@ -354,7 +353,7 @@ pub fn gemmKey(
         pub const symbol = gemmName(variant, kind, activation, tiling);
 
         pub fn Body(comptime pkg: type) type {
-            const impl = pkg.gemm_fp8_sm89;
+            const impl = if (@hasDecl(pkg, "gemm")) pkg.gemm else pkg;
             return struct {
                 pub const run = switch (kind) {
                     .store => impl.Gemm(variant, kind, .{ .activation = activation }, tiling).storeKernel,
@@ -417,9 +416,8 @@ pub fn gluKey(
         pub const symbol = gluName(variant, glu_activation, tiling);
 
         pub fn Body(comptime pkg: type) type {
-            const impl = pkg.gemm_fp8_sm89;
             return struct {
-                pub const run = impl.Gemm(variant, .glu, .{ .glu_activation = glu_activation }, tiling).gluKernel;
+                pub const run = pkg.Gemm(variant, .glu, .{ .glu_activation = glu_activation }, tiling).gluKernel;
             };
         }
     };
@@ -459,9 +457,8 @@ pub fn decodeKey(comptime scaling: Scaling, comptime activation: Activation, com
         pub const symbol = decodeName(scaling, activation, max_m);
 
         pub fn Body(comptime pkg: type) type {
-            const impl = pkg.gemm_fp8_sm89;
             return struct {
-                pub const run = impl.decode.Decode(scaling, activation, max_m, decode_k_warps).storeKernel;
+                pub const run = pkg.decode.Decode(scaling, activation, max_m, decode_k_warps).storeKernel;
             };
         }
     };
@@ -475,9 +472,8 @@ pub fn decodeContigKey(comptime scaling: Scaling, comptime activation: Activatio
         pub const symbol = decodeContigName(scaling, activation);
 
         pub fn Body(comptime pkg: type) type {
-            const impl = pkg.gemm_fp8_sm89;
             return struct {
-                pub const run = impl.decode.DecodeContiguous(scaling, activation).storeKernel;
+                pub const run = pkg.decode.DecodeContiguous(scaling, activation).storeKernel;
             };
         }
     };
@@ -491,9 +487,8 @@ pub fn lowRankKey(comptime variant: Variant, comptime tiling: Tiling) type {
         pub const symbol = lowRankName(variant, tiling);
 
         pub fn Body(comptime pkg: type) type {
-            const impl = pkg.gemm_fp8_sm89;
             return struct {
-                pub const run = impl.Gemm(variant, .store, .{}, tiling).lowRankKernel;
+                pub const run = pkg.Gemm(variant, .store, .{}, tiling).lowRankKernel;
             };
         }
     };
@@ -699,6 +694,17 @@ fn specKernels(comptime spec: ModuleSpec) []const ops.KernelSpec {
     return kernels;
 }
 
+fn modulePackage(comptime spec: ModuleSpec) ops.DeviceImport {
+    return switch (spec) {
+        .store => |s| if (s.accumulation == .promoted)
+            (if (s.scaling == .mxfp8) gemm.fp8_sm89_store_few_rows else gemm.fp8_sm89_store_decode)
+        else
+            gemm.fp8_sm89,
+        .qk_rms_norm_rope => gemm.fp8_sm89_qkv,
+        .gated, .low_rank, .fp8_glu_quantize, .mxfp8_glu_quantize => gemm.fp8_sm89,
+    };
+}
+
 pub const modules: []const ops.DeviceModule = modules: {
     @setEvalBranchQuota(4_000_000);
     var list: [module_specs.len]ops.DeviceModule = undefined;
@@ -706,7 +712,7 @@ pub const modules: []const ops.DeviceModule = modules: {
         list[index] = .{
             .name = moduleName(spec),
 
-            .package = gemm.mma_sync,
+            .package = modulePackage(spec),
 
             .arch = 89,
             .targets = moduleTargets(spec),
