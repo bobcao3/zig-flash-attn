@@ -1,4 +1,5 @@
 pub const device = @import("device.zig");
+pub const device_info = @import("device_info");
 pub const driver = @import("driver.zig");
 pub const workspace = @import("workspace.zig");
 pub const profiling = @import("profiling.zig");
@@ -6,5 +7,5 @@ pub const registry = @import("registry.zig");
 pub const bind = @import("bind.zig");
 pub const device_table = @import("device_table.zig");
 pub const tma = @import("tma.zig");
-pub const layout = @import("layout.zig");
+pub const layout = @import("layout");
 pub const context = @import("context.zig");

@@ -7,23 +7,9 @@ pub const selection = struct {
     const swizzled = configs.quantize.quantize_fp8_swizzled;
     const linear = configs.quantize.quantize_fp8_linear;
 
-    pub const Fp8Granularity = enum(i64) {
-        tensorwise = 0,
-        rowwise = 1,
-        block128 = 2,
-        tile128 = 3,
-    };
-
-    pub const ScaleLayout = enum(i64) {
-        linear = 0,
-        swizzled_128x4 = 1,
-    };
-
-    pub const Mxfp8Axis = enum(i64) {
-        row = 0,
-        col = 1,
-        dual = 2,
-    };
+    pub const Fp8Granularity = host.layout.Fp8Granularity;
+    pub const ScaleLayout = host.layout.ScaleLayout;
+    pub const Mxfp8Axis = host.layout.Mxfp8Axis;
 
     pub const Element = swizzled.Element;
     pub const swizzled_threads: u32 = swizzled.threads;

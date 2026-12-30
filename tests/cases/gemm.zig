@@ -3,6 +3,7 @@
 
 const std = @import("std");
 const host = @import("host");
+const tol = @import("tolerance");
 const kc = @import("../kernel_case.zig");
 const ib = @import("../input_builder.zig");
 
@@ -11,30 +12,16 @@ const KernelCase = kc.KernelCase;
 const OutputTolerance = kc.OutputTolerance;
 const gemm_launch = host.ops.gemm;
 
-pub const tol_gemm_bf16: OutputTolerance = .{
-    .default = .{ .atol_rtol = .{ .atol = 5e-2, .rtol = 2e-2 } },
-    .on_split_k = .{ .atol_rtol = .{ .atol = 1e-1, .rtol = 3e-2 } },
-};
+pub const tol_gemm_bf16 = tol.tol_gemm_bf16;
 
 const tol_gemm_f32: OutputTolerance = .{
     .default = .{ .atol_rtol = .{ .atol = 2e-2, .rtol = 1e-2 } },
     .on_split_k = .{ .atol_rtol = .{ .atol = 5e-2, .rtol = 2e-2 } },
 };
 
-pub const tol_gemm_fp8: OutputTolerance = .{
-    .default = .{ .atol_rtol = .{ .atol = 5e-2, .rtol = 2e-2 } },
-    .on_split_k = .{ .atol_rtol = .{ .atol = 1e-1, .rtol = 3e-2 } },
-};
-
-pub const tol_glu_codes: OutputTolerance = .{
-    .default = .{ .atol_rtol = .{ .atol = 4.0, .rtol = 0.20, .max_outlier_fraction = 0.05 } },
-    .on_split_k = .{ .atol_rtol = .{ .atol = 8.0, .rtol = 0.25, .max_outlier_fraction = 0.08 } },
-};
-
-pub const tol_glu_scale_e8m0: OutputTolerance = .{
-    .default = .{ .ulp = .{ .max_ulp = 1 } },
-    .on_split_k = .{ .ulp = .{ .max_ulp = 1 } },
-};
+pub const tol_gemm_fp8 = tol.tol_gemm_fp8;
+pub const tol_glu_codes = tol.tol_glu_codes;
+pub const tol_glu_scale_e8m0 = tol.tol_glu_scale_e8m0;
 
 const tol_glu_scale_f32: OutputTolerance = .{
     .default = .{ .atol_rtol = .{ .atol = 5e-3, .rtol = 5e-2 } },

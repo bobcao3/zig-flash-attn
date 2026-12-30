@@ -8,13 +8,13 @@
 //! - `.atol_rtol`: standard `|got - ref| <= atol + rtol * |ref|` with optional outlier cap.
 
 const std = @import("std");
-const tl = @import("host").layout;
-const kc = @import("cases_index").kc;
+const tl = @import("layout");
+const tol_mod = @import("tolerance");
 const hash_keys = @import("hash_keys.zig");
 
 pub const ElementType = tl.ElementType;
-pub const Tolerance = kc.Tolerance;
-pub const OutputTolerance = kc.OutputTolerance;
+pub const Tolerance = tol_mod.Tolerance;
+pub const OutputTolerance = tol_mod.OutputTolerance;
 
 pub const Heatmap2D = struct {
     width: u32,

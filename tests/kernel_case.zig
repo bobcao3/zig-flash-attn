@@ -1,16 +1,17 @@
 //! Declarative kernel test and benchmark case types derived directly from each op's `Params`.
 
 const std = @import("std");
-const host = @import("host");
-const tl = host.layout;
-const select_quantize = host.ops.quantize.selection;
+const tl = @import("layout");
+const tol = @import("tolerance");
 
 pub const ElementType = tl.ElementType;
 pub const OutputPresence = tl.OutputPresence;
 pub const ParamKind = tl.ParamKind;
-pub const Fp8Granularity = select_quantize.Fp8Granularity;
-pub const ScaleLayout = select_quantize.ScaleLayout;
-pub const Mxfp8Axis = select_quantize.Mxfp8Axis;
+pub const Fp8Granularity = tl.Fp8Granularity;
+pub const ScaleLayout = tl.ScaleLayout;
+pub const Mxfp8Axis = tl.Mxfp8Axis;
+pub const Tolerance = tol.Tolerance;
+pub const OutputTolerance = tol.OutputTolerance;
 
 pub const DynamicBounds = struct {
     min: u64 = 1,
@@ -192,29 +193,6 @@ pub const CallerOutputSpec = struct {
     axes: ?[]const Axis = null,
     last_extent: ?u64 = null,
     is_cpu: bool = false,
-};
-
-pub const Tolerance = union(enum) {
-    bitwise,
-    ulp: struct {
-        max_ulp: u32,
-    },
-    ulp_split: struct {
-        normal_ulp: u32,
-        subnormal_ulp: u32,
-        flush_subnormal_to_zero: bool = false,
-    },
-    atol_rtol: struct {
-        atol: f64,
-        rtol: f64,
-        max_outlier_fraction: f64 = 0.0,
-    },
-};
-
-pub const OutputTolerance = struct {
-    default: Tolerance,
-    on_split_k: ?Tolerance = null,
-    require_finite: bool = true,
 };
 
 fn countNonMutFields(comptime Params: type) usize {

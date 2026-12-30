@@ -1,7 +1,7 @@
 //! Pure-CPU output-layout evaluation, buffer validation, and roofline work-counting
 //! primitives for `BindOp`.
 //!
-//! Imports ONLY `std` and `device_table.zig` -- zero CUDA driver, `dlopen`, or Python
+//! Imports ONLY `std` and `device_info` -- zero `configs`, CUDA driver, `dlopen`, or Python
 //! dependencies.
 //!
 //! - `HostLayoutEvaluator` (`is_symbolic = false`, `Extent = u64`) compiles every arithmetic
@@ -11,9 +11,27 @@
 //!   emit straight-line Python allocators into `python/zigfa/_output_allocators.py`.
 
 const std = @import("std");
-const device_table = @import("device_table.zig");
+const device_info = @import("device_info");
 
-pub const DeviceInfo = device_table.DeviceInfo;
+pub const DeviceInfo = device_info.DeviceInfo;
+
+pub const Fp8Granularity = enum(i64) {
+    tensorwise = 0,
+    rowwise = 1,
+    block128 = 2,
+    tile128 = 3,
+};
+
+pub const ScaleLayout = enum(i64) {
+    linear = 0,
+    swizzled_128x4 = 1,
+};
+
+pub const Mxfp8Axis = enum(i64) {
+    row = 0,
+    col = 1,
+    dual = 2,
+};
 
 pub const kDLCPU: i32 = 1;
 pub const kDLCUDA: i32 = 2;

@@ -9,7 +9,7 @@
 const std = @import("std");
 const dt = @import("device_table.zig");
 const device = @import("device.zig");
-pub const layout = @import("layout.zig");
+pub const layout = @import("layout");
 
 pub const DeviceInfo = layout.DeviceInfo;
 pub const kDLCPU = layout.kDLCPU;

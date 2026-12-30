@@ -11,7 +11,7 @@
 const std = @import("std");
 const device = @import("device.zig");
 const driver = @import("driver.zig");
-const tl = @import("layout.zig");
+const tl = @import("layout");
 
 pub const max_stream_slots = 32;
 pub const required_alignment: u64 = 16;

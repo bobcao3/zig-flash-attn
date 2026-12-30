@@ -3,11 +3,11 @@ const host = @import("host");
 const moe = host.ops.moe;
 const kc = @import("../kernel_case.zig");
 const ib = @import("../input_builder.zig");
-const gemm = @import("gemm.zig");
+const tol = @import("tolerance");
 const fixed = kc.Axis.fixed;
 const exact: kc.OutputTolerance = .{ .default = .bitwise };
-const bf: kc.OutputTolerance = .{ .default = gemm.tol_gemm_bf16.default };
-const mx: kc.OutputTolerance = .{ .default = gemm.tol_gemm_fp8.default };
+const bf: kc.OutputTolerance = .{ .default = tol.tol_gemm_bf16.default };
+const mx: kc.OutputTolerance = .{ .default = tol.tol_gemm_fp8.default };
 const inf = std.math.inf(f64);
 
 fn projection(comptime id: []const u8, comptime p: u32, comptime n: u32, comptime k: u32, comptime offsets: []const u32, comptime dynamic: bool) kc.KernelCase(moe.grouped_gemm_bf16.Params) {
@@ -151,8 +151,8 @@ fn mxCase(comptime glu: bool, comptime tag: []const u8, comptime p: u32, comptim
         } else .{ .a = a.data, .b = gate.data, .a_scale = a.scale, .b_scale = gate.scale, .offsets = offsets },
         .outputs = if (glu) .{ .out = .{ .compare_rows = used }, .scales_out = .{ .compare_rows = used / 128 } } else .{ .out = .{ .last_extent = n, .compare_rows = used } },
         .tolerances = if (glu) .{
-            .out = .{ .default = gemm.tol_glu_codes.default },
-            .scales_out = .{ .default = gemm.tol_glu_scale_e8m0.default, .require_finite = false },
+            .out = .{ .default = tol.tol_glu_codes.default },
+            .scales_out = .{ .default = tol.tol_glu_scale_e8m0.default, .require_finite = false },
         } else .{ .out = mx },
     };
 }
@@ -225,8 +225,8 @@ fn routedProjection(comptime op: []const u8, comptime t: u32) kc.KernelCase(@fie
             .scales_out = .{ .compare_rows = used / 128 },
         } else .{ .out = .{ .last_extent = if (quant) n else null, .compare_rows = used } },
         .tolerances = if (quant and glu) .{
-            .out = .{ .default = gemm.tol_glu_codes.default },
-            .scales_out = .{ .default = gemm.tol_glu_scale_e8m0.default, .require_finite = false },
+            .out = .{ .default = tol.tol_glu_codes.default },
+            .scales_out = .{ .default = tol.tol_glu_scale_e8m0.default, .require_finite = false },
         } else .{ .out = if (quant) mx else bf },
     };
 }

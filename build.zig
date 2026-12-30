@@ -132,7 +132,9 @@ pub fn build(b: *std.Build) void {
     const host_target = b.standardTargetOptions(.{
         .default_target = defaultHostTarget(b.graph.host.result),
     });
-    const host_optimize = b.option(std.lang.Optimize, "host-optimize", "Host library optimization mode") orelse .fast;
+    const host_optimize_opt = b.option(std.lang.Optimize, "host-optimize", "Host library optimization mode");
+    const host_optimize = host_optimize_opt orelse .fast;
+    const test_optimize = host_optimize_opt orelse .debug;
 
     const attn_step = b.step("attn", "Build only the FlashAttention kernels");
     const ops_step = b.step("ops", "Build only the GEMM, norm, quantization, GLU, and elementwise kernels");
@@ -151,7 +153,7 @@ pub fn build(b: *std.Build) void {
     const sol_cubin = buildSolCubin(b, ops_step, optimize, tools, targets);
 
     const native_target = b.graph.host;
-    const host_artifacts = buildHost(b, host_step, host_target, native_target, host_optimize, profiling_mod);
+    const host_artifacts = buildHost(b, host_step, host_target, native_target, host_optimize, test_optimize, profiling_mod);
 
     b.getInstallStep().dependOn(attn_step);
     b.getInstallStep().dependOn(ops_step);
@@ -161,20 +163,42 @@ pub fn build(b: *std.Build) void {
     all_step.dependOn(b.getInstallStep());
 
     // Build test/benchmark tools & Kit.zig TUI integration
-    const kit_dep = b.dependency("kit", .{
+    const kit_dep = b.createNamespace().dependency("kit", .{
         .target = host_target,
         .optimize = host_optimize,
     });
     const kit_mod = kit_dep.module("kit");
+    const kit_test_mod = if (test_optimize == host_optimize)
+        kit_mod
+    else
+        b.createNamespace().dependency("kit", .{
+            .target = host_target,
+            .optimize = test_optimize,
+        }).module("kit");
 
-    const dump_json_exe = buildDumpJson(b, native_target, host_optimize, host_artifacts.native_configs_mod, host_artifacts.native_meta_mod);
-    const report_gen_exe = buildReportGen(b, native_target, host_optimize, host_artifacts.native_configs_mod, host_artifacts.native_meta_mod);
+    const dump_json_exe = buildDumpJson(
+        b,
+        native_target,
+        test_optimize,
+        host_artifacts.native_configs_mod,
+        host_artifacts.native_meta_mod,
+        host_artifacts.native_layouts,
+    );
+    const report_gen_exe = buildReportGen(
+        b,
+        native_target,
+        test_optimize,
+        host_artifacts.native_configs_mod,
+        host_artifacts.native_meta_mod,
+        host_artifacts.native_layouts,
+    );
     const gpu_runner_exe = buildGpuRunner(
         b,
         host_target,
         host_optimize,
         host_artifacts.configs_mod,
         host_artifacts.meta_mod,
+        host_artifacts.layouts,
         host_artifacts.lib,
         kit_mod,
     );
@@ -183,8 +207,26 @@ pub fn build(b: *std.Build) void {
     gpu_runner_step.dependOn(&b.addInstallArtifact(gpu_runner_exe, .{}).step);
 
     // Pure-CPU host unit & multi-arch property tests (zero GPU required)
+    const test_layouts = if (test_optimize == host_optimize)
+        host_artifacts.layouts
+    else
+        createLayoutMods(b, host_target, test_optimize);
+    const test_configs_mod = if (test_optimize == host_optimize)
+        host_artifacts.configs_mod
+    else
+        b.createModule(.{
+            .root_source_file = b.path("src/configs/root.zig"),
+            .target = host_target,
+            .optimize = test_optimize,
+            .imports = &.{.{ .name = "profiling_opts", .module = profiling_mod }},
+        });
+    const test_meta_mod = if (test_optimize == host_optimize)
+        host_artifacts.meta_mod
+    else
+        hostRoot(b, test_configs_mod, test_layouts);
+
     const test_host_step = b.step("test-host", "Run pure-CPU layout, multi-arch workspace bound, and TUI unit tests");
-    buildTestHost(b, test_host_step, host_target, host_optimize, host_artifacts.configs_mod, host_artifacts.meta_mod, kit_mod);
+    buildTestHost(b, test_host_step, host_target, test_optimize, test_configs_mod, test_meta_mod, test_layouts, kit_test_mod, force);
 
     // Local GPU steps (`test`, `test-torch`, `bench`) target only the local GPU SM when `-Dsm`
     // is omitted, while `all`, `ops`, `attn`, and `test-bundle` remain full-matrix.
@@ -638,18 +680,56 @@ fn buildSolCubinLocal(
     return cubin;
 }
 
+const LayoutMods = struct {
+    device_info: *std.Build.Module,
+    layout: *std.Build.Module,
+    tolerance: *std.Build.Module,
+};
+
+fn createLayoutMods(
+    b: *std.Build,
+    target: std.Build.ResolvedTarget,
+    optimize: std.lang.Optimize,
+) LayoutMods {
+    const device_info = b.createModule(.{
+        .root_source_file = b.path("src/host/runtime/device_info.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const layout = b.createModule(.{
+        .root_source_file = b.path("src/host/runtime/layout.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "device_info", .module = device_info }},
+    });
+    const tolerance = b.createModule(.{
+        .root_source_file = b.path("tests/tolerance.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    return .{
+        .device_info = device_info,
+        .layout = layout,
+        .tolerance = tolerance,
+    };
+}
+
 const HostArtifacts = struct {
     lib: *std.Build.Step.Compile,
     configs_mod: *std.Build.Module,
     meta_mod: *std.Build.Module,
+    layouts: LayoutMods,
     native_configs_mod: *std.Build.Module,
     native_meta_mod: *std.Build.Module,
+    native_layouts: LayoutMods,
     allocators_py: std.Build.LazyPath,
 };
 
-fn hostRoot(b: *std.Build, configs: *std.Build.Module) *std.Build.Module {
+fn hostRoot(b: *std.Build, configs: *std.Build.Module, layouts: LayoutMods) *std.Build.Module {
     const runtime = b.createModule(.{ .root_source_file = b.path("src/host/runtime/internal.zig"), .link_libc = true });
     runtime.addImport("configs", configs);
+    runtime.addImport("device_info", layouts.device_info);
+    runtime.addImport("layout", layouts.layout);
     const host = b.createModule(.{ .root_source_file = b.path("src/host/runtime/framework.zig") });
     host.addImport("runtime", runtime);
     host.addImport("configs", configs);
@@ -677,7 +757,7 @@ fn hostRoot(b: *std.Build, configs: *std.Build.Module) *std.Build.Module {
     return root;
 }
 
-fn casesIndex(b: *std.Build, host: *std.Build.Module) *std.Build.Module {
+fn casesIndex(b: *std.Build, host: *std.Build.Module, layouts: LayoutMods) *std.Build.Module {
     const files = b.addWriteFiles();
     var index = std.Io.Writer.Allocating.init(b.allocator);
     for ([_][]const u8{ "kernel_case.zig", "input_builder.zig" }) |n| _ = files.addCopyFile(b.path(b.fmt("tests/{s}", .{n})), n);
@@ -698,6 +778,8 @@ fn casesIndex(b: *std.Build, host: *std.Build.Module) *std.Build.Module {
     const m = b.createModule(.{ .root_source_file = files.add("cases_index.zig", index.written()) });
     m.addImport("host", host);
     m.addImport("configs", host.import_table.get("configs").?);
+    m.addImport("layout", layouts.layout);
+    m.addImport("tolerance", layouts.tolerance);
     return m;
 }
 
@@ -707,15 +789,17 @@ fn buildHost(
     host_target: std.Build.ResolvedTarget,
     native_target: std.Build.ResolvedTarget,
     host_optimize: std.lang.Optimize,
+    test_optimize: std.lang.Optimize,
     profiling_mod: *std.Build.Module,
 ) HostArtifacts {
+    const host_layouts = createLayoutMods(b, host_target, host_optimize);
     const host_configs = b.createModule(.{
         .root_source_file = b.path("src/configs/root.zig"),
         .target = host_target,
         .optimize = host_optimize,
         .imports = &.{.{ .name = "profiling_opts", .module = profiling_mod }},
     });
-    const meta_mod = hostRoot(b, host_configs);
+    const meta_mod = hostRoot(b, host_configs, host_layouts);
     const host_mod = b.createModule(.{ .root_source_file = b.path("src/host/cdylib.zig"), .target = host_target, .optimize = host_optimize, .link_libc = true });
     host_mod.addImport("host", meta_mod);
     host_mod.addImport("runtime", meta_mod.import_table.get("runtime").?);
@@ -727,21 +811,32 @@ fn buildHost(
     step.dependOn(&b.addInstallArtifact(lib, .{}).step);
 
     // Build-time host tools run on the build machine even when cross-compiling libzigfa.so.
-    const native_configs = b.createModule(.{
-        .root_source_file = b.path("src/configs/root.zig"),
-        .target = native_target,
-        .optimize = host_optimize,
-        .imports = &.{.{ .name = "profiling_opts", .module = profiling_mod }},
-    });
-    const native_meta = hostRoot(b, native_configs);
-
+    const native_layouts_debug = createLayoutMods(b, native_target, .debug);
     const native_configs_debug = b.createModule(.{
         .root_source_file = b.path("src/configs/root.zig"),
         .target = native_target,
         .optimize = .debug,
         .imports = &.{.{ .name = "profiling_opts", .module = profiling_mod }},
     });
-    const native_meta_debug = hostRoot(b, native_configs_debug);
+    const native_meta_debug = hostRoot(b, native_configs_debug, native_layouts_debug);
+
+    const native_layouts = if (test_optimize == .debug)
+        native_layouts_debug
+    else
+        createLayoutMods(b, native_target, test_optimize);
+    const native_configs = if (test_optimize == .debug)
+        native_configs_debug
+    else
+        b.createModule(.{
+            .root_source_file = b.path("src/configs/root.zig"),
+            .target = native_target,
+            .optimize = test_optimize,
+            .imports = &.{.{ .name = "profiling_opts", .module = profiling_mod }},
+        });
+    const native_meta = if (test_optimize == .debug)
+        native_meta_debug
+    else
+        hostRoot(b, native_configs, native_layouts);
 
     // Build-time Python allocator codegen: emits python/zigfa/_output_allocators.py
     const gen_exe = b.addExecutable(.{
@@ -766,8 +861,10 @@ fn buildHost(
         .lib = lib,
         .configs_mod = host_configs,
         .meta_mod = meta_mod,
+        .layouts = host_layouts,
         .native_configs_mod = native_configs,
         .native_meta_mod = native_meta,
+        .native_layouts = native_layouts,
         .allocators_py = allocators_py,
     };
 }
@@ -778,6 +875,7 @@ fn buildDumpJson(
     host_optimize: std.lang.Optimize,
     configs_mod: *std.Build.Module,
     meta_mod: *std.Build.Module,
+    layouts: LayoutMods,
 ) *std.Build.Step.Compile {
     return b.addExecutable(.{
         .name = "dump_json",
@@ -788,7 +886,9 @@ fn buildDumpJson(
             .imports = &.{
                 .{ .name = "configs", .module = configs_mod },
                 .{ .name = "host", .module = meta_mod },
-                .{ .name = "cases_index", .module = casesIndex(b, meta_mod) },
+                .{ .name = "cases_index", .module = casesIndex(b, meta_mod, layouts) },
+                .{ .name = "layout", .module = layouts.layout },
+                .{ .name = "tolerance", .module = layouts.tolerance },
             },
         }),
     });
@@ -800,6 +900,7 @@ fn buildReportGen(
     host_optimize: std.lang.Optimize,
     configs_mod: *std.Build.Module,
     meta_mod: *std.Build.Module,
+    layouts: LayoutMods,
 ) *std.Build.Step.Compile {
     return b.addExecutable(.{
         .name = "report_gen",
@@ -811,7 +912,8 @@ fn buildReportGen(
             .imports = &.{
                 .{ .name = "configs", .module = configs_mod },
                 .{ .name = "host", .module = meta_mod },
-                .{ .name = "cases_index", .module = casesIndex(b, meta_mod) },
+                .{ .name = "cases_index", .module = casesIndex(b, meta_mod, layouts) },
+                .{ .name = "layout", .module = layouts.layout },
             },
         }),
     });
@@ -823,6 +925,7 @@ fn buildGpuRunner(
     host_optimize: std.lang.Optimize,
     configs_mod: *std.Build.Module,
     meta_mod: *std.Build.Module,
+    layouts: LayoutMods,
     libzigfa: *std.Build.Step.Compile,
     kit_mod: *std.Build.Module,
 ) *std.Build.Step.Compile {
@@ -834,7 +937,9 @@ fn buildGpuRunner(
         .imports = &.{
             .{ .name = "configs", .module = configs_mod },
             .{ .name = "host", .module = meta_mod },
-            .{ .name = "cases_index", .module = casesIndex(b, meta_mod) },
+            .{ .name = "cases_index", .module = casesIndex(b, meta_mod, layouts) },
+            .{ .name = "layout", .module = layouts.layout },
+            .{ .name = "tolerance", .module = layouts.tolerance },
             .{ .name = "kit", .module = kit_mod },
         },
     });
@@ -850,15 +955,17 @@ fn buildTestHost(
     b: *std.Build,
     step: *std.Build.Step,
     host_target: std.Build.ResolvedTarget,
-    host_optimize: std.lang.Optimize,
+    test_optimize: std.lang.Optimize,
     configs_mod: *std.Build.Module,
     meta_mod: *std.Build.Module,
+    layouts: LayoutMods,
     kit_mod: *std.Build.Module,
+    force: bool,
 ) void {
     const hw_base = b.createModule(.{
         .root_source_file = b.path("src/hw/base/root.zig"),
         .target = host_target,
-        .optimize = host_optimize,
+        .optimize = test_optimize,
         .imports = &.{.{ .name = "configs", .module = configs_mod }},
     });
     // Zig only discovers tests in the root module. Stage the same family
@@ -870,38 +977,42 @@ fn buildTestHost(
         index.writer.print("pub const {s} = @import(\"{s}\");\n", .{ family.name, family.host_source["src/host/".len..] }) catch @panic("OOM");
     }
     index.writer.writeAll("test { const ops_index=@This(); @import(\"std\").testing.refAllDecls(ops_index); }\n") catch @panic("OOM");
-    const tests = b.createModule(.{ .root_source_file = test_files.add("ops_index.zig", index.written()), .target = host_target, .optimize = host_optimize, .link_libc = true });
+    const tests = b.createModule(.{ .root_source_file = test_files.add("ops_index.zig", index.written()), .target = host_target, .optimize = test_optimize, .link_libc = true });
     tests.addImport("host", meta_mod.import_table.get("framework").?);
     tests.addImport("configs", configs_mod);
     const families = meta_mod.import_table.get("ops_index").?;
     inline for (catalog.families) |family| tests.addImport(family.name, families.import_table.get(family.name).?);
     const family_tests = b.addTest(.{ .name = "operator_tests", .root_module = tests });
-    step.dependOn(&b.addRunArtifact(family_tests).step);
+    const run_family_tests = b.addRunArtifact(family_tests);
+    if (force) run_family_tests.has_side_effects = true;
+    step.dependOn(&run_family_tests.step);
     const host_tests = b.addTest(.{
         .name = "host_tests",
         .root_module = b.createModule(.{
             .root_source_file = b.path("tests/host_tests.zig"),
             .target = host_target,
-            .optimize = host_optimize,
+            .optimize = test_optimize,
             .link_libc = true,
             .imports = &.{
                 .{ .name = "configs", .module = configs_mod },
                 .{ .name = "hw_base", .module = hw_base },
-                .{ .name = "segments", .module = b.createModule(.{ .root_source_file = b.path("src/kernels/gemm/mma_sync/segments.zig"), .target = host_target, .optimize = host_optimize }) },
+                .{ .name = "segments", .module = b.createModule(.{ .root_source_file = b.path("src/kernels/gemm/mma_sync/segments.zig"), .target = host_target, .optimize = test_optimize }) },
                 .{ .name = "mbarrier", .module = b.createModule(.{
                     .root_source_file = b.path("src/hw/async/mbarrier.zig"),
                     .target = host_target,
-                    .optimize = host_optimize,
+                    .optimize = test_optimize,
                     .imports = &.{.{ .name = "hw_base", .module = hw_base }},
                 }) },
                 .{ .name = "host", .module = meta_mod },
-                .{ .name = "cases_index", .module = casesIndex(b, meta_mod) },
+                .{ .name = "cases_index", .module = casesIndex(b, meta_mod, layouts) },
+                .{ .name = "layout", .module = layouts.layout },
+                .{ .name = "tolerance", .module = layouts.tolerance },
             },
         }),
     });
     negativeTests(b, step, host_target, configs_mod, meta_mod.import_table.get("framework").?);
     const run_host_tests = b.addRunArtifact(host_tests);
-    run_host_tests.has_side_effects = true;
+    if (force) run_host_tests.has_side_effects = true;
     step.dependOn(&run_host_tests.step);
 
     const sol_tests = b.addTest(.{
@@ -909,60 +1020,63 @@ fn buildTestHost(
         .root_module = b.createModule(.{
             .root_source_file = b.path("tests/sol_bench.zig"),
             .target = host_target,
-            .optimize = host_optimize,
+            .optimize = test_optimize,
             .link_libc = true,
             .imports = &.{
-                .{ .name = "configs", .module = configs_mod },
-                .{ .name = "host", .module = meta_mod },
-                .{ .name = "cases_index", .module = casesIndex(b, meta_mod) },
+                .{ .name = "layout", .module = layouts.layout },
             },
         }),
     });
-    step.dependOn(&b.addRunArtifact(sol_tests).step);
+    const run_sol_tests = b.addRunArtifact(sol_tests);
+    if (force) run_sol_tests.has_side_effects = true;
+    step.dependOn(&run_sol_tests.step);
 
     const tui_tests = b.addTest(.{
         .name = "tui_report_tests",
         .root_module = b.createModule(.{
             .root_source_file = b.path("tests/tui_report.zig"),
             .target = host_target,
-            .optimize = host_optimize,
+            .optimize = test_optimize,
             .link_libc = true,
             .imports = &.{
-                .{ .name = "configs", .module = configs_mod },
-                .{ .name = "host", .module = meta_mod },
-                .{ .name = "cases_index", .module = casesIndex(b, meta_mod) },
+                .{ .name = "layout", .module = layouts.layout },
+                .{ .name = "tolerance", .module = layouts.tolerance },
                 .{ .name = "kit", .module = kit_mod },
             },
         }),
     });
-    step.dependOn(&b.addRunArtifact(tui_tests).step);
+    const run_tui_tests = b.addRunArtifact(tui_tests);
+    if (force) run_tui_tests.has_side_effects = true;
+    step.dependOn(&run_tui_tests.step);
 
     const report_gen_tests = b.addTest(.{
         .name = "report_gen_tests",
         .root_module = b.createModule(.{
-            .root_source_file = b.path("tests/report_gen.zig"),
+            .root_source_file = b.path("tests/report_gen_core.zig"),
             .target = host_target,
-            .optimize = host_optimize,
+            .optimize = test_optimize,
             .link_libc = true,
             .imports = &.{
-                .{ .name = "configs", .module = configs_mod },
-                .{ .name = "host", .module = meta_mod },
-                .{ .name = "cases_index", .module = casesIndex(b, meta_mod) },
+                .{ .name = "layout", .module = layouts.layout },
             },
         }),
     });
-    step.dependOn(&b.addRunArtifact(report_gen_tests).step);
+    const run_report_gen_tests = b.addRunArtifact(report_gen_tests);
+    if (force) run_report_gen_tests.has_side_effects = true;
+    step.dependOn(&run_report_gen_tests.step);
 
     const cupti_timer_tests = b.addTest(.{
         .name = "cupti_timer_tests",
         .root_module = b.createModule(.{
             .root_source_file = b.path("tests/cupti_timer.zig"),
             .target = host_target,
-            .optimize = host_optimize,
+            .optimize = test_optimize,
             .link_libc = true,
         }),
     });
-    step.dependOn(&b.addRunArtifact(cupti_timer_tests).step);
+    const run_cupti_tests = b.addRunArtifact(cupti_timer_tests);
+    if (force) run_cupti_tests.has_side_effects = true;
+    step.dependOn(&run_cupti_tests.step);
 }
 
 /// Mixed-architecture bundles include a separate ELF image for each target.
@@ -1323,31 +1437,174 @@ fn addOpsModule(
 }
 
 fn negativeTests(b: *std.Build, step: *std.Build.Step, target: std.Build.ResolvedTarget, configs: *std.Build.Module, host: *std.Build.Module) void {
-    const preamble =
-        \\const cfg=@import("configs");
-        \\const host=@import("host");
-        \\const dm=cfg.device_module;
-        \\const original=cfg.elementwise.modules[0];
-        \\const kernel=original.kernels[0];
-        \\comptime {
-        \\ @setEvalBranchQuota(4000000);
-    ;
-    const examples = [_]struct { []const u8, []const u8 }{
-        .{ "_=dm.slot(struct{});", "absent specialization key" },
-        .{ "var m=original;m.kernels=&.{kernel,kernel};dm.validate(&.{m});", "duplicate specialization key" },
-        .{ "var m=original;var copy=kernel;copy.Key=struct{pub const symbol=kernel.Key.symbol;};m.kernels=&.{kernel,copy};dm.validate(&.{m});", "duplicate kernel symbol" },
-        .{ "var m=original;m.name=\"oversized\";m.kernels=&@as([17]dm.KernelSpec,@splat(kernel));dm.validate(&.{m});", "more than 16 kernels in module oversized" },
-        .{ "cfg.kernel_abi.validate(struct{activation:u32});", "runtime specialization field: activation" },
-        .{ "_=cfg.catalog.operator(struct{},cfg.catalog.operators[0].name);", "missing operator axpby" },
-        .{ "_= @import(\"../runtime/driver.zig\");", "outside module path" },
-        .{ "const ctx:host.Context=undefined;_ = ctx.launch(dm.slot(cfg.elementwise.axpby.Key(.bf16)),undefined,@as(cfg.kernel_abi.HostArgs(cfg.elementwise.Randn(f32)),undefined)) catch unreachable;", "[0..8],&.{ u64, u64, u32, u32, u32, u32, f32, f32 }[0..8])'" },
-        .{ "cfg.kernel_abi.validate(struct{x:*const u32});", "kernel ABI pointer must be many-item ([*]T): x" },
+    const kernel_abi_mod = b.createModule(.{
+        .root_source_file = b.path("src/configs/kernel_abi.zig"),
+        .target = target,
+    });
+    const catalog_mod = b.createModule(.{
+        .root_source_file = b.path("src/configs/catalog.zig"),
+        .target = target,
+        .imports = &.{.{ .name = "profiling_opts", .module = configs.import_table.get("profiling_opts").? }},
+    });
+    const GuardKind = enum { configs_only, configs_and_host, kernel_abi_only, catalog_only, isolated };
+    const Guard = struct {
+        kind: GuardKind,
+        source: []const u8,
+        expected: []const u8,
+    };
+    const guards = [_]Guard{
+        .{
+            .kind = .configs_only,
+            .source =
+            \\const dm = @import("configs").device_module;
+            \\comptime {
+            \\    @setEvalBranchQuota(4000000);
+            \\    _ = dm.slot(struct {});
+            \\}
+            \\
+            ,
+            .expected = "absent specialization key",
+        },
+        .{
+            .kind = .configs_only,
+            .source =
+            \\const cfg = @import("configs");
+            \\const dm = cfg.device_module;
+            \\const original = cfg.elementwise.modules[0];
+            \\const kernel = original.kernels[0];
+            \\comptime {
+            \\    @setEvalBranchQuota(4000000);
+            \\    var m = original;
+            \\    m.kernels = &.{ kernel, kernel };
+            \\    dm.validate(&.{m});
+            \\}
+            \\
+            ,
+            .expected = "duplicate specialization key",
+        },
+        .{
+            .kind = .configs_only,
+            .source =
+            \\const cfg = @import("configs");
+            \\const dm = cfg.device_module;
+            \\const original = cfg.elementwise.modules[0];
+            \\const kernel = original.kernels[0];
+            \\comptime {
+            \\    @setEvalBranchQuota(4000000);
+            \\    var m = original;
+            \\    var copy = kernel;
+            \\    copy.Key = struct {
+            \\        pub const symbol = kernel.Key.symbol;
+            \\    };
+            \\    m.kernels = &.{ kernel, copy };
+            \\    dm.validate(&.{m});
+            \\}
+            \\
+            ,
+            .expected = "duplicate kernel symbol",
+        },
+        .{
+            .kind = .configs_only,
+            .source =
+            \\const cfg = @import("configs");
+            \\const dm = cfg.device_module;
+            \\const original = cfg.elementwise.modules[0];
+            \\const kernel = original.kernels[0];
+            \\comptime {
+            \\    @setEvalBranchQuota(4000000);
+            \\    var m = original;
+            \\    m.name = "oversized";
+            \\    m.kernels = &@as([17]dm.KernelSpec, @splat(kernel));
+            \\    dm.validate(&.{m});
+            \\}
+            \\
+            ,
+            .expected = "more than 16 kernels in module oversized",
+        },
+        .{
+            .kind = .kernel_abi_only,
+            .source =
+            \\const kernel_abi = @import("kernel_abi");
+            \\comptime {
+            \\    kernel_abi.validate(struct { activation: u32 });
+            \\}
+            \\
+            ,
+            .expected = "runtime specialization field: activation",
+        },
+        .{
+            .kind = .catalog_only,
+            .source =
+            \\const catalog = @import("catalog");
+            \\comptime {
+            \\    _ = catalog.operator(struct {}, catalog.operators[0].name);
+            \\}
+            \\
+            ,
+            .expected = "missing operator axpby",
+        },
+        .{
+            .kind = .isolated,
+            .source =
+            \\comptime {
+            \\    _ = @import("../runtime/driver.zig");
+            \\}
+            \\
+            ,
+            .expected = "outside module path",
+        },
+        .{
+            .kind = .configs_and_host,
+            .source =
+            \\const cfg = @import("configs");
+            \\const host = @import("host");
+            \\const dm = cfg.device_module;
+            \\comptime {
+            \\    @setEvalBranchQuota(4000000);
+            \\    const ctx: host.Context = undefined;
+            \\    _ = ctx.launch(dm.slot(cfg.elementwise.axpby.Key(.bf16)), undefined, @as(cfg.kernel_abi.HostArgs(cfg.elementwise.Randn(f32)), undefined)) catch unreachable;
+            \\}
+            \\
+            ,
+            .expected = "[0..8],&.{ u64, u64, u32, u32, u32, u32, f32, f32 }[0..8])'",
+        },
+        .{
+            .kind = .kernel_abi_only,
+            .source =
+            \\const kernel_abi = @import("kernel_abi");
+            \\comptime {
+            \\    kernel_abi.validate(struct { x: *const u32 });
+            \\}
+            \\
+            ,
+            .expected = "kernel ABI pointer must be many-item ([*]T): x",
+        },
     };
     const files = b.addWriteFiles();
-    for (examples, 0..) |example, i| {
-        const file = files.add(b.fmt("ops/invalid{d}.zig", .{i}), b.fmt("{s}\n{s}\n}}\n", .{ preamble, example[0] }));
-        const check = b.addObject(.{ .name = b.fmt("invalid{d}", .{i}), .root_module = b.createModule(.{ .root_source_file = file, .target = target, .imports = &.{ .{ .name = "configs", .module = configs }, .{ .name = "host", .module = host } } }) });
-        check.expect_errors = .{ .contains = example[1] };
+    for (guards, 0..) |guard, i| {
+        const file = if (guard.kind == .isolated) blk: {
+            const isolated_files = b.addWriteFiles();
+            break :blk isolated_files.add(b.fmt("ops/invalid{d}.zig", .{i}), guard.source);
+        } else files.add(b.fmt("ops/invalid{d}.zig", .{i}), guard.source);
+        const imports: []const std.Build.Module.Import = switch (guard.kind) {
+            .configs_only => &.{.{ .name = "configs", .module = configs }},
+            .configs_and_host => &.{
+                .{ .name = "configs", .module = configs },
+                .{ .name = "host", .module = host },
+            },
+            .kernel_abi_only => &.{.{ .name = "kernel_abi", .module = kernel_abi_mod }},
+            .catalog_only => &.{.{ .name = "catalog", .module = catalog_mod }},
+            .isolated => &.{},
+        };
+        const check = b.addObject(.{
+            .name = b.fmt("invalid{d}", .{i}),
+            .root_module = b.createModule(.{
+                .root_source_file = file,
+                .target = target,
+                .imports = imports,
+            }),
+        });
+        check.expect_errors = .{ .contains = guard.expected };
         step.dependOn(&check.step);
     }
 }
