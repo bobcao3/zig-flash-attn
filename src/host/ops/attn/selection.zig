@@ -601,7 +601,8 @@ pub fn selectAttnBwd(
     if (regular_info.head_split != 0 and regular_info.cluster_ctas != 0 and
         headSplitPays(dev, regular_info, facts, window))
     {
-        return regular_idx;
+        const regular_ws = computeBwdWorkspace(dev, regular_info, facts, window, max_workspace_bytes);
+        if (regular_ws.total_bytes <= max_workspace_bytes) return regular_idx;
     }
 
     for (dt.attn_modules, 0..) |m, i| {
@@ -609,12 +610,18 @@ pub fn selectAttnBwd(
         if (!serves(m.launch, facts)) continue;
         if (!accepts(dev, m.launch, facts, Window.unbounded)) continue;
         if (m.launch.head_split != 0 and !headSplitPays(dev, m.launch, facts, window)) continue;
-        if (max_workspace_bytes < std.math.maxInt(u64) and (m.launch.scheduler_metadata != 0 or m.launch.head_split != 0)) {
-            const ws = computeBwdWorkspace(dev, m.launch, facts, window, max_workspace_bytes);
-            if (ws.total_bytes > max_workspace_bytes) continue;
-            if (m.launch.head_split != 0 and m.launch.cluster_ctas <= 1 and !ws.use_dkv_accum) continue;
+        const ws = computeBwdWorkspace(dev, m.launch, facts, window, max_workspace_bytes);
+        if (ws.total_bytes > max_workspace_bytes) continue;
+        if (max_workspace_bytes < std.math.maxInt(u64) and
+            m.launch.head_split != 0 and m.launch.cluster_ctas <= 1 and !ws.use_dkv_accum)
+        {
+            continue;
         }
         return @intCast(i);
+    }
+    const regular_ws = computeBwdWorkspace(dev, regular_info, facts, window, max_workspace_bytes);
+    if (regular_ws.total_bytes > max_workspace_bytes) {
+        return if (max_workspace_bytes == 0) error.WorkspaceRequired else error.WorkspaceTooSmall;
     }
     return regular_idx;
 }

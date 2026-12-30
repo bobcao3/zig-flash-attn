@@ -423,7 +423,7 @@ pub fn selectGemmSm80(
     n: u32,
     k: u32,
     max_workspace_bytes: u64,
-) GemmSm80Plan {
+) !GemmSm80Plan {
     return selectGemmSm80Core(dev, kind, activation, m, n, k, true, max_workspace_bytes);
 }
 
@@ -436,14 +436,16 @@ fn selectGemmSm80Core(
     k: u32,
     allow_n_tail: bool,
     max_workspace_bytes: u64,
-) GemmSm80Plan {
+) !GemmSm80Plan {
     const has_pdl = if (dev.smGen()) |g| g.resources().has_pdl else false;
     if (m <= 32) {
         const kern = sm80FewRowsKernel(kind, activation, m);
         const kl = kern.launchMeta();
+        if (kl.shared_bytes > dev.max_shared_mem_per_sm) return error.UnsupportedArch;
         // A gated projection computes both the gate and up weights per CTA.
         const columns = if (kind == .gated) kl.tile_n / 2 else kl.tile_n;
         const tiles_n = dt.ceilDiv(n, columns);
+        const gx = try dt.toGridDim(@max(@as(u64, 1), tiles_n));
         std.debug.assert(@as(u64, tiles_n) * columns >= n);
         return .{
             .kernel = kern,
@@ -459,7 +461,7 @@ fn selectGemmSm80Core(
             .panel = 1,
             .by_columns = 0,
             .launch = .{
-                .grid = .{ @max(1, tiles_n), 1, 1 },
+                .grid = .{ gx, 1, 1 },
                 .block = .{ kl.threads, 1, 1 },
                 .shared_bytes = kl.shared_bytes,
                 .pdl = has_pdl,
@@ -472,6 +474,8 @@ fn selectGemmSm80Core(
 
     const candidates = sm80Candidates(kind, activation);
 
+    var found = false;
+    var saw_smem_fit = false;
     var best_tile = candidates[candidates.len - 1];
     var best_splits: u32 = 1;
     var best_dp_tiles: u32 = 0;
@@ -482,13 +486,12 @@ fn selectGemmSm80Core(
     const sms = @max(@as(u32, 1), dev.sm_count);
 
     for (candidates) |t| {
+        if (t.shared_bytes > dev.max_shared_mem_per_sm) continue;
+        saw_smem_fit = true;
         const block_cols = if (kind == .gated) t.tile_n / 2 else t.tile_n;
         const tm = dt.ceilDiv(m, t.tile_m);
         const tn = dt.ceilDiv(n, block_cols);
-        const tiles64 = @as(u64, tm) * tn;
-        if (tiles64 > std.math.maxInt(u32)) continue;
-        const tiles: u32 = @intCast(tiles64);
-        if (t.shared_bytes > dev.max_shared_mem_per_sm) continue;
+        const tiles = dt.toGridDim(@as(u64, tm) * tn) catch continue;
         // Allow 192x192 whenever it fills >= 1 wave (or can serve as a 1-wave N-split body).
         if (t.tile_m == 192 and t.tile_n == 192) {
             if (tiles < sms) continue;
@@ -501,11 +504,9 @@ fn selectGemmSm80Core(
 
         for ([_]u32{ 1, 2, 4, 8 }) |sp| {
             if (sp > 1 and k_steps / sp < 8) continue;
-            const total_ctas64 = @as(u64, tiles) * sp;
-            if (total_ctas64 > std.math.maxInt(u32)) continue;
-            const total_ctas: u32 = @intCast(total_ctas64);
+            const total_ctas = dt.toGridDim(@as(u64, tiles) * sp) catch continue;
             const waves = dt.ceilDiv(total_ctas, sms);
-            const per_cta_k: f64 = @floatFromInt(dt.ceilDiv(k_steps, sp) * t.tile_k);
+            const per_cta_k: f64 = @floatFromInt(@as(u64, dt.ceilDiv(k_steps, sp)) * t.tile_k);
             // Split-K adds FP32 partial store + load + atomic sync per split, heavily penalized if exceeding L2.
             const partials_bytes: u64 = if (sp > 1) @as(u64, tiles) * sp * t.tile_m * t.tile_n * 4 else 0;
             if (sp > 1) {
@@ -519,6 +520,7 @@ fn selectGemmSm80Core(
                 0.0;
             const cost = @as(f64, @floatFromInt(waves)) * tile_area * per_cta_k * reuse_factor + split_overhead;
             if (cost < best_cost) {
+                found = true;
                 best_cost = cost;
                 best_tile = t;
                 best_splits = sp;
@@ -543,6 +545,7 @@ fn selectGemmSm80Core(
                 const sk_overhead_macs: f64 = if (sk_partials > dev.l2_cache_bytes) 1800.0 else 1200.0;
                 const cost = tile_area * eff_k * reuse_factor + tile_area * sk_overhead_macs;
                 if (cost < best_cost) {
+                    found = true;
                     best_cost = cost;
                     best_tile = t;
                     best_splits = 1;
@@ -571,7 +574,7 @@ fn selectGemmSm80Core(
                 const body_tiles = tm * body_tn;
                 const body_waves = dt.ceilDiv(body_tiles, sms);
                 if (body_waves >= dt.ceilDiv(tiles, sms)) continue;
-                const tp = selectGemmSm80Core(dev, .store_bf16, activation, m, rem_n, k, false, 0);
+                const tp = selectGemmSm80Core(dev, .store_bf16, activation, m, rem_n, k, false, 0) catch continue;
                 if (tp.splits != 1 or tp.dp_tiles != tp.tiles_m * tp.tiles_n) continue;
                 const tail_waves = dt.ceilDiv(tp.tiles_m * tp.tiles_n, sms);
                 const tail_area: f64 = @floatFromInt(@as(u64, tp.tile_m) * @as(u64, tp.tile_n));
@@ -583,6 +586,7 @@ fn selectGemmSm80Core(
                 const launch_cost = tile_area * 120.0;
                 const cost = body_cost + tail_cost + launch_cost;
                 if (cost < best_cost) {
+                    found = true;
                     best_cost = cost;
                     best_tile = t;
                     best_splits = 1;
@@ -596,16 +600,18 @@ fn selectGemmSm80Core(
         }
     }
 
+    if (!found) return if (!saw_smem_fit) error.UnsupportedArch else error.GridDimOverflow;
+
     const block_cols = if (kind == .gated) best_tile.tile_n / 2 else best_tile.tile_n;
     const tiles_m = dt.ceilDiv(m, best_tile.tile_m);
     const tiles_n = if (best_body_tn > 0) best_body_tn else dt.ceilDiv(n, block_cols);
-    const tiles = tiles_m *| tiles_n;
+    const tiles = try dt.toGridDim(@as(u64, tiles_m) * tiles_n);
     const raster = chooseRaster(dev.l2_cache_bytes, sms, tiles_m, tiles_n, best_tile.tile_m, best_tile.tile_n, k, 2, 3, 5, 64);
 
     var partials_bytes: u64 = 0;
     var counters_offset: u64 = 0;
     var total_ws: u64 = 0;
-    var grid_x: u32 = @max(1, tiles *| best_splits);
+    var grid_x: u32 = try dt.toGridDim(@max(@as(u64, 1), @as(u64, tiles) * best_splits));
     if (best_splits > 1) {
         partials_bytes = @as(u64, tiles) * best_splits * best_tile.tile_m * best_tile.tile_n * 4;
         counters_offset = dt.alignUp(partials_bytes, 16);
@@ -654,8 +660,8 @@ fn selectGemmSm80Core(
     };
 }
 
-pub fn gemmWorkspaceBytes(dev: dt.DeviceInfo, kind: GemmKind, m: u32, n: u32, k: u32, max_workspace_bytes: u64) u64 {
-    return selectGemmSm80(dev, kind, .none, m, n, k, max_workspace_bytes).total_workspace_bytes;
+pub fn gemmWorkspaceBytes(dev: dt.DeviceInfo, kind: GemmKind, m: u32, n: u32, k: u32, max_workspace_bytes: u64) !u64 {
+    return (try selectGemmSm80(dev, kind, .none, m, n, k, max_workspace_bytes)).total_workspace_bytes;
 }
 
 const Sm89Tile = struct {
@@ -1593,6 +1599,7 @@ pub fn selectGemmFp8(
                         const gain = (1.0 - 1.0 / @as(f64, @floatFromInt(sp))) / @as(f64, @floatFromInt(dt.ceilDiv(tiles, slots)));
                         if (gain < 0.06) break;
                         const clusters = @max(@as(u32, 1), @min(whole + tail * sp, slots));
+                        const ctas = try dt.toGridDim(@as(u64, 2) * clusters);
                         const raster = chooseRaster(dev.l2_cache_bytes, slots, pairs_m, tiles_n, 2 * skl.tile_m, skl.tile_n, k, 1, 3, 4, 128);
                         return .{
                             .path = .sm90_split,
@@ -1601,14 +1608,14 @@ pub fn selectGemmFp8(
                             .tile_m = skl.tile_m,
                             .tile_n = skl.tile_n,
                             .tile_k = skl.tile_k,
-                            .ctas = 2 * clusters,
+                            .ctas = ctas,
                             .whole = whole,
                             .splits = sp,
                             .bands = pairs_m,
                             .panel = raster.panel,
                             .by_columns = raster.by_columns,
                             .launch = .{
-                                .grid = .{ 2 * clusters, 1, 1 },
+                                .grid = .{ ctas, 1, 1 },
                                 .block = .{ skl.threads, 1, 1 },
                                 .cluster = .{ 2, 1, 1 },
                                 .shared_bytes = skl.shared_bytes,
@@ -1623,6 +1630,7 @@ pub fn selectGemmFp8(
             }
 
             const clusters = @max(@as(u32, 1), @min(tiles, slots));
+            const ctas = try dt.toGridDim(@as(u64, 2) * clusters);
             const raster = chooseRaster(dev.l2_cache_bytes, slots, pairs_m, tiles_n, 2 * base_kl.tile_m, base_kl.tile_n, k, 1, 3, 4, 128);
             return .{
                 .path = .sm90_tiled,
@@ -1631,12 +1639,12 @@ pub fn selectGemmFp8(
                 .tile_m = base_kl.tile_m,
                 .tile_n = base_kl.tile_n,
                 .tile_k = base_kl.tile_k,
-                .ctas = 2 * clusters,
+                .ctas = ctas,
                 .bands = pairs_m,
                 .panel = raster.panel,
                 .by_columns = raster.by_columns,
                 .launch = .{
-                    .grid = .{ 2 * clusters, 1, 1 },
+                    .grid = .{ ctas, 1, 1 },
                     .block = .{ base_kl.threads, 1, 1 },
                     .cluster = .{ 2, 1, 1 },
                     .shared_bytes = base_kl.shared_bytes,
@@ -1669,6 +1677,7 @@ pub fn selectGemmFp8(
                 @max(@as(u32, 1), total_tiles)
             else
                 @max(@as(u32, 1), @min(total_tiles, slots));
+            const ctas = try dt.toGridDim(@as(u64, 2) * clusters);
             const raster = chooseRaster(dev.l2_cache_bytes, slots, tiles_m, tiles_n, 256, 256, k, 1, 3, 4, 128);
             return .{
                 .path = .sm100_tiled,
@@ -1677,14 +1686,14 @@ pub fn selectGemmFp8(
                 .tile_m = 256,
                 .tile_n = 256,
                 .tile_k = 128,
-                .ctas = 2 * clusters,
+                .ctas = ctas,
                 .bands = tiles_m,
                 .panel = raster.panel,
                 .by_columns = raster.by_columns,
                 .transpose_a = transpose_a,
                 .has_low_rank = has_low_rank,
                 .launch = .{
-                    .grid = .{ 2 * clusters, 1, 1 },
+                    .grid = .{ ctas, 1, 1 },
                     .block = .{ kl.threads, 1, 1 },
                     .cluster = .{ 2, 1, 1 },
                     .shared_bytes = kl.shared_bytes,

@@ -8,22 +8,10 @@ const requireWorkspaceSlice = @import("root.zig").requireWorkspaceSlice;
 const validateOptionalBiasResidual = @import("root.zig").validateOptionalBiasResidual;
 const prodLeadingDims = @import("root.zig").prodLeadingDims;
 const lastDim = @import("root.zig").lastDim;
-const rowStrideElems = @import("root.zig").rowStrideElems;
+const checkedFlattenedRowStride = @import("root.zig").checkedFlattenedRowStride;
+const checkedProdLeadingDims = @import("root.zig").checkedProdLeadingDims;
+const checkedLastDim = @import("root.zig").checkedLastDim;
 const offset = @import("root.zig").offset;
-const residualStride = @import("root.zig").residualStride;
-
-fn hasPackedLeadingDims(dl: *const host.DLTensor) bool {
-    if (dl.ndim <= 2) return true;
-    const ndim: usize = @intCast(dl.ndim);
-    var expected = dl.stride(ndim - 2);
-    var i: usize = ndim - 2;
-    while (i > 0) {
-        i -= 1;
-        expected = std.math.mul(u64, expected, dl.dim(i + 1)) catch return false;
-        if (dl.dim(i) > 1 and dl.stride(i) != expected) return false;
-    }
-    return true;
-}
 
 pub const GemmBf16Params = struct {
     a: host.Tensor,
@@ -52,7 +40,7 @@ pub const gemm_bf16 = struct {
         k: u32,
         budget: u64,
     };
-    fn select(dev: dt.DeviceInfo, req: Request) selection.GemmSm80Plan {
+    fn select(dev: dt.DeviceInfo, req: Request) !selection.GemmSm80Plan {
         return selection.selectGemmSm80(dev, req.kind, req.activation, req.m, req.n, req.k, req.budget);
     }
     pub const Workspace = struct {
@@ -67,14 +55,14 @@ pub const gemm_bf16 = struct {
                 .store_f32
             else
                 .store_bf16;
-            return select(dev, .{
+            return (try select(dev, .{
                 .kind = kind,
                 .activation = .none,
                 .m = @intCast(w.m),
                 .n = @intCast(w.n),
                 .k = @intCast(w.k),
                 .budget = std.math.maxInt(u64),
-            }).total_workspace_bytes;
+            })).total_workspace_bytes;
         }
 
         pub fn boundBytes(eval: anytype, w: anytype) @TypeOf(eval.*).Extent {
@@ -136,20 +124,22 @@ pub const gemm_bf16 = struct {
         };
     }
 
-    pub fn workCounts(p: Params) host.WorkCounts {
-        const m = host.layout.leadingAxisProductDL(p.a.dl);
-        const k = host.layout.lastAxisDL(p.a.dl);
-        const n = host.layout.lastAxisDL(p.out.dl);
+    pub fn workCounts(p: Params) !host.WorkCounts {
+        if (p.a.dl.ndim < 2 or p.b.dl.ndim != 2 or p.out.dl.ndim < 2) return error.InvalidRank;
+        const m = try host.layout.checkedLeadingAxisProductDL(p.a.dl);
+        const k = try host.layout.checkedLastAxisDL(p.a.dl);
+        const n = try host.layout.checkedLastAxisDL(p.out.dl);
         const factor: u64 = if (p.b_up != null) 4 else 2;
-        const read_bytes = p.a.dl.nbytes() + p.b.dl.nbytes() +
-            host.layout.optionalBytesDL(p.b_up) +
-            host.layout.optionalBytesDL(p.bias) +
-            host.layout.optionalBytesDL(p.bias_up) +
-            host.layout.optionalBytesDL(p.residual);
+        const cm = host.layout.checkedMulU64;
+        const ca = host.layout.checkedAddU64;
+        const read_bytes = try ca(
+            try ca(try ca(try p.a.dl.checkedNbytes(), try p.b.dl.checkedNbytes()), try host.layout.checkedOptionalBytesDL(p.b_up)),
+            try ca(try ca(try host.layout.checkedOptionalBytesDL(p.bias), try host.layout.checkedOptionalBytesDL(p.bias_up)), try host.layout.checkedOptionalBytesDL(p.residual)),
+        );
         return .{
-            .flop_count = factor * m * n * k,
+            .flop_count = try cm(try cm(try cm(factor, m), n), k),
             .read_bytes = read_bytes,
-            .write_bytes = p.out.dl.nbytes(),
+            .write_bytes = try p.out.dl.checkedNbytes(),
             .compute_unit = .bf16_tensor_core,
         };
     }
@@ -172,7 +162,7 @@ pub const gemm_bf16 = struct {
             .n = n,
             .k = k,
             .budget = max_workspace_bytes,
-        });
+        }) catch return false;
         return choice.splits > 1 or choice.dp_tiles < choice.tiles_m * choice.tiles_n;
     }
 
@@ -183,6 +173,10 @@ pub const gemm_bf16 = struct {
         n: u32,
         k: u32,
         tiles: u32,
+        a_stride: u32,
+        b_stride: u32,
+        out_stride: u32,
+        res_stride: u32,
     };
     pub fn plan(env: host.PlanEnv, p: Params) !?Exec {
         if (!p.a.dl.isCuda() or !p.b.dl.isCuda() or !p.out.dl.isCuda()) return error.ExpectedCudaTensor;
@@ -195,58 +189,43 @@ pub const gemm_bf16 = struct {
             if (bu.dl.device.device_id != dev_id) return error.DeviceMismatch;
         }
         const dev = env.dev;
-        const m_u64 = blk: {
-            var rows: u64 = 1;
-            const lead: usize = @intCast(p.a.dl.ndim - 1);
-            for (0..lead) |i| rows = std.math.mul(u64, rows, p.a.dl.dim(i)) catch return error.InvalidShape;
-            break :blk rows;
-        };
-        const k_u64: u64 = p.a.dl.dim(@intCast(p.a.dl.ndim - 1));
-        const n_u64: u64 = p.out.dl.dim(@intCast(p.out.dl.ndim - 1));
-        if (m_u64 == 0 or n_u64 == 0 or k_u64 == 0) return null;
-        const m = try dt.toU32(m_u64);
-        const k = try dt.toU32(k_u64);
-        const n = try dt.toU32(n_u64);
+        const m = try checkedProdLeadingDims(p.a.dl);
+        const k = try checkedLastDim(p.a.dl);
+        const n = try checkedLastDim(p.out.dl);
+        if (m == 0 or n == 0 or k == 0) return null;
 
         const kind: selection.GemmKind = if (p.b_up != null) .gated else if (p.out.dl.isF32()) .store_f32 else .store_bf16;
-        if (p.a.dl.data == null or p.b.dl.data == null) return error.NullPointer;
-        if (!dt.isAligned(p.a.dl.addr(), 16) or !dt.isAligned(p.b.dl.addr(), 16)) return error.AlignmentRequired;
-        if (p.a.dl.stride(@intCast(p.a.dl.ndim - 1)) != 1 or p.b.dl.stride(1) != 1) return error.InvalidStride;
-        if (m > 1) {
-            if (!hasPackedLeadingDims(p.a.dl)) return error.InvalidStride;
-            if (rowStrideElems(p.a.dl) < k or rowStrideElems(p.a.dl) % 8 != 0) return error.InvalidStride;
+        if (p.a.dl.data == null or p.b.dl.data == null or p.out.dl.data == null) return error.NullPointer;
+        if (!dt.isAligned(try p.a.dl.checkedAddr(), 16) or !dt.isAligned(try p.b.dl.checkedAddr(), 16) or !dt.isAligned(try p.out.dl.checkedAddr(), 16)) {
+            return error.AlignmentRequired;
         }
-        if (n > 1 and (rowStrideElems(p.b.dl) < k or rowStrideElems(p.b.dl) % 8 != 0)) return error.InvalidStride;
+        const a_stride = try checkedFlattenedRowStride(p.a.dl);
+        const b_stride = try checkedFlattenedRowStride(p.b.dl);
+        const out_stride = try checkedFlattenedRowStride(p.out.dl);
+        if (m > 1 and a_stride % 8 != 0) return error.InvalidStride;
+        if (n > 1 and b_stride % 8 != 0) return error.InvalidStride;
         if (p.b_up) |bu| {
             if (bu.dl.data == null) return error.NullPointer;
-            if (!dt.isAligned(bu.dl.addr(), 16)) return error.AlignmentRequired;
-            if (bu.dl.stride(1) != 1) return error.InvalidStride;
-            if (n > 1 and (rowStrideElems(bu.dl) < k or rowStrideElems(bu.dl) % 8 != 0)) return error.InvalidStride;
-            if (n > 1 and rowStrideElems(bu.dl) != rowStrideElems(p.b.dl)) return error.InvalidStride;
+            if (!dt.isAligned(try bu.dl.checkedAddr(), 16)) return error.AlignmentRequired;
+            const bu_stride = try checkedFlattenedRowStride(bu.dl);
+            if (n > 1 and (bu_stride % 8 != 0 or bu_stride != b_stride)) return error.InvalidStride;
         }
-        if (p.out.dl.data == null) return error.NullPointer;
-        if (!dt.isAligned(p.out.dl.addr(), 16)) return error.AlignmentRequired;
-        if (p.out.dl.stride(@intCast(p.out.dl.ndim - 1)) != 1) return error.InvalidStride;
         const out_stride_align: u32 = if (kind == .store_f32) 4 else 8;
-        if (m > 1) {
-            if (!hasPackedLeadingDims(p.out.dl)) return error.InvalidStride;
-            if (rowStrideElems(p.out.dl) < n or rowStrideElems(p.out.dl) % out_stride_align != 0) return error.InvalidStride;
-        }
+        if (m > 1 and out_stride % out_stride_align != 0) return error.InvalidStride;
         const bias_align: u64 = switch (kind) {
             .store_bf16 => configs.kernel_abi.pointerAlign(configs.gemm.Sm80Bf16, "bias"),
             .store_f32 => configs.kernel_abi.pointerAlign(configs.gemm.Sm80F32, "bias"),
             .gated => configs.kernel_abi.pointerAlign(configs.gemm.Sm80Gated, "bias"),
         };
         try validateOptionalBiasResidual(dev_id, p.bias, p.bias_up, p.residual, m, n, false, bias_align);
-        if (p.residual) |r| {
-            if (m > 1) {
-                if (r.dl.ndim >= 2 and !hasPackedLeadingDims(r.dl)) return error.InvalidStride;
-                if (rowStrideElems(r.dl) < n or rowStrideElems(r.dl) % 8 != 0) return error.InvalidStride;
-            }
-        }
+        const res_stride: u32 = if (p.residual) |r| blk: {
+            const rs = try checkedFlattenedRowStride(r.dl);
+            if (m > 1 and (rs < n or rs % 8 != 0)) return error.InvalidStride;
+            break :blk rs;
+        } else 0;
 
         const ws_slice = env.workspace;
-        const choice = select(dev, .{
+        const choice = try select(dev, .{
             .kind = kind,
             .activation = p.activation,
             .m = m,
@@ -254,7 +233,7 @@ pub const gemm_bf16 = struct {
             .k = k,
             .budget = ws_slice.bytes,
         });
-        const tiles = choice.tiles_m * choice.tiles_n;
+        const tiles = try dt.toGridDim(@as(u64, choice.tiles_m) * choice.tiles_n);
         const ws = try requireWorkspaceSlice(ws_slice, choice.total_workspace_bytes);
         return .{
             .choice = choice,
@@ -263,6 +242,10 @@ pub const gemm_bf16 = struct {
             .n = n,
             .k = k,
             .tiles = tiles,
+            .a_stride = a_stride,
+            .b_stride = b_stride,
+            .out_stride = out_stride,
+            .res_stride = res_stride,
         };
     }
     pub fn run(ctx: host.Context, p: Params, exec: Exec) !void {
@@ -282,10 +265,10 @@ pub const gemm_bf16 = struct {
         const out = p.out.dl.addr();
         const bias = optAddr(p.bias);
         const res = optAddr(p.residual);
-        const a_stride = rowStrideElems(p.a.dl);
-        const b_stride = rowStrideElems(p.b.dl);
-        const out_stride = rowStrideElems(p.out.dl);
-        const res_stride = residualStride(p.residual);
+        const a_stride = exec.a_stride;
+        const b_stride = exec.b_stride;
+        const out_stride = exec.out_stride;
+        const res_stride = exec.res_stride;
         switch (choice.kernel) {
             .bf16 => |kern| {
                 const width = n - choice.tail_n;

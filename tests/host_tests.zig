@@ -370,11 +370,11 @@ test "pdl host parity across all op selectors" {
         try std.testing.expectEqual(expect_pdl, n_bf16.launch.pdl);
 
         // BF16 GEMM (few-rows, tiled, and optional tail launch)
-        const g_few = gemm.selectGemmSm80(dev, .store_bf16, .none, 16, 4096, 4096, unlimited_ws);
+        const g_few = try gemm.selectGemmSm80(dev, .store_bf16, .none, 16, 4096, 4096, unlimited_ws);
         try std.testing.expectEqual(expect_pdl, g_few.launch.pdl);
         if (g_few.tail_n != 0) try std.testing.expectEqual(expect_pdl, g_few.tail_launch.pdl);
 
-        const g_tiled = gemm.selectGemmSm80(dev, .store_bf16, .none, 1024, 4096, 4096, unlimited_ws);
+        const g_tiled = try gemm.selectGemmSm80(dev, .store_bf16, .none, 1024, 4096, 4096, unlimited_ws);
         try std.testing.expectEqual(expect_pdl, g_tiled.launch.pdl);
         if (g_tiled.tail_n != 0) try std.testing.expectEqual(expect_pdl, g_tiled.tail_launch.pdl);
 
@@ -584,7 +584,7 @@ test "strict workspace-budget enforcement across SM80/SM89/SM90/SM100/SM120 GEMM
                 for ([_]u32{ 512, 6144, 12288 }) |n| {
                     for ([_]gemm.GemmKind{ .store_bf16, .store_f32, .gated }) |kind| {
                         for (budgets) |budget| {
-                            const p = gemm.selectGemmSm80(dev, kind, .none, m, n, 6144, budget);
+                            const p = try gemm.selectGemmSm80(dev, kind, .none, m, n, 6144, budget);
                             try std.testing.expect(p.total_workspace_bytes <= budget);
                             if (budget == 0) {
                                 try std.testing.expectEqual(@as(u64, 0), p.total_workspace_bytes);
@@ -1092,12 +1092,15 @@ test "host boundary regressions: head-split bwd budget, swizzled scale alignment
         .workspace = null,
     }));
     var bf_3d_shape = [_]i64{ 4, 1, 512 };
-    var bf_3d_bad_strides = [_]i64{ 512, 1, 1 };
+    var bf_3d_sing_strides = [_]i64{ 528, 0, 1 };
+    var bf_3d_overlap_strides = [_]i64{ 256, 512, 1 };
     var bf_3d_good_strides = [_]i64{ 512, 512, 1 };
-    const bf_3d_bad_a: tl.DLTensor = .{ .data = @ptrFromInt(0xa4000), .device = .{ .device_type = tl.kDLCUDA, .device_id = 0 }, .ndim = 3, .dtype = .{ .code = tl.kDLBfloat, .bits = 16, .lanes = 1 }, .shape = &bf_3d_shape, .strides = &bf_3d_bad_strides, .byte_offset = 0 };
+    const bf_3d_sing_a: tl.DLTensor = .{ .data = @ptrFromInt(0xa4000), .device = .{ .device_type = tl.kDLCUDA, .device_id = 0 }, .ndim = 3, .dtype = .{ .code = tl.kDLBfloat, .bits = 16, .lanes = 1 }, .shape = &bf_3d_shape, .strides = &bf_3d_sing_strides, .byte_offset = 0 };
+    const bf_3d_overlap_a: tl.DLTensor = .{ .data = @ptrFromInt(0xa4000), .device = .{ .device_type = tl.kDLCUDA, .device_id = 0 }, .ndim = 3, .dtype = .{ .code = tl.kDLBfloat, .bits = 16, .lanes = 1 }, .shape = &bf_3d_shape, .strides = &bf_3d_overlap_strides, .byte_offset = 0 };
     const bf_3d_out: tl.DLTensor = .{ .data = @ptrFromInt(0xb4000), .device = .{ .device_type = tl.kDLCUDA, .device_id = 0 }, .ndim = 3, .dtype = .{ .code = tl.kDLBfloat, .bits = 16, .lanes = 1 }, .shape = &bf_3d_shape, .strides = &bf_3d_good_strides, .byte_offset = 0 };
-    try std.testing.expectError(error.InvalidStride, host.ops.gemm.gemm_bf16.plan(env80, .{
-        .a = .{ .dl = &bf_3d_bad_a },
+    // Singleton middle axis collapses cleanly using the active outer stride (528, never 0).
+    const sing_exec = (try host.ops.gemm.gemm_bf16.plan(env80, .{
+        .a = .{ .dl = &bf_3d_sing_a },
         .b = .{ .dl = &bf_b_dl },
         .b_up = null,
         .bias = null,
@@ -1105,6 +1108,36 @@ test "host boundary regressions: head-split bwd budget, swizzled scale alignment
         .residual = null,
         .activation = .none,
         .out = .{ .dl = &bf_3d_out },
+        .workspace = null,
+    })).?;
+    try std.testing.expectEqual(@as(u32, 528), sing_exec.a_stride);
+    // Overlapping outer stride (< K) is rejected even across a singleton axis.
+    try std.testing.expectError(error.InvalidStride, host.ops.gemm.gemm_bf16.plan(env80, .{
+        .a = .{ .dl = &bf_3d_overlap_a },
+        .b = .{ .dl = &bf_b_dl },
+        .b_up = null,
+        .bias = null,
+        .bias_up = null,
+        .residual = null,
+        .activation = .none,
+        .out = .{ .dl = &bf_3d_out },
+        .workspace = null,
+    }));
+    // Non-collapsible gap across two active leading dimensions is rejected.
+    var bf_4d_shape = [_]i64{ 2, 1, 2, 512 };
+    var bf_4d_gap_strides = [_]i64{ 1536, 0, 512, 1 };
+    var bf_4d_out_strides = [_]i64{ 1024, 1024, 512, 1 };
+    const bf_4d_gap_a: tl.DLTensor = .{ .data = @ptrFromInt(0xa4000), .device = .{ .device_type = tl.kDLCUDA, .device_id = 0 }, .ndim = 4, .dtype = .{ .code = tl.kDLBfloat, .bits = 16, .lanes = 1 }, .shape = &bf_4d_shape, .strides = &bf_4d_gap_strides, .byte_offset = 0 };
+    const bf_4d_out: tl.DLTensor = .{ .data = @ptrFromInt(0xb4000), .device = .{ .device_type = tl.kDLCUDA, .device_id = 0 }, .ndim = 4, .dtype = .{ .code = tl.kDLBfloat, .bits = 16, .lanes = 1 }, .shape = &bf_4d_shape, .strides = &bf_4d_out_strides, .byte_offset = 0 };
+    try std.testing.expectError(error.ExpectedContiguous, host.ops.gemm.gemm_bf16.plan(env80, .{
+        .a = .{ .dl = &bf_4d_gap_a },
+        .b = .{ .dl = &bf_b_dl },
+        .b_up = null,
+        .bias = null,
+        .bias_up = null,
+        .residual = null,
+        .activation = .none,
+        .out = .{ .dl = &bf_4d_out },
         .workspace = null,
     }));
     const dev100 = DeviceInfo.synthetic(100, 148);

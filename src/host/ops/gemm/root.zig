@@ -117,12 +117,21 @@ pub fn validateRuntimeScale(dev_id: i32, dl: *const host.DLTensor) !void {
     if (dl.device.device_id != dev_id) return error.DeviceMismatch;
     if (dl.data == null) return error.NullPointer;
     const addr = try dl.checkedAddr();
-    const is_atom = dl.ndim == 4 and dl.dim(2) == 32 and dl.dim(3) == 16;
+    const span = try dl.checkedSpanBytes();
+    _ = std.math.add(u64, addr, span) catch return error.AddressOverflow;
+    const is_atom = dl.ndim == 4 and (try dl.checkedDim(2)) == 32 and (try dl.checkedDim(3)) == 16;
+    if (is_atom and !dl.isContiguous()) return error.ExpectedContiguous;
     if (dl.isF32()) {
         const align_bytes: u64 = if (is_atom) 16 else 4;
         if (!dt.isAligned(addr, align_bytes)) return error.AlignmentRequired;
     } else if (dl.isE8m0()) {
         if (is_atom and !dt.isAligned(addr, kernel_abi.pointerAlign(configs.gemm.Sm90Store(u8, true), "s_a"))) return error.AlignmentRequired;
+    }
+    if (dl.ndim == 2) {
+        _ = std.math.cast(u32, try dl.checkedStride(0)) orelse return error.InvalidStride;
+        _ = std.math.cast(u32, try dl.checkedStride(1)) orelse return error.InvalidStride;
+    } else if ((try dl.checkedNumel()) > 1 and !dl.isContiguous()) {
+        return error.ExpectedContiguous;
     }
 }
 
@@ -208,9 +217,11 @@ pub fn validateOptionalBiasResidual(
         if (r.dl.data == null) return error.NullPointer;
         if (!r.dl.isBf16() and !(allow_f32_residual and r.dl.isF32())) return error.InvalidDtype;
         if ((try checkedProdLeadingDims(r.dl)) != m or (try checkedLastDim(r.dl)) < n) return error.ShapeMismatch;
-        try requireLastAxisUnitStride(r.dl);
-        _ = try checkedRowStrideElems(r.dl);
-        if (!dt.isAligned(try r.dl.checkedAddr(), 16)) return error.AlignmentRequired;
+        _ = try checkedFlattenedRowStride(r.dl);
+        const r_addr = try r.dl.checkedAddr();
+        const r_span = try r.dl.checkedSpanBytes();
+        _ = std.math.add(u64, r_addr, r_span) catch return error.AddressOverflow;
+        if (!dt.isAligned(r_addr, 16)) return error.AlignmentRequired;
     }
 }
 
@@ -253,16 +264,43 @@ pub fn checkedLastDim(dl: *const host.DLTensor) !u32 {
     return dt.toU32(@intCast(d));
 }
 
+/// Validates that `dl` (rank >= 2) collapses its leading dimensions `0..ndim-1`
+/// into a flat 2D row-major matrix `[M, cols]` with unit innermost stride
+/// (when `cols > 1`) and a uniform row stride `>= cols`, returning that stride.
+pub fn checkedFlattenedRowStride(dl: *const host.DLTensor) !u32 {
+    if (dl.ndim < 2 or dl.ndim > @as(i32, @intCast(host.layout.max_ndim))) return error.InvalidRank;
+    const nd: usize = @intCast(dl.ndim);
+    const cols = try checkedLastDim(dl);
+    if (cols > 1 and (try dl.checkedStride(nd - 1)) != 1) return error.InvalidStride;
+    var row_stride: ?u64 = null;
+    var running_span: u64 = cols;
+    var i: usize = nd - 1;
+    while (i > 0) {
+        i -= 1;
+        const d = try dl.checkedDim(i);
+        if (d == 0) return cols;
+        if (d == 1) continue;
+        const st = try dl.checkedStride(i);
+        if (row_stride == null) {
+            if (st < cols) return error.InvalidStride;
+            row_stride = st;
+            running_span = std.math.mul(u64, st, d) catch return error.InvalidStride;
+        } else {
+            if (st != running_span) return error.ExpectedContiguous;
+            running_span = std.math.mul(u64, st, d) catch return error.InvalidStride;
+        }
+    }
+    return std.math.cast(u32, row_stride orelse cols) orelse return error.InvalidStride;
+}
+
 pub fn checkedRowStrideElems(dl: *const host.DLTensor) !u32 {
-    if (dl.ndim < 0) return error.InvalidRank;
-    if (dl.ndim < 2) return 0;
-    return dt.toU32(dl.stride(@intCast(dl.ndim - 2)));
+    return checkedFlattenedRowStride(dl);
 }
 
 pub fn requireLastAxisUnitStride(dl: *const host.DLTensor) !void {
-    if (dl.ndim < 1) return error.InvalidRank;
+    if (dl.ndim < 1 or dl.ndim > @as(i32, @intCast(host.layout.max_ndim))) return error.InvalidRank;
     const nd: usize = @intCast(dl.ndim);
-    if (dl.dim(nd - 1) > 1 and dl.stride(nd - 1) != 1) return error.InvalidStride;
+    if ((try dl.checkedDim(nd - 1)) > 1 and (try dl.checkedStride(nd - 1)) != 1) return error.InvalidStride;
 }
 
 pub fn prodLeadingDims(dl: *const host.DLTensor) u32 {
@@ -279,27 +317,36 @@ pub fn lastDim(dl: *const host.DLTensor) u32 {
 }
 
 pub fn rowStrideElems(dl: *const host.DLTensor) u32 {
-    if (dl.ndim < 2) return 0;
-    return @intCast(dl.stride(@intCast(dl.ndim - 2)));
+    return checkedFlattenedRowStride(dl) catch unreachable;
 }
 
 pub fn isScale4DAtom(t: host.Tensor) bool {
     return t.dl.ndim == 4 and t.dl.dim(2) == 32 and t.dl.dim(3) == 16;
 }
 
-pub fn scaleRowsCols(t: host.Tensor, k: u32, is_block: bool, is_atom_a: bool) struct { rows: u32, blocks: u32 } {
-    if (t.dl.numel() == 1) return .{ .rows = 0, .blocks = 0 };
+pub const ScaleStrides = struct { rows: u32, blocks: u32 };
+
+pub fn checkedScaleRowsCols(t: host.Tensor, k: u32, is_block: bool, is_atom_a: bool) !ScaleStrides {
+    if ((try t.dl.checkedNumel()) == 1) return .{ .rows = 0, .blocks = 0 };
     if (is_atom_a) return .{ .rows = 16, .blocks = dt.ceilDiv(k, 512) };
     if (t.dl.ndim == 4) {
-        return .{ .rows = @intCast(t.dl.dim(0)), .blocks = @intCast(t.dl.dim(1) * 4) };
+        const d0 = try dt.toU32(try t.dl.checkedDim(0));
+        const d1_4 = try dt.toU32(try host.layout.checkedMulU64(try t.dl.checkedDim(1), 4));
+        return .{ .rows = d0, .blocks = d1_4 };
     }
     if (t.dl.ndim == 2) {
+        const s0 = std.math.cast(u32, try t.dl.checkedStride(0)) orelse return error.InvalidStride;
         if (is_block) {
-            return .{ .rows = @intCast(t.dl.stride(0)), .blocks = @intCast(t.dl.stride(1)) };
+            const s1 = std.math.cast(u32, try t.dl.checkedStride(1)) orelse return error.InvalidStride;
+            return .{ .rows = s0, .blocks = s1 };
         }
-        return .{ .rows = @intCast(t.dl.stride(0)), .blocks = 0 };
+        return .{ .rows = s0, .blocks = 0 };
     }
     return .{ .rows = 1, .blocks = 0 };
+}
+
+pub fn scaleRowsCols(t: host.Tensor, k: u32, is_block: bool, is_atom_a: bool) ScaleStrides {
+    return checkedScaleRowsCols(t, k, is_block, is_atom_a) catch unreachable;
 }
 
 pub fn offset(addr: u64, bytes: u64) u64 {
@@ -348,8 +395,8 @@ pub fn launchSm89(choice: selection.GemmFp8Sm89Plan, p: Product, epilogue: ?Gemm
     }
     const block = choice.scaling.isBlock128();
     const atom = block and isScale4DAtom(p.a_scale);
-    const sa = scaleRowsCols(p.a_scale, k, block, atom);
-    const sb = scaleRowsCols(p.b_scale, k, block, false);
+    const sa = try checkedScaleRowsCols(p.a_scale, k, block, atom);
+    const sb = try checkedScaleRowsCols(p.b_scale, k, block, false);
     const a_scale_swizzled: u32 = @intFromBool(atom);
     const residual_f32: u32 = @intFromBool(choice.scaling == .mxfp8 and p.residual != null and p.residual.?.dl.isF32());
 
@@ -360,10 +407,10 @@ pub fn launchSm89(choice: selection.GemmFp8Sm89Plan, p: Product, epilogue: ?Gemm
     const out = p.out.dl.addr();
     const bias = optAddr(p.bias);
     const res = optAddr(p.residual);
-    const a_stride = rowStrideElems(p.a.dl);
-    const b_stride = rowStrideElems(p.b.dl);
-    const out_stride = rowStrideElems(p.out.dl);
-    const res_stride = residualStride(p.residual);
+    const a_stride = try checkedFlattenedRowStride(p.a.dl);
+    const b_stride = try checkedFlattenedRowStride(p.b.dl);
+    const out_stride = try checkedFlattenedRowStride(p.out.dl);
+    const res_stride = if (p.residual) |r| try checkedFlattenedRowStride(r.dl) else 0;
     const low_rank = p.low != null and p.up != null;
     if (low_rank) {
         return ctx.launch(choice.low_rank_kernel.?, choice.launch, .{
@@ -405,7 +452,7 @@ pub fn launchSm89(choice: selection.GemmFp8Sm89Plan, p: Product, epilogue: ?Gemm
             } else if (!up_scale.dl.isF32()) {
                 return error.InvalidScaleDtype;
             }
-            const su = scaleRowsCols(up_scale, k, block, false);
+            const su = try checkedScaleRowsCols(up_scale, k, block, false);
             return ctx.launch(kern, choice.launch, .{
                 .a = a,
                 .gate = b,
@@ -503,8 +550,8 @@ pub fn launchSm89(choice: selection.GemmFp8Sm89Plan, p: Product, epilogue: ?Gemm
     }
 }
 
-pub fn fp8Map(ctx: host.Context, addr: u64, rows: u32, cols: u32, tile_rows: u32) !kernel_abi.TensorMap {
-    return ctx.encodeTma2D(host.tma.DATA_TYPE_UINT8, addr, rows, cols, cols, tile_rows, 128, host.tma.SWIZZLE_128B);
+pub fn fp8Map(ctx: host.Context, addr: u64, rows: u32, cols: u32, row_stride: u32, tile_rows: u32) !kernel_abi.TensorMap {
+    return ctx.encodeTma2D(host.tma.DATA_TYPE_UINT8, addr, rows, cols, row_stride, tile_rows, 128, host.tma.SWIZZLE_128B);
 }
 
 pub fn scaleMap(ctx: host.Context, scale: host.Tensor) !kernel_abi.TensorMap {
@@ -543,8 +590,10 @@ pub fn launchProduct(choice: selection.GemmFp8Plan, p: Product, ws: u64, ctx: ho
     const n = lastDim(p.out.dl);
     const k_blocks = dt.ceilDiv(k, 128);
     const scale_blocks = 4 * dt.ceilDiv(k, 512);
-    const out_stride = rowStrideElems(p.out.dl);
-    const res_stride = residualStride(p.residual);
+    const a_stride = try checkedFlattenedRowStride(p.a.dl);
+    const b_stride = try checkedFlattenedRowStride(p.b.dl);
+    const out_stride = try checkedFlattenedRowStride(p.out.dl);
+    const res_stride = if (p.residual) |r| try checkedFlattenedRowStride(r.dl) else 0;
     try selection.validateStrides(choice, n, out_stride, res_stride);
     const a = p.a.dl.addr();
     const b = p.b.dl.addr();
@@ -556,8 +605,8 @@ pub fn launchProduct(choice: selection.GemmFp8Plan, p: Product, ws: u64, ctx: ho
     switch (choice.kernel) {
         .sm89_store, .sm89_gated, .sm89_low_rank => unreachable,
         .sm90_decode => |kern| {
-            const w_map = try fp8Map(ctx, b, padded_n, k, 128);
-            const x_map = try fp8Map(ctx, a, m, k, choice.token_tile);
+            const w_map = try fp8Map(ctx, b, padded_n, k, b_stride, 128);
+            const x_map = try fp8Map(ctx, a, m, k, a_stride, choice.token_tile);
             try ctx.launch(kern, choice.launch, .{
                 .w_map = w_map,
                 .a_map = x_map,
@@ -574,8 +623,8 @@ pub fn launchProduct(choice: selection.GemmFp8Plan, p: Product, ws: u64, ctx: ho
             });
         },
         .sm100_decode => |kern| {
-            const w_map = try fp8Map(ctx, b, padded_n, k, 128);
-            const x_map = try fp8Map(ctx, a, m, k, choice.token_tile);
+            const w_map = try fp8Map(ctx, b, padded_n, k, b_stride, 128);
+            const x_map = try fp8Map(ctx, a, m, k, a_stride, choice.token_tile);
             const x_scale = if (choice.recipe == .fp8_rowwise) x_map else try scaleMap(ctx, p.a_scale);
             const w_scale = if (choice.recipe == .mxfp8) try scaleMap(ctx, p.b_scale) else x_scale;
             const blocks = if (choice.recipe == .fp8_block128_e8m0) scale_blocks / 4 else k_blocks;
@@ -601,8 +650,8 @@ pub fn launchProduct(choice: selection.GemmFp8Plan, p: Product, ws: u64, ctx: ho
             });
         },
         .sm120_decode => |kern| {
-            const w_map = try fp8Map(ctx, b, padded_n, k, 128);
-            const x_map = try fp8Map(ctx, a, m, k, choice.token_tile);
+            const w_map = try fp8Map(ctx, b, padded_n, k, b_stride, 128);
+            const x_map = try fp8Map(ctx, a, m, k, a_stride, choice.token_tile);
             try ctx.launch(kern, choice.launch, .{
                 .w_map = w_map,
                 .x_map = x_map,
@@ -620,8 +669,8 @@ pub fn launchProduct(choice: selection.GemmFp8Plan, p: Product, ws: u64, ctx: ho
             });
         },
         .sm90_store => |kern| {
-            const a_map = try fp8Map(ctx, a, m, k, choice.tile_m);
-            const b_map = try fp8Map(ctx, b, padded_n, k, choice.tile_n / 2);
+            const a_map = try fp8Map(ctx, a, m, k, a_stride, choice.tile_m);
+            const b_map = try fp8Map(ctx, b, padded_n, k, b_stride, choice.tile_n / 2);
             const tiles_n = dt.ceilDiv(padded_n, choice.tile_n);
             return ctx.launch(kern, choice.launch, .{
                 .a_map = a_map,
@@ -640,8 +689,8 @@ pub fn launchProduct(choice: selection.GemmFp8Plan, p: Product, ws: u64, ctx: ho
             });
         },
         .sm90_split => |kern| {
-            const a_map = try fp8Map(ctx, a, m, k, choice.tile_m);
-            const b_map = try fp8Map(ctx, b, padded_n, k, choice.tile_n / 2);
+            const a_map = try fp8Map(ctx, a, m, k, a_stride, choice.tile_m);
+            const b_map = try fp8Map(ctx, b, padded_n, k, b_stride, choice.tile_n / 2);
             const tiles_n = dt.ceilDiv(padded_n, choice.tile_n);
             const counters = ws + choice.counters_offset;
             const pairs_m = dt.ceilDiv(m, 2 * choice.tile_m);
@@ -667,8 +716,8 @@ pub fn launchProduct(choice: selection.GemmFp8Plan, p: Product, ws: u64, ctx: ho
             });
         },
         .sm100_low_rank => |kern| {
-            const a_map = try fp8Map(ctx, a, m, k, 128);
-            const b_map = try fp8Map(ctx, b, padded_n, k, 128);
+            const a_map = try fp8Map(ctx, a, m, k, a_stride, 128);
+            const b_map = try fp8Map(ctx, b, padded_n, k, b_stride, 128);
             const a_scale = try scaleMap(ctx, p.a_scale);
             const b_scale = try scaleMap(ctx, p.b_scale);
             const y_map = try ctx.encodeTma2D(host.tma.DATA_TYPE_BFLOAT16, out, m, n, @as(u64, out_stride) * 2, 32, 64, host.tma.SWIZZLE_128B);
@@ -702,8 +751,8 @@ pub fn launchProduct(choice: selection.GemmFp8Plan, p: Product, ws: u64, ctx: ho
             });
         },
         .sm100_store => |kern| {
-            const a_map = if (choice.transpose_a) try fp8Map(ctx, a, k, m, 128) else try fp8Map(ctx, a, m, k, 128);
-            const b_map = if (choice.transpose_a) try fp8Map(ctx, b, k, n, 128) else try fp8Map(ctx, b, padded_n, k, 128);
+            const a_map = if (choice.transpose_a) try fp8Map(ctx, a, k, m, a_stride, 128) else try fp8Map(ctx, a, m, k, a_stride, 128);
+            const b_map = if (choice.transpose_a) try fp8Map(ctx, b, k, n, b_stride, 128) else try fp8Map(ctx, b, padded_n, k, b_stride, 128);
             const a_scale = if (choice.recipe == .fp8_rowwise) a_map else try scaleMap(ctx, p.a_scale);
             const b_scale = if (choice.recipe == .mxfp8) try scaleMap(ctx, p.b_scale) else a_scale;
             const y_map = try ctx.encodeTma2D(host.tma.DATA_TYPE_BFLOAT16, out, m, n, @as(u64, out_stride) * 2, 32, 64, host.tma.SWIZZLE_128B);
@@ -734,8 +783,8 @@ pub fn launchProduct(choice: selection.GemmFp8Plan, p: Product, ws: u64, ctx: ho
             });
         },
         .sm120_split => |kern| {
-            const a_map = try fp8Map(ctx, a, m, k, 128);
-            const b_map = try fp8Map(ctx, b, padded_n, k, 256);
+            const a_map = try fp8Map(ctx, a, m, k, a_stride, 128);
+            const b_map = try fp8Map(ctx, b, padded_n, k, b_stride, 256);
             try ctx.launch(kern, choice.launch, .{
                 .a_map = a_map,
                 .b_map = b_map,
@@ -755,8 +804,8 @@ pub fn launchProduct(choice: selection.GemmFp8Plan, p: Product, ws: u64, ctx: ho
             });
         },
         .sm120_low_rank => |kern| {
-            const a_map = try fp8Map(ctx, a, m, k, 128);
-            const b_map = try fp8Map(ctx, b, padded_n, k, 256);
+            const a_map = try fp8Map(ctx, a, m, k, a_stride, 128);
+            const b_map = try fp8Map(ctx, b, padded_n, k, b_stride, 256);
             return ctx.launch(kern, choice.launch, .{
                 .a_map = a_map,
                 .b_map = b_map,
@@ -777,8 +826,8 @@ pub fn launchProduct(choice: selection.GemmFp8Plan, p: Product, ws: u64, ctx: ho
             });
         },
         .sm120_store => |kern| {
-            const a_map = try fp8Map(ctx, a, m, k, 128);
-            const b_map = try fp8Map(ctx, b, padded_n, k, 256);
+            const a_map = try fp8Map(ctx, a, m, k, a_stride, 128);
+            const b_map = try fp8Map(ctx, b, padded_n, k, b_stride, 256);
             const split_row = (choice.bands - choice.tail_bands) * 128;
             try ctx.launch(kern, choice.launch, .{
                 .a_map = a_map,
@@ -809,8 +858,8 @@ pub fn launchProduct(choice: selection.GemmFp8Plan, p: Product, ws: u64, ctx: ho
                     .shared_bytes = kl.shared_bytes,
                     .pdl = choice.launch.pdl,
                 };
-                const tail_a = try fp8Map(ctx, a + @as(u64, split_row) * k, rows, k, 128);
-                const tail_b = try fp8Map(ctx, b, padded_n, k, 128);
+                const tail_a = try fp8Map(ctx, a + @as(u64, split_row) * a_stride, rows, k, a_stride, 128);
+                const tail_b = try fp8Map(ctx, b, padded_n, k, b_stride, 128);
                 try ctx.launch(tail_kern, cfg, .{
                     .a_map = tail_a,
                     .b_map = tail_b,
@@ -1257,7 +1306,7 @@ test "Blackwell decode assigns whole tiles without allocating partials when poss
 test "SM80 few-row gated covers logical N and SM89 Stream-K uses logical N invariant to padded_n" {
     const gemm = selection;
     const dev80 = DeviceInfo.synthetic(80, 108);
-    const few_gated = gemm.selectGemmSm80(dev80, .gated, .none, 8, 264, 1024, unlimited_ws);
+    const few_gated = try gemm.selectGemmSm80(dev80, .gated, .none, 8, 264, 1024, unlimited_ws);
     try std.testing.expect(few_gated.is_few_rows);
     try std.testing.expect(@as(u64, few_gated.tiles_n) * few_gated.tile_n >= 264);
 
@@ -1328,7 +1377,7 @@ test "GEMM epilogue and SM89 accumulation dispatch preserves distinct typed kern
     for ([_]gemm.GemmKind{ .store_bf16, .gated }) |kind| {
         for ([_]u32{ 4, 16, 1024 }) |m| {
             var ids: [acts.len]u16 = undefined;
-            for (acts, 0..) |act, i| ids[i] = gemm.selectGemmSm80(dev80, kind, act, m, 4096, 4096, unlimited_ws).kernel.id();
+            for (acts, 0..) |act, i| ids[i] = (try gemm.selectGemmSm80(dev80, kind, act, m, 4096, 4096, unlimited_ws)).kernel.id();
             for (0..acts.len) |i| for (i + 1..acts.len) |j| try std.testing.expect(ids[i] != ids[j]);
         }
     }

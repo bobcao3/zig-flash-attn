@@ -14,9 +14,8 @@ const prodLeadingDims = @import("root.zig").prodLeadingDims;
 const lastDim = @import("root.zig").lastDim;
 const checkedProdLeadingDims = @import("root.zig").checkedProdLeadingDims;
 const checkedLastDim = @import("root.zig").checkedLastDim;
-const checkedRowStrideElems = @import("root.zig").checkedRowStrideElems;
-const requireLastAxisUnitStride = @import("root.zig").requireLastAxisUnitStride;
-const residualStride = @import("root.zig").residualStride;
+const checkedFlattenedRowStride = @import("root.zig").checkedFlattenedRowStride;
+const checkedScaleRowsCols = @import("root.zig").checkedScaleRowsCols;
 const launchProduct = @import("root.zig").launchProduct;
 const workspaceBytes = @import("root.zig").workspaceBytes;
 
@@ -129,24 +128,35 @@ pub const gemm_mxfp8 = struct {
         };
     }
 
-    pub fn workCounts(p: Params) host.WorkCounts {
-        const m = if (p.transpose_a) host.layout.lastAxisDL(p.a.dl) else host.layout.leadingAxisProductDL(p.a.dl);
-        const k = if (p.transpose_a) host.layout.leadingAxisProductDL(p.a.dl) else host.layout.lastAxisDL(p.a.dl);
-        const n = host.layout.lastAxisDL(p.out.dl);
-        const lr_flops: u64 = if (p.low != null and p.up != null)
-            2 * m * n * host.layout.lastAxisDL(p.low.?.dl)
-        else
-            0;
-        const read_bytes = p.a.dl.nbytes() + p.b.dl.nbytes() +
-            p.a_scale.dl.nbytes() + p.b_scale.dl.nbytes() +
-            host.layout.optionalBytesDL(p.bias) +
-            host.layout.optionalBytesDL(p.residual) +
-            host.layout.optionalBytesDL(p.low) +
-            host.layout.optionalBytesDL(p.up);
+    pub fn workCounts(p: Params) !host.WorkCounts {
+        if (p.transpose_a) {
+            if (p.a.dl.ndim != 2 or p.b.dl.ndim != 2 or p.out.dl.ndim != 2) return error.InvalidRank;
+        } else {
+            if (p.a.dl.ndim < 2 or p.b.dl.ndim != 2 or p.out.dl.ndim < 2) return error.InvalidRank;
+        }
+        const m = if (p.transpose_a) try host.layout.checkedLastAxisDL(p.a.dl) else try host.layout.checkedLeadingAxisProductDL(p.a.dl);
+        const k = if (p.transpose_a) try host.layout.checkedLeadingAxisProductDL(p.a.dl) else try host.layout.checkedLastAxisDL(p.a.dl);
+        const n = try host.layout.checkedLastAxisDL(p.out.dl);
+        const cm = host.layout.checkedMulU64;
+        const ca = host.layout.checkedAddU64;
+        const lr_flops: u64 = if (p.low != null and p.up != null) blk: {
+            if (p.low.?.dl.ndim < 2) return error.InvalidRank;
+            break :blk try cm(try cm(try cm(2, m), n), try host.layout.checkedLastAxisDL(p.low.?.dl));
+        } else 0;
+        const read_bytes = try ca(
+            try ca(
+                try ca(try p.a.dl.checkedNbytes(), try p.b.dl.checkedNbytes()),
+                try ca(try p.a_scale.dl.checkedNbytes(), try p.b_scale.dl.checkedNbytes()),
+            ),
+            try ca(
+                try ca(try host.layout.checkedOptionalBytesDL(p.bias), try host.layout.checkedOptionalBytesDL(p.residual)),
+                try ca(try host.layout.checkedOptionalBytesDL(p.low), try host.layout.checkedOptionalBytesDL(p.up)),
+            ),
+        );
         return .{
-            .flop_count = 2 * m * n * k + lr_flops,
+            .flop_count = try ca(try cm(try cm(try cm(2, m), n), k), lr_flops),
             .read_bytes = read_bytes,
-            .write_bytes = p.out.dl.nbytes(),
+            .write_bytes = try p.out.dl.checkedNbytes(),
             .compute_unit = .mxfp8_tensor_core,
         };
     }
@@ -194,12 +204,15 @@ pub const gemm_mxfp8 = struct {
         const n = try checkedLastDim(p.out.dl);
         if (m == 0 or n == 0 or k == 0) return null;
         if (p.a.dl.data == null or p.b.dl.data == null or p.out.dl.data == null) return error.NullPointer;
-        try requireLastAxisUnitStride(p.a.dl);
-        try requireLastAxisUnitStride(p.b.dl);
-        try requireLastAxisUnitStride(p.out.dl);
-        _ = try checkedRowStrideElems(p.a.dl);
-        _ = try checkedRowStrideElems(p.b.dl);
-        const out_row_stride = try checkedRowStrideElems(p.out.dl);
+        const a_stride = try checkedFlattenedRowStride(p.a.dl);
+        const b_stride = try checkedFlattenedRowStride(p.b.dl);
+        const out_row_stride = try checkedFlattenedRowStride(p.out.dl);
+        const a_rows = if (p.transpose_a) k else m;
+        const a_cols = if (p.transpose_a) m else k;
+        const b_rows = if (p.transpose_a) k else padded_n;
+        const b_cols = if (p.transpose_a) padded_n else k;
+        if ((a_rows > 1 or a_stride != a_cols) and a_stride % 16 != 0) return error.InvalidStride;
+        if ((b_rows > 1 or b_stride != b_cols) and b_stride % 16 != 0) return error.InvalidStride;
         if (!dt.isAligned(try p.a.dl.checkedAddr(), 16) or
             !dt.isAligned(try p.b.dl.checkedAddr(), 16) or
             !dt.isAligned(try p.out.dl.checkedAddr(), 16))
@@ -248,7 +261,17 @@ pub const gemm_mxfp8 = struct {
             if (is_sm100_lr and rank % configs.gemm.gemm_fp8_sm100.rank_step != 0) return error.InvalidShape;
         }
         const ws = try requireWorkspaceSlice(ws_slice, choice.total_workspace_bytes);
-        if (choice.sm89_plan == null) try selection.validateStrides(choice, n, out_row_stride, residualStride(p.residual));
+        const res_stride: u32 = if (p.residual) |r| try checkedFlattenedRowStride(r.dl) else 0;
+        if (choice.sm89_plan != null) {
+            _ = try checkedScaleRowsCols(p.a_scale, k, false, false);
+            _ = try checkedScaleRowsCols(p.b_scale, k, false, false);
+            if (m > 1 and (out_row_stride < n or out_row_stride % 8 != 0)) return error.InvalidStride;
+            if (p.residual) |r| {
+                if (m > 1 and (res_stride < n or (!r.dl.isF32() and res_stride % 8 != 0))) return error.InvalidStride;
+            }
+        } else {
+            try selection.validateStrides(choice, n, out_row_stride, res_stride);
+        }
         return .{
             .choice = choice,
             .ws = ws,

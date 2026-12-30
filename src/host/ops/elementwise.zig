@@ -269,17 +269,16 @@ pub const axpby = struct {
         };
     }
 
-    pub fn workCounts(p: Params) host.WorkCounts {
-        const n = p.out.dl.numel();
+    pub fn workCounts(p: Params) !host.WorkCounts {
+        const n = try p.out.dl.checkedNumel();
         const alpha_f32: f32 = @floatCast(p.alpha);
         const beta_f32: f32 = @floatCast(p.beta);
-        const read_bytes: u64 =
-            (if (alpha_f32 != 0.0) p.x.dl.nbytes() else 0) +
-            (if (beta_f32 != 0.0) p.y.dl.nbytes() else 0);
+        const rx: u64 = if (alpha_f32 != 0.0) try p.x.dl.checkedNbytes() else 0;
+        const ry: u64 = if (beta_f32 != 0.0) try p.y.dl.checkedNbytes() else 0;
         return .{
-            .flop_count = 3 * n,
-            .read_bytes = read_bytes,
-            .write_bytes = p.out.dl.nbytes(),
+            .flop_count = try host.layout.checkedMulU64(3, n),
+            .read_bytes = try host.layout.checkedAddU64(rx, ry),
+            .write_bytes = try p.out.dl.checkedNbytes(),
             .compute_unit = .none,
         };
     }
@@ -331,20 +330,22 @@ pub const axpby = struct {
 
         const out_ptr = try out_dl.checkedAddr();
         _ = std.math.add(u64, out_ptr, byte_len) catch return error.AddressOverflow;
+        if ((out_ptr & 15) != 0) return error.AlignmentRequired;
+
+        // Pass the validated, 16-byte-aligned output address for inactive operands so
+        // non-allowzero kernel pointer parameters never receive address zero.
         const x_ptr = if (alpha_nonzero) blk: {
             const addr = try x_dl.checkedAddr();
             _ = std.math.add(u64, addr, byte_len) catch return error.AddressOverflow;
+            if ((addr & 15) != 0) return error.AlignmentRequired;
             break :blk addr;
-        } else 0;
+        } else out_ptr;
         const y_ptr = if (beta_nonzero) blk: {
             const addr = try y_dl.checkedAddr();
             _ = std.math.add(u64, addr, byte_len) catch return error.AddressOverflow;
+            if ((addr & 15) != 0) return error.AlignmentRequired;
             break :blk addr;
-        } else 0;
-
-        if ((out_ptr & 15) != 0) return error.AlignmentRequired;
-        if (alpha_nonzero and (x_ptr & 15) != 0) return error.AlignmentRequired;
-        if (beta_nonzero and (y_ptr & 15) != 0) return error.AlignmentRequired;
+        } else out_ptr;
 
         if (alpha_nonzero) try checkNoPartialOverlap(out_ptr, x_ptr, byte_len);
         if (beta_nonzero) try checkNoPartialOverlap(out_ptr, y_ptr, byte_len);
@@ -356,9 +357,9 @@ pub const axpby = struct {
             count,
             alpha_nonzero,
             beta_nonzero,
-            x_ptr == y_ptr,
-            out_ptr == x_ptr,
-            out_ptr == y_ptr,
+            alpha_nonzero and beta_nonzero and x_ptr == y_ptr,
+            alpha_nonzero and out_ptr == x_ptr,
+            beta_nonzero and out_ptr == y_ptr,
         );
 
         return .{ .slot = choice.kernel, .config = choice.launch, .args = .{

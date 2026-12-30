@@ -69,4 +69,4 @@ A workspace policy provides `exactBytes` for a device query and `boundBytes` for
 
 ## Verification
 
-Run `zig build test-host` without a GPU for synthetic device checks, layout and workspace tests, catalog invariants, and negative compile-error tests. Use `zig build host` to regenerate allocators and `libzigfa.so`. Build target cubins with `zig build ops` and `zig build attn`. Verify accuracy and PyTorch bindings with `zig build test` and `zig build test-torch`, which run PyTorch in a warm 1-process-per-GPU model and default to the local GPU SM when `-Dsm` is omitted.
+Run `zig build test-host` without a GPU for synthetic device checks, layout and workspace tests, and catalog invariants, and `zig build test-errors` for negative compile-error tests. Use `zig build host` to regenerate allocators and `libzigfa.so`. Build target cubins with `zig build ops` and `zig build attn`. Verify accuracy and PyTorch bindings with `zig build test` and `zig build test-torch`, which run PyTorch in a warm 1-process-per-GPU model and default to the local GPU SM when `-Dsm` is omitted.

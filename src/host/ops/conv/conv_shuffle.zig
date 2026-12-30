@@ -255,11 +255,11 @@ pub const pixel_shuffle_varlen = struct {
         };
     }
 
-    pub fn workCounts(p: Params) host.WorkCounts {
+    pub fn workCounts(p: Params) !host.WorkCounts {
         return .{
             .flop_count = 0,
-            .read_bytes = p.a.dl.nbytes(),
-            .write_bytes = p.out.dl.nbytes(),
+            .read_bytes = try p.a.dl.checkedNbytes(),
+            .write_bytes = try p.out.dl.checkedNbytes(),
             .compute_unit = .none,
         };
     }
@@ -291,11 +291,11 @@ pub const pixel_unshuffle_varlen = struct {
         };
     }
 
-    pub fn workCounts(p: Params) host.WorkCounts {
+    pub fn workCounts(p: Params) !host.WorkCounts {
         return .{
             .flop_count = 0,
-            .read_bytes = p.a.dl.nbytes(),
-            .write_bytes = p.out.dl.nbytes(),
+            .read_bytes = try p.a.dl.checkedNbytes(),
+            .write_bytes = try p.out.dl.checkedNbytes(),
             .compute_unit = .none,
         };
     }

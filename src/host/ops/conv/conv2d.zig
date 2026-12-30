@@ -196,7 +196,7 @@ fn selectConv2dWithGemm(
         pixels > 0 and
         pixels <= std.math.maxInt(u32))
     {
-        const gp = gemm.selectGemmSm80(dev, .store_bf16, toGemmAct(activation), @intCast(pixels), c_out, c_in, 0);
+        const gp = try gemm.selectGemmSm80(dev, .store_bf16, toGemmAct(activation), @intCast(pixels), c_out, c_in, 0);
         return .{
             .path = .gemm_sm80,
             .gemm_plan = gp,
@@ -576,18 +576,23 @@ pub const conv2d_varlen = struct {
         };
     }
 
-    pub fn workCounts(p: Params) host.WorkCounts {
+    pub fn workCounts(p: Params) !host.WorkCounts {
+        if (p.weight.dl.ndim != 4) return error.InvalidRank;
         const pixels_i = @backingInt(p.pixels);
         const kernel_i = @backingInt(p.kernel);
         const pixels: u64 = if (pixels_i > 0) @intCast(pixels_i) else 0;
         const k: u64 = if (kernel_i > 0) @intCast(kernel_i) else 0;
-        const c_out = p.weight.dl.dim(0);
-        const c_in = p.weight.dl.dim(1);
-        const read_bytes = p.a.dl.nbytes() + p.weight.dl.nbytes() +
-            host.layout.optionalBytesDL(p.skip) + p.image_sizes.dl.nbytes();
-        const write_bytes = p.out.dl.nbytes() + host.layout.optionalMutBytesDL(p.pre_act);
+        const c_out = try p.weight.dl.checkedDim(0);
+        const c_in = try p.weight.dl.checkedDim(1);
+        const cm = host.layout.checkedMulU64;
+        const ca = host.layout.checkedAddU64;
+        const read_bytes = try ca(
+            try ca(try p.a.dl.checkedNbytes(), try p.weight.dl.checkedNbytes()),
+            try ca(try host.layout.checkedOptionalBytesDL(p.skip), try p.image_sizes.dl.checkedNbytes()),
+        );
+        const write_bytes = try ca(try p.out.dl.checkedNbytes(), try host.layout.checkedOptionalMutBytesDL(p.pre_act));
         return .{
-            .flop_count = 2 * pixels * c_out * c_in * k * k,
+            .flop_count = try cm(try cm(try cm(try cm(try cm(2, pixels), c_out), c_in), k), k),
             .read_bytes = read_bytes,
             .write_bytes = write_bytes,
             .compute_unit = .bf16_tensor_core,

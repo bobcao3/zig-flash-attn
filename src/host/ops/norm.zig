@@ -461,14 +461,16 @@ pub const rms_norm = struct {
         );
     }
 
-    pub fn workCounts(p: Params) host.WorkCounts {
-        const elems = p.x.dl.numel();
-        const read_bytes = p.x.dl.nbytes() +
-            host.layout.optionalBytesDL(p.weight) +
-            host.layout.optionalBytesDL(p.fp8_scale_in);
-        const write_bytes = p.out.dl.nbytes() + host.layout.optionalMutBytesDL(p.scales_out);
+    pub fn workCounts(p: Params) !host.WorkCounts {
+        const elems = try p.x.dl.checkedNumel();
+        const ca = host.layout.checkedAddU64;
+        const read_bytes = try ca(
+            try ca(try p.x.dl.checkedNbytes(), try host.layout.checkedOptionalBytesDL(p.weight)),
+            try host.layout.checkedOptionalBytesDL(p.fp8_scale_in),
+        );
+        const write_bytes = try ca(try p.out.dl.checkedNbytes(), try host.layout.checkedOptionalMutBytesDL(p.scales_out));
         return .{
-            .flop_count = 4 * elems,
+            .flop_count = try host.layout.checkedMulU64(4, elems),
             .read_bytes = read_bytes,
             .write_bytes = write_bytes,
             .compute_unit = .none,
@@ -515,11 +517,12 @@ pub const rms_norm_varlen = struct {
         const outputs = try rmsNormOutputLayouts(eval, args.x, args.weight, null, null, varlenToNormScaling(args.fp8_scaling));
         return .{ .out = outputs.out, .scales_out = outputs.scales_out };
     }
-    pub fn workCounts(p: Params) host.WorkCounts {
+    pub fn workCounts(p: Params) !host.WorkCounts {
+        const ca = host.layout.checkedAddU64;
         return .{
-            .flop_count = 4 * p.x.dl.numel(),
-            .read_bytes = p.x.dl.nbytes() + p.weight.dl.nbytes() + p.cu_seqlens.dl.nbytes(),
-            .write_bytes = p.out.dl.nbytes() + host.layout.optionalMutBytesDL(p.scales_out),
+            .flop_count = try host.layout.checkedMulU64(4, try p.x.dl.checkedNumel()),
+            .read_bytes = try ca(try ca(try p.x.dl.checkedNbytes(), try p.weight.dl.checkedNbytes()), try p.cu_seqlens.dl.checkedNbytes()),
+            .write_bytes = try ca(try p.out.dl.checkedNbytes(), try host.layout.checkedOptionalMutBytesDL(p.scales_out)),
             .compute_unit = .none,
         };
     }
@@ -567,15 +570,16 @@ pub const rms_norm_residual = struct {
         );
     }
 
-    pub fn workCounts(p: Params) host.WorkCounts {
-        const elems = p.x.dl.numel();
-        const read_bytes = p.x.dl.nbytes() +
-            host.layout.optionalBytesDL(p.weight) +
-            p.residual.dl.nbytes() +
-            host.layout.optionalBytesDL(p.fp8_scale_in);
-        const write_bytes = p.out.dl.nbytes() + host.layout.optionalMutBytesDL(p.scales_out);
+    pub fn workCounts(p: Params) !host.WorkCounts {
+        const elems = try p.x.dl.checkedNumel();
+        const ca = host.layout.checkedAddU64;
+        const read_bytes = try ca(
+            try ca(try p.x.dl.checkedNbytes(), try host.layout.checkedOptionalBytesDL(p.weight)),
+            try ca(try p.residual.dl.checkedNbytes(), try host.layout.checkedOptionalBytesDL(p.fp8_scale_in)),
+        );
+        const write_bytes = try ca(try p.out.dl.checkedNbytes(), try host.layout.checkedOptionalMutBytesDL(p.scales_out));
         return .{
-            .flop_count = 4 * elems,
+            .flop_count = try host.layout.checkedMulU64(4, elems),
             .read_bytes = read_bytes,
             .write_bytes = write_bytes,
             .compute_unit = .none,
@@ -1029,11 +1033,12 @@ pub const qk_rms_norm_rope = struct {
         };
     }
 
-    pub fn workCounts(p: Params) host.WorkCounts {
+    pub fn workCounts(p: Params) !host.WorkCounts {
+        const ca = host.layout.checkedAddU64;
         return .{
-            .flop_count = 6 * p.q_out.dl.numel(),
-            .read_bytes = p.z.dl.nbytes() + p.qk_scales.dl.nbytes() + p.rope.dl.nbytes(),
-            .write_bytes = p.q_out.dl.nbytes() + p.kv_out.dl.nbytes(),
+            .flop_count = try host.layout.checkedMulU64(6, try p.q_out.dl.checkedNumel()),
+            .read_bytes = try ca(try ca(try p.z.dl.checkedNbytes(), try p.qk_scales.dl.checkedNbytes()), try p.rope.dl.checkedNbytes()),
+            .write_bytes = try ca(try p.q_out.dl.checkedNbytes(), try p.kv_out.dl.checkedNbytes()),
             .compute_unit = .none,
         };
     }

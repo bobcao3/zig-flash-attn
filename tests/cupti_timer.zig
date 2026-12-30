@@ -72,13 +72,24 @@ pub const TrialSummary = struct {
     dropped: usize = 0,
 };
 
+pub const RawActivityRecord = struct {
+    start_ns: u64,
+    end_ns: u64,
+    stream_id: u32,
+    graph_id: u32 = 0,
+    name_addr: usize = 0,
+    is_kernel: bool,
+};
+
 pub fn isSupportedCuptiVersion(version: u32) bool {
     // CUDA 11.4-12.9u1 report sequential versions 15..28 (allow up to 35 for 12.x);
     // CUDA 13.x encodes xxyyzz (130000..139999).
     return (version >= 15 and version <= 35) or (version >= 130000 and version < 140000);
 }
 
-pub fn parseActivityRecord(raw: []const u8) ?ActivitySample {
+/// Pure bounded binary decoder for CUPTI kernel/memset records.
+/// Performs no pointer dereferences and is safe on untrusted byte slices.
+pub fn parseActivityRecordRaw(raw: []const u8) ?RawActivityRecord {
     if (raw.len < 4) return null;
     const kind: u32 = std.mem.readInt(u32, raw[kernel_off_kind..][0..4], .little);
     if (kind == CUPTI_ACTIVITY_KIND_KERNEL or kind == CUPTI_ACTIVITY_KIND_CONCURRENT_KERNEL) {
@@ -89,17 +100,13 @@ pub fn parseActivityRecord(raw: []const u8) ?ActivitySample {
         const stream_id = std.mem.readInt(u32, raw[kernel_off_stream_id..][0..4], .little);
         const graph_id = std.mem.readInt(u32, raw[kernel_off_graph_id..][0..4], .little);
         const name_addr = std.mem.readInt(usize, raw[kernel_off_name..][0..@sizeOf(usize)], .little);
-        const is_flush = if (name_addr != 0) blk: {
-            const name_ptr: [*:0]const u8 = @ptrFromInt(name_addr);
-            break :blk std.mem.eql(u8, std.mem.span(name_ptr), flush_kernel_name);
-        } else false;
         return .{
             .start_ns = start_ns,
             .end_ns = end_ns,
             .stream_id = stream_id,
             .graph_id = graph_id,
+            .name_addr = name_addr,
             .is_kernel = true,
-            .is_flush = is_flush,
         };
     }
     if (kind == CUPTI_ACTIVITY_KIND_MEMSET) {
@@ -112,11 +119,29 @@ pub fn parseActivityRecord(raw: []const u8) ?ActivitySample {
             .start_ns = start_ns,
             .end_ns = end_ns,
             .stream_id = stream_id,
+            .graph_id = 0,
+            .name_addr = 0,
             .is_kernel = false,
-            .is_flush = false,
         };
     }
     return null;
+}
+
+/// Decodes a vendor CUPTI callback record and resolves the trusted kernel name pointer.
+pub fn parseActivityRecord(raw: []const u8) ?ActivitySample {
+    const rec = parseActivityRecordRaw(raw) orelse return null;
+    const is_flush = if (rec.is_kernel and rec.name_addr != 0) blk: {
+        const name_ptr: [*:0]const u8 = @ptrFromInt(rec.name_addr);
+        break :blk std.mem.eql(u8, std.mem.span(name_ptr), flush_kernel_name);
+    } else false;
+    return .{
+        .start_ns = rec.start_ns,
+        .end_ns = rec.end_ns,
+        .stream_id = rec.stream_id,
+        .graph_id = rec.graph_id,
+        .is_kernel = rec.is_kernel,
+        .is_flush = is_flush,
+    };
 }
 
 /// Summarizes one trial's GPU activity records into end-to-end span (`max(end) - min(start)`)
@@ -182,6 +207,7 @@ var g_lock: std.atomic.Value(u32) = .init(0);
 var g_get_next_record: ?FnCuptiActivityGetNextRecord = null;
 var g_samples: std.ArrayList(ActivitySample) = .empty;
 var g_collect_enabled: bool = false;
+var g_collection_failed: bool = false;
 var g_callbacks_registered: bool = false;
 
 fn lockSpin() void {
@@ -200,6 +226,9 @@ fn bufferRequested(
     max_num_records: *usize,
 ) callconv(.c) void {
     const slice = std.heap.c_allocator.alignedAlloc(u8, cupti_buf_align, cupti_buf_bytes) catch {
+        lockSpin();
+        if (g_collect_enabled) g_collection_failed = true;
+        unlockSpin();
         buffer.* = null;
         size.* = 0;
         max_num_records.* = 0;
@@ -219,25 +248,42 @@ fn bufferCompleted(
 ) callconv(.c) void {
     const buf = buffer_opt orelse return;
     defer std.heap.c_allocator.free(buf[0..size]);
-    if (valid_size == 0 or valid_size > size) return;
 
     const get_next = g_get_next_record orelse return;
     lockSpin();
     defer unlockSpin();
     if (!g_collect_enabled) return;
+    if (valid_size == 0) return;
+    if (valid_size > size) {
+        g_collection_failed = true;
+        return;
+    }
 
     const buf_start = @intFromPtr(buf);
     const buf_end = buf_start + valid_size;
     var rec_ptr: ?*anyopaque = null;
     while (true) {
         const rc = get_next(buf, valid_size, &rec_ptr);
-        if (rc != CUPTI_SUCCESS) break;
-        const ptr = rec_ptr orelse break;
+        if (rc == CUPTI_ERROR_MAX_LIMIT_REACHED) break;
+        if (rc != CUPTI_SUCCESS) {
+            g_collection_failed = true;
+            break;
+        }
+        const ptr = rec_ptr orelse {
+            g_collection_failed = true;
+            break;
+        };
         const rec_addr = @intFromPtr(ptr);
-        if (rec_addr < buf_start or rec_addr >= buf_end) break;
+        if (rec_addr < buf_start or rec_addr >= buf_end) {
+            g_collection_failed = true;
+            break;
+        }
         const raw: [*]const u8 = @ptrCast(ptr);
         if (parseActivityRecord(raw[0 .. buf_end - rec_addr])) |sample| {
-            g_samples.append(std.heap.c_allocator, sample) catch {};
+            g_samples.append(std.heap.c_allocator, sample) catch {
+                g_collection_failed = true;
+                break;
+            };
         }
     }
 }
@@ -291,6 +337,7 @@ pub const CuptiTimer = struct {
 
             lockSpin();
             g_samples.clearRetainingCapacity();
+            g_collection_failed = false;
             g_collect_enabled = true;
             unlockSpin();
 
@@ -310,11 +357,13 @@ pub const CuptiTimer = struct {
     pub fn drain(self: *const CuptiTimer) void {
         lockSpin();
         g_collect_enabled = false;
+        g_collection_failed = false;
         g_samples.clearRetainingCapacity();
         unlockSpin();
         _ = self.activity_flush_all(CUPTI_ACTIVITY_FLAG_FLUSH_FORCED);
         lockSpin();
         g_samples.clearRetainingCapacity();
+        g_collection_failed = false;
         g_collect_enabled = true;
         unlockSpin();
     }
@@ -326,13 +375,21 @@ pub const CuptiTimer = struct {
         }
         var dropped: usize = 0;
         if (self.get_num_dropped) |fn_dropped| {
-            _ = fn_dropped(null, 0, &dropped);
+            if (fn_dropped(null, 0, &dropped) != CUPTI_SUCCESS) {
+                lockSpin();
+                g_samples.clearRetainingCapacity();
+                g_collection_failed = false;
+                unlockSpin();
+                return error.CuptiDroppedQueryFailed;
+            }
         }
         lockSpin();
         defer {
             g_samples.clearRetainingCapacity();
+            g_collection_failed = false;
             unlockSpin();
         }
+        if (g_collection_failed) return error.CuptiCollectionFailed;
         return summarizeTrialRecords(g_samples.items, dropped);
     }
 

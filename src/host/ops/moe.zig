@@ -207,8 +207,8 @@ fn scaleExpertStride(t: host.Tensor) u64 {
     return dl.stride(0);
 }
 
-fn counts(p: anytype, flops: u64, unit: host.layout.ComputeUnit) host.WorkCounts {
-    var c = host.byteCounts(p);
+fn counts(p: anytype, flops: u64, unit: host.layout.ComputeUnit) !host.WorkCounts {
+    var c = try host.checkedByteCounts(p);
     c.flop_count = flops;
     c.compute_unit = unit;
     return c;
@@ -315,8 +315,11 @@ pub const combine_tokens_bf16 = struct {
         _ = try eval.requireU32(d);
         return .{ .out = eval.buffer(&.{ tokens, d }, eval.elementLit(.bf16), eval.deviceOf(args.y), .row_major_strided) };
     }
-    pub fn workCounts(p: Params) host.WorkCounts {
-        return counts(p, p.gather_index.dl.numel() * p.y.dl.dim(1) * 2, .none);
+    pub fn workCounts(p: Params) !host.WorkCounts {
+        if (p.y.dl.ndim != 2) return error.InvalidRank;
+        const cm = host.layout.checkedMulU64;
+        const flops = try cm(try cm(try p.gather_index.dl.checkedNumel(), try p.y.dl.checkedDim(1)), 2);
+        return counts(p, flops, .none);
     }
     pub const Exec = host.Launch(configs.moe.CombineTokensBf16);
     pub fn plan(env: host.PlanEnv, p: Params) !?Exec {
@@ -414,8 +417,11 @@ fn Grouped(comptime mx: bool, comptime gated: bool) type {
             }
             return .{ .out = eval.buffer(&.{ m, n }, eval.elementLit(.bf16), dev, .row_major_strided) };
         }
-        pub fn workCounts(p: Params) host.WorkCounts {
-            return counts(p, p.out.dl.numel() * p.a.dl.dim(1) * (if (gated) @as(u64, 4) else 2), if (mx) .mxfp8_tensor_core else .bf16_tensor_core);
+        pub fn workCounts(p: Params) !host.WorkCounts {
+            if (p.a.dl.ndim != 2) return error.InvalidRank;
+            const cm = host.layout.checkedMulU64;
+            const flops = try cm(try cm(try p.out.dl.checkedNumel(), try p.a.dl.checkedDim(1)), if (gated) @as(u64, 4) else 2);
+            return counts(p, flops, if (mx) .mxfp8_tensor_core else .bf16_tensor_core);
         }
         pub const Exec = host.Launch(if (mx) configs.moe.GroupedMxfp8Host else configs.moe.GroupedBf16);
         pub fn plan(env: host.PlanEnv, p: Params) !?Exec {

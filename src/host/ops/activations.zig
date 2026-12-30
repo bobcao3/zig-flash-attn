@@ -341,11 +341,11 @@ pub const glu_quantize = struct {
         }
     }
 
-    pub fn workCounts(p: Params) host.WorkCounts {
+    pub fn workCounts(p: Params) !host.WorkCounts {
         return .{
-            .flop_count = 4 * p.h_out.dl.numel(),
-            .read_bytes = p.z.dl.nbytes(),
-            .write_bytes = p.h_out.dl.nbytes() + p.h_scale_out.dl.nbytes(),
+            .flop_count = try host.layout.checkedMulU64(4, try p.h_out.dl.checkedNumel()),
+            .read_bytes = try p.z.dl.checkedNbytes(),
+            .write_bytes = try host.layout.checkedAddU64(try p.h_out.dl.checkedNbytes(), try p.h_scale_out.dl.checkedNbytes()),
             .compute_unit = .none,
         };
     }
@@ -596,14 +596,15 @@ pub const glu_bwd = struct {
         };
     }
 
-    pub fn workCounts(p: Params) host.WorkCounts {
+    pub fn workCounts(p: Params) !host.WorkCounts {
+        const ca = host.layout.checkedAddU64;
         return .{
-            .flop_count = 8 * p.dh.dl.numel(),
-            .read_bytes = p.dh.dl.nbytes() + p.z.dl.nbytes(),
-            .write_bytes = p.dz.dl.nbytes() +
-                host.layout.optionalMutBytesDL(p.out_dz_fp8) +
-                host.layout.optionalMutBytesDL(p.out_dz_scale) +
-                host.layout.optionalMutBytesDL(p.out_h),
+            .flop_count = try host.layout.checkedMulU64(8, try p.dh.dl.checkedNumel()),
+            .read_bytes = try ca(try p.dh.dl.checkedNbytes(), try p.z.dl.checkedNbytes()),
+            .write_bytes = try ca(
+                try ca(try p.dz.dl.checkedNbytes(), try host.layout.checkedOptionalMutBytesDL(p.out_dz_fp8)),
+                try ca(try host.layout.checkedOptionalMutBytesDL(p.out_dz_scale), try host.layout.checkedOptionalMutBytesDL(p.out_h)),
+            ),
             .compute_unit = .none,
         };
     }
@@ -694,13 +695,18 @@ pub const glu_quantize_mxfp8_bwd = struct {
         };
     }
 
-    pub fn workCounts(p: Params) host.WorkCounts {
+    pub fn workCounts(p: Params) !host.WorkCounts {
+        const ca = host.layout.checkedAddU64;
         return .{
-            .flop_count = 8 * p.dh.dl.numel(),
-            .read_bytes = p.dh.dl.nbytes() + p.z.dl.nbytes(),
-            .write_bytes = p.dz_row.dl.nbytes() + p.dz_row_scale.dl.nbytes() +
-                p.dz_col.dl.nbytes() + p.dz_col_scale.dl.nbytes() +
-                p.h_col.dl.nbytes() + p.h_col_scale.dl.nbytes(),
+            .flop_count = try host.layout.checkedMulU64(8, try p.dh.dl.checkedNumel()),
+            .read_bytes = try ca(try p.dh.dl.checkedNbytes(), try p.z.dl.checkedNbytes()),
+            .write_bytes = try ca(
+                try ca(try p.dz_row.dl.checkedNbytes(), try p.dz_row_scale.dl.checkedNbytes()),
+                try ca(
+                    try ca(try p.dz_col.dl.checkedNbytes(), try p.dz_col_scale.dl.checkedNbytes()),
+                    try ca(try p.h_col.dl.checkedNbytes(), try p.h_col_scale.dl.checkedNbytes()),
+                ),
+            ),
             .compute_unit = .none,
         };
     }

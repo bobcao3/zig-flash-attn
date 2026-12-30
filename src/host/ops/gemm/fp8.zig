@@ -15,9 +15,9 @@ const prodLeadingDims = @import("root.zig").prodLeadingDims;
 const lastDim = @import("root.zig").lastDim;
 const checkedProdLeadingDims = @import("root.zig").checkedProdLeadingDims;
 const checkedLastDim = @import("root.zig").checkedLastDim;
-const checkedRowStrideElems = @import("root.zig").checkedRowStrideElems;
-const requireLastAxisUnitStride = @import("root.zig").requireLastAxisUnitStride;
-const residualStride = @import("root.zig").residualStride;
+const checkedFlattenedRowStride = @import("root.zig").checkedFlattenedRowStride;
+const checkedScaleRowsCols = @import("root.zig").checkedScaleRowsCols;
+const isScale4DAtom = @import("root.zig").isScale4DAtom;
 const Product = @import("root.zig").Product;
 const launchSm89 = @import("root.zig").launchSm89;
 const launchProduct = @import("root.zig").launchProduct;
@@ -169,22 +169,31 @@ pub const gemm_fp8 = struct {
         };
     }
 
-    pub fn workCounts(p: Params) host.WorkCounts {
-        const m = host.layout.leadingAxisProductDL(p.a.dl);
-        const k = host.layout.lastAxisDL(p.a.dl);
-        const n = host.layout.lastAxisDL(p.out.dl);
+    pub fn workCounts(p: Params) !host.WorkCounts {
+        if (p.a.dl.ndim < 2 or p.b.dl.ndim != 2 or p.out.dl.ndim < 2) return error.InvalidRank;
+        const m = try host.layout.checkedLeadingAxisProductDL(p.a.dl);
+        const k = try host.layout.checkedLastAxisDL(p.a.dl);
+        const n = try host.layout.checkedLastAxisDL(p.out.dl);
         const factor: u64 = if (p.b_up != null) 4 else 2;
-        const read_bytes = p.a.dl.nbytes() + p.b.dl.nbytes() +
-            host.layout.optionalBytesDL(p.b_up) +
-            p.a_scale.dl.nbytes() + p.b_scale.dl.nbytes() +
-            host.layout.optionalBytesDL(p.up_scale) +
-            host.layout.optionalBytesDL(p.bias) +
-            host.layout.optionalBytesDL(p.bias_up) +
-            host.layout.optionalBytesDL(p.residual);
+        const cm = host.layout.checkedMulU64;
+        const ca = host.layout.checkedAddU64;
+        const read_bytes = try ca(
+            try ca(
+                try ca(try p.a.dl.checkedNbytes(), try p.b.dl.checkedNbytes()),
+                try ca(try host.layout.checkedOptionalBytesDL(p.b_up), try p.a_scale.dl.checkedNbytes()),
+            ),
+            try ca(
+                try ca(try p.b_scale.dl.checkedNbytes(), try host.layout.checkedOptionalBytesDL(p.up_scale)),
+                try ca(
+                    try ca(try host.layout.checkedOptionalBytesDL(p.bias), try host.layout.checkedOptionalBytesDL(p.bias_up)),
+                    try host.layout.checkedOptionalBytesDL(p.residual),
+                ),
+            ),
+        );
         return .{
-            .flop_count = factor * m * n * k,
+            .flop_count = try cm(try cm(try cm(factor, m), n), k),
             .read_bytes = read_bytes,
-            .write_bytes = p.out.dl.nbytes(),
+            .write_bytes = try p.out.dl.checkedNbytes(),
             .compute_unit = .fp8_tensor_core,
         };
     }
@@ -224,12 +233,11 @@ pub const gemm_fp8 = struct {
         const padded_n = try checkedProdLeadingDims(p.b.dl);
         if (m == 0 or n == 0 or k == 0) return null;
         if (p.a.dl.data == null or p.b.dl.data == null or p.out.dl.data == null) return error.NullPointer;
-        try requireLastAxisUnitStride(p.a.dl);
-        try requireLastAxisUnitStride(p.b.dl);
-        try requireLastAxisUnitStride(p.out.dl);
-        _ = try checkedRowStrideElems(p.a.dl);
-        _ = try checkedRowStrideElems(p.b.dl);
-        const out_row_stride = try checkedRowStrideElems(p.out.dl);
+        const a_stride = try checkedFlattenedRowStride(p.a.dl);
+        const b_stride = try checkedFlattenedRowStride(p.b.dl);
+        const out_row_stride = try checkedFlattenedRowStride(p.out.dl);
+        if ((m > 1 or a_stride != k) and a_stride % 16 != 0) return error.InvalidStride;
+        if ((padded_n > 1 or b_stride != k) and b_stride % 16 != 0) return error.InvalidStride;
         if (!dt.isAligned(try p.a.dl.checkedAddr(), 16) or
             !dt.isAligned(try p.b.dl.checkedAddr(), 16) or
             !dt.isAligned(try p.out.dl.checkedAddr(), 16))
@@ -241,8 +249,8 @@ pub const gemm_fp8 = struct {
             if (bu.dl.device.device_id != dev_id) return error.DeviceMismatch;
             if (bu.dl.ndim != 2) return error.InvalidRank;
             if (bu.dl.data == null) return error.NullPointer;
-            try requireLastAxisUnitStride(bu.dl);
-            _ = try checkedRowStrideElems(bu.dl);
+            const bu_stride = try checkedFlattenedRowStride(bu.dl);
+            if ((padded_n > 1 or bu_stride != k) and (bu_stride % 16 != 0 or bu_stride != b_stride)) return error.InvalidStride;
             if (!dt.isAligned(try bu.dl.checkedAddr(), 16)) return error.AlignmentRequired;
         }
         try validateRuntimeScale(dev_id, p.a_scale.dl);
@@ -269,7 +277,20 @@ pub const gemm_fp8 = struct {
         try validateOptionalBiasResidual(dev_id, p.bias, p.bias_up, p.residual, m, n, choice.recipe == .mxfp8 and choice.sm89_plan != null, requiredBiasAlign(choice));
         if (!dt.isAligned(try p.b_scale.dl.checkedAddr(), requiredBScaleAlign(choice))) return error.AlignmentRequired;
         const ws = try requireWorkspaceSlice(ws_slice, choice.total_workspace_bytes);
-        if (choice.sm89_plan == null) try selection.validateStrides(choice, n, out_row_stride, residualStride(p.residual));
+        const res_stride: u32 = if (p.residual) |r| try checkedFlattenedRowStride(r.dl) else 0;
+        if (choice.sm89_plan) |sp| {
+            const block = sp.scaling.isBlock128();
+            const atom = block and isScale4DAtom(p.a_scale);
+            _ = try checkedScaleRowsCols(p.a_scale, k, block, atom);
+            _ = try checkedScaleRowsCols(p.b_scale, k, block, false);
+            if (p.up_scale) |us| _ = try checkedScaleRowsCols(us, k, block, false);
+            if (m > 1 and (out_row_stride < n or out_row_stride % 8 != 0)) return error.InvalidStride;
+            if (p.residual) |r| {
+                if (m > 1 and (res_stride < n or (!r.dl.isF32() and res_stride % 8 != 0))) return error.InvalidStride;
+            }
+        } else {
+            try selection.validateStrides(choice, n, out_row_stride, res_stride);
+        }
         return .{
             .choice = choice,
             .ws = ws,

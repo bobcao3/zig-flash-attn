@@ -180,8 +180,13 @@ pub fn resolveHostOutputLayouts(
 ) !OutputLayouts(HostLayoutEvaluator, Op.Params) {
     const Params = Op.Params;
     const s_info = @typeInfo(Params).@"struct";
-    const eval: HostLayoutEvaluator = .{ .device = dev };
-    var layouts = try Op.layouts(&eval, args);
+    var overflow = false;
+    const eval: HostLayoutEvaluator = .{ .device = dev, .overflow = &overflow };
+    var layouts = Op.layouts(&eval, args) catch |err| {
+        if (overflow) return error.ShapeOverflow;
+        return err;
+    };
+    if (overflow) return error.ShapeOverflow;
 
     // Collapse concrete 0-byte optional workspace buffers to `null` for native callers.
     inline for (s_info.field_names, s_info.field_types) |fname, ft| {
@@ -206,6 +211,7 @@ fn validateTensorMeta(dl: *const DLTensor) !u64 {
             if (s[i] < 0) return error.InvalidStride;
         }
     }
+    _ = try dl.checkedAddr();
     return nbytes;
 }
 
@@ -214,7 +220,8 @@ fn validateInputDL(dl: *const DLTensor) !void {
     if (nbytes > 0) {
         if (dl.data == null) return error.NullPointer;
         const addr = try dl.checkedAddr();
-        _ = std.math.add(u64, addr, nbytes) catch return error.AddressOverflow;
+        const span = try dl.checkedSpanBytes();
+        _ = std.math.add(u64, addr, span) catch return error.AddressOverflow;
     }
 }
 
@@ -234,8 +241,13 @@ pub fn validateOutputBuffers(
         }
     }
     const args = try layoutArgsFromParams(Op, params);
-    const eval: layout.HostEvaluator(.validate_outputs_only) = .{ .device = dev };
-    const layouts = try Op.layouts(&eval, args);
+    var overflow = false;
+    const eval: layout.HostEvaluator(.validate_outputs_only) = .{ .device = dev, .overflow = &overflow };
+    const layouts = Op.layouts(&eval, args) catch |err| {
+        if (overflow) return error.ShapeOverflow;
+        return err;
+    };
+    if (overflow) return error.ShapeOverflow;
     inline for (s_info.field_names, s_info.field_types) |name, T| {
         if (comptime std.mem.eql(u8, name, "workspace")) continue;
         switch (comptime ParamKind.fromZigType(T)) {
@@ -252,24 +264,37 @@ pub fn validateOutputBuffers(
 }
 
 const context = @import("context.zig");
-pub fn byteCounts(p: anytype) WorkCounts {
+pub fn checkedByteCounts(p: anytype) !WorkCounts {
     var result: WorkCounts = .{ .read_bytes = 0, .write_bytes = 0, .flop_count = 0, .compute_unit = .none };
     const fields = @typeInfo(@TypeOf(p)).@"struct";
     inline for (fields.field_names, fields.field_types) |name, T| {
         if (comptime std.mem.eql(u8, name, "workspace")) continue;
         const v = @field(p, name);
         switch (comptime ParamKind.fromZigType(T)) {
-            .tensor => result.read_bytes += v.dl.nbytes(),
-            .opt_tensor => result.read_bytes += optionalBytesDL(v),
-            .mut_tensor => result.write_bytes += v.dl.nbytes(),
-            .opt_mut_tensor => result.write_bytes += optionalMutBytesDL(v),
+            .tensor => result.read_bytes = try layout.checkedAddU64(result.read_bytes, try v.dl.checkedNbytes()),
+            .opt_tensor => result.read_bytes = try layout.checkedAddU64(result.read_bytes, try layout.checkedOptionalBytesDL(v)),
+            .mut_tensor => result.write_bytes = try layout.checkedAddU64(result.write_bytes, try v.dl.checkedNbytes()),
+            .opt_mut_tensor => result.write_bytes = try layout.checkedAddU64(result.write_bytes, try layout.checkedOptionalMutBytesDL(v)),
             else => {},
         }
     }
     return result;
 }
+pub fn byteCounts(p: anytype) WorkCounts {
+    return checkedByteCounts(p) catch unreachable;
+}
+pub fn checkedWorkCountsForOp(comptime Op: type, p: Op.Params) !WorkCounts {
+    if (@hasDecl(Op, "workCounts")) {
+        const Ret = @typeInfo(@TypeOf(Op.workCounts)).@"fn".return_type.?;
+        if (comptime @typeInfo(Ret) == .error_union) {
+            return Op.workCounts(p);
+        }
+        return Op.workCounts(p);
+    }
+    return checkedByteCounts(p);
+}
 pub fn workCountsForOp(comptime Op: type, p: Op.Params) WorkCounts {
-    return if (@hasDecl(Op, "workCounts")) Op.workCounts(p) else byteCounts(p);
+    return checkedWorkCountsForOp(Op, p) catch unreachable;
 }
 fn resolveOpWorkspace(
     comptime Op: type,
@@ -686,9 +711,9 @@ pub fn BindOp(comptime ns: [:0]const u8, comptime name: [:0]const u8, comptime O
             try execute(Op, p, stream);
         }
     }.launch;
-    const work_fn = if (@hasDecl(Op, "workCounts")) Op.workCounts else struct {
-        fn counts(p: ParamsT) WorkCounts {
-            return byteCounts(p);
+    const work_fn = struct {
+        fn counts(p: ParamsT) !WorkCounts {
+            return checkedWorkCountsForOp(Op, p);
         }
     }.counts;
     const HostArgsT = OutputLayoutArgs(HostLayoutEvaluator, Op.Params);
@@ -803,11 +828,16 @@ pub fn BindOp(comptime ns: [:0]const u8, comptime name: [:0]const u8, comptime O
                 return std.math.maxInt(u64);
             }
 
-            const eval: HostLayoutEvaluator = .{ .device = dev };
+            var overflow = false;
+            const eval: HostLayoutEvaluator = .{ .device = dev, .overflow = &overflow };
             const layouts = Op.layouts(&eval, args) catch |err| {
-                setTvmError(@errorName(err).ptr);
+                setTvmError(@errorName(if (overflow) error.ShapeOverflow else err).ptr);
                 return std.math.maxInt(u64);
             };
+            if (overflow) {
+                setTvmError(@errorName(error.ShapeOverflow).ptr);
+                return std.math.maxInt(u64);
+            }
 
             inline for (field_names, 0..) |fname, i| {
                 if (kinds[i] == .mut_tensor) {
@@ -942,7 +972,10 @@ pub fn BindOp(comptime ns: [:0]const u8, comptime name: [:0]const u8, comptime O
                     else => {},
                 }
             }
-            const counts = work_fn(params);
+            const counts = work_fn(params) catch |err| {
+                setTvmError(@errorName(err).ptr);
+                return -1;
+            };
             out_work.* = counts;
             return 0;
         }

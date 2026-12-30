@@ -11,7 +11,7 @@ const optMutAddr = @import("root.zig").optMutAddr;
 const requireWorkspaceSlice = @import("root.zig").requireWorkspaceSlice;
 const prodLeadingDims = @import("root.zig").prodLeadingDims;
 const lastDim = @import("root.zig").lastDim;
-const rowStrideElems = @import("root.zig").rowStrideElems;
+const checkedFlattenedRowStride = @import("root.zig").checkedFlattenedRowStride;
 const Sm89Workspace = @import("root.zig").Sm89Workspace;
 const fp8Map = @import("root.zig").fp8Map;
 const scaleMap = @import("root.zig").scaleMap;
@@ -120,17 +120,26 @@ pub const gemm_mxfp8_qk_rms_norm_rope = struct {
         };
     }
 
-    pub fn workCounts(p: Params) host.WorkCounts {
-        const m = host.layout.leadingAxisProductDL(p.a.dl);
-        const k = host.layout.lastAxisDL(p.a.dl);
-        const attn_dim = host.layout.lastAxisDL(p.q_out.dl);
-        const read_bytes = p.a.dl.nbytes() + p.b.dl.nbytes() +
-            p.a_scale.dl.nbytes() + p.b_scale.dl.nbytes() +
-            p.qk_scales.dl.nbytes() + p.rope.dl.nbytes();
-        const write_bytes = p.q_out.dl.nbytes() + p.kv_out.dl.nbytes() +
-            host.layout.optionalMutBytesDL(p.z_out);
+    pub fn workCounts(p: Params) !host.WorkCounts {
+        if (p.a.dl.ndim != 2 or p.b.dl.ndim != 2 or p.q_out.dl.ndim != 2) return error.InvalidRank;
+        const m = try host.layout.checkedLeadingAxisProductDL(p.a.dl);
+        const k = try host.layout.checkedLastAxisDL(p.a.dl);
+        const attn_dim = try host.layout.checkedLastAxisDL(p.q_out.dl);
+        const cm = host.layout.checkedMulU64;
+        const ca = host.layout.checkedAddU64;
+        const read_bytes = try ca(
+            try ca(
+                try ca(try p.a.dl.checkedNbytes(), try p.b.dl.checkedNbytes()),
+                try ca(try p.a_scale.dl.checkedNbytes(), try p.b_scale.dl.checkedNbytes()),
+            ),
+            try ca(try p.qk_scales.dl.checkedNbytes(), try p.rope.dl.checkedNbytes()),
+        );
+        const write_bytes = try ca(
+            try ca(try p.q_out.dl.checkedNbytes(), try p.kv_out.dl.checkedNbytes()),
+            try host.layout.checkedOptionalMutBytesDL(p.z_out),
+        );
         return .{
-            .flop_count = 2 * m * (3 * attn_dim) * k,
+            .flop_count = try cm(try cm(try cm(6, m), attn_dim), k),
             .read_bytes = read_bytes,
             .write_bytes = write_bytes,
             .compute_unit = .mxfp8_tensor_core,
@@ -189,7 +198,11 @@ pub const gemm_mxfp8_qk_rms_norm_rope = struct {
         {
             return error.NullPointer;
         }
-        if (!dt.isAligned(p.a.dl.addr(), 16) or !dt.isAligned(p.b.dl.addr(), 16)) return error.AlignmentRequired;
+        const a_stride = try checkedFlattenedRowStride(p.a.dl);
+        const b_stride = try checkedFlattenedRowStride(p.b.dl);
+        if ((m > 1 or a_stride != k) and a_stride % 16 != 0) return error.InvalidStride;
+        if ((3 * dim > 1 or b_stride != k) and b_stride % 16 != 0) return error.InvalidStride;
+        if (!dt.isAligned(try p.a.dl.checkedAddr(), 16) or !dt.isAligned(try p.b.dl.checkedAddr(), 16)) return error.AlignmentRequired;
         if (p.z_out) |zo| if (zo.dl.data == null) return error.NullPointer;
         if (p.head_dim <= 0) return error.UnsupportedHeadDim;
         const head_dim = try dt.toU32(@intCast(p.head_dim));
@@ -265,6 +278,8 @@ pub const gemm_mxfp8_qk_rms_norm_rope = struct {
         const rope = p.rope.dl.addr();
         const bf16: u32 = @intFromBool(p.qk_scales.dl.isBf16());
         const eps: f32 = @floatCast(p.eps);
+        const a_stride = try checkedFlattenedRowStride(p.a.dl);
+        const b_stride = try checkedFlattenedRowStride(p.b.dl);
         switch (choice.kernel) {
             .sm89_qkv => |kern| {
                 const sp = choice.sm89_plan.?;
@@ -281,8 +296,8 @@ pub const gemm_mxfp8_qk_rms_norm_rope = struct {
                     .rope = rope,
                     .workspace = scratch.partials,
                     .counters = scratch.counters,
-                    .a_stride = rowStrideElems(p.a.dl),
-                    .b_stride = rowStrideElems(p.b.dl),
+                    .a_stride = a_stride,
+                    .b_stride = b_stride,
                     .scales_bf16 = bf16,
                     .m = m,
                     .attn_dim = dim,
@@ -296,8 +311,8 @@ pub const gemm_mxfp8_qk_rms_norm_rope = struct {
             },
             .sm100_qkv => |kern| {
                 const gen = dev.smGen() orelse return error.UnsupportedOnArch;
-                const a_map = try fp8Map(ctx, p.a.dl.addr(), m, k, 128);
-                const b_map = try fp8Map(ctx, p.b.dl.addr(), 3 * dim, k, gen.resources().qkv_b_map_rows);
+                const a_map = try fp8Map(ctx, p.a.dl.addr(), m, k, a_stride, 128);
+                const b_map = try fp8Map(ctx, p.b.dl.addr(), 3 * dim, k, b_stride, gen.resources().qkv_b_map_rows);
                 return ctx.launch(kern, choice.launch, .{
                     .a_map = a_map,
                     .b_map = b_map,
@@ -322,8 +337,8 @@ pub const gemm_mxfp8_qk_rms_norm_rope = struct {
             },
             .sm120_qkv => |kern| {
                 const gen = dev.smGen() orelse return error.UnsupportedOnArch;
-                const a_map = try fp8Map(ctx, p.a.dl.addr(), m, k, 128);
-                const b_map = try fp8Map(ctx, p.b.dl.addr(), 3 * dim, k, gen.resources().qkv_b_map_rows);
+                const a_map = try fp8Map(ctx, p.a.dl.addr(), m, k, a_stride, 128);
+                const b_map = try fp8Map(ctx, p.b.dl.addr(), 3 * dim, k, b_stride, gen.resources().qkv_b_map_rows);
                 return ctx.launch(kern, choice.launch, .{
                     .a_map = a_map,
                     .b_map = b_map,

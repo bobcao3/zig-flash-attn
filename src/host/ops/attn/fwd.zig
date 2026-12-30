@@ -10,8 +10,10 @@ const attnFlops = @import("root.zig").attnFlops;
 const varlenAttnFlops = @import("root.zig").varlenAttnFlops;
 const fwdSlot = @import("root.zig").fwdSlot;
 const submit = @import("root.zig").submit;
-const requireLastAxisUnitStride = @import("root.zig").requireLastAxisUnitStride;
 const requireTmaAligned = @import("root.zig").requireTmaAligned;
+const validateAttnDataTensor = @import("root.zig").validateAttnDataTensor;
+const validateLseTensor = @import("root.zig").validateLseTensor;
+const validatePackedI32Vec = @import("root.zig").validatePackedI32Vec;
 
 pub const AttnFwdParams = struct {
     q: host.Tensor,
@@ -37,7 +39,23 @@ pub const attn_fwd = struct {
 
     pub const Workspace = struct {
         pub fn exactBytes(dev: host.DeviceInfo, w: anytype) !u64 {
-            const req: Request = .{ .facts = selection.ShapeFacts.init(w.varlen, @intCast(w.b), @intCast(w.sq), @intCast(w.sk), @intCast(w.hq), @intCast(w.hkv), @intCast(w.d), @intCast(w.max_sq), @intCast(w.max_sk)), .window = .{ .left = @intCast(w.wl), .right = @intCast(w.wr) }, .budget = std.math.maxInt(u64) };
+            const wl = std.math.cast(i32, w.wl) orelse return error.InvalidShape;
+            const wr = std.math.cast(i32, w.wr) orelse return error.InvalidShape;
+            const req: Request = .{
+                .facts = selection.ShapeFacts.init(
+                    w.varlen,
+                    try dt.toU32(w.b),
+                    try dt.toU32(w.sq),
+                    try dt.toU32(w.sk),
+                    try dt.toU32(w.hq),
+                    try dt.toU32(w.hkv),
+                    try dt.toU32(w.d),
+                    try dt.toU32(w.max_sq),
+                    try dt.toU32(w.max_sk),
+                ),
+                .window = .{ .left = wl, .right = wr },
+                .budget = std.math.maxInt(u64),
+            };
             const selected = select(dev, req) catch return 0;
             return selected.ws.total_bytes;
         }
@@ -63,11 +81,14 @@ pub const attn_fwd = struct {
         try eval.requireCuda(args.q);
         try eval.requireSameCudaDevice(args.q, args.k);
         try eval.requireSameCudaDevice(args.q, args.v);
-        try eval.requireElementIn(args.q, &.{ .bf16, .f16 });
-        try eval.requireElementIn(args.k, &.{ .bf16, .f16 });
-        try eval.requireElementIn(args.v, &.{ .bf16, .f16 });
+        try eval.requireElement(args.q, .bf16, error.InvalidDtype);
+        try eval.requireElement(args.k, .bf16, error.InvalidDtype);
+        try eval.requireElement(args.v, .bf16, error.InvalidDtype);
         const dev = eval.deviceOf(args.q);
         const elem = eval.elementOf(args.q);
+        if (comptime !@TypeOf(eval.*).is_symbolic) {
+            if ((args.cu_seqlens_q == null) != (args.cu_seqlens_k == null)) return error.InvalidBatch;
+        }
 
         if (args.cu_seqlens_q) |cu_q| {
             try eval.requireRank(args.q, 3);
@@ -80,6 +101,7 @@ pub const attn_fwd = struct {
                 try eval.requireRank(cu_k, 1);
                 try eval.requireElement(cu_k, .i32, error.InvalidDtype);
                 try eval.requireSameCudaDevice(args.q, cu_k);
+                try eval.requireExtentEq(eval.axis(cu_q, 0), eval.axis(cu_k, 0));
             }
             const tq = eval.axis(args.q, 0);
             const tk = eval.axis(args.k, 0);
@@ -147,20 +169,41 @@ pub const attn_fwd = struct {
         };
     }
 
-    pub fn workCounts(p: Params) host.WorkCounts {
-        const read_bytes = p.q.dl.nbytes() + p.k.dl.nbytes() + p.v.dl.nbytes() +
-            host.layout.optionalBytesDL(p.cu_seqlens_q) + host.layout.optionalBytesDL(p.cu_seqlens_k);
-        const write_bytes = p.out.dl.nbytes() + p.lse.dl.nbytes();
+    pub fn workCounts(p: Params) !host.WorkCounts {
+        const ca = host.layout.checkedAddU64;
+        const read_bytes = try ca(
+            try ca(try ca(try p.q.dl.checkedNbytes(), try p.k.dl.checkedNbytes()), try p.v.dl.checkedNbytes()),
+            try ca(try host.layout.checkedOptionalBytesDL(p.cu_seqlens_q), try host.layout.checkedOptionalBytesDL(p.cu_seqlens_k)),
+        );
+        const write_bytes = try ca(try p.out.dl.checkedNbytes(), try p.lse.dl.checkedNbytes());
         const flops: u64 = if (p.q.dl.ndim == 3 and p.k.dl.ndim == 3) blk: {
             const b: u64 = if (p.cu_seqlens_q) |c|
-                (if (c.dl.ndim == 1 and c.dl.dim(0) > 0) c.dl.dim(0) - 1 else 0)
+                (if (c.dl.ndim == 1 and (try c.dl.checkedDim(0)) > 0) (try c.dl.checkedDim(0)) - 1 else 0)
             else
                 1;
-            break :blk varlenAttnFlops(p.q.dl.dim(0), p.k.dl.dim(0), b, p.q.dl.dim(1), p.q.dl.dim(2), p.window_left, p.window_right, 4);
+            break :blk try varlenAttnFlops(
+                try p.q.dl.checkedDim(0),
+                try p.k.dl.checkedDim(0),
+                b,
+                try p.q.dl.checkedDim(1),
+                try p.q.dl.checkedDim(2),
+                p.window_left,
+                p.window_right,
+                4,
+            );
         } else if (p.q.dl.ndim == 4 and p.k.dl.ndim == 4)
-            attnFlops(p.q.dl.dim(0), p.q.dl.dim(1), p.k.dl.dim(1), p.q.dl.dim(2), p.q.dl.dim(3), p.window_left, p.window_right, 4)
+            try attnFlops(
+                try p.q.dl.checkedDim(0),
+                try p.q.dl.checkedDim(1),
+                try p.k.dl.checkedDim(1),
+                try p.q.dl.checkedDim(2),
+                try p.q.dl.checkedDim(3),
+                p.window_left,
+                p.window_right,
+                4,
+            )
         else
-            0;
+            return error.InvalidRank;
         return .{
             .flop_count = flops,
             .read_bytes = read_bytes,
@@ -210,31 +253,33 @@ pub const attn_fwd = struct {
         const v_dl = p.v.dl;
         const o_dl = p.out.dl;
         const lse_dl = p.lse.dl;
+        if ((p.cu_seqlens_q == null) != (p.cu_seqlens_k == null)) return error.InvalidBatch;
         const varlen = p.cu_seqlens_q != null;
         const expected_ndim: i32 = if (varlen) 3 else 4;
-        if (q_dl.ndim != expected_ndim or k_dl.ndim != expected_ndim or v_dl.ndim != expected_ndim or o_dl.ndim != expected_ndim) {
-            return error.InvalidRank;
-        }
-        if (lse_dl.ndim != expected_ndim - 1) return error.InvalidRank;
+        if (!q_dl.isCuda()) return error.ExpectedCudaTensor;
+        const dev_id = q_dl.device.device_id;
+        try validateAttnDataTensor(dev_id, q_dl, expected_ndim, false);
+        try validateAttnDataTensor(dev_id, k_dl, expected_ndim, false);
+        try validateAttnDataTensor(dev_id, v_dl, expected_ndim, false);
+        try validateAttnDataTensor(dev_id, o_dl, expected_ndim, true);
+        try validateLseTensor(dev_id, lse_dl, expected_ndim - 1);
 
         const dev = env.dev;
 
-        const row_q = try dt.toU32(if (varlen) q_dl.dim(0) else q_dl.dim(1));
-        if (row_q == 0) return null;
-        const row_k = try dt.toU32(if (varlen) k_dl.dim(0) else k_dl.dim(1));
-        const num_head_q = try dt.toU32(if (varlen) q_dl.dim(1) else q_dl.dim(2));
-        const num_head_kv = try dt.toU32(if (varlen) k_dl.dim(1) else k_dl.dim(2));
-        const head_dim = try dt.toU32(if (varlen) q_dl.dim(2) else q_dl.dim(3));
         const batch = if (varlen) blk: {
-            const cu_dl = p.cu_seqlens_q.?.dl;
-            if (cu_dl.ndim != 1 or cu_dl.dim(0) == 0) return error.InvalidBatch;
-            break :blk try dt.toU32(cu_dl.dim(0) - 1);
-        } else try dt.toU32(q_dl.dim(0));
+            const cu_q_len = try validatePackedI32Vec(dev_id, p.cu_seqlens_q.?.dl, null);
+            if (cu_q_len == 0) return error.InvalidBatch;
+            _ = try validatePackedI32Vec(dev_id, p.cu_seqlens_k.?.dl, cu_q_len);
+            break :blk try dt.toU32(cu_q_len - 1);
+        } else try dt.toU32(try q_dl.checkedDim(0));
+
+        const row_q = try dt.toU32(try q_dl.checkedDim(if (varlen) 0 else 1));
+        const row_k = try dt.toU32(try k_dl.checkedDim(if (varlen) 0 else 1));
+        const num_head_q = try dt.toU32(try q_dl.checkedDim(if (varlen) 1 else 2));
+        const num_head_kv = try dt.toU32(try k_dl.checkedDim(if (varlen) 1 else 2));
+        const head_dim = try dt.toU32(try q_dl.checkedDim(if (varlen) 2 else 3));
         if (num_head_q == 0 or num_head_kv == 0 or num_head_q % num_head_kv != 0) return error.InvalidShape;
-        try requireLastAxisUnitStride(q_dl);
-        try requireLastAxisUnitStride(k_dl);
-        try requireLastAxisUnitStride(v_dl);
-        try requireLastAxisUnitStride(o_dl);
+        if (row_q == 0) return null;
         const qpk = num_head_q / num_head_kv;
         const wl = std.math.cast(i32, p.window_left) orelse return error.InvalidShape;
         const wr = std.math.cast(i32, p.window_right) orelse return error.InvalidShape;
@@ -361,8 +406,8 @@ pub const attn_fwd = struct {
                 .pdl = pdl,
             }, .{
                 .q = q_dl.addr(),
-                .k = k_dl.addr(),
-                .v = v_dl.addr(),
+                .k = if (row_k > 0) k_dl.addr() else 0,
+                .v = if (row_k > 0) v_dl.addr() else 0,
                 .o = o_addr,
                 .lse = lse_addr,
                 .cu_seqlens_q = cu_q,

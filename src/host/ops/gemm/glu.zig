@@ -10,9 +10,9 @@ const optMutAddr = @import("root.zig").optMutAddr;
 const requireWorkspaceSlice = @import("root.zig").requireWorkspaceSlice;
 const prodLeadingDims = @import("root.zig").prodLeadingDims;
 const lastDim = @import("root.zig").lastDim;
-const rowStrideElems = @import("root.zig").rowStrideElems;
+const checkedFlattenedRowStride = @import("root.zig").checkedFlattenedRowStride;
 const isScale4DAtom = @import("root.zig").isScale4DAtom;
-const scaleRowsCols = @import("root.zig").scaleRowsCols;
+const checkedScaleRowsCols = @import("root.zig").checkedScaleRowsCols;
 const Sm89Workspace = @import("root.zig").Sm89Workspace;
 const fp8Map = @import("root.zig").fp8Map;
 const scaleMap = @import("root.zig").scaleMap;
@@ -180,16 +180,27 @@ fn GluProjection(comptime views: bool) type {
             };
         }
 
-        pub fn workCounts(p: Params) host.WorkCounts {
-            const m = host.layout.leadingAxisProductDL(p.a.dl);
-            const k = host.layout.lastAxisDL(p.a.dl);
-            const half = host.layout.leadingAxisProductDL(p.w1.dl) / (if (views) @as(u32, 1) else 2);
-            const read_bytes = p.a.dl.nbytes() + p.w1.dl.nbytes() +
-                p.a_scale.dl.nbytes() + p.w1_scale.dl.nbytes() + (if (views) p.w_up.dl.nbytes() + p.up_scale.dl.nbytes() else 0);
-            const write_bytes = p.h_out.dl.nbytes() + p.h_scale_out.dl.nbytes() +
-                host.layout.optionalMutBytesDL(p.z_out);
+        pub fn workCounts(p: Params) !host.WorkCounts {
+            if (p.a.dl.ndim != 2 or p.w1.dl.ndim != 2) return error.InvalidRank;
+            const m = try host.layout.checkedLeadingAxisProductDL(p.a.dl);
+            const k = try host.layout.checkedLastAxisDL(p.a.dl);
+            const half = (try host.layout.checkedLeadingAxisProductDL(p.w1.dl)) / (if (views) @as(u64, 1) else 2);
+            const cm = host.layout.checkedMulU64;
+            const ca = host.layout.checkedAddU64;
+            const base_read = try ca(
+                try ca(try p.a.dl.checkedNbytes(), try p.w1.dl.checkedNbytes()),
+                try ca(try p.a_scale.dl.checkedNbytes(), try p.w1_scale.dl.checkedNbytes()),
+            );
+            const read_bytes = if (views)
+                try ca(base_read, try ca(try p.w_up.dl.checkedNbytes(), try p.up_scale.dl.checkedNbytes()))
+            else
+                base_read;
+            const write_bytes = try ca(
+                try ca(try p.h_out.dl.checkedNbytes(), try p.h_scale_out.dl.checkedNbytes()),
+                try host.layout.checkedOptionalMutBytesDL(p.z_out),
+            );
             return .{
-                .flop_count = 2 * m * (2 * half) * k,
+                .flop_count = try cm(try cm(try cm(4, m), half), k),
                 .read_bytes = read_bytes,
                 .write_bytes = write_bytes,
                 .compute_unit = if (p.format == .mxfp8) .mxfp8_tensor_core else .fp8_tensor_core,
@@ -256,10 +267,14 @@ fn GluProjection(comptime views: bool) type {
             const hidden = try dt.toU32(@intCast(@backingInt(p.hidden)));
             if (m == 0 or half == 0 or k == 0) return null;
             if (p.a.dl.data == null or p.w1.dl.data == null or p.h_out.dl.data == null or p.h_scale_out.dl.data == null) return error.NullPointer;
-            if (!dt.isAligned(p.a.dl.addr(), 16) or !dt.isAligned(p.w1.dl.addr(), 16)) return error.AlignmentRequired;
+            const a_stride = try checkedFlattenedRowStride(p.a.dl);
+            const b_stride = try checkedFlattenedRowStride(p.w1.dl);
+            if ((m > 1 or a_stride != k) and a_stride % 16 != 0) return error.InvalidStride;
+            if ((p.w1.dl.dim(0) > 1 or b_stride != k) and b_stride % 16 != 0) return error.InvalidStride;
+            if (!dt.isAligned(try p.a.dl.checkedAddr(), 16) or !dt.isAligned(try p.w1.dl.checkedAddr(), 16)) return error.AlignmentRequired;
             if (views) {
                 if (p.w_up.dl.data == null) return error.NullPointer;
-                if (!dt.isAligned(p.w_up.dl.addr(), 16)) return error.AlignmentRequired;
+                if (!dt.isAligned(try p.w_up.dl.checkedAddr(), 16)) return error.AlignmentRequired;
             }
             if (p.format == .fp8_rowwise and !p.h_scale_out.dl.isContiguous()) return error.ExpectedContiguous;
 
@@ -276,6 +291,14 @@ fn GluProjection(comptime views: bool) type {
                 .views_flag = views,
                 .budget = ws_slice.bytes,
             });
+            if (choice.sm89_plan) |sp| {
+                const block = sp.scaling.isBlock128();
+                const atom = block and isScale4DAtom(p.a_scale);
+                _ = try checkedScaleRowsCols(p.a_scale, k, block, atom);
+                _ = try checkedScaleRowsCols(p.w1_scale, k, block, false);
+                if (views) _ = try checkedScaleRowsCols(p.up_scale, k, block, false);
+                if (!views and b_stride != k) return error.InvalidStride;
+            }
             if (choice.mm_plan) |mm| {
                 const b_align = requiredBScaleAlign(mm);
                 if (!dt.isAligned(p.w1_scale.dl.addr(), b_align)) return error.AlignmentRequired;
@@ -434,6 +457,8 @@ fn GluProjection(comptime views: bool) type {
             const limit: f32 = @floatCast(p.clamp_limit);
             const a = p.a.dl.addr();
             const b = p.w1.dl.addr();
+            const a_stride = try checkedFlattenedRowStride(p.a.dl);
+            const b_stride = try checkedFlattenedRowStride(p.w1.dl);
             const sa = p.a_scale.dl.addr();
             const sb = p.w1_scale.dl.addr();
             switch (choice.kernel) {
@@ -442,11 +467,11 @@ fn GluProjection(comptime views: bool) type {
                     const scratch = try Sm89Workspace.prepare(sp, ws + choice.scratchOffset(), ctx);
                     const block = sp.scaling.isBlock128();
                     const atom = block and isScale4DAtom(p.a_scale);
-                    const x = scaleRowsCols(p.a_scale, k, block, atom);
-                    const w = scaleRowsCols(p.w1_scale, k, block, false);
-                    const wu_scale = if (views) scaleRowsCols(p.up_scale, k, block, false) else w;
+                    const x = try checkedScaleRowsCols(p.a_scale, k, block, atom);
+                    const w = try checkedScaleRowsCols(p.w1_scale, k, block, false);
+                    const wu_scale = if (views) try checkedScaleRowsCols(p.up_scale, k, block, false) else w;
 
-                    const b2 = if (views) p.w_up.dl.addr() else b + @as(u64, half) * k;
+                    const b2 = if (views) p.w_up.dl.addr() else b + @as(u64, half) * b_stride;
                     const sb2 = if (views) p.up_scale.dl.addr() else if (p.w1_scale.dl.numel() == 1) sb else sb + p.w1_scale.dl.nbytes() / 2;
                     const spans = if (p.format == .mxfp8) hidden / 128 else dt.ceilDiv(hidden, 512);
                     try ctx.launch(kern, choice.launch, .{
@@ -462,8 +487,8 @@ fn GluProjection(comptime views: bool) type {
                         .h_scales = scales,
                         .workspace = scratch.partials,
                         .counters = scratch.counters,
-                        .a_stride = rowStrideElems(p.a.dl),
-                        .b_stride = rowStrideElems(p.w1.dl),
+                        .a_stride = a_stride,
+                        .b_stride = b_stride,
                         .sa_rows = x.rows,
                         .sa_blocks = x.blocks,
                         .sg_rows = w.rows,
@@ -486,8 +511,8 @@ fn GluProjection(comptime views: bool) type {
                 },
                 .sm90_glu => |kern| {
                     const gen = dev.smGen() orelse return error.UnsupportedOnArch;
-                    const a_map = try fp8Map(ctx, a, m, k, 128);
-                    const b_map = try fp8Map(ctx, b, 2 * half, k, gen.resources().glu_b_map_rows);
+                    const a_map = try fp8Map(ctx, a, m, k, a_stride, 128);
+                    const b_map = try fp8Map(ctx, b, 2 * half, k, b_stride, gen.resources().glu_b_map_rows);
                     try ctx.launch(kern, choice.launch, .{
                         .a_map = a_map,
                         .b_map = b_map,
@@ -509,8 +534,8 @@ fn GluProjection(comptime views: bool) type {
                 },
                 .sm100_glu => |kern| {
                     const gen = dev.smGen() orelse return error.UnsupportedOnArch;
-                    const a_map = try fp8Map(ctx, a, m, k, 128);
-                    const b_map = try fp8Map(ctx, b, 2 * half, k, gen.resources().glu_b_map_rows);
+                    const a_map = try fp8Map(ctx, a, m, k, a_stride, 128);
+                    const b_map = try fp8Map(ctx, b, 2 * half, k, b_stride, gen.resources().glu_b_map_rows);
                     const stride = @as(u64, half) * 2;
                     const z_map = if (z != 0)
                         try ctx.encodeTma3D(host.tma.DATA_TYPE_BFLOAT16, z, m, 2, half, 2 * stride, stride, 32, 1, 64, host.tma.SWIZZLE_128B)
@@ -539,8 +564,8 @@ fn GluProjection(comptime views: bool) type {
                 },
                 .sm120_glu => |kern| {
                     const gen = dev.smGen() orelse return error.UnsupportedOnArch;
-                    const a_map = try fp8Map(ctx, a, m, k, 128);
-                    const b_map = try fp8Map(ctx, b, 2 * half, k, gen.resources().glu_b_map_rows);
+                    const a_map = try fp8Map(ctx, a, m, k, a_stride, 128);
+                    const b_map = try fp8Map(ctx, b, 2 * half, k, b_stride, gen.resources().glu_b_map_rows);
                     try ctx.launch(kern, choice.launch, .{
                         .a_map = a_map,
                         .b_map = b_map,

@@ -75,12 +75,40 @@ pub const DLTensor = extern struct {
         return std.math.add(u64, @intFromPtr(self.data), self.byte_offset) catch return error.AddressOverflow;
     }
 
+    pub fn checkedDim(self: *const DLTensor, idx: usize) !u64 {
+        if (self.ndim < 0 or idx >= @as(usize, @intCast(self.ndim))) return error.InvalidRank;
+        if (self.shape == null) return error.InvalidShape;
+        const d = self.shape.?[idx];
+        if (d < 0) return error.InvalidShape;
+        return @intCast(d);
+    }
+
     pub fn dim(self: *const DLTensor, idx: usize) u64 {
         std.debug.assert(self.ndim >= 0);
         std.debug.assert(idx < @as(usize, @intCast(self.ndim)));
         std.debug.assert(self.shape != null);
         std.debug.assert(self.shape.?[idx] >= 0);
         return @intCast(self.shape.?[idx]);
+    }
+
+    pub fn checkedStride(self: *const DLTensor, idx: usize) !u64 {
+        if (self.ndim < 0 or self.ndim > @as(i32, @intCast(max_ndim))) return error.InvalidRank;
+        const nd: usize = @intCast(self.ndim);
+        if (idx >= nd) return error.InvalidRank;
+        if (self.strides) |s| {
+            if (s[idx] < 0) return error.InvalidStride;
+            return @intCast(s[idx]);
+        }
+        if (self.shape == null) return error.InvalidShape;
+        var st: u64 = 1;
+        var i: usize = nd;
+        while (i > idx + 1) {
+            i -= 1;
+            const d = self.shape.?[i];
+            if (d < 0) return error.InvalidShape;
+            st = std.math.mul(u64, st, @intCast(d)) catch return error.ShapeOverflow;
+        }
+        return st;
     }
 
     pub fn stride(self: *const DLTensor, idx: usize) u64 {
@@ -133,6 +161,65 @@ pub const DLTensor = extern struct {
     pub fn checkedNbytes(self: *const DLTensor) !u64 {
         const n = try self.checkedNumel();
         return std.math.mul(u64, n, self.elemBytes()) catch return error.ShapeOverflow;
+    }
+
+    /// Physical byte span from `addr()` to one byte past the highest-offset element.
+    pub fn checkedSpanBytes(self: *const DLTensor) !u64 {
+        const n = try self.checkedNumel();
+        if (n == 0) return 0;
+        const eb = self.elemBytes();
+        if (self.strides == null or self.ndim == 0) {
+            return std.math.mul(u64, n, eb) catch return error.ShapeOverflow;
+        }
+        const nd: usize = @intCast(self.ndim);
+        var max_off: u64 = 0;
+        for (0..nd) |i| {
+            const d = try self.checkedDim(i);
+            const st = try self.checkedStride(i);
+            if (d > 1) {
+                const span = std.math.mul(u64, d - 1, st) catch return error.ShapeOverflow;
+                max_off = std.math.add(u64, max_off, span) catch return error.ShapeOverflow;
+            }
+        }
+        const span_elems = std.math.add(u64, max_off, 1) catch return error.ShapeOverflow;
+        return std.math.mul(u64, span_elems, eb) catch return error.ShapeOverflow;
+    }
+
+    /// Rejects writable strided views whose active axes (`dim > 1`) can alias
+    /// the same element address (for example, zero broadcast strides or
+    /// overlapping outer strides).
+    pub fn requireNonOverlapping(self: *const DLTensor) !void {
+        const n = try self.checkedNumel();
+        if (n <= 1 or self.strides == null) return;
+        const nd: usize = @intCast(self.ndim);
+        const AxisSpan = struct { st: u64, d: u64 };
+        var active: [max_ndim]AxisSpan = undefined;
+        var count: usize = 0;
+        for (0..nd) |i| {
+            const d = try self.checkedDim(i);
+            const st = try self.checkedStride(i);
+            if (d > 1) {
+                if (st == 0) return error.InvalidStride;
+                active[count] = .{ .st = st, .d = d };
+                count += 1;
+            }
+        }
+        // Sort active axes by ascending stride (count <= max_ndim = 8).
+        var i: usize = 1;
+        while (i < count) : (i += 1) {
+            const key = active[i];
+            var j = i;
+            while (j > 0 and active[j - 1].st > key.st) : (j -= 1) {
+                active[j] = active[j - 1];
+            }
+            active[j] = key;
+        }
+        var max_off: u64 = 0;
+        for (active[0..count]) |ax| {
+            if (ax.st <= max_off) return error.InvalidStride;
+            const span = std.math.mul(u64, ax.d - 1, ax.st) catch return error.ShapeOverflow;
+            max_off = std.math.add(u64, max_off, span) catch return error.ShapeOverflow;
+        }
     }
 
     pub fn nbytes(self: *const DLTensor) u64 {
@@ -481,6 +568,37 @@ pub fn OutputLayouts(comptime Evaluator: type, comptime Params: type) type {
 // Common work-counting helpers on concrete `DLTensor` / `Tensor` / `MutTensor`.
 // ============================================================================
 
+pub inline fn checkedAddU64(a: u64, b: u64) !u64 {
+    return std.math.add(u64, a, b) catch return error.ShapeOverflow;
+}
+
+pub inline fn checkedMulU64(a: u64, b: u64) !u64 {
+    return std.math.mul(u64, a, b) catch return error.ShapeOverflow;
+}
+
+pub inline fn checkedLeadingAxisProductDL(dl: *const DLTensor) !u64 {
+    if (dl.ndim < 0 or dl.ndim > @as(i32, @intCast(max_ndim))) return error.InvalidRank;
+    if (dl.ndim <= 1) return 1;
+    var rows: u64 = 1;
+    const lead: usize = @intCast(dl.ndim - 1);
+    for (0..lead) |i| rows = try checkedMulU64(rows, try dl.checkedDim(i));
+    return rows;
+}
+
+pub inline fn checkedLastAxisDL(dl: *const DLTensor) !u64 {
+    if (dl.ndim < 0 or dl.ndim > @as(i32, @intCast(max_ndim))) return error.InvalidRank;
+    if (dl.ndim == 0) return 0;
+    return dl.checkedDim(@intCast(dl.ndim - 1));
+}
+
+pub inline fn checkedOptionalBytesDL(t: ?Tensor) !u64 {
+    return if (t) |x| x.dl.checkedNbytes() else 0;
+}
+
+pub inline fn checkedOptionalMutBytesDL(t: ?MutTensor) !u64 {
+    return if (t) |x| x.dl.checkedNbytes() else 0;
+}
+
 pub inline fn leadingAxisProductDL(dl: *const DLTensor) u64 {
     if (dl.ndim <= 1) return 1;
     var rows: u64 = 1;
@@ -727,7 +845,9 @@ const Descriptors = struct {
                 if (!dl.isContiguous()) return error.ExpectedContiguous;
                 if (expected_rows > 0) {
                     if (dl.data == null) return error.NullPointer;
-                    _ = try dl.checkedAddr();
+                    const base = try dl.checkedAddr();
+                    const span = try dl.checkedSpanBytes();
+                    _ = std.math.add(u64, base, span) catch return error.AddressOverflow;
                 }
                 return;
             }
@@ -744,10 +864,14 @@ const Descriptors = struct {
                 }
             }
             const total = try self.numel();
-            if (total > 0) {
-                if (dl.data == null) return error.NullPointer;
+            if (total == 0) {
                 _ = try dl.checkedAddr();
+                return;
             }
+            if (dl.data == null) return error.NullPointer;
+            const base = try dl.checkedAddr();
+            const span_bytes = try dl.checkedSpanBytes();
+            _ = std.math.add(u64, base, span_bytes) catch return error.AddressOverflow;
 
             switch (self.stride_rule) {
                 .contiguous => {
@@ -757,36 +881,28 @@ const Descriptors = struct {
                     if (nd != 2) return error.InvalidRank;
                     const rows = self.shape[0];
                     const cols = self.shape[1];
-                    if (rows > 1 and dl.stride(0) != 1) return error.InvalidStride;
-                    if (cols > 1 and dl.stride(1) < rows) return error.InvalidStride;
+                    if (rows > 1 and (try dl.checkedStride(0)) != 1) return error.InvalidStride;
+                    if (cols > 1 and (try dl.checkedStride(1)) < rows) return error.InvalidStride;
                 },
                 .row_major_strided => {
                     if (nd >= 1) {
                         const last = self.shape[nd - 1];
-                        if (last > 1 and dl.stride(nd - 1) != 1) return error.InvalidStride;
-                        if (nd >= 2) {
-                            var min_span: u64 = last;
-                            const prev_dim = self.shape[nd - 2];
-                            if (prev_dim > 1) {
-                                if (dl.stride(nd - 2) < min_span) return error.InvalidStride;
-                                min_span = std.math.mul(u64, dl.stride(nd - 2), prev_dim) catch return error.InvalidStride;
-                            }
-                            var i: usize = nd - 2;
-                            while (i > 0) {
-                                i -= 1;
-                                const d_i = self.shape[i];
-                                const d_next = self.shape[i + 1];
-                                if (d_i > 1) {
-                                    if (d_next > 1) {
-                                        const expected_stride = std.math.mul(u64, dl.stride(i + 1), d_next) catch return error.InvalidStride;
-                                        if (dl.stride(i) != expected_stride) {
-                                            return error.ExpectedContiguous;
-                                        }
-                                    } else if (dl.stride(i) < min_span) {
-                                        return error.InvalidStride;
-                                    }
-                                    min_span = std.math.mul(u64, dl.stride(i), d_i) catch return error.InvalidStride;
-                                }
+                        if (last > 1 and (try dl.checkedStride(nd - 1)) != 1) return error.InvalidStride;
+                        var row_stride: ?u64 = null;
+                        var running_span: u64 = last;
+                        var i: usize = nd - 1;
+                        while (i > 0) {
+                            i -= 1;
+                            const d_i = self.shape[i];
+                            if (d_i <= 1) continue;
+                            const st = try dl.checkedStride(i);
+                            if (row_stride == null) {
+                                if (st < last) return error.InvalidStride;
+                                row_stride = st;
+                                running_span = std.math.mul(u64, st, d_i) catch return error.InvalidStride;
+                            } else {
+                                if (st != running_span) return error.ExpectedContiguous;
+                                running_span = std.math.mul(u64, st, d_i) catch return error.InvalidStride;
                             }
                         }
                     }
@@ -794,8 +910,9 @@ const Descriptors = struct {
                 .last_axis_contiguous => {
                     if (nd >= 1) {
                         const last = self.shape[nd - 1];
-                        if (last > 1 and dl.stride(nd - 1) != 1) return error.InvalidStride;
+                        if (last > 1 and (try dl.checkedStride(nd - 1)) != 1) return error.InvalidStride;
                     }
+                    try dl.requireNonOverlapping();
                 },
                 .trailing_singleton_or_1d, .byte_capacity_at_least => unreachable,
             }
@@ -808,6 +925,7 @@ pub const HostLayoutEvaluator = HostEvaluator(.full);
 pub fn HostEvaluator(comptime mode: enum { full, validate_outputs_only }) type {
     return struct {
         device: DeviceInfo,
+        overflow: ?*bool = null,
         pub const is_symbolic = Descriptors.is_symbolic;
         pub const Extent = Descriptors.Extent;
         pub const ElementVal = Descriptors.ElementVal;
@@ -815,36 +933,72 @@ pub fn HostEvaluator(comptime mode: enum { full, validate_outputs_only }) type {
         pub const TensorDescriptor = Descriptors.TensorDescriptor;
         pub const CallerOutput = Descriptors.CallerOutput;
         pub const OutputBuffer = Descriptors.OutputBuffer;
+
+        inline fn noteOverflow(self: *const @This()) void {
+            if (self.overflow) |p| p.* = true;
+        }
+
+        pub inline fn hasOverflow(self: *const @This()) bool {
+            return if (self.overflow) |p| p.* else false;
+        }
+
         pub inline fn constant(_: *const @This(), comptime v: u64) u64 {
             return v;
         }
 
-        pub inline fn add(_: *const @This(), a: u64, b: u64) u64 {
-            return a + b;
+        pub inline fn add(self: *const @This(), a: u64, b: u64) u64 {
+            return std.math.add(u64, a, b) catch {
+                self.noteOverflow();
+                return 0;
+            };
         }
 
-        pub inline fn sub(_: *const @This(), a: u64, b: u64) u64 {
-            return a - b;
+        pub inline fn sub(self: *const @This(), a: u64, b: u64) u64 {
+            return std.math.sub(u64, a, b) catch {
+                self.noteOverflow();
+                return 0;
+            };
         }
 
-        pub inline fn mul(_: *const @This(), a: u64, b: u64) u64 {
-            return a * b;
+        pub inline fn mul(self: *const @This(), a: u64, b: u64) u64 {
+            return std.math.mul(u64, a, b) catch {
+                self.noteOverflow();
+                return 0;
+            };
         }
 
-        pub inline fn divExact(_: *const @This(), a: u64, b: u64) u64 {
+        pub inline fn divExact(self: *const @This(), a: u64, b: u64) u64 {
+            if (b == 0) {
+                self.noteOverflow();
+                return 0;
+            }
             return a / b;
         }
 
-        pub inline fn divFloor(_: *const @This(), a: u64, b: u64) u64 {
+        pub inline fn divFloor(self: *const @This(), a: u64, b: u64) u64 {
+            if (b == 0) {
+                self.noteOverflow();
+                return 0;
+            }
             return a / b;
         }
 
-        pub inline fn ceilDiv(_: *const @This(), a: u64, b: u64) u64 {
-            return if (a == 0) 0 else (a + b - 1) / b;
+        pub inline fn ceilDiv(self: *const @This(), a: u64, b: u64) u64 {
+            if (b == 0) {
+                self.noteOverflow();
+                return 0;
+            }
+            return if (a == 0) 0 else (a - 1) / b + 1;
         }
 
-        pub inline fn alignUp(_: *const @This(), a: u64, comptime alignment: u64) u64 {
-            return if (a == 0) 0 else ((a + alignment - 1) / alignment) * alignment;
+        pub inline fn alignUp(self: *const @This(), a: u64, comptime alignment: u64) u64 {
+            comptime std.debug.assert(alignment > 0);
+            if (a == 0) return 0;
+            const q = (a - 1) / alignment + 1;
+            return std.math.mul(u64, q, alignment) catch {
+                self.noteOverflow();
+                return 0;
+            };
         }
 
         pub inline fn max(_: *const @This(), a: u64, b: u64) u64 {
@@ -867,10 +1021,15 @@ pub fn HostEvaluator(comptime mode: enum { full, validate_outputs_only }) type {
             return if (desc.ndim == 0) 0 else desc.shape[desc.ndim - 1];
         }
 
-        pub inline fn leadingAxisProduct(_: *const @This(), desc: TensorDescriptor) u64 {
+        pub inline fn leadingAxisProduct(self: *const @This(), desc: TensorDescriptor) u64 {
             if (desc.ndim <= 1) return 1;
             var acc: u64 = desc.shape[0];
-            for (1..desc.ndim - 1) |i| acc *= desc.shape[i];
+            for (1..desc.ndim - 1) |i| {
+                acc = std.math.mul(u64, acc, desc.shape[i]) catch {
+                    self.noteOverflow();
+                    return 0;
+                };
+            }
             return acc;
         }
 
@@ -1149,6 +1308,7 @@ pub fn HostEvaluator(comptime mode: enum { full, validate_outputs_only }) type {
             policy_args: anytype,
             dev: DLDevice,
         ) !OutputBuffer {
+            if (self.hasOverflow()) return error.ShapeOverflow;
             if (comptime mode == .validate_outputs_only) return self.exactWorkspace(0, dev);
             const bytes = try Policy.exactBytes(self.device, policy_args);
             return self.exactWorkspace(bytes, dev);

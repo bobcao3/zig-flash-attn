@@ -460,11 +460,11 @@ pub fn parseRefFieldMetaJson(
         else => return error.InvalidRefMeta,
     };
     if (sha_str.len != 64) return error.InvalidRefMeta;
-    for (sha_str) |c| {
-        if (!std.ascii.isHex(c)) return error.InvalidRefMeta;
-    }
     var sha_hex: [64]u8 = undefined;
-    @memcpy(&sha_hex, sha_str);
+    for (sha_str, 0..) |c, i| {
+        if (!std.ascii.isHex(c)) return error.InvalidRefMeta;
+        sha_hex[i] = std.ascii.toLower(c);
+    }
 
     const nbytes_val = switch (field_val.get("nbytes") orelse return error.InvalidRefMeta) {
         .integer => |n| n,

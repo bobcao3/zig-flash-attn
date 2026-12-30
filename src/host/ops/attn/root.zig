@@ -20,9 +20,106 @@ pub const Strides3 = struct { b: u64, r: u64, h: u64 };
 pub const LseStrides = struct { b: u64, h: u64 };
 
 pub fn requireLastAxisUnitStride(dl: *const host.DLTensor) !void {
-    if (dl.ndim < 1) return error.InvalidRank;
+    if (dl.ndim < 1 or dl.ndim > @as(i32, @intCast(host.layout.max_ndim))) return error.InvalidRank;
     const nd: usize = @intCast(dl.ndim);
-    if (dl.dim(nd - 1) > 1 and dl.stride(nd - 1) != 1) return error.InvalidStride;
+    if ((try dl.checkedDim(nd - 1)) > 1 and (try dl.checkedStride(nd - 1)) != 1) return error.InvalidStride;
+}
+
+pub fn validateAttnDataTensor(dev_id: i32, dl: *const host.DLTensor, expected_ndim: i32, non_overlapping: bool) !void {
+    if (!dl.isCuda()) return error.ExpectedCudaTensor;
+    if (dl.device.device_id != dev_id) return error.DeviceMismatch;
+    if (dl.ndim != expected_ndim) return error.InvalidRank;
+    if (!dl.isBf16()) return error.InvalidDtype;
+    const total = try dl.checkedNumel();
+    const base = try dl.checkedAddr();
+    if (total > 0) {
+        if (dl.data == null) return error.NullPointer;
+        const span = try dl.checkedSpanBytes();
+        _ = std.math.add(u64, base, span) catch return error.AddressOverflow;
+    }
+    try requireLastAxisUnitStride(dl);
+    // Validate non-negative strides on all axes.
+    const nd: usize = @intCast(dl.ndim);
+    for (0..nd) |i| _ = try dl.checkedStride(i);
+    if (non_overlapping) try dl.requireNonOverlapping();
+}
+
+pub fn validateLseTensor(dev_id: i32, dl: *const host.DLTensor, expected_ndim: i32) !void {
+    if (!dl.isCuda()) return error.ExpectedCudaTensor;
+    if (dl.device.device_id != dev_id) return error.DeviceMismatch;
+    if (dl.ndim != expected_ndim) return error.InvalidRank;
+    if (!dl.isF32()) return error.InvalidDtype;
+    const total = try dl.checkedNumel();
+    const base = try dl.checkedAddr();
+    if (total > 0) {
+        if (dl.data == null) return error.NullPointer;
+        const span = try dl.checkedSpanBytes();
+        _ = std.math.add(u64, base, span) catch return error.AddressOverflow;
+    }
+    try requireLastAxisUnitStride(dl);
+    const nd: usize = @intCast(dl.ndim);
+    for (0..nd) |i| _ = try dl.checkedStride(i);
+}
+
+pub fn validatePackedI32Vec(dev_id: i32, dl: *const host.DLTensor, expected_len: ?u64) !u64 {
+    if (!dl.isCuda()) return error.ExpectedCudaTensor;
+    if (dl.device.device_id != dev_id) return error.DeviceMismatch;
+    if (dl.ndim != 1) return error.InvalidRank;
+    if (!dl.isI32()) return error.InvalidDtype;
+    if (!dl.isContiguous()) return error.ExpectedContiguous;
+    const len = try dl.checkedDim(0);
+    if (expected_len) |exp| {
+        if (len != exp) return error.ShapeMismatch;
+    }
+    const base = try dl.checkedAddr();
+    if (len > 0) {
+        if (dl.data == null) return error.NullPointer;
+        const bytes = try dl.checkedNbytes();
+        _ = std.math.add(u64, base, bytes) catch return error.AddressOverflow;
+        if (!dt.isAligned(base, 4)) return error.AlignmentRequired;
+    }
+    return len;
+}
+
+pub fn validatePackedI32Matrix(dev_id: i32, dl: *const host.DLTensor, expected_rows: u64, expected_cols: u64) !void {
+    if (!dl.isCuda()) return error.ExpectedCudaTensor;
+    if (dl.device.device_id != dev_id) return error.DeviceMismatch;
+    if (dl.ndim != 2) return error.InvalidRank;
+    if (!dl.isI32()) return error.InvalidDtype;
+    if (!dl.isContiguous()) return error.ExpectedContiguous;
+    if ((try dl.checkedDim(0)) != expected_rows or (try dl.checkedDim(1)) != expected_cols) {
+        return error.ShapeMismatch;
+    }
+    const total = try dl.checkedNumel();
+    const base = try dl.checkedAddr();
+    if (total > 0) {
+        if (dl.data == null) return error.NullPointer;
+        const bytes = try dl.checkedNbytes();
+        _ = std.math.add(u64, base, bytes) catch return error.AddressOverflow;
+        if (!dt.isAligned(base, 4)) return error.AlignmentRequired;
+    }
+}
+
+pub fn validateWindowSizes(dev_id: i32, dl: *const host.DLTensor, num_seq: u64) !void {
+    if (!dl.isCuda()) return error.ExpectedCudaTensor;
+    if (dl.device.device_id != dev_id) return error.DeviceMismatch;
+    if (dl.ndim != 1 and dl.ndim != 2) return error.InvalidRank;
+    if (!dl.isI32()) return error.InvalidDtype;
+    if (!dl.isContiguous()) return error.ExpectedContiguous;
+    const expected = try host.layout.checkedMulU64(2, num_seq);
+    if ((try dl.checkedNumel()) != expected) return error.ShapeMismatch;
+    if (dl.ndim == 2) {
+        const d0 = try dl.checkedDim(0);
+        const d1 = try dl.checkedDim(1);
+        if (!((d0 == 2 and d1 == num_seq) or (d0 == num_seq and d1 == 2))) return error.ShapeMismatch;
+    }
+    const base = try dl.checkedAddr();
+    if (expected > 0) {
+        if (dl.data == null) return error.NullPointer;
+        const bytes = try dl.checkedNbytes();
+        _ = std.math.add(u64, base, bytes) catch return error.AddressOverflow;
+        if (!dt.isAligned(base, 4)) return error.AlignmentRequired;
+    }
 }
 
 pub fn requireTmaAligned(dl: *const host.DLTensor, non_empty: bool) !void {
@@ -338,14 +435,16 @@ pub fn launchInterSeqBlockTable(
     });
 }
 
-pub fn attnFlops(b: u64, sq: u64, sk: u64, hq: u64, d: u64, wl: i64, wr: i64, comptime mult: u64) u64 {
-    const raw = mult * b * hq * sq * sk * d;
+pub fn attnFlops(b: u64, sq: u64, sk: u64, hq: u64, d: u64, wl: i64, wr: i64, comptime mult: u64) !u64 {
+    const cm = host.layout.checkedMulU64;
+    const raw = try cm(try cm(try cm(try cm(try cm(mult, b), hq), sq), sk), d);
     return if (wl < 0 and wr == 0) raw / 2 else raw;
 }
 
-pub fn varlenAttnFlops(tq: u64, tk: u64, b: u64, hq: u64, d: u64, wl: i64, wr: i64, comptime mult: u64) u64 {
+pub fn varlenAttnFlops(tq: u64, tk: u64, b: u64, hq: u64, d: u64, wl: i64, wr: i64, comptime mult: u64) !u64 {
+    const cm = host.layout.checkedMulU64;
     const denom = @max(b, 1);
-    const raw = mult * hq * tq * (tk / denom) * d;
+    const raw = try cm(try cm(try cm(try cm(mult, hq), tq), tk / denom), d);
     return if (wl < 0 and wr == 0) raw / 2 else raw;
 }
 

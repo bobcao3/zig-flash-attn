@@ -9,6 +9,7 @@ pub const PlanEnv = runtime.context.PlanEnv;
 pub const WorkspaceSlice = runtime.context.WorkspaceSlice;
 pub const Context = runtime.context.Context;
 pub const byteCounts = runtime.bind.byteCounts;
+pub const checkedByteCounts = runtime.bind.checkedByteCounts;
 pub const Tensor = layout.Tensor;
 pub const MutTensor = layout.MutTensor;
 pub const DLTensor = layout.DLTensor;

@@ -411,16 +411,24 @@ pub const conv2d_varlen_bwd = struct {
         };
     }
 
-    pub fn workCounts(p: Params) host.WorkCounts {
-        const c_out = p.weight.dl.dim(0);
-        const c_in = p.weight.dl.dim(1);
+    pub fn workCounts(p: Params) !host.WorkCounts {
+        if (p.weight.dl.ndim != 4) return error.InvalidRank;
+        const c_out = try p.weight.dl.checkedDim(0);
+        const c_in = try p.weight.dl.checkedDim(1);
         const k: u64 = @intCast(@max(@backingInt(p.kernel), 0));
         const px: u64 = @intCast(@max(@backingInt(p.pixels), 0));
         // Backward performs both grad_inputs and grad_weight: 2 * (2 * pixels * c_out * c_in * k^2).
-        const flops = 4 * px * c_out * c_in * k * k;
-        const read_bytes = p.grad_out.dl.nbytes() + p.a.dl.nbytes() +
-            host.layout.optionalBytesDL(p.skip) + p.weight.dl.nbytes() + p.image_sizes.dl.nbytes();
-        const write_bytes = p.grad_a.dl.nbytes() + host.layout.optionalMutBytesDL(p.grad_skip) + p.grad_weight.dl.nbytes();
+        const m = host.layout.checkedMulU64;
+        const a = host.layout.checkedAddU64;
+        const flops = try m(try m(try m(try m(try m(4, px), c_out), c_in), k), k);
+        const read_bytes = try a(
+            try a(try a(try p.grad_out.dl.checkedNbytes(), try p.a.dl.checkedNbytes()), try host.layout.checkedOptionalBytesDL(p.skip)),
+            try a(try p.weight.dl.checkedNbytes(), try p.image_sizes.dl.checkedNbytes()),
+        );
+        const write_bytes = try a(
+            try a(try p.grad_a.dl.checkedNbytes(), try host.layout.checkedOptionalMutBytesDL(p.grad_skip)),
+            try p.grad_weight.dl.checkedNbytes(),
+        );
         return .{
             .flop_count = flops,
             .read_bytes = read_bytes,
@@ -470,6 +478,7 @@ pub const conv2d_varlen_bwd = struct {
         if (ws.dl.data == null) return error.NullPointer;
         const ws_addr = try ws.dl.checkedAddr();
         const ws_nbytes = try ws.dl.checkedNbytes();
+        _ = std.math.add(u64, ws_addr, ws_nbytes) catch return error.AddressOverflow;
         if (ws_addr % gw_align != 0) return error.AlignmentRequired;
 
         const k: u32 = @intCast(@backingInt(p.kernel));

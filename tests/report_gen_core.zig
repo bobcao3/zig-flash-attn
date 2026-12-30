@@ -166,7 +166,12 @@ fn jsonFloat(val: std.json.Value) ?f64 {
 fn jsonU64(val: std.json.Value) ?u64 {
     return switch (val) {
         .integer => |i| if (i >= 0) @intCast(i) else null,
-        .float => |f| if (f >= 0.0) @intFromFloat(f) else null,
+        .float => |f| blk: {
+            if (!std.math.isFinite(f) or f < 0.0 or @trunc(f) != f) break :blk null;
+            // 2^64 is exact in IEEE-754 f64; every integral f in [0, 2^64) fits in u64.
+            if (f >= 18446744073709551616.0) break :blk null;
+            break :blk @intFromFloat(f);
+        },
         else => null,
     };
 }
@@ -454,7 +459,7 @@ fn cubinHasSpecificArch(cubin_stem: []const u8) bool {
         std.mem.indexOf(u8, cubin_stem, "_sm120") != null;
 }
 
-fn cubinMatchesOpForArch(op_name: []const u8, sm_arch: u32, cubin_stem: []const u8) bool {
+pub fn cubinMatchesOpForArch(op_name: []const u8, sm_arch: u32, cubin_stem: []const u8) bool {
     if (std.mem.eql(u8, op_name, "rms_norm_varlen")) return std.mem.startsWith(u8, cubin_stem, "rms_norm_varlen_");
     if (std.mem.eql(u8, op_name, "grouped_gemm_mxfp8_glu_quantize")) return std.mem.startsWith(u8, cubin_stem, "grouped_gemm_mxfp8_glu_");
     if (std.mem.eql(u8, op_name, "grouped_gemm_mxfp8")) return std.mem.eql(u8, cubin_stem, "grouped_gemm_mxfp8_sm89");
@@ -473,20 +478,52 @@ fn cubinMatchesOpForArch(op_name: []const u8, sm_arch: u32, cubin_stem: []const 
     if (std.mem.eql(u8, op_name, "glu_bwd") or std.mem.eql(u8, op_name, "glu_quantize_mxfp8_bwd")) {
         return std.mem.startsWith(u8, cubin_stem, "glu_bwd");
     }
-    if (std.mem.eql(u8, op_name, "conv2d_varlen")) return std.mem.startsWith(u8, cubin_stem, "conv2d_varlen_k");
+    if (std.mem.eql(u8, op_name, "conv2d_varlen")) {
+        return std.mem.startsWith(u8, cubin_stem, "conv2d_varlen_k") or
+            std.mem.startsWith(u8, cubin_stem, "gemm_bf16_");
+    }
     if (std.mem.eql(u8, op_name, "conv2d_varlen_bwd")) {
         return std.mem.startsWith(u8, cubin_stem, "conv2d_varlen_bwd_prep_") or
             std.mem.startsWith(u8, cubin_stem, "conv2d_varlen_grad_weight_") or
-            std.mem.startsWith(u8, cubin_stem, "conv2d_varlen_k");
+            std.mem.startsWith(u8, cubin_stem, "conv2d_varlen_k") or
+            std.mem.startsWith(u8, cubin_stem, "gemm_bf16_");
     }
     if (std.mem.eql(u8, op_name, "pixel_shuffle_varlen") or std.mem.eql(u8, op_name, "pixel_unshuffle_varlen")) {
         return std.mem.startsWith(u8, cubin_stem, "pixel_shuffle_varlen_");
     }
     if (std.mem.eql(u8, op_name, "gemm_bf16")) return std.mem.startsWith(u8, cubin_stem, "gemm_bf16_");
-    if (std.mem.startsWith(u8, op_name, "gemm_")) {
-        if (std.mem.startsWith(u8, cubin_stem, "gemm_decode_reduce")) {
-            return sm_arch >= 90;
+    if (std.mem.eql(u8, op_name, "gemm_fp8")) {
+        if (sm_arch < 89) return false;
+        if (std.mem.startsWith(u8, cubin_stem, "gemm_decode_reduce")) return sm_arch >= 90;
+        if (std.mem.startsWith(u8, cubin_stem, "gemm_fp8_") or
+            std.mem.startsWith(u8, cubin_stem, "gemm_mxfp8_") or
+            std.mem.startsWith(u8, cubin_stem, "gemm_decode_"))
+        {
+            if (cubinMatchesArchSuffix(cubin_stem, sm_arch)) return true;
+            // Gated, activated, tensorwise, and non-4D block128 FP8 dispatch to SM89 tiled kernels on SM89+.
+            if (std.mem.startsWith(u8, cubin_stem, "gemm_fp8_") and cubinMatchesArchSuffix(cubin_stem, 89)) {
+                return true;
+            }
         }
+        return false;
+    }
+    if (std.mem.eql(u8, op_name, "gemm_mxfp8")) {
+        if (sm_arch < 89 or sm_arch == 90) return false;
+        if (std.mem.startsWith(u8, cubin_stem, "gemm_decode_reduce")) return sm_arch >= 100;
+        if (std.mem.startsWith(u8, cubin_stem, "gemm_fp8_") or
+            std.mem.startsWith(u8, cubin_stem, "gemm_mxfp8_") or
+            std.mem.startsWith(u8, cubin_stem, "gemm_decode_"))
+        {
+            return cubinMatchesArchSuffix(cubin_stem, sm_arch);
+        }
+        return false;
+    }
+    if (std.mem.eql(u8, op_name, "gemm_glu_quantize") or std.mem.eql(u8, op_name, "gemm_glu_quantize_views")) {
+        if (sm_arch < 89) return false;
+        if (std.mem.startsWith(u8, cubin_stem, "glu_quantize") or std.mem.startsWith(u8, cubin_stem, "quantize_")) {
+            return true;
+        }
+        if (std.mem.startsWith(u8, cubin_stem, "gemm_decode_reduce")) return sm_arch >= 90;
         if (std.mem.startsWith(u8, cubin_stem, "gemm_fp8_") or
             std.mem.startsWith(u8, cubin_stem, "gemm_mxfp8_") or
             std.mem.startsWith(u8, cubin_stem, "gemm_decode_"))
@@ -498,13 +535,34 @@ fn cubinMatchesOpForArch(op_name: []const u8, sm_arch: u32, cubin_stem: []const 
             {
                 return true;
             }
-            return false;
         }
         return false;
     }
-    if (std.mem.eql(u8, op_name, "prepare_inter_seq_meta")) return false;
+    if (std.mem.eql(u8, op_name, "gemm_mxfp8_qk_rms_norm_rope")) {
+        if (sm_arch < 89 or sm_arch == 90) return false;
+        if (std.mem.startsWith(u8, cubin_stem, "qk_rms_norm_rope")) return true;
+        if (std.mem.startsWith(u8, cubin_stem, "gemm_decode_reduce")) return sm_arch >= 100;
+        if (std.mem.startsWith(u8, cubin_stem, "gemm_fp8_") or
+            std.mem.startsWith(u8, cubin_stem, "gemm_mxfp8_") or
+            std.mem.startsWith(u8, cubin_stem, "gemm_decode_"))
+        {
+            return cubinMatchesArchSuffix(cubin_stem, sm_arch);
+        }
+        return false;
+    }
+    if (std.mem.eql(u8, op_name, "prepare_inter_seq_meta")) {
+        const is_persist_hd64 = std.mem.startsWith(u8, cubin_stem, "flash_fwd_persistent_") and
+            std.mem.endsWith(u8, cubin_stem, "_hd64");
+        const is_inter_fwd = std.mem.startsWith(u8, cubin_stem, "flash_fwd_") and
+            std.mem.indexOf(u8, cubin_stem, "inter_sequence") != null;
+        if (!is_persist_hd64 and !is_inter_fwd) return false;
+        return cubinMatchesArchSuffix(cubin_stem, sm_arch) or
+            std.mem.indexOf(u8, cubin_stem, "_sm80_") != null or
+            !cubinHasSpecificArch(cubin_stem);
+    }
     if (std.mem.eql(u8, op_name, "attn_fwd")) {
         if (!std.mem.startsWith(u8, cubin_stem, "flash_fwd_")) return false;
+        if (std.mem.startsWith(u8, cubin_stem, "flash_fwd_persistent_")) return false;
         if (std.mem.indexOf(u8, cubin_stem, "inter_sequence") != null) return false;
         return cubinMatchesArchSuffix(cubin_stem, sm_arch) or
             std.mem.startsWith(u8, cubin_stem, "flash_fwd_sm80_");
@@ -553,7 +611,7 @@ pub fn classifyFreshness(
         const run_hash = run_hashes.get(stem) orelse return .stale;
         if (!std.mem.eql(u8, run_hash, kv.value_ptr.*)) return .stale;
     }
-    if (checked == 0) return if (priority == 0) .current else .unchanged_sass;
+    if (checked == 0) return .stale;
     return if (priority == 0) .current else .unchanged_sass;
 }
 
@@ -649,7 +707,10 @@ fn readOptionalManifest(arena: Allocator, io: std.Io, cubins_dir: []const u8, fi
     const direct = try std.fs.path.join(arena, &.{ cubins_dir, filename });
     if (std.Io.Dir.cwd().readFileAlloc(io, direct, arena, .limited(8 * 1024 * 1024))) |data| {
         return data;
-    } else |_| {}
+    } else |err| switch (err) {
+        error.FileNotFound, error.NotDir => {},
+        else => return err,
+    }
 
     const trimmed = std.mem.trimEnd(u8, cubins_dir, "/");
     const parent_path = if (std.fs.path.dirname(trimmed)) |p|
@@ -658,13 +719,19 @@ fn readOptionalManifest(arena: Allocator, io: std.Io, cubins_dir: []const u8, fi
         filename;
     if (std.Io.Dir.cwd().readFileAlloc(io, parent_path, arena, .limited(8 * 1024 * 1024))) |data| {
         return data;
-    } else |_| {}
+    } else |err| switch (err) {
+        error.FileNotFound, error.NotDir => {},
+        else => return err,
+    }
     return null;
 }
 
 pub fn hashCubinDir(arena: Allocator, io: std.Io, cubins_dir: []const u8) !std.StringHashMapUnmanaged([]const u8) {
     var map: std.StringHashMapUnmanaged([]const u8) = .empty;
-    var dir = std.Io.Dir.cwd().openDir(io, cubins_dir, .{ .iterate = true }) catch return map;
+    var dir = std.Io.Dir.cwd().openDir(io, cubins_dir, .{ .iterate = true }) catch |err| switch (err) {
+        error.FileNotFound => return map,
+        else => return err,
+    };
     defer dir.close(io);
 
     const ops_manifest = try readOptionalManifest(arena, io, cubins_dir, "ops.manifest");
@@ -712,7 +779,7 @@ pub fn hashCubinDir(arena: Allocator, io: std.Io, cubins_dir: []const u8) !std.S
                 if (is_attn_domain and !attn_active.contains(stem)) continue;
             }
         }
-        const data = dir.readFileAlloc(io, entry.name, arena, .limited(256 * 1024 * 1024)) catch continue;
+        const data = try dir.readFileAlloc(io, entry.name, arena, .limited(256 * 1024 * 1024));
         defer arena.free(data);
         const hex = hash_keys.sha256Hex(data);
         try map.put(arena, try arena.dupe(u8, stem), try arena.dupe(u8, &hex));

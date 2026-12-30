@@ -787,6 +787,12 @@ fn measureCublasLtGemmTflops(
     var d_ws: CUdeviceptr = 0;
     var d_scale_a: CUdeviceptr = 0;
     var d_scale_b: CUdeviceptr = 0;
+    defer if (d_scale_a != 0) {
+        _ = cuda.cuMemFree(d_scale_a);
+    };
+    defer if (d_scale_b != 0) {
+        _ = cuda.cuMemFree(d_scale_b);
+    };
 
     if (cuda.cuMemAlloc(&d_a, a_bytes) != CUDA_SUCCESS) return 0.0;
     defer _ = cuda.cuMemFree(d_a);
@@ -799,20 +805,11 @@ fn measureCublasLtGemmTflops(
 
     if (is_fp8) {
         if (cuda.cuMemAlloc(&d_scale_a, @sizeOf(f32)) != CUDA_SUCCESS) return 0.0;
-        if (cuda.cuMemAlloc(&d_scale_b, @sizeOf(f32)) != CUDA_SUCCESS) {
-            _ = cuda.cuMemFree(d_scale_a);
-            return 0.0;
-        }
+        if (cuda.cuMemAlloc(&d_scale_b, @sizeOf(f32)) != CUDA_SUCCESS) return 0.0;
         const one: f32 = 1.0;
         if (cuda.cuMemcpyHtoD(d_scale_a, &one, @sizeOf(f32)) != CUDA_SUCCESS) return 0.0;
         if (cuda.cuMemcpyHtoD(d_scale_b, &one, @sizeOf(f32)) != CUDA_SUCCESS) return 0.0;
     }
-    defer if (d_scale_a != 0) {
-        _ = cuda.cuMemFree(d_scale_a);
-    };
-    defer if (d_scale_b != 0) {
-        _ = cuda.cuMemFree(d_scale_b);
-    };
 
     const inv_sqrt_k: f32 = if (is_fp8) 1.0 else @floatCast(1.0 / @sqrt(@as(f64, @floatFromInt(k))));
     const fallback_word: u32 = if (is_fp8) 0x3838_3838 else 0x3C00_3C00;
