@@ -16,7 +16,7 @@ const fp8_swizzled = hw_base.fp8.swizzled;
 const pair = hw_base.pair;
 const vec256 = hw_base.vec256;
 const warp = hw_base.warp;
-const configurations = configs.quantize.quantize_fp8_swizzled;
+const configurations = configs.quantize_fp8_swizzled;
 
 const Element = configurations.Element;
 const ScaleFormat = configurations.ScaleFormat;

@@ -1,5 +1,9 @@
-const ops = @import("../device_module.zig");
-const kernel_abi = @import("../kernel_abi.zig");
+pub const device_spec = @import("device_spec.zig");
+pub const kernel_abi = @import("kernel_abi.zig");
+pub const smem_layout = @import("smem_layout.zig");
+pub const tile_order = @import("tile_order.zig");
+
+const ops = device_spec;
 
 pub const ConvLayout = enum(i64) {
     rows = 0,
@@ -85,8 +89,8 @@ pub const package = ops.DeviceImport{
     .imports = &.{ ops.hw, act },
 };
 
-pub const pixel_shuffle_varlen = @import("pixel_shuffle_varlen.zig");
-pub const conv2d_varlen = @import("conv2d_varlen.zig");
-pub const conv2d_varlen_bwd = @import("conv2d_varlen_bwd.zig");
+pub const pixel_shuffle_varlen = @import("conv/pixel_shuffle_varlen.zig");
+pub const conv2d_varlen = @import("conv/conv2d_varlen.zig");
+pub const conv2d_varlen_bwd = @import("conv/conv2d_varlen_bwd.zig");
 
 pub const modules: []const ops.DeviceModule = pixel_shuffle_varlen.modules ++ conv2d_varlen.modules ++ conv2d_varlen_bwd.modules;

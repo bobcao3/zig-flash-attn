@@ -1,5 +1,10 @@
-const ops = @import("../device_module.zig");
-const kernel_abi = @import("../kernel_abi.zig");
+pub const device_spec = @import("device_spec.zig");
+pub const kernel_abi = @import("kernel_abi.zig");
+pub const smem_layout = @import("smem_layout.zig");
+pub const tile_order = @import("tile_order.zig");
+
+const ops = device_spec;
+
 pub const Reduce = struct {
     partials: [*]const @Vector(4, f32),
     y: [*]@Vector(2, u32),
@@ -542,15 +547,15 @@ pub const Sm120Qkv = struct {
     panel: u32,
     by_columns: u32,
 };
-pub const gemm_bf16_sm80 = @import("gemm_bf16_sm80.zig");
-pub const gemm_fp8_sm89 = @import("gemm_fp8_sm89.zig");
-pub const gemm_fp8_sm90 = @import("gemm_fp8_sm90.zig");
-pub const gemm_fp8_sm100 = @import("gemm_fp8_sm100.zig");
-pub const gemm_fp8_sm120 = @import("gemm_fp8_sm120.zig");
-pub const gemm_decode_sm90 = @import("gemm_decode_sm90.zig");
-pub const gemm_decode_sm100 = @import("gemm_decode_sm100.zig");
-pub const gemm_decode_sm120 = @import("gemm_decode_sm120.zig");
-pub const gemm_decode_reduce = @import("gemm_decode_reduce.zig");
+pub const gemm_bf16_sm80 = @import("gemm/gemm_bf16_sm80.zig");
+pub const gemm_fp8_sm89 = @import("gemm/gemm_fp8_sm89.zig");
+pub const gemm_fp8_sm90 = @import("gemm/gemm_fp8_sm90.zig");
+pub const gemm_fp8_sm100 = @import("gemm/gemm_fp8_sm100.zig");
+pub const gemm_fp8_sm120 = @import("gemm/gemm_fp8_sm120.zig");
+pub const gemm_decode_sm90 = @import("gemm/gemm_decode_sm90.zig");
+pub const gemm_decode_sm100 = @import("gemm/gemm_decode_sm100.zig");
+pub const gemm_decode_sm120 = @import("gemm/gemm_decode_sm120.zig");
+pub const gemm_decode_reduce = @import("gemm/gemm_decode_reduce.zig");
 pub const modules: []const ops.DeviceModule = gemm_bf16_sm80.modules ++ gemm_fp8_sm89.modules ++ gemm_fp8_sm90.modules ++ gemm_fp8_sm100.modules ++ gemm_fp8_sm120.modules ++ gemm_decode_sm90.modules ++ gemm_decode_sm100.modules ++ gemm_decode_sm120.modules ++ gemm_decode_reduce.modules;
 
 const norm = ops.DeviceImport{ .name = "norm", .path = "src/kernels/norm/root.zig", .imports = &.{ops.hw} };

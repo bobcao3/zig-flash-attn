@@ -7,19 +7,19 @@ const smem = hw_base.smem;
 const thread = hw_base.thread;
 
 const Chunk = fragments.Chunk;
-const Sm80FwdTiling = configs.Sm80FwdTiling;
+const smem_layout = configs.smem_layout;
 
 pub const TensorMap = configs.kernel_abi.TensorMap;
 
 pub fn Layout(comptime row_chunks: comptime_int) type {
-    return SwizzledLayout(row_chunks, configs.swizzleBytes(row_chunks));
+    return SwizzledLayout(row_chunks, smem_layout.swizzleBytes(row_chunks));
 }
 
 pub fn SwizzledLayout(
     comptime row_chunks: comptime_int,
     comptime swizzle_bytes: comptime_int,
 ) type {
-    const box_chunk_count = configs.boxChunks(row_chunks, swizzle_bytes);
+    const box_chunk_count = smem_layout.boxChunks(row_chunks, swizzle_bytes);
     return struct {
         pub const swizzle_columns = if (swizzle_bytes == 0) 1 else box_chunk_count;
 
@@ -68,7 +68,7 @@ pub fn SwizzledLayout(
             batch: u32,
         ) void {
             const rows = rowCount(@TypeOf(destination));
-            const box_columns = box_chunk_count * Sm80FwdTiling.chunk_elements;
+            const box_columns = box_chunk_count * smem_layout.chunk_elements;
             copyBoxes(.{ .columns = box_columns, .rows = rows, .count = row_chunks /
                 box_chunk_count }, destination, map, barrier, .{ 0, head, row, batch });
         }
@@ -101,7 +101,7 @@ pub fn clearBoxRows(
     tile: anytype,
     first_cleared: u32,
 ) void {
-    const box_chunks = box_columns / Sm80FwdTiling.chunk_elements;
+    const box_chunks = box_columns / smem_layout.chunk_elements;
     var chunk = first_cleared * box_chunks + thread.lane();
     while (chunk < rows * box_chunks) : (chunk += 32) {
         inline for (0..box_count) |box| tile[box * rows * box_chunks + chunk] = @splat(0);
@@ -133,7 +133,7 @@ pub fn copyBoxes(
             const part: u32 = part_index;
             const destination = &tile[
                 (box * rows + part * box_rows) *
-                    (box_columns / Sm80FwdTiling.chunk_elements)
+                    (box_columns / smem_layout.chunk_elements)
             ];
             const column = first_column + box * box_columns;
             if (@TypeOf(barrier) == u32) {

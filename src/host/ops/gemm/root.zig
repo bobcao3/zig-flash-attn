@@ -1174,7 +1174,7 @@ test "SM80/SM89 GEMM selectors return valid bounded raster parameters across all
 
 test "sm120 gemm rasterPosition bijection, serpentine order, PDL, and split-K coverage" {
     const alloc = std.testing.allocator;
-    const raster = configs.raster;
+    const raster = configs.tile_order;
     const max_tiles = 33 * 48;
     const seen = try alloc.alloc(bool, max_tiles);
     defer alloc.free(seen);

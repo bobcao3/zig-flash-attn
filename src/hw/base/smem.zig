@@ -116,8 +116,8 @@ pub fn TileAddresses(comptime TileLayout: type, comptime rows: comptime_int) typ
 }
 
 pub fn Layout(comptime row_chunks: comptime_int) type {
-    const row_pitch = configurations.pitchChunks(row_chunks);
-    const swizzle_bytes = configurations.rowSwizzleBytes(row_chunks);
+    const row_pitch = configurations.smem_layout.pitchChunks(row_chunks);
+    const swizzle_bytes = configurations.smem_layout.rowSwizzleBytes(row_chunks);
     return struct {
         pub const swizzle_columns = @max(1, swizzle_bytes / 16);
 

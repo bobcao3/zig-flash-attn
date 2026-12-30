@@ -1,5 +1,5 @@
-const ops = @import("../device_module.zig");
-const conv = @import("root.zig");
+const ops = @import("../device_spec.zig");
+const conv = @import("../conv.zig");
 
 pub const Direction = enum { to_fine, to_coarse };
 pub const GridMode = enum { uniform, varlen };

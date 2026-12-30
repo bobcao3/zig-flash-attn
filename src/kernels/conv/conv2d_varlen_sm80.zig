@@ -21,7 +21,7 @@ const bf16 = hw_base.bf16;
 const cuda_math = hw_base.cuda_math;
 const pointwise = @import("activations").pointwise;
 
-const configurations = configs.conv.conv2d_varlen;
+const configurations = configs.conv2d_varlen;
 const ConvLayout = configurations.ConvLayout;
 const ConvActivation = configurations.ConvActivation;
 const Tiling = configurations.Tiling;
@@ -995,7 +995,7 @@ pub fn Conv3x3(
             @setEvalBranchQuota(200_000);
             const tid = @workItemId(0);
             const tiles_n = (c_out + tiling.tile_n - 1) / tiling.tile_n;
-            const pos = configs.raster.serpentineTile(@workGroupId(0), total_tiles, tiles_n, panel, by_columns != 0);
+            const pos = configs.tile_order.serpentineTile(@workGroupId(0), total_tiles, tiles_n, panel, by_columns != 0);
             const tile_m_idx = pos.m;
             const n_start = pos.n * tiling.tile_n;
 
@@ -1561,7 +1561,7 @@ pub fn Conv1x1(
             @setEvalBranchQuota(200_000);
             const tid = @workItemId(0);
             const tiles_n = (c_out + tiling.tile_n - 1) / tiling.tile_n;
-            const pos = configs.raster.serpentineTile(@workGroupId(0), total_tiles, tiles_n, panel, by_columns != 0);
+            const pos = configs.tile_order.serpentineTile(@workGroupId(0), total_tiles, tiles_n, panel, by_columns != 0);
             const tile_m_idx = pos.m;
             const n_start = pos.n * tiling.tile_n;
 

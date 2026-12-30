@@ -1,6 +1,10 @@
-const ops = @import("device_module.zig");
 const std = @import("std");
-const kernel_abi = @import("kernel_abi.zig");
+pub const device_spec = @import("device_spec.zig");
+pub const kernel_abi = @import("kernel_abi.zig");
+pub const smem_layout = @import("smem_layout.zig");
+pub const tile_order = @import("tile_order.zig");
+
+const ops = device_spec;
 fn RmsNormScalePtr(comptime output: rms_norm.Output) type {
     return switch (output) {
         .bf16, .f32 => [*]allowzero u8,
@@ -321,7 +325,7 @@ pub const qk_rms_norm_rope = struct {
 
             pub fn Body(comptime pkg: type) type {
                 return struct {
-                    pub const run = pkg.qk_rms_norm_rope.QkRmsNormRope(head_dim).kernel;
+                    pub const run = pkg.qk_rms_norm_rope.QkRmsNormRope(head_dim, threads).kernel;
                 };
             }
         };

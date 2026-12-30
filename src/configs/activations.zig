@@ -1,6 +1,10 @@
-const ops = @import("device_module.zig");
 const std = @import("std");
-const kernel_abi = @import("kernel_abi.zig");
+pub const device_spec = @import("device_spec.zig");
+pub const kernel_abi = @import("kernel_abi.zig");
+pub const smem_layout = @import("smem_layout.zig");
+pub const tile_order = @import("tile_order.zig");
+
+const ops = device_spec;
 pub fn GluBlock(comptime Scale: type) type {
     return struct {
         z: [*]const @Vector(4, u32),

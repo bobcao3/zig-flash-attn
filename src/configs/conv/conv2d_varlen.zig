@@ -3,8 +3,8 @@
 //! `{none, silu}` epilogues. Every module stays at `<= 12 <= 16` kernels for parallel `ptxas`.
 
 const std = @import("std");
-const ops = @import("../device_module.zig");
-const conv = @import("root.zig");
+const ops = @import("../device_spec.zig");
+const conv = @import("../conv.zig");
 
 pub const ConvLayout = conv.ConvLayout;
 pub const ConvActivation = conv.ConvActivation;

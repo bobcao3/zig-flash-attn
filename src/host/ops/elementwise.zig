@@ -210,7 +210,7 @@ pub const randn = struct {
         };
     }
     pub fn run(ctx: host.Context, p: Params, exec: Exec) !void {
-        const seed = configs.elementwise.randn.deriveSeed(@bitCast(p.key), exec.dims);
+        const seed = host.philox.deriveSeed(@bitCast(p.key), exec.dims);
         try ctx.launch(exec.gpu.kernel, exec.gpu.launch, .{
             .out = p.out.dl.addr(),
             .count = exec.count,
@@ -371,9 +371,9 @@ fn checkNoPartialOverlap(a: u64, b: u64, byte_len: u64) !void {
     if (diff < byte_len) return error.OverlappingTensors;
 }
 
-const random = configs.elementwise.randn;
+const random = host.philox;
 
-pub const Dtype = random.Dtype;
+pub const Dtype = configs.elementwise.randn.Dtype;
 
 inline fn storeElem(comptime dtype: Dtype, ptr: [*]u8, idx: usize, v: f32) void {
     switch (dtype) {

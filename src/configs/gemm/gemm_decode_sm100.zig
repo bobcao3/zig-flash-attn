@@ -1,5 +1,5 @@
-const gemm = @import("root.zig");
-const ops = @import("../device_module.zig");
+const gemm = @import("../gemm.zig");
+const ops = @import("../device_spec.zig");
 const std = @import("std");
 
 pub const Recipe = enum { mxfp8, fp8_block128, fp8_rowwise };

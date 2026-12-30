@@ -1,6 +1,7 @@
 const std = @import("std");
 const policy = @import("../policy.zig");
-const swizzle = @import("../swizzle.zig");
+const smem_layout = @import("../smem_layout.zig");
+const attn_tiling = @import("tiling.zig");
 
 const SequenceLimits = policy.SequenceLimits;
 const L2SwizzlePolicy = policy.L2SwizzlePolicy;
@@ -34,24 +35,24 @@ pub const Sm90FwdTiling = struct {
     l2_swizzle: L2SwizzlePolicy = policy.default_l2_swizzle,
     scheduling_mode: SchedulingMode = .dynamic,
 
-    pub const producer_warps = swizzle.warps_per_warp_group;
+    pub const producer_warps = attn_tiling.warps_per_warp_group;
 
     pub fn mmaHeadDim(tiling: Sm90FwdTiling) u32 {
         return std.mem.alignForward(u32, tiling.head_dim, 16);
     }
 
-    pub const headDimPadded = swizzle.alignedHeadDim;
-    pub const rowChunks = swizzle.paddedRowChunks;
-    pub const swizzleBytes = swizzle.paddedSwizzleBytes;
-    pub const boxColumns = swizzle.paddedBoxColumns;
-    pub const tileBytes = swizzle.paddedTileBytes;
+    pub const headDimPadded = attn_tiling.alignedHeadDim;
+    pub const rowChunks = attn_tiling.paddedRowChunks;
+    pub const swizzleBytes = attn_tiling.paddedSwizzleBytes;
+    pub const boxColumns = attn_tiling.paddedBoxColumns;
+    pub const tileBytes = attn_tiling.paddedTileBytes;
 
     pub fn consumerGroups(tiling: Sm90FwdTiling) u32 {
         return tiling.block_m / 64;
     }
 
     pub fn consumerWarps(tiling: Sm90FwdTiling) u32 {
-        return tiling.consumerGroups() * swizzle.warps_per_warp_group;
+        return tiling.consumerGroups() * attn_tiling.warps_per_warp_group;
     }
 
     pub fn threads(tiling: Sm90FwdTiling) u32 {
@@ -66,7 +67,7 @@ pub const Sm90FwdTiling = struct {
         return tiling.tileBytes(tiling.block_m) +
             tiling.stages * 2 * tiling.tileBytes(tiling.block_n) +
             if (tiling.overlap_so_sv) 0 else tiling.block_m *
-                tiling.stagingColumns() * swizzle.element_bytes;
+                tiling.stagingColumns() * smem_layout.element_bytes;
     }
 };
 
@@ -187,14 +188,14 @@ pub const Sm90BwdTiling = struct {
 
     pub const DqSplit = enum { by_columns, by_rows, none };
     pub const dq_accum_box_columns = 32;
-    pub const producer_warps = swizzle.warps_per_warp_group;
-    pub const consumer_warps = 2 * swizzle.warps_per_warp_group;
+    pub const producer_warps = attn_tiling.warps_per_warp_group;
+    pub const consumer_warps = 2 * attn_tiling.warps_per_warp_group;
 
-    pub const headDimPadded = swizzle.alignedHeadDim;
-    pub const rowChunks = swizzle.paddedRowChunks;
-    pub const swizzleBytes = swizzle.paddedSwizzleBytes;
-    pub const boxColumns = swizzle.paddedBoxColumns;
-    pub const tileBytes = swizzle.paddedTileBytes;
+    pub const headDimPadded = attn_tiling.alignedHeadDim;
+    pub const rowChunks = attn_tiling.paddedRowChunks;
+    pub const swizzleBytes = attn_tiling.paddedSwizzleBytes;
+    pub const boxColumns = attn_tiling.paddedBoxColumns;
+    pub const tileBytes = attn_tiling.paddedTileBytes;
 
     pub fn threads(_: Sm90BwdTiling) u32 {
         return (producer_warps + consumer_warps) * 32;
@@ -215,7 +216,7 @@ pub const Sm90BwdTiling = struct {
     pub fn sharedBytes(tiling: Sm90BwdTiling) u32 {
         const query_tiles = tiling.stages + tiling.doStage();
         const score_tiles: u32 = if (tiling.pds_stage == 1) 2 else tiling.stages;
-        const scores = score_tiles * tiling.block_n * tiling.block_m * swizzle.element_bytes;
+        const scores = score_tiles * tiling.block_n * tiling.block_m * smem_layout.element_bytes;
         const staging = tiling.staging_buffers *
             tiling.residentStagingBoxes() * tiling.block_m * dq_accum_box_columns * @sizeOf(f32);
         const vectors = query_tiles * tiling.block_m * @sizeOf(f32);

@@ -1,7 +1,7 @@
 const std = @import("std");
 const kernel_abi = @import("../kernel_abi.zig");
-const cfg = @import("root.zig");
-const root_cfg = @import("../root.zig");
+const attn_types = @import("types.zig");
+const profiling = @import("../profiling.zig");
 
 const Field = struct {
     name: []const u8,
@@ -206,7 +206,7 @@ const inter_seq_persistent_tail = [_]Field{
     .{ .name = "num_sm", .Type = u32 },
 };
 
-const profiling_field = if (root_cfg.profiling)
+const profiling_field = if (profiling.enabled)
     [_]Field{.{ .name = "profiling_buf", .Type = [*]allowzero align(8) u32 }}
 else
     [_]Field{};
@@ -214,7 +214,7 @@ else
 pub const AttnInterSeqPersistent = structFrom(qkv_ptrs ++ inter_seq_persistent_tail ++ profiling_field);
 pub const AttnInterSeqPersistentTma = structFrom(qkv_maps ++ inter_seq_persistent_tail ++ profiling_field);
 
-pub fn KernelAbi(comptime inst: cfg.Instance, comptime role: cfg.AttnKernelKind) type {
+pub fn KernelAbi(comptime inst: attn_types.Instance, comptime role: attn_types.AttnKernelKind) type {
     const info = inst.launch;
     const sched = if (info.scheduler_metadata != 0)
         [_]Field{.{ .name = "scheduler_metadata", .Type = [*]allowzero const @Vector(2, u32) }}

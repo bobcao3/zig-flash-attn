@@ -1,6 +1,7 @@
 const std = @import("std");
 const policy = @import("../policy.zig");
-const swizzle = @import("../swizzle.zig");
+const smem_layout = @import("../smem_layout.zig");
+const attn_tiling = @import("tiling.zig");
 
 const Mask = policy.Mask;
 const BlockOrder = policy.BlockOrder;
@@ -45,10 +46,10 @@ pub const Sm100FwdTiling = struct {
         return if (tiling.head_dim == 72) 96 else tiling.head_dim;
     }
 
-    pub const rowChunks = swizzle.paddedRowChunks;
-    pub const swizzleBytes = swizzle.paddedSwizzleBytes;
-    pub const boxColumns = swizzle.paddedBoxColumns;
-    pub const tileBytes = swizzle.paddedTileBytes;
+    pub const rowChunks = attn_tiling.paddedRowChunks;
+    pub const swizzleBytes = attn_tiling.paddedSwizzleBytes;
+    pub const boxColumns = attn_tiling.paddedBoxColumns;
+    pub const tileBytes = attn_tiling.paddedTileBytes;
 
     pub fn clusterCtas(tiling: Sm100FwdTiling) u32 {
         return if (tiling.use_2cta_instrs) 2 else 1;
@@ -70,7 +71,7 @@ pub const Sm100FwdTiling = struct {
         return tiling.tileBytes(tiling.ctaTilerM()) +
             tiling.kv_stage * tiling.tileBytes(tiling.block_n) / tiling.clusterCtas() +
             tiling.staging_buffers *
-                tiling.m_block_size * tiling.boxColumns() * swizzle.element_bytes;
+                tiling.m_block_size * tiling.boxColumns() * smem_layout.element_bytes;
     }
 };
 
@@ -239,7 +240,7 @@ pub const Sm100BwdTiling = struct {
 
     pub const dq_reduce_ncol = 32;
     pub const compute_groups = 2;
-    pub const other_warps = swizzle.warps_per_warp_group;
+    pub const other_warps = attn_tiling.warps_per_warp_group;
     pub const num_regs = .{ .reduce = 152, .compute = 144, .other = 72 };
     pub const num_regs_separate_dq = .{ .compute = 200, .empty = 24, .other = 88 };
     pub const dkv_box_rows = 32;
@@ -260,25 +261,25 @@ pub const Sm100BwdTiling = struct {
         };
     }
 
-    pub const rowChunks = swizzle.paddedRowChunks;
-    pub const swizzleBytes = swizzle.paddedSwizzleBytes;
-    pub const boxColumns = swizzle.paddedBoxColumns;
-    pub const tileBytes = swizzle.paddedTileBytes;
+    pub const rowChunks = attn_tiling.paddedRowChunks;
+    pub const swizzleBytes = attn_tiling.paddedSwizzleBytes;
+    pub const boxColumns = attn_tiling.paddedBoxColumns;
+    pub const tileBytes = attn_tiling.paddedTileBytes;
 
     pub fn headDimPadded(tiling: Sm100BwdTiling) u32 {
         return forwardSm100(tiling.head_dim).headDimPadded();
     }
 
     pub fn threads(_: Sm100BwdTiling) u32 {
-        return 4 * swizzle.warps_per_warp_group * 32;
+        return 4 * attn_tiling.warps_per_warp_group * 32;
     }
 
     pub fn sharedBytes(tiling: Sm100BwdTiling) u32 {
         if (tiling.use_2cta_instrs) {
             const key_tiles = 3 * tiling.tileBytes(tiling.block_n);
-            const ds = 2 * tiling.block_n * tiling.block_m * swizzle.element_bytes;
+            const ds = 2 * tiling.block_n * tiling.block_m * smem_layout.element_bytes;
             const staging = 2 * tiling.block_m * dq_reduce_ncol * @sizeOf(f32);
-            const exchange = tiling.block_n * tiling.block_m * swizzle.element_bytes;
+            const exchange = tiling.block_n * tiling.block_m * smem_layout.element_bytes;
             const query_tiles = 4 * tiling.tileBytes(tiling.block_m);
             const vectors = 2 * 2 * 2 * tiling.block_m * @sizeOf(f32);
             return key_tiles + ds + staging + exchange + query_tiles + vectors;
@@ -287,13 +288,13 @@ pub const Sm100BwdTiling = struct {
             const half_tiles =
                 2 * tiling.tileBytes(tiling.block_n) + 2 * tiling.tileBytes(tiling.block_m);
             const column_tiles = 2 * tiling.tileBytes(2 * tiling.block_m) / 2;
-            const operands = 2 * tiling.block_n * 2 * tiling.block_m * swizzle.element_bytes;
+            const operands = 2 * tiling.block_n * 2 * tiling.block_m * smem_layout.element_bytes;
             const vectors = 4 * 2 * tiling.block_m * @sizeOf(f32);
             return half_tiles + column_tiles + operands + vectors;
         }
         const key_tiles = 2 * tiling.tileBytes(tiling.block_n);
         const query_tiles = (tiling.q_stage + tiling.do_stage) * tiling.tileBytes(tiling.block_m);
-        const ds = tiling.block_n * tiling.block_m * swizzle.element_bytes;
+        const ds = tiling.block_n * tiling.block_m * smem_layout.element_bytes;
         const staging = tiling.staging_buffers * tiling.block_m * dq_reduce_ncol * @sizeOf(f32);
         const vectors = 2 * tiling.q_stage * tiling.block_m * @sizeOf(f32);
         return key_tiles + query_tiles + ds + staging + vectors;

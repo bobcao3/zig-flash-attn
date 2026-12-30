@@ -1,6 +1,6 @@
 const std = @import("std");
-const ops = @import("../device_module.zig");
-const conv = @import("root.zig");
+const ops = @import("../device_spec.zig");
+const conv = @import("../conv.zig");
 
 pub const ConvLayout = conv.ConvLayout;
 

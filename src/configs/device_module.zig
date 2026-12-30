@@ -1,158 +1,143 @@
+//! Host-only global kernel inventory with dense `u16` IDs, `O(K)` comptime validation,
+//! and `O(1)` open-addressed comptime lookup tables for specialization keys and host ABI slot enums.
+//! Never imported by device kernels.
+
 const std = @import("std");
 const kernel_abi = @import("kernel_abi.zig");
+const spec = @import("device_spec.zig");
 const catalog = @import("catalog.zig");
-pub const sm = if (@import("builtin").cpu.arch.isNvptx()) std.nvptx.gpu.sm else 0;
-pub const packed_float = sm == 100 or sm == 103 or sm == 110;
-pub const TensorMap = kernel_abi.TensorMap;
-pub const ScaleFormat = enum { f32, e8m0 };
-pub const Activation = enum(u32) { none, silu, gelu_tanh, gelu };
-pub const Fp8Format = enum(i64) {
-    mxfp8 = 0,
-    fp8_block128_e8m0 = 1,
-    fp8_block128_f32 = 2,
-    fp8_rowwise = 3,
-};
-pub const GluActivation = enum(i64) {
-    swiglu = 0,
-    geglu_tanh = 1,
 
-    /// Canonical gate activation token for dataflow-ordered kernel names (`_glu_silu_quantize`,
-    /// `_glu_gelu_tanh_quantize`), avoiding `_glu` + `_swiglu` stutter.
-    pub fn gateActivationName(comptime self: GluActivation) []const u8 {
-        return switch (self) {
-            .swiglu => "silu",
-            .geglu_tanh => "gelu_tanh",
-        };
+pub const sm = spec.sm;
+pub const packed_float = spec.packed_float;
+pub const TensorMap = spec.TensorMap;
+pub const ScaleFormat = spec.ScaleFormat;
+pub const Activation = spec.Activation;
+pub const Fp8Format = spec.Fp8Format;
+pub const GluActivation = spec.GluActivation;
+pub const LaunchMeta = spec.LaunchMeta;
+pub const max_kernels_per_module = spec.max_kernels_per_module;
+pub const BlockPolicy = spec.BlockPolicy;
+pub const KernelSpec = spec.KernelSpec;
+pub const DeviceImport = spec.DeviceImport;
+pub const DeviceModule = spec.DeviceModule;
+pub const hw = spec.hw;
+pub const async_hw = spec.async_hw;
+pub const wgmma = spec.wgmma;
+pub const tcgen05 = spec.tcgen05;
+pub const mma120 = spec.mma120;
+pub const ptxTarget = spec.ptxTarget;
+pub const isPtxTarget = spec.isPtxTarget;
+pub const targetSmSuffix = spec.targetSmSuffix;
+pub const ptxCpu = spec.ptxCpu;
+pub const ownCpu = spec.ownCpu;
+pub const cubinTargets = spec.cubinTargets;
+pub const defaultTargets = spec.defaultTargets;
+
+fn hashBytes(bytes: []const u8) u64 {
+    var h: u64 = 0xcbf29ce484222325;
+    for (bytes) |b| {
+        h ^= b;
+        h *%= 0x100000001b3;
     }
-};
-
-pub const LaunchMeta = struct {
-    threads: u32,
-    shared_bytes: u32 = 0,
-    tile_m: u32 = 0,
-    tile_n: u32 = 0,
-    tile_k: u32 = 0,
-    stages: u32 = 0,
-    warp_m: u32 = 0,
-    warp_n: u32 = 0,
-    max_width: u32 = 0,
-    chunks_per_thread: u32 = 0,
-    max_splits: u32 = 0,
-};
-
-pub fn ptxTarget(comptime arch: u32) []const u8 {
-    return std.fmt.comptimePrint("sm_{d}", .{arch});
+    return h;
 }
 
-pub fn isPtxTarget(target: []const u8) bool {
-    return std.mem.startsWith(u8, target, "ptx_");
+fn mixHash(h: u64, x: u64) u64 {
+    return (h ^ x) *% 0x100000001b3;
 }
 
-pub fn targetSmSuffix(target: []const u8) []const u8 {
-    if (std.mem.startsWith(u8, target, "sm_")) return target["sm_".len..];
-    if (std.mem.startsWith(u8, target, "ptx_")) return target["ptx_".len..];
-    @panic("unsupported target: expected sm_* or ptx_*");
-}
-
-/// ptxas compiles the cubin of `target` from PTX for the returned CPU. The cubins of `sm_90`,
-/// `sm_100f` and `sm_120f` come from PTX for their own architecture, which has the bulk prefetch /
-/// griddepcontrol (`sm_90`) and the packed FP32 instructions (`sm_100`) that older PTX lacks.
-pub fn ptxCpu(comptime module: DeviceModule, target: []const u8) []const u8 {
-    if (module.targets != null) return target;
-    if (isPtxTarget(target)) return comptime ptxTarget(module.arch);
-    inline for (.{
-        .{ 89, "sm_89" },
-        .{ 90, "sm_90" },
-        .{ 90, "sm_90a" },
-        .{ 100, "sm_100" },
-        .{ 100, "sm_100f" },
-        .{ 120, "sm_120" },
-        .{ 120, "sm_120f" },
-    }) |entry| {
-        if (std.mem.eql(u8, target, entry[1]) and module.arch < entry[0]) return entry[1];
+fn hashHostType(comptime H: type) u64 {
+    const info = @typeInfo(H).@"struct";
+    var h: u64 = 0xcbf29ce484222325 ^ @as(u64, info.field_names.len);
+    for (info.field_names, info.field_types) |name, F| {
+        h = mixHash(h, hashBytes(name));
+        h = mixHash(h, hashBytes(@typeName(F)));
     }
-    return comptime ptxTarget(module.arch);
+    return h;
 }
 
-/// `build.zig` installs the PTX for this CPU as `ptx/<module name>.ptx`.
-pub fn ownCpu(comptime module: DeviceModule) []const u8 {
-    return if (module.targets) |targets| targets[0] else comptime ptxTarget(module.arch);
+fn tableCap(comptime count: usize) usize {
+    var cap: usize = 16;
+    while (cap < count * 2 + 1) cap *= 2;
+    return cap;
 }
 
-/// All cubin/PTX targets accepted via `-Dsm` for this module.
-pub fn cubinTargets(comptime module: DeviceModule) []const []const u8 {
-    return module.targets orelse switch (module.arch) {
-        80 => &.{ "sm_80", "sm_86", "sm_89", "sm_90", "sm_90a", "sm_100", "sm_100f", "sm_120", "sm_120f", "ptx_80" },
-        89 => &.{ "sm_89", "sm_90", "sm_90a", "sm_100", "sm_100f", "sm_120", "sm_120f" },
-        else => @compileError("unsupported architecture"),
-    };
+fn extractDevice(comptime entry: anytype) DeviceModule {
+    return if (@TypeOf(entry) == catalog.CatalogModule) entry.device else entry;
 }
 
-/// A build without `-Dsm` assembles these targets of `cubinTargets`.
-pub fn defaultTargets(comptime module: DeviceModule) []const []const u8 {
-    return module.targets orelse switch (module.arch) {
-        80 => &.{ "sm_80", "sm_89", "sm_90", "sm_100f", "sm_120f", "ptx_80" },
-        89 => &.{ "sm_89", "sm_90", "sm_100f", "sm_120f" },
-        else => @compileError("unsupported architecture"),
-    };
+fn isAttnEntry(comptime entry: anytype) bool {
+    return if (@TypeOf(entry) == catalog.CatalogModule) entry.attention != null else false;
 }
 
-pub const max_kernels_per_module: usize = 16;
-
-pub const BlockPolicy = enum { required, maximum, unspecified };
-pub const KernelSpec = struct {
-    Key: type,
-    KernelAbi: type,
-    launch: LaunchMeta,
-    block: BlockPolicy,
-    max_registers: ?u32 = null,
-    min_blocks: ?u32 = null,
-    cluster: ?u32 = null,
-
-    pub fn options(comptime k: KernelSpec) std.lang.CallingConvention.NvptxKernelOptions {
-        var result: std.lang.CallingConvention.NvptxKernelOptions = .{ .max_registers_per_work_item = k.max_registers, .min_work_groups_per_sm = k.min_blocks };
-        switch (k.block) {
-            .required => result.required_work_group_size = .{ .x = k.launch.threads },
-            .maximum => result.max_work_group_size = .{ .x = k.launch.threads },
-            .unspecified => {},
+/// Validates a slice of `DeviceModule` or `catalog.CatalogModule` in `O(K)` comptime work
+/// using open-addressed hash tables with exact Zig type and string equality on probe.
+/// Preserves global symbol uniqueness for non-attention modules and per-module symbol uniqueness
+/// for attention modules.
+pub fn validate(comptime ms: anytype) void {
+    comptime {
+        @setEvalBranchQuota(40_000_000);
+        var total_k: usize = 0;
+        var non_attn_k: usize = 0;
+        for (ms) |entry| {
+            const dev = extractDevice(entry);
+            if (dev.kernels.len == 0) @compileError("empty device module " ++ dev.name);
+            if (dev.kernels.len > max_kernels_per_module) @compileError("more than 16 kernels in module " ++ dev.name);
+            total_k += dev.kernels.len;
+            if (!isAttnEntry(entry)) non_attn_k += dev.kernels.len;
         }
-        if (k.cluster) |x| result.cluster_size = .{ .x = x };
-        return result;
-    }
-};
 
-pub const DeviceImport = struct {
-    name: []const u8,
-    path: []const u8,
-    imports: []const DeviceImport = &.{},
-};
-pub const hw = DeviceImport{ .name = "hw_base", .path = "src/hw/base/root.zig" };
-pub const async_hw = DeviceImport{ .name = "hw_async", .path = "src/hw/async/root.zig", .imports = &.{hw} };
-pub const wgmma = DeviceImport{ .name = "hw_wgmma", .path = "src/hw/wgmma/root.zig" };
-pub const tcgen05 = DeviceImport{ .name = "hw_tcgen05", .path = "src/hw/tcgen05/root.zig", .imports = &.{hw} };
-pub const mma120 = DeviceImport{ .name = "hw_mma_sm120", .path = "src/hw/mma_sm120/mma_sm120.zig" };
-pub const DeviceModule = struct {
-    name: []const u8,
-    package: DeviceImport,
-    attention: ?@import("attn/root.zig").Instance = null,
-    arch: u32,
-    targets: ?[]const []const u8 = null,
-    kernels: []const KernelSpec,
-};
+        const mod_cap = tableCap(ms.len);
+        const mod_mask = mod_cap - 1;
+        var mod_names: [mod_cap]?[]const u8 = @splat(null);
 
-pub fn validate(comptime ms: []const DeviceModule) void {
-    @setEvalBranchQuota(80_000_000);
-    for (ms, 0..) |m, i| {
-        if (m.kernels.len == 0) @compileError("empty device module " ++ m.name);
-        if (m.kernels.len > max_kernels_per_module) @compileError("more than 16 kernels in module " ++ m.name);
-        for (ms[0..i]) |prev| if (std.mem.eql(u8, m.name, prev.name)) @compileError("duplicate device module");
-        for (m.kernels, 0..) |k, j| {
-            if (k.block != .unspecified and k.launch.threads == 0) @compileError("zero threads for explicit block policy in " ++ m.name);
-            kernel_abi.validate(k.KernelAbi);
-            for (ms[0 .. i + 1], 0..) |p, h| {
-                for (p.kernels[0..if (h == i) j else p.kernels.len]) |other| {
-                    if (k.Key == other.Key) @compileError("duplicate specialization key");
-                    if ((h == i or (p.attention == null and m.attention == null)) and std.mem.eql(u8, k.Key.symbol, other.Key.symbol)) @compileError("duplicate kernel symbol");
+        const key_cap = tableCap(total_k);
+        const key_mask = key_cap - 1;
+        var seen_keys: [key_cap]?type = @splat(null);
+
+        const sym_cap = tableCap(non_attn_k);
+        const sym_mask = sym_cap - 1;
+        var non_attn_syms: [sym_cap]?[]const u8 = @splat(null);
+
+        for (ms) |entry| {
+            const dev = extractDevice(entry);
+            const is_attn = isAttnEntry(entry);
+
+            var mi: usize = @truncate(hashBytes(dev.name) & mod_mask);
+            while (mod_names[mi]) |existing| {
+                if (std.mem.eql(u8, existing, dev.name)) @compileError("duplicate device module");
+                mi = (mi + 1) & mod_mask;
+            }
+            mod_names[mi] = dev.name;
+
+            for (dev.kernels, 0..) |k, j| {
+                if (k.block != .unspecified and k.launch.threads == 0) {
+                    @compileError("zero threads for explicit block policy in " ++ dev.name);
+                }
+                kernel_abi.validate(k.KernelAbi);
+
+                var ki: usize = @truncate(hashBytes(@typeName(k.Key)) & key_mask);
+                while (seen_keys[ki]) |existing| {
+                    if (existing == k.Key) @compileError("duplicate specialization key");
+                    ki = (ki + 1) & key_mask;
+                }
+                seen_keys[ki] = k.Key;
+
+                if (is_attn) {
+                    for (dev.kernels[0..j]) |other| {
+                        if (std.mem.eql(u8, k.Key.symbol, other.Key.symbol)) {
+                            @compileError("duplicate kernel symbol");
+                        }
+                    }
+                } else {
+                    var si: usize = @truncate(hashBytes(k.Key.symbol) & sym_mask);
+                    while (non_attn_syms[si]) |existing| {
+                        if (std.mem.eql(u8, existing, k.Key.symbol)) {
+                            @compileError("duplicate kernel symbol");
+                        }
+                        si = (si + 1) & sym_mask;
+                    }
+                    non_attn_syms[si] = k.Key.symbol;
                 }
             }
         }
@@ -160,6 +145,7 @@ pub fn validate(comptime ms: []const DeviceModule) void {
 }
 
 pub const modules = catalog.modules;
+pub const catalog_modules = catalog.catalog_modules;
 
 const total_kernels: usize = blk: {
     var n: usize = 0;
@@ -167,37 +153,137 @@ const total_kernels: usize = blk: {
     break :blk n;
 };
 
-const kernel_host_abis: [total_kernels]type = blk: {
-    @setEvalBranchQuota(40_000_000);
-    var out: [total_kernels]type = undefined;
+const FlatKernel = struct {
+    spec: KernelSpec,
+    module_name: []const u8,
+};
+
+const flat_kernels: [total_kernels]FlatKernel = blk: {
+    @setEvalBranchQuota(10_000_000);
+    var out: [total_kernels]FlatKernel = undefined;
     var i: usize = 0;
-    for (modules) |m| for (m.kernels) |k| {
-        out[i] = kernel_abi.HostArgs(k.KernelAbi);
-        i += 1;
-    };
+    for (modules) |m| {
+        for (m.kernels) |k| {
+            out[i] = .{ .spec = k, .module_name = m.name };
+            i += 1;
+        }
+    }
     break :blk out;
 };
+
+const key_table_cap: usize = tableCap(total_kernels);
+
+const key_index_table: [key_table_cap]?u16 = blk: {
+    @setEvalBranchQuota(20_000_000);
+    const mask = key_table_cap - 1;
+    var table: [key_table_cap]?u16 = @splat(null);
+    for (flat_kernels, 0..) |fk, id| {
+        var pos: usize = @truncate(hashBytes(@typeName(fk.spec.Key)) & mask);
+        while (table[pos] != null) : (pos = (pos + 1) & mask) {}
+        table[pos] = @intCast(id);
+    }
+    break :blk table;
+};
+
+const HostGroup = struct {
+    Host: type,
+    start: u16,
+    len: u16,
+};
+
+const HostAbiIndex = struct {
+    group_count: usize,
+    table_cap: usize,
+    groups: []const HostGroup,
+    table: []const ?u16,
+    member_ids: [total_kernels]u16,
+};
+
+const host_abi_groups: HostAbiIndex = blk: {
+    @setEvalBranchQuota(40_000_000);
+    var kernel_abis: [total_kernels]type = undefined;
+    for (flat_kernels, 0..) |fk, id| {
+        kernel_abis[id] = kernel_abi.HostArgs(fk.spec.KernelAbi);
+    }
+
+    const cap = tableCap(total_kernels);
+    const mask = cap - 1;
+    var table: [cap]?u16 = @splat(null);
+    var group_types: [total_kernels]type = undefined;
+    var group_counts: [total_kernels]u16 = @splat(0);
+    var kernel_group: [total_kernels]u16 = undefined;
+    var num_groups: usize = 0;
+
+    for (kernel_abis, 0..) |H, id| {
+        var pos: usize = @truncate(hashHostType(H) & mask);
+        const g: u16 = while (table[pos]) |existing_g| {
+            if (group_types[existing_g] == H) break existing_g;
+            pos = (pos + 1) & mask;
+        } else new_g: {
+            const ng: u16 = @intCast(num_groups);
+            group_types[ng] = H;
+            table[pos] = ng;
+            num_groups += 1;
+            break :new_g ng;
+        };
+        kernel_group[id] = g;
+        group_counts[g] += 1;
+    }
+
+    var groups: [num_groups]HostGroup = undefined;
+    var cursors: [num_groups]u16 = undefined;
+    var offset: u16 = 0;
+    for (0..num_groups) |g| {
+        groups[g] = .{
+            .Host = group_types[g],
+            .start = offset,
+            .len = group_counts[g],
+        };
+        cursors[g] = offset;
+        offset += group_counts[g];
+    }
+
+    var members: [total_kernels]u16 = undefined;
+    for (kernel_group, 0..) |g, id| {
+        members[cursors[g]] = @intCast(id);
+        cursors[g] += 1;
+    }
+
+    const final_groups = groups;
+    const final_table = table;
+    break :blk .{
+        .group_count = num_groups,
+        .table_cap = cap,
+        .groups = &final_groups,
+        .table = &final_table,
+        .member_ids = members,
+    };
+};
+
+fn findHostGroup(comptime TargetHost: type) ?HostGroup {
+    comptime {
+        const mask = host_abi_groups.table_cap - 1;
+        var pos: usize = @truncate(hashHostType(TargetHost) & mask);
+        while (host_abi_groups.table[pos]) |g| {
+            const group = host_abi_groups.groups[g];
+            if (group.Host == TargetHost) return group;
+            pos = (pos + 1) & mask;
+        }
+        return null;
+    }
+}
 
 fn SlotsForHost(comptime TargetHost: type) type {
     comptime {
         @setEvalBranchQuota(4_000_000);
-        var count: usize = 0;
-        for (kernel_host_abis) |H| {
-            if (H == TargetHost) count += 1;
+        const group = findHostGroup(TargetHost) orelse return @Enum(u16, .exhaustive, &.{}, &.{});
+        const ids = host_abi_groups.member_ids[group.start .. group.start + group.len];
+        var names: [group.len][]const u8 = undefined;
+        for (ids, 0..) |id, i| {
+            const fk = flat_kernels[id];
+            names[i] = fk.module_name ++ "." ++ fk.spec.Key.symbol;
         }
-        var names: [count][]const u8 = undefined;
-        var values: [count]u16 = undefined;
-        var i: usize = 0;
-        var id: u16 = 0;
-        for (modules) |m| for (m.kernels) |k| {
-            if (kernel_host_abis[id] == TargetHost) {
-                names[i] = m.name ++ "." ++ k.Key.symbol;
-                values[i] = id;
-                i += 1;
-            }
-            id += 1;
-        };
-        return @Enum(u16, .exhaustive, &names, &values);
+        return @Enum(u16, .exhaustive, &names, ids);
     }
 }
 
@@ -209,13 +295,9 @@ pub fn Slots(comptime P: type) type {
 }
 
 pub fn byId(comptime id: u16) KernelSpec {
-    var base: usize = 0;
-    for (modules) |m| {
-        if (id < base + m.kernels.len) return m.kernels[id - base];
-        base += m.kernels.len;
-    }
-    unreachable;
+    return flat_kernels[id].spec;
 }
+
 pub fn HostArgsOf(comptime S: type) type {
     comptime {
         if (@typeInfo(S) != .@"enum") @compileError("invalid kernel slot");
@@ -226,15 +308,19 @@ pub fn HostArgsOf(comptime S: type) type {
         return H;
     }
 }
+
 fn index(comptime Key: type) u16 {
-    @setEvalBranchQuota(4_000_000);
-    var i: u16 = 0;
-    for (modules) |m| for (m.kernels) |k| {
-        if (k.Key == Key) return i;
-        i += 1;
-    };
-    @compileError("absent specialization key");
+    comptime {
+        const mask = key_table_cap - 1;
+        var pos: usize = @truncate(hashBytes(@typeName(Key)) & mask);
+        while (key_index_table[pos]) |id| {
+            if (flat_kernels[id].spec.Key == Key) return id;
+            pos = (pos + 1) & mask;
+        }
+        @compileError("absent specialization key");
+    }
 }
+
 pub fn slot(comptime Key: type) Slots(byId(index(Key)).KernelAbi) {
     return @fromBackingInt(@intCast(comptime index(Key)));
 }

@@ -1,4 +1,4 @@
-//! Shared serpentine panel rasterization for GEMM tile grids across all architectures.
+//! Shared serpentine panel rasterization for GEMM and convolution tile grids across all architectures.
 
 pub const Tile = struct {
     m: u32,

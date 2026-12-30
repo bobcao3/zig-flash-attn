@@ -1,6 +1,7 @@
 const std = @import("std");
 const policy = @import("../policy.zig");
-const swizzle = @import("../swizzle.zig");
+const smem_layout = @import("../smem_layout.zig");
+const attn_tiling = @import("tiling.zig");
 
 const Mask = policy.Mask;
 const SequenceLimits = policy.SequenceLimits;
@@ -72,16 +73,16 @@ pub const Sm80FwdTiling = struct {
     l2_swizzle: L2SwizzlePolicy = &.{},
     scheduling_mode: SchedulingMode = .single_tile,
 
-    pub const chunk_bytes = swizzle.chunk_bytes;
-    pub const chunk_elements = swizzle.chunk_elements;
-    pub const element_bytes = swizzle.element_bytes;
+    pub const chunk_bytes = smem_layout.chunk_bytes;
+    pub const chunk_elements = smem_layout.chunk_elements;
+    pub const element_bytes = smem_layout.element_bytes;
 
     pub fn rowChunks(tiling: Sm80FwdTiling) u32 {
         return tiling.head_dim / chunk_elements;
     }
 
     pub fn rowPitchChunks(tiling: Sm80FwdTiling) u32 {
-        return if (tiling.tma) tiling.rowChunks() else swizzle.pitchChunks(tiling.rowChunks());
+        return if (tiling.tma) tiling.rowChunks() else smem_layout.pitchChunks(tiling.rowChunks());
     }
 
     pub fn warps(tiling: Sm80FwdTiling) u32 {
@@ -108,7 +109,7 @@ pub const Sm80FwdTiling = struct {
 
     pub fn queryBytes(tiling: Sm80FwdTiling) u32 {
         if (tiling.q_register_steps == null) return tiling.tileBytes(tiling.block_m);
-        return tiling.block_m * swizzle.pitchChunks(tiling.queryChunks()) * chunk_bytes;
+        return tiling.block_m * smem_layout.pitchChunks(tiling.queryChunks()) * chunk_bytes;
     }
 
     pub fn sharedBytes(tiling: Sm80FwdTiling) u32 {
@@ -308,11 +309,11 @@ pub const Sm80BwdTiling = struct {
         return std.mem.alignForward(u32, tiling.head_dim, 16);
     }
 
-    pub const rowChunks = swizzle.paddedRowChunks;
+    pub const rowChunks = attn_tiling.paddedRowChunks;
 
     pub fn rowPitchChunks(tiling: Sm80BwdTiling) u32 {
         const chunks = tiling.rowChunks();
-        return if (tiling.tma and swizzle.swizzleBytes(chunks) != 0) chunks else swizzle.pitchChunks(chunks);
+        return if (tiling.tma and smem_layout.swizzleBytes(chunks) != 0) chunks else smem_layout.pitchChunks(chunks);
     }
 
     pub fn threads(tiling: Sm80BwdTiling) u32 {
@@ -335,7 +336,7 @@ pub const Sm80BwdTiling = struct {
 
     pub fn pdsBytes(tiling: Sm80BwdTiling) u32 {
         return 2 * tiling.block_m *
-            swizzle.pitchChunks(tiling.block_n / Sm80FwdTiling.chunk_elements) *
+            smem_layout.pitchChunks(tiling.block_n / Sm80FwdTiling.chunk_elements) *
             Sm80FwdTiling.chunk_bytes;
     }
 

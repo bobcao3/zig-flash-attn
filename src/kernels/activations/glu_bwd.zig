@@ -16,7 +16,7 @@ const pair = hw_base.pair;
 const vec256 = hw_base.vec256;
 const warp = hw_base.warp;
 const glu_activations = @import("glu.zig");
-const configurations = configs.activations.glu_bwd;
+const configurations = configs.glu_bwd;
 
 const Activation = configurations.Activation;
 const Scaling = fp8_swizzled.Scaling(.e8m0);

@@ -31,7 +31,7 @@ fn decodeE4m3Fn(byte: u8) f64 {
 }
 
 test "preshiftE4m3x4 exhaustive bit-exactness across all 256 byte values, 4 lanes, and d=0..8" {
-    const fp8_cfg = configs.gemm.gemm_fp8_sm89;
+    const fp8 = @import("hw_base").fp8;
     const neighbor_bytes = [_]u8{ 0x00, 0x01, 0x07, 0x17, 0x18, 0x1F, 0x7E, 0x7F, 0x80, 0x81, 0x98, 0xFE, 0xFF };
     inline for (.{ 0, 1, 2, 3, 4, 5, 6, 7, 8 }) |d| {
         const shift: u4 = @intCast(d);
@@ -54,7 +54,7 @@ test "preshiftE4m3x4 exhaustive bit-exactness across all 256 byte values, 4 lane
                 for (0..4) |lane| {
                     const bit_off: u5 = @intCast(lane * 8);
                     const word: u32 = (fill & ~(@as(u32, 0xFF) << bit_off)) | (@as(u32, b) << bit_off);
-                    const out_word = fp8_cfg.preshiftE4m3x4(word, shift);
+                    const out_word = fp8.preshiftE4m3x4(word, shift);
                     const got_byte: u8 = @truncate(out_word >> bit_off);
                     try std.testing.expectEqual(expected_byte, got_byte);
                 }
@@ -187,9 +187,9 @@ test "ref_compare bitwise, ulp, ulp_split, and atol_rtol" {
     try std.testing.expect(r_sub.passed);
 }
 
-test "configs.raster.serpentineTile is a bijection across odd/non-divisible grids" {
+test "configs.tile_order.serpentineTile is a bijection across odd/non-divisible grids" {
     const alloc = std.testing.allocator;
-    const raster = configs.raster;
+    const raster = configs.tile_order;
     const grids = [_][2]u32{
         .{ 1, 1 },
         .{ 1, 7 },
@@ -834,6 +834,10 @@ test "each device kernel has one typed slot, matching host ABI, and matching lau
     const ops_index = host.ops;
     std.testing.refAllDecls(ops_index);
     const dm = configs.device_module;
+    comptime {
+        configs.catalog.validateFamilies();
+        dm.validate(configs.catalog.catalog_modules);
+    }
     const kernels = host.runtime.device_table.device_kernels;
     comptime var id: usize = 0;
     comptime for (dm.modules, 0..) |m, mi| {

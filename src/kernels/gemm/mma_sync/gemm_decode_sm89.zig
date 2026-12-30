@@ -16,7 +16,7 @@ const fp8 = hw_base.fp8;
 const fp8_swizzled = fp8.swizzled;
 const epilogue = @import("activations").pointwise;
 const warp_functions = hw_base.warp;
-const configurations = configs.gemm.gemm_fp8_sm89;
+const configurations = configs.gemm_fp8_sm89;
 
 const Chunk = bf16.Chunk;
 const Scaling = configurations.Scaling;

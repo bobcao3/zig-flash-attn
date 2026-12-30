@@ -1,5 +1,5 @@
-const gemm = @import("root.zig");
-const ops = @import("../device_module.zig");
+const gemm = @import("../gemm.zig");
+const ops = @import("../device_spec.zig");
 const std = @import("std");
 
 pub const Kind = enum { store_bf16, store_f32, gated };

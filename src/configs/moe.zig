@@ -1,6 +1,13 @@
-const ops = @import("device_module.zig");
-const kernel_abi = @import("kernel_abi.zig");
 const std = @import("std");
+pub const device_spec = @import("device_spec.zig");
+pub const kernel_abi = @import("kernel_abi.zig");
+pub const smem_layout = @import("smem_layout.zig");
+pub const tile_order = @import("tile_order.zig");
+
+const ops = device_spec;
+const gemm_cfg = @import("gemm.zig");
+pub const gemm_bf16_sm80 = gemm_cfg.gemm_bf16_sm80;
+pub const gemm_fp8_sm89 = gemm_cfg.gemm_fp8_sm89;
 pub const GroupedBf16 = struct {
     a: [*]const u16,
     gate: [*]const u16,
@@ -259,10 +266,9 @@ pub const moe = struct {
             };
         }
     };
-    const gemm_cfg = @import("gemm/root.zig");
-    pub const bf_tile = gemm_cfg.gemm_bf16_sm80.tiling_128x128x32;
-    pub fn mxTile(comptime kind: Kind) gemm_cfg.gemm_fp8_sm89.Tiling {
-        return gemm_cfg.gemm_fp8_sm89.mxfp8_tilings[if (kind == .grouped_gemm_mxfp8) 1 else 0];
+    pub const bf_tile = gemm_bf16_sm80.tiling_128x128x32;
+    pub fn mxTile(comptime kind: Kind) gemm_fp8_sm89.Tiling {
+        return gemm_fp8_sm89.mxfp8_tilings[if (kind == .grouped_gemm_mxfp8) 1 else 0];
     }
     pub const specs = [_]Spec{
         .{ .kind = .dispatch_tokens_bf16 }, .{ .kind = .combine_tokens_bf16 },             .{ .kind = .dispatch_tokens_mxfp8 },

@@ -1,6 +1,7 @@
 const std = @import("std");
 const policy = @import("../policy.zig");
-const swizzle = @import("../swizzle.zig");
+const smem_layout = @import("../smem_layout.zig");
+const attn_tiling = @import("tiling.zig");
 const sm80 = @import("sm80.zig");
 const sm90 = @import("sm90.zig");
 const sm100 = @import("sm100.zig");
@@ -11,15 +12,15 @@ const VariantList = policy.VariantList;
 
 pub const inter_sequence_persistent = struct {
     pub const block_n = 64;
-    pub const cta_warps = 2 * swizzle.warps_per_warp_group;
-    pub const supported_head_dims = [_]u32{ 64, 128, 512 };
+    pub const cta_warps = 2 * attn_tiling.warps_per_warp_group;
+    pub const supported_head_dims = attn_tiling.persistent_sm80_head_dims;
 
     pub const tile_buffers = 6;
     pub const stages = 3;
 
     pub fn sharedBytes(head_dim: u32) u32 {
-        const row_bytes = swizzle.pitchChunks(head_dim / swizzle.chunk_elements) *
-            swizzle.chunk_bytes;
+        const row_bytes = smem_layout.pitchChunks(head_dim / smem_layout.chunk_elements) *
+            smem_layout.chunk_bytes;
         if (!largeHeadDim(head_dim)) return tile_buffers * block_n * row_bytes;
         const stage_bytes = 2 * large_head_dim_stages * large_head_dim_block_n * row_bytes;
         const lane_scores = large_head_dim_block_n / 8 * @sizeOf(@Vector(4, f32));
@@ -71,7 +72,7 @@ pub const inter_sequence_sm120 = struct {
     pub const block_m = inter_sequence_persistent.cta_warps * 16;
     pub const block_n = inter_sequence_persistent.block_n;
     pub const consumer_warps = inter_sequence_persistent.cta_warps;
-    pub const producer_warps = swizzle.warps_per_warp_group;
+    pub const producer_warps = attn_tiling.warps_per_warp_group;
     pub const producer_registers = 40;
     pub const consumer_registers = 232;
     pub const slot_rows = 64;
@@ -93,7 +94,7 @@ pub const inter_sequence_sm120 = struct {
     pub const overlap_max_head_dim = 64;
 
     pub fn slotBytes(head_dim: u32) u32 {
-        return slot_rows * head_dim * swizzle.element_bytes;
+        return slot_rows * head_dim * smem_layout.element_bytes;
     }
 
     pub fn slots(head_dim: u32) u32 {
@@ -140,7 +141,7 @@ pub const PersistentSm120Tiling = struct {
 
 pub const inter_sequence_sm90 = struct {
     pub const block_n = 128;
-    pub const producer_warps = swizzle.warps_per_warp_group;
+    pub const producer_warps = attn_tiling.warps_per_warp_group;
     pub const query_box_rows = 64;
     pub const query_buffers = 2;
     pub const work_slots = 8;
@@ -162,7 +163,7 @@ pub const inter_sequence_sm90 = struct {
     }
 
     pub fn consumerWarps(head_dim: u32) u32 {
-        return groups(head_dim) * swizzle.warps_per_warp_group;
+        return groups(head_dim) * attn_tiling.warps_per_warp_group;
     }
 
     pub fn producerRegisters(head_dim: u32) u32 {
@@ -178,11 +179,11 @@ pub const inter_sequence_sm90 = struct {
     }
 
     pub fn slotBytes(head_dim: u32) u32 {
-        return block_n * head_dim * swizzle.element_bytes;
+        return block_n * head_dim * smem_layout.element_bytes;
     }
 
     pub fn queryBytes(head_dim: u32) u32 {
-        return query_buffers * blockM(head_dim) * head_dim * swizzle.element_bytes;
+        return query_buffers * blockM(head_dim) * head_dim * smem_layout.element_bytes;
     }
 
     pub fn slots(head_dim: u32) u32 {

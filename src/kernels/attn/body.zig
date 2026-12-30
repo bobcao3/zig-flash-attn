@@ -8,7 +8,7 @@ const pre = attn.bwd_aux.preprocess;
 const post = attn.bwd_aux.postprocess;
 const common = attn.inter_seq.common;
 
-fn Main(comptime inst: cfg.attn.Instance, comptime role: cfg.attn.AttnKernelKind) type {
+fn Main(comptime inst: cfg.Instance, comptime role: cfg.AttnKernelKind) type {
     const hd = inst.head_dim;
     const variant = cfg.variants(inst.source, hd)[inst.variant_index];
     const t = variant.tiling;
@@ -28,7 +28,7 @@ fn Main(comptime inst: cfg.attn.Instance, comptime role: cfg.attn.AttnKernelKind
         .flash_fwd_persistent_sm120 => kernels.inter_seq_tma.Kernel(hd, s.pack_gqa, t.scheduling_mode),
     };
 }
-pub fn Body(comptime inst: cfg.attn.Instance, comptime role: cfg.attn.AttnKernelKind) type {
+pub fn Body(comptime inst: cfg.Instance, comptime role: cfg.AttnKernelKind) type {
     const source = inst.source;
     const variant = cfg.variants(source, inst.head_dim)[inst.variant_index];
     const t = variant.tiling;

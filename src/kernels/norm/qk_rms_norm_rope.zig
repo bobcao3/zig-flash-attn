@@ -6,19 +6,16 @@
 const std = @import("std");
 const nvptx = std.nvptx;
 const math = nvptx.math;
-const configs = @import("configs");
 const hw_base = @import("hw_base");
 const arch = hw_base.arch;
 const bf16 = hw_base.bf16;
 const pair = hw_base.pair;
 const vec256 = hw_base.vec256;
 const warp = hw_base.warp;
-const configurations = configs.norm.qk_rms_norm_rope;
 
 const Words = bf16.Chunk;
 const F32x4 = @Vector(4, f32);
 const chunk_values = 8;
-const threads = configurations.threads;
 
 /// Rotate a BF16 pair without contracting multiply-adds.
 inline fn rotate(word: u32, cosine: f32, sine: f32) u32 {
@@ -90,7 +87,7 @@ pub inline fn sumOfSquaresChunk(comptime lanes: u32, chunk: Words) f32 {
     return sum;
 }
 
-pub fn QkRmsNormRope(comptime head_dim: u32) type {
+pub fn QkRmsNormRope(comptime head_dim: u32, comptime threads: u32) type {
     return struct {
         const lanes = head_dim / chunk_values;
         const inverse_head_dim: f32 = 1.0 / @as(f32, @floatFromInt(head_dim));

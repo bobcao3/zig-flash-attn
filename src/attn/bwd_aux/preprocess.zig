@@ -10,12 +10,12 @@ const fragments = hw_base.fragments;
 const elect = hw_base.elect;
 const thread = hw_base.thread;
 const Chunk = fragments.Chunk;
-const chunk_elements = configurations.Sm80FwdTiling.chunk_elements;
+const chunk_elements = configurations.smem_layout.chunk_elements;
 
 const preprocess_rows = 32;
 pub const auxiliary_threads = 256;
 const preprocess_lanes = auxiliary_threads / preprocess_rows;
-pub const accumulator_elements = configurations.Sm80FwdTiling.chunk_bytes / @sizeOf(f32);
+pub const accumulator_elements = configurations.smem_layout.chunk_bytes / @sizeOf(f32);
 
 pub const Options = struct {
     head_dim: u32,

@@ -9,7 +9,7 @@ const gemm_common = @import("gemm_common");
 const pair = hw_base.pair;
 const bf16 = hw_base.bf16;
 const decode_schedule = gemm_common.decode_schedule;
-const configurations = configs.gemm.gemm_decode_reduce;
+const configurations = configs.gemm_decode_reduce;
 
 const Recipe = configurations.Recipe;
 const Epilogue = configurations.Epilogue;

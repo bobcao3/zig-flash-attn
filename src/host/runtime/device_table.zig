@@ -36,10 +36,10 @@ pub const attn_modules = blk: {
     @setEvalBranchQuota(30_000_000);
     var entries: [attn_module_count]AttnModuleEntry = undefined;
     var i: usize = 0;
-    for (configs.catalog.modules, 0..) |m, idx| {
-        if (m.attention) |a| {
-            entries[i] = .{ .source = a.source, .head_dim = a.head_dim, .variant_index = a.variant_index, .name = m.name ++ "", .variant_name = a.variant_name, .launch = a.launch };
-            for (m.kernels, 0..) |k, j| entries[i].slots[@backingInt(k.Key.kind)] = device_modules[idx].kernel_start + @as(u16, @intCast(j));
+    for (configs.catalog.catalog_modules, 0..) |cm, idx| {
+        if (cm.attention) |a| {
+            entries[i] = .{ .source = a.source, .head_dim = a.head_dim, .variant_index = a.variant_index, .name = cm.device.name ++ "", .variant_name = a.variant_name, .launch = a.launch };
+            for (cm.device.kernels, 0..) |k, j| entries[i].slots[@backingInt(k.Key.kind)] = device_modules[idx].kernel_start + @as(u16, @intCast(j));
             i += 1;
         }
     }
@@ -83,8 +83,9 @@ pub const device_modules: [device_module_count]DeviceModuleEntry = blk: {
     @setEvalBranchQuota(4_000_000);
     var mods: [device_module_count]DeviceModuleEntry = undefined;
     var k_cursor: usize = 0;
-    for (configs.device_module.modules, 0..) |m, mi| {
-        const has_zones = if (m.attention != null) blk_z: {
+    for (configs.catalog.catalog_modules, 0..) |cm, mi| {
+        const m = cm.device;
+        const has_zones = if (cm.attention != null) blk_z: {
             for (m.kernels) |k| if (k.Key.kind == .fwd) break :blk_z true;
             break :blk_z false;
         } else false;
@@ -93,7 +94,7 @@ pub const device_modules: [device_module_count]DeviceModuleEntry = blk: {
             .arch = m.arch,
             .kernel_start = @intCast(k_cursor),
             .kernel_len = @intCast(m.kernels.len),
-            .is_attn = m.attention != null,
+            .is_attn = cm.attention != null,
             .has_profiling_zones = has_zones,
         };
         k_cursor += m.kernels.len;

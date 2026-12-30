@@ -1,5 +1,5 @@
-const gemm = @import("root.zig");
-const ops = @import("../device_module.zig");
+const gemm = @import("../gemm.zig");
+const ops = @import("../device_spec.zig");
 const std = @import("std");
 
 pub const ScaleFormat = ops.ScaleFormat;
@@ -66,33 +66,6 @@ pub const variants: []const Variant = &.{
     .{ .scaling = .mxfp8, .accumulation = .promoted },
     .{ .scaling = .mxfp8, .accumulation = .fast_f16 },
 };
-
-/// Bit-parallel 4-byte E4M3FN exponent decrement by `d` (`0..8`), dividing each finite E4M3 lane
-/// by `2^d` without cross-byte borrows. Each byte is `[s:1 | exp:4 | man:3]` (bias 7):
-/// - `exp > d` (normal stays normal): exact `exp' = exp - d`, sign and mantissa preserved.
-/// - `exp == d` (normal becomes subnormal): `exp' = 0`, sign and mantissa preserved (`<= 0.5 * 2^-6` error).
-/// - `exp < d` (includes `0` and subnormals): clamped cleanly to `0x00`.
-/// For `d == 8` (MSB of the 4-bit exponent), `exp >= 8` iff bit 6 (`0x40`) is set and subtracting
-/// 8 simply clears bit 6, requiring only 4 integer ops (`SHF`, `LOP3`, `IMAD`, `LOP3`).
-/// Expects finite E4M3 codes (quantized inputs are always finite; NaN `0x7F`/`0xFF` is not preserved).
-pub inline fn preshiftE4m3x4(x: u32, comptime d: u4) u32 {
-    if (d == 0) return x;
-    if (d == 8) {
-        const keep = (x >> 6) & 0x0101_0101;
-        // 0xBF preserves sign (bit 7), low exponent bits (5..3), and mantissa (2..0) while clearing bit 6.
-        return x & (keep *% 0xBF);
-    }
-    comptime std.debug.assert(d <= 8);
-    const d_rep: u32 = (@as(u32, d) << 3) * 0x0101_0101;
-    // Bit 7 guard prevents borrows across byte lanes; `d_rep` has zero low 3 bits so mantissas pass through.
-    const guarded = x | 0x8080_8080;
-    const shifted = guarded -% d_rep;
-    // Bit 7 of each byte in `shifted` is 1 iff `exp >= d`.
-    const keep_bits = shifted & 0x8080_8080;
-    // Expand per-byte bit 7 (0x80 or 0x00) into 7-bit magnitude mask (0x7F or 0x00).
-    const mask_lo7 = keep_bits -% (keep_bits >> 7);
-    return (x & keep_bits) | (shifted & mask_lo7);
-}
 
 pub const Kind = enum { store, gated, glu, qk_rms_norm_rope };
 

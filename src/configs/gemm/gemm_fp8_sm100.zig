@@ -1,8 +1,8 @@
-const gemm = @import("root.zig");
-const ops = @import("../device_module.zig");
+const gemm = @import("../gemm.zig");
+const ops = @import("../device_spec.zig");
 const std = @import("std");
 
-const raster = @import("../raster.zig");
+const tile_order = @import("../tile_order.zig");
 
 pub const Recipe = enum { mxfp8, fp8_block128, fp8_rowwise };
 pub const Operation = enum {
@@ -38,7 +38,7 @@ pub const shared_bytes = tile_alignment + stages * (value_stage_bytes + scale_st
 pub const output_bytes = half * chunk_columns * 2;
 pub const band_rows = 8;
 
-pub const Tile = raster.Tile;
+pub const Tile = tile_order.Tile;
 
 /// Serpentine cluster-tile rasterization for 2-CTA clusters on SM100. Both CTAs of a cluster
 /// compute the exact same `(m, n)` 256x256 output tile coordinate so producer, MMA, and epilogue
@@ -53,7 +53,7 @@ pub inline fn rasterTile(
     panel: u32,
     by_columns: bool,
 ) Tile {
-    return raster.serpentineTile(index, tiles_m, tiles_n, panel, by_columns);
+    return tile_order.serpentineTile(index, tiles_m, tiles_n, panel, by_columns);
 }
 
 pub fn Key(comptime recipe: Recipe, comptime operation: Operation) type {

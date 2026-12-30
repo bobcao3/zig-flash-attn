@@ -18,7 +18,7 @@ const epilogue = activations.pointwise;
 const fp8_swizzled = hw_base.fp8.swizzled;
 const warp_functions = hw_base.warp;
 const quad_store = @import("gemm_common").quad_store;
-const configurations = configs.gemm.gemm_fp8_sm89;
+const configurations = configs.gemm_fp8_sm89;
 pub const decode = @import("gemm_decode_sm89.zig");
 
 const Chunk = bf16.Chunk;
@@ -284,7 +284,7 @@ pub fn Gemm(
             /// The raster order visits panels of `panel` tile rows, or tile columns with `along_m`,
             /// using serpentine (snake) traversal across consecutive panels for L2 reuse.
             inline fn tileAt(p: Problem, index: u32) Tile {
-                const pos = configs.raster.serpentineTile(
+                const pos = configs.tile_order.serpentineTile(
                     index,
                     p.tiles_m,
                     p.tiles_n,
@@ -1156,7 +1156,7 @@ pub fn Gemm(
                 (lanes.a ^ (k_step * 2)) + i * 16 * row_chunks
             ]);
             if (comptime fast_f16) {
-                inline for (0..4) |w| frag[w] = configurations.preshiftE4m3x4(frag[w], preshift_a);
+                inline for (0..4) |w| frag[w] = fp8.preshiftE4m3x4(frag[w], preshift_a);
             }
             return frag;
         }
@@ -1171,7 +1171,7 @@ pub fn Gemm(
                     (lanes.b ^ (k_step * 2)) + (bRow(0, j) - bRow(0, 0)) * row_chunks
                 ]);
                 if (comptime fast_f16) {
-                    inline for (0..4) |w| pair[w] = configurations.preshiftE4m3x4(pair[w], preshift_b);
+                    inline for (0..4) |w| pair[w] = fp8.preshiftE4m3x4(pair[w], preshift_b);
                 }
                 step_fragments[j * 2] = .{ pair[0], pair[1] };
                 step_fragments[j * 2 + 1] = .{ pair[2], pair[3] };

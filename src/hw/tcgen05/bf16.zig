@@ -221,7 +221,7 @@ pub fn mmaKMajor(
     a: anytype,
     b: anytype,
 ) void {
-    const swizzle_bytes = comptime configs.wgmmaSwizzleBytes(k_columns);
+    const swizzle_bytes = comptime configs.smem_layout.wgmmaSwizzleBytes(k_columns);
     const k_steps = k_columns / 16;
     const mma = if (cta_group == 2) mmaSsSteps2Sm else mmaSsSteps;
     mma(

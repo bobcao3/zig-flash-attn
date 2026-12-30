@@ -18,9 +18,8 @@ const cp_async = nvptx.cp_async;
 const configs = @import("configs");
 const hw_base = @import("hw_base");
 const bf16 = hw_base.bf16;
-const cfg = configs.conv.conv2d_varlen_bwd;
-
-const ConvLayout = configs.conv.ConvLayout;
+const cfg = configs.conv2d_varlen_bwd;
+const ConvLayout = configs.ConvLayout;
 const Tiling = cfg.Tiling;
 const Chunk = bf16.Chunk;
 const Global = [*]addrspace(.global) const u16;
@@ -668,7 +667,7 @@ pub fn GradWeight(
             const warp_c0: u32 = (warp % warps_c) * tiling.warp_c;
             const tiles_n: u32 = (c_out + tiling.tile_n - 1) / tiling.tile_n;
             const tiles_c: u32 = (c_in + tiling.tile_c - 1) / tiling.tile_c;
-            const pos = configs.raster.serpentineTile(@workGroupId(0), tiles_n, tiles_c, 4, false);
+            const pos = configs.tile_order.serpentineTile(@workGroupId(0), tiles_n, tiles_c, 4, false);
             const n_base: u32 = pos.m * tiling.tile_n;
             const c_base: u32 = pos.n * tiling.tile_c;
             const tap: u32 = if (comptime k == 1) 0 else @workGroupId(1);
@@ -826,7 +825,7 @@ pub fn GradWeight(
 
                 const tiles_n: u32 = (c_out + tiling.tile_n - 1) / tiling.tile_n;
                 const tiles_c: u32 = (c_in + tiling.tile_c - 1) / tiling.tile_c;
-                const pos = configs.raster.serpentineTile(@workGroupId(0), tiles_n, tiles_c, 4, false);
+                const pos = configs.tile_order.serpentineTile(@workGroupId(0), tiles_n, tiles_c, 4, false);
                 const n_base: u32 = pos.m * tiling.tile_n;
                 const c_base: u32 = pos.n * tiling.tile_c;
                 const split_id: u32 = @workGroupId(2);

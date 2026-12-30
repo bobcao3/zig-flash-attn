@@ -1,4 +1,7 @@
 const std = @import("std");
+const device_spec = @import("device_spec.zig");
+const attn_types = @import("attn/types.zig");
+
 pub const OpBuildInfo = struct {
     name: [:0]const u8,
     family: []const u8,
@@ -44,48 +47,157 @@ pub const registered_ops = [_]OpBuildInfo{
 
 /// The two-view projection shares the GLU case set but has its own binding.
 pub const operators = registered_ops ++ [_]OpBuildInfo{.{ .name = "gemm_glu_quantize_views", .family = "gemm" }};
-const device_module = @import("device_module.zig");
+
 pub const Family = struct {
     name: []const u8,
     host_source: []const u8,
     cases_source: []const u8,
+    config_source: []const u8,
     family_deps: []const []const u8,
     config: type,
 };
+
+pub const CatalogModule = struct {
+    device: device_spec.DeviceModule,
+    family: []const u8,
+    config_source: []const u8,
+    attention: ?attn_types.Instance = null,
+};
+
 pub fn configFor(comptime name: []const u8) type {
     if (std.mem.eql(u8, name, "moe")) return @import("moe.zig");
     if (std.mem.eql(u8, name, "elementwise")) return @import("elementwise.zig");
     if (std.mem.eql(u8, name, "norm")) return @import("norm.zig");
     if (std.mem.eql(u8, name, "quantize")) return @import("quantize.zig");
     if (std.mem.eql(u8, name, "activations")) return @import("activations.zig");
-    if (std.mem.eql(u8, name, "gemm")) return @import("gemm/root.zig");
-    if (std.mem.eql(u8, name, "attn")) return @import("attn/root.zig");
-    if (std.mem.eql(u8, name, "conv")) return @import("conv/root.zig");
+    if (std.mem.eql(u8, name, "gemm")) return @import("gemm.zig");
+    if (std.mem.eql(u8, name, "attn")) return @import("attn.zig");
+    if (std.mem.eql(u8, name, "conv")) return @import("conv.zig");
     @compileError("missing family " ++ name);
 }
+
 pub fn operator(comptime source: type, comptime name: []const u8) type {
     if (!@hasDecl(source, name)) @compileError("missing operator " ++ name);
     return @field(source, name);
 }
+
 fn family(comptime name: []const u8, comptime host_source: []const u8, comptime cfg: type, comptime deps: []const []const u8) Family {
-    return .{ .name = name, .host_source = host_source, .cases_source = "tests/cases/" ++ name ++ ".zig", .family_deps = deps, .config = cfg };
+    return .{
+        .name = name,
+        .host_source = host_source,
+        .cases_source = "tests/cases/" ++ name ++ ".zig",
+        .config_source = "src/configs/" ++ name ++ ".zig",
+        .family_deps = deps,
+        .config = cfg,
+    };
 }
+
 pub const families = [_]Family{
     family("moe", "src/host/ops/moe.zig", @import("moe.zig"), &.{ "quantize", "activations" }),
     family("elementwise", "src/host/ops/elementwise.zig", @import("elementwise.zig"), &.{}),
     family("norm", "src/host/ops/norm.zig", @import("norm.zig"), &.{"quantize"}),
     family("quantize", "src/host/ops/quantize.zig", @import("quantize.zig"), &.{}),
     family("activations", "src/host/ops/activations.zig", @import("activations.zig"), &.{"quantize"}),
-    family("gemm", "src/host/ops/gemm/root.zig", @import("gemm/root.zig"), &.{ "norm", "quantize", "activations" }),
-    family("attn", "src/host/ops/attn/root.zig", @import("attn/root.zig"), &.{}),
-    family("conv", "src/host/ops/conv/root.zig", @import("conv/root.zig"), &.{"gemm"}),
+    family("gemm", "src/host/ops/gemm/root.zig", @import("gemm.zig"), &.{ "norm", "quantize", "activations" }),
+    family("attn", "src/host/ops/attn/root.zig", @import("attn.zig"), &.{}),
+    family("conv", "src/host/ops/conv/root.zig", @import("conv.zig"), &.{"gemm"}),
 };
-pub const modules: []const device_module.DeviceModule = blk: {
+
+const total_module_count: usize = blk: {
+    @setEvalBranchQuota(10_000_000);
+    var n: usize = 0;
+    for (families) |f| {
+        n += if (std.mem.eql(u8, f.name, "attn")) f.config.module_count else f.config.modules.len;
+    }
+    break :blk n;
+};
+
+pub const catalog_modules: []const CatalogModule = blk: {
     @setEvalBranchQuota(30_000_000);
-    var result: []const device_module.DeviceModule = &.{};
-    for (families) |f| result = result ++ f.config.modules;
-    break :blk result;
+    var out: [total_module_count]CatalogModule = undefined;
+    var i: usize = 0;
+    for (families) |f| {
+        if (std.mem.eql(u8, f.name, "attn")) {
+            for (f.config.catalog_entries) |e| {
+                out[i] = .{
+                    .device = e.device,
+                    .family = f.name,
+                    .config_source = f.config_source,
+                    .attention = e.instance,
+                };
+                i += 1;
+            }
+        } else {
+            for (f.config.modules) |m| {
+                out[i] = .{
+                    .device = m,
+                    .family = f.name,
+                    .config_source = f.config_source,
+                    .attention = null,
+                };
+                i += 1;
+            }
+        }
+    }
+    std.debug.assert(i == total_module_count);
+    const final = out;
+    break :blk &final;
 };
+
+pub const modules: []const device_spec.DeviceModule = blk: {
+    @setEvalBranchQuota(30_000_000);
+    var out: [total_module_count]device_spec.DeviceModule = undefined;
+    for (catalog_modules, 0..) |cm, i| out[i] = cm.device;
+    const final = out;
+    break :blk &final;
+};
+
+/// Pure-runtime device build graph records. Derives attention build records without
+/// instantiating `attn/fields.zig`, keeping `build.zig` free of ABI/slot inventory work.
+pub const build_modules: []const device_spec.BuildModule = blk: {
+    @setEvalBranchQuota(30_000_000);
+    var out: [total_module_count]device_spec.BuildModule = undefined;
+    var i: usize = 0;
+    for (families) |f| {
+        if (std.mem.eql(u8, f.name, "attn")) {
+            for (f.config.build_tables.modules) |bm| {
+                out[i] = bm;
+                i += 1;
+            }
+        } else {
+            for (f.config.modules) |m| {
+                var ks: [m.kernels.len]device_spec.BuildKernel = undefined;
+                for (m.kernels, 0..) |k, j| {
+                    ks[j] = .{
+                        .symbol = k.Key.symbol,
+                        .launch = k.launch,
+                    };
+                }
+                const final_ks = ks;
+                out[i] = .{
+                    .name = m.name,
+                    .family = f.name,
+                    .config_source = f.config_source,
+                    .package = m.package,
+                    .arch = m.arch,
+                    .own_cpu = device_spec.ownCpu(m),
+                    .explicit_targets = m.targets != null,
+                    .cubin_targets = device_spec.cubinTargets(m),
+                    .default_targets = device_spec.defaultTargets(m),
+                    .kernels = &final_ks,
+                    .attn = null,
+                };
+                i += 1;
+            }
+        }
+    }
+    std.debug.assert(i == total_module_count);
+    const final = out;
+    break :blk &final;
+};
+
+pub const build_attn_launches: []const attn_types.Launch = &@import("attn.zig").build_tables.launches;
+
 pub fn validateFamilies() void {
     @setEvalBranchQuota(100_000);
     for (families, 0..) |f, i| {
@@ -143,6 +255,7 @@ pub fn needs(op: OpBuildInfo, name: []const u8) bool {
     };
     return false;
 }
+
 pub fn owner(id: []const u8) ?[]const u8 {
     var best: ?[]const u8 = null;
     var length: usize = 0;

@@ -1,8 +1,8 @@
-const gemm = @import("root.zig");
-const ops = @import("../device_module.zig");
+const gemm = @import("../gemm.zig");
+const ops = @import("../device_spec.zig");
 const std = @import("std");
 
-const raster = @import("../raster.zig");
+const tile_order = @import("../tile_order.zig");
 
 pub const k_block = 128;
 pub const cluster_ctas = 2;
@@ -23,7 +23,7 @@ pub inline fn rasterTile(
     by_columns: bool,
     rank: u32,
 ) Tile {
-    const t = raster.serpentineTile(cluster_index, pairs_m, tiles_n, panel, by_columns);
+    const t = tile_order.serpentineTile(cluster_index, pairs_m, tiles_n, panel, by_columns);
     return .{ .m = 2 * t.m + rank, .n = t.n };
 }
 

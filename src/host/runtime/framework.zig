@@ -1,5 +1,6 @@
 //! Pure planning and layout API. Execution requires a Context from the binding.
 const runtime = @import("runtime");
+pub const philox = @import("philox");
 pub const device_table = runtime.device_table;
 pub const layout = runtime.layout;
 pub const tma = runtime.tma.Constants;

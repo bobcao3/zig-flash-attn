@@ -1,6 +1,10 @@
-const ops = @import("device_module.zig");
 const std = @import("std");
-const kernel_abi = @import("kernel_abi.zig");
+pub const device_spec = @import("device_spec.zig");
+pub const kernel_abi = @import("kernel_abi.zig");
+pub const smem_layout = @import("smem_layout.zig");
+pub const tile_order = @import("tile_order.zig");
+
+const ops = device_spec;
 pub fn QuantizeLinear(comptime Scale: type) type {
     return struct {
         input: [*]const @Vector(4, u32),
@@ -81,7 +85,7 @@ pub fn QuantizeColumn(comptime Elem: type, comptime dual: bool) type {
 pub const QuantizeColumnHost = kernel_abi.HostArgs(QuantizeColumn(u32, false));
 pub const quantize_fp8_linear = struct {
     pub const ScaleFormat = ops.ScaleFormat;
-    pub const Element = enum { bf16, f32 };
+    pub const Element = ops.SwizzledFp8Element;
     pub const Quantizer = enum { block128, tile128, tensorwise, amax };
 
     pub const scale_group = 128;
@@ -158,7 +162,7 @@ pub const quantize_fp8_linear = struct {
 pub const quantize_fp8_swizzled = struct {
     pub const ScaleFormat = ops.ScaleFormat;
 
-    pub const Element = enum { bf16, f32 };
+    pub const Element = ops.SwizzledFp8Element;
 
     pub const Quantizer = enum {
         mxfp8,
@@ -175,7 +179,7 @@ pub const quantize_fp8_swizzled = struct {
     pub const threads = 256;
     pub const narrow_row_threads = 128;
     pub const column_threads = 256;
-    pub const chunk_values = 16;
+    pub const chunk_values = ops.swizzled_chunk_values;
     pub const tile = 128;
     pub const row_chunks = 4;
 

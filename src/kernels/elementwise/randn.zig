@@ -5,15 +5,16 @@
 const std = @import("std");
 const nvptx = std.nvptx;
 const configs = @import("configs");
+const philox = @import("philox");
 const hw_base = @import("hw_base");
 const arch = hw_base.arch;
 const bf16 = hw_base.bf16;
-const configurations = configs.elementwise.randn;
+const configurations = configs.randn;
 
 const Dtype = configurations.Dtype;
 const threads = configurations.threads;
 
-/// PTX ISA 9.7.10.24: `cvt.rn.f16x2.f32 d, hi, lo` matches `configurations.f32ToF16` bitwise
+/// PTX ISA 9.7.10.24: `cvt.rn.f16x2.f32 d, hi, lo` matches `philox.f32ToF16` bitwise
 /// for all finite and infinite values (and Box-Muller never emits NaN for finite mean/std).
 inline fn packF16(x0: f32, x1: f32) u32 {
     if (comptime arch.has_f16x2_cvt) {
@@ -24,7 +25,7 @@ inline fn packF16(x0: f32, x1: f32) u32 {
               [hi] "f" (x1),
         );
     }
-    return @as(u32, configurations.f32ToF16(x0)) | (@as(u32, configurations.f32ToF16(x1)) << 16);
+    return @as(u32, philox.f32ToF16(x0)) | (@as(u32, philox.f32ToF16(x1)) << 16);
 }
 
 pub fn Randn(comptime dtype: Dtype) type {
@@ -60,17 +61,17 @@ pub fn Randn(comptime dtype: Dtype) type {
             var words: @Vector(4, u32) = undefined;
             inline for (0..quads_per_thread) |qi| {
                 const q = q0 + qi;
-                const r = configurations.philox4x32(
+                const r = philox.philox4x32(
                     .{ @truncate(q), @truncate(q >> 32), n0, n1 },
                     .{ k0, k1 },
                 );
-                const z = configurations.gaussianQuad(arch.has_f32x2, r, mean, std_dev);
+                const z = philox.gaussianQuad(arch.has_f32x2, r, mean, std_dev);
                 switch (dtype) {
                     .f32 => {
                         words = .{ @bitCast(z[0]), @bitCast(z[1]), @bitCast(z[2]), @bitCast(z[3]) };
                     },
                     .bf16 => {
-                        // PTX ISA 9.7.10.24: `cvt.rn.bf16x2.f32` matches `configurations.f32ToBf16` bitwise.
+                        // PTX ISA 9.7.10.24: `cvt.rn.bf16x2.f32` matches `philox.f32ToBf16` bitwise.
                         words[2 * qi] = bf16.pack(z[0], z[1]);
                         words[2 * qi + 1] = bf16.pack(z[2], z[3]);
                     },
@@ -82,19 +83,19 @@ pub fn Randn(comptime dtype: Dtype) type {
                         words[qi] = if (comptime arch.has_fp8_cvt)
                             @backingInt(nvptx.E4m3x4.fromF32(z[0], z[1], z[2], z[3]))
                         else
-                            @as(u32, configurations.f32ToFp8E4m3(z[0])) |
-                                (@as(u32, configurations.f32ToFp8E4m3(z[1])) << 8) |
-                                (@as(u32, configurations.f32ToFp8E4m3(z[2])) << 16) |
-                                (@as(u32, configurations.f32ToFp8E4m3(z[3])) << 24);
+                            @as(u32, philox.f32ToFp8E4m3(z[0])) |
+                                (@as(u32, philox.f32ToFp8E4m3(z[1])) << 8) |
+                                (@as(u32, philox.f32ToFp8E4m3(z[2])) << 16) |
+                                (@as(u32, philox.f32ToFp8E4m3(z[3])) << 24);
                     },
                     .fp8_e5m2 => {
                         words[qi] = if (comptime arch.has_fp8_cvt)
                             @backingInt(nvptx.E5m2x4.fromF32(z[0], z[1], z[2], z[3]))
                         else
-                            @as(u32, configurations.f32ToFp8E5m2(z[0])) |
-                                (@as(u32, configurations.f32ToFp8E5m2(z[1])) << 8) |
-                                (@as(u32, configurations.f32ToFp8E5m2(z[2])) << 16) |
-                                (@as(u32, configurations.f32ToFp8E5m2(z[3])) << 24);
+                            @as(u32, philox.f32ToFp8E5m2(z[0])) |
+                                (@as(u32, philox.f32ToFp8E5m2(z[1])) << 8) |
+                                (@as(u32, philox.f32ToFp8E5m2(z[2])) << 16) |
+                                (@as(u32, philox.f32ToFp8E5m2(z[3])) << 24);
                     },
                 }
             }

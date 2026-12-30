@@ -1,40 +1,41 @@
-pub const profiling: bool = if (@hasDecl(@import("root"), "dependencies"))
-    false
-else
-    @import("profiling_opts").profiling;
+//! Host compatibility hub re-exporting all 8 family configs, leaf core namespaces,
+//! catalog, and global host inventory. Never imported by device kernels.
 
-pub const swizzle = @import("swizzle.zig");
+pub const profiling: bool = @import("profiling.zig").enabled;
+
+pub const device_spec = @import("device_spec.zig");
+pub const smem_layout = @import("smem_layout.zig");
+pub const tile_order = @import("tile_order.zig");
 pub const policy = @import("policy.zig");
 pub const sm80 = @import("attn/sm80.zig");
 pub const sm90 = @import("attn/sm90.zig");
 pub const sm100 = @import("attn/sm100.zig");
 pub const sm120 = @import("attn/sm120.zig");
 pub const inter_sequence = @import("attn/inter_sequence.zig");
-pub const attn = @import("attn/root.zig");
+pub const attn = @import("attn.zig");
 pub const kernel_abi = @import("kernel_abi.zig");
 pub const device_module = @import("device_module.zig");
-pub const raster = @import("raster.zig");
 pub const catalog = @import("catalog.zig");
 pub const moe = @import("moe.zig");
 pub const elementwise = @import("elementwise.zig");
 pub const norm = @import("norm.zig");
 pub const quantize = @import("quantize.zig");
 pub const activations = @import("activations.zig");
-pub const gemm = @import("gemm/root.zig");
-pub const conv = @import("conv/root.zig");
+pub const gemm = @import("gemm.zig");
+pub const conv = @import("conv.zig");
 
-pub const warps_per_warp_group = swizzle.warps_per_warp_group;
-pub const registers_per_cta = swizzle.registers_per_cta;
-pub const head_dims = swizzle.head_dims;
-pub const chunk_bytes = swizzle.chunk_bytes;
-pub const chunk_elements = swizzle.chunk_elements;
-pub const element_bytes = swizzle.element_bytes;
-pub const maxRegistersPerThread = swizzle.maxRegistersPerThread;
-pub const rowSwizzleBytes = swizzle.rowSwizzleBytes;
-pub const pitchChunks = swizzle.pitchChunks;
-pub const swizzleBytes = swizzle.swizzleBytes;
-pub const wgmmaSwizzleBytes = swizzle.wgmmaSwizzleBytes;
-pub const boxChunks = swizzle.boxChunks;
+pub const warps_per_warp_group = attn.warps_per_warp_group;
+pub const registers_per_cta = attn.registers_per_cta;
+pub const head_dims = attn.head_dims;
+pub const chunk_bytes = smem_layout.chunk_bytes;
+pub const chunk_elements = smem_layout.chunk_elements;
+pub const element_bytes = smem_layout.element_bytes;
+pub const maxRegistersPerThread = attn.maxRegistersPerThread;
+pub const rowSwizzleBytes = smem_layout.rowSwizzleBytes;
+pub const pitchChunks = smem_layout.pitchChunks;
+pub const swizzleBytes = smem_layout.swizzleBytes;
+pub const wgmmaSwizzleBytes = smem_layout.wgmmaSwizzleBytes;
+pub const boxChunks = smem_layout.boxChunks;
 
 pub const SchedulingMode = policy.SchedulingMode;
 pub const Mask = policy.Mask;

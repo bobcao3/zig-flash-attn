@@ -10,7 +10,7 @@ const arch = hw_base.arch;
 const bf16 = hw_base.bf16;
 const pair = hw_base.pair;
 const vec256 = hw_base.vec256;
-const configurations = configs.elementwise.axpby;
+const configurations = configs.axpby;
 
 const Chunk = bf16.Chunk;
 const Element = configurations.Element;

@@ -7,7 +7,7 @@ const bf16 = hw_base.bf16;
 const fp8 = hw_base.fp8;
 const vec256 = hw_base.vec256;
 const warp = hw_base.warp;
-const configurations = configs.norm.rms_norm;
+const configurations = configs.rms_norm;
 const pair = hw_base.pair;
 
 const Pair = pair.Pair;
@@ -45,7 +45,7 @@ pub fn Mapped(comptime options: Options, comptime size: Size, comptime row_map: 
         const quantized = configurations.isFp8(options.output);
         const scale_format: fp8.ScaleFormat =
             if (options.output == .fp8_blockwise_e8m0 or options.output == .fp8_rowwise_e8m0 or options.output == .mxfp8) .e8m0 else .f32;
-        const DeviceAbi = configs.kernel_abi.DeviceParams(configs.norm.RmsNorm(options));
+        const DeviceAbi = configs.kernel_abi.DeviceParams(configs.RmsNorm(options));
         const Output = @FieldType(DeviceAbi, "y");
         const ScalePtr = @FieldType(DeviceAbi, "y_scales");
         const weight_element: Element = if (options.weight == .f32) .f32 else .bf16;

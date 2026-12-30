@@ -15,7 +15,7 @@ const configs = @import("configs");
 const hw_base = @import("hw_base");
 const arch = hw_base.arch;
 const bf16 = hw_base.bf16;
-const configurations = configs.conv.pixel_shuffle_varlen;
+const configurations = configs.pixel_shuffle_varlen;
 
 const Chunk = bf16.Chunk;
 const Direction = configurations.Direction;

@@ -7,7 +7,7 @@ const std = @import("std");
 const nvptx = std.nvptx;
 const hw_base = @import("hw_base");
 const bf16 = hw_base.bf16;
-const cfg = @import("configs").conv.conv2d_varlen_bwd;
+const cfg = @import("configs").conv2d_varlen_bwd;
 
 const threads = cfg.prep_threads;
 
