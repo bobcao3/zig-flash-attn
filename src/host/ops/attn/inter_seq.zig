@@ -938,6 +938,9 @@ pub const inter_seq_attn_bwd = struct {
         const ws = selected.ws;
         if (env.workspace.bytes < ws.total_bytes) return error.WorkspaceTooSmall;
         if (ws.total_bytes > 0 and env.workspace.ptr == 0) return error.NullPointer;
+        if (num_head_q > std.math.maxInt(u16) or num_head_kv > std.math.maxInt(u16)) {
+            return error.GridDimOverflow;
+        }
         const cluster_ctas: u32 = @max(info.cluster_ctas, 1);
         const key_block: u32 = cluster_ctas * info.block_n;
         const num_n_blocks: u32 = if (ws.has_sched_meta)
@@ -945,9 +948,24 @@ pub const inter_seq_attn_bwd = struct {
         else
             try selection.checkedVarlenBlocks(total_k, num_seq, key_block);
         _ = try dt.toGridDim(@as(u64, cluster_ctas) * num_n_blocks);
-        if (total_q > 0 and !ws.has_sched_meta) {
-            _ = try selection.checkedVarlenBlocks(total_q, num_seq, 32);
-            _ = try selection.checkedVarlenBlocks(total_q, num_seq, @max(info.dq_block_m, info.block_m));
+        const ctas_u64: u64 = @as(u64, cluster_ctas) * num_n_blocks * num_head_kv;
+        const num_qhead_splits: u32 = if (info.box_columns != 0 and info.cluster_ctas == 0)
+            selection.qheadSplits(dev, info, qpk, window, @intCast(@min(ctas_u64, std.math.maxInt(u32))))
+        else
+            1;
+        if (@as(u64, num_head_kv) * num_qhead_splits > std.math.maxInt(u16)) return error.GridDimOverflow;
+        if (total_q > 0) {
+            const pre_gx: u32 = if (ws.has_sched_meta)
+                dt.ceilDiv(total_q, 32)
+            else
+                try selection.checkedVarlenBlocks(total_q, num_seq, 32);
+            _ = try dt.toGridDim(pre_gx);
+            _ = std.math.mul(u64, @as(u64, pre_gx) * num_head_q, 256) catch return error.GridDimOverflow;
+            const post_gx: u32 = if (ws.has_sched_meta)
+                dt.ceilDiv(total_q, 16)
+            else
+                try selection.checkedVarlenBlocks(total_q, num_seq, 16);
+            _ = try dt.toGridDim(post_gx);
         }
         if (entry.source != .flash_bwd_sm80) {
             if (ws.total_bytes > 0 and !dt.isAligned(env.workspace.ptr, 16)) {
@@ -1086,8 +1104,9 @@ pub const inter_seq_attn_bwd = struct {
             const dk_st = tensorStrides3(dk_dl, true);
             const dv_st = tensorStrides3(dv_dl, true);
 
+            const ctas_u64: u64 = @as(u64, cluster_ctas) * num_n_blocks * num_head_kv;
             const num_qhead_splits: u32 = if (info.box_columns != 0 and info.cluster_ctas == 0)
-                selection.qheadSplits(dev, info, qpk, window, cluster_ctas * num_n_blocks * num_head_kv)
+                selection.qheadSplits(dev, info, qpk, window, @intCast(@min(ctas_u64, std.math.maxInt(u32))))
             else
                 1;
             const dyn_cluster: [3]u32 = if (num_qhead_splits > 1) .{ 1, num_qhead_splits, 1 } else .{ 1, 1, 1 };

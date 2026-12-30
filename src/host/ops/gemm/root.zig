@@ -135,6 +135,39 @@ pub fn validateRuntimeScale(dev_id: i32, dl: *const host.DLTensor) !void {
     }
 }
 
+/// Validates the 4D scale-atom layout `[>= rows_atoms, cols_atoms, 32, 16]` where the
+/// device computes atom addresses with fixed inner pitch `cols_atoms`.
+pub fn validateSwizzledAtomPitch(dl: *const host.DLTensor, rows_atoms: u64, cols_atoms: u64) !void {
+    if (!dl.isContiguous()) return error.ExpectedContiguous;
+    if (dl.ndim != 4 or (try dl.checkedDim(2)) != 32 or (try dl.checkedDim(3)) != 16) {
+        return error.InvalidScaleShape;
+    }
+    const d0 = try dl.checkedDim(0);
+    const d1 = try dl.checkedDim(1);
+    if (d0 < rows_atoms or (if (rows_atoms > 1) d1 != cols_atoms else d1 < cols_atoms)) {
+        return error.InvalidScaleShape;
+    }
+}
+
+/// Byte offset into `a_scale` for the SM120 tail launch starting at `split_row`.
+/// Uses the physical 4D atom-row stride rather than dividing total bytes by logical bands,
+/// so overallocated leading atom rows (`d0 > ceilDiv(m, 128)`) address the exact tail band.
+pub fn sm120TailScaleAOffset(recipe: selection.Fp8Format, a_scale: *const host.DLTensor, split_row: u32) u64 {
+    std.debug.assert(split_row % 128 == 0);
+    if (recipe == .fp8_rowwise) {
+        std.debug.assert(a_scale.elemBytes() == 4);
+        std.debug.assert(split_row < a_scale.numel());
+        return @as(u64, split_row) * 4;
+    }
+    std.debug.assert(a_scale.isContiguous());
+    std.debug.assert(a_scale.ndim == 4);
+    std.debug.assert(a_scale.dim(2) == 32);
+    std.debug.assert(a_scale.dim(3) == 16);
+    const split_bands: u64 = split_row / 128;
+    std.debug.assert(split_bands < a_scale.dim(0));
+    return split_bands * a_scale.dim(1) * 32 * 16 * a_scale.elemBytes();
+}
+
 /// Validates packed scale contiguity and kernel-required padded K pitch for kernels
 /// whose ABI carries no explicit scale stride parameters (SM90, SM100, SM120, and
 /// SM89 MXFP8 / low-rank paths).
@@ -151,20 +184,20 @@ pub fn validatePackedScaleLayout(
     if (!a_scale.isContiguous() or !b_scale.isContiguous()) return error.ExpectedContiguous;
     if (up_scale) |us| if (!us.dl.isContiguous()) return error.ExpectedContiguous;
     switch (recipe) {
-        .fp8_rowwise => {},
+        .fp8_rowwise => {
+            if ((try a_scale.checkedNumel()) < m or (try b_scale.checkedNumel()) < padded_n) {
+                return error.InvalidScaleShape;
+            }
+            if (up_scale) |us| {
+                if ((try us.dl.checkedNumel()) < padded_n) return error.InvalidScaleShape;
+            }
+        },
         .fp8_block128_f32, .fp8_block128_e8m0 => {
             const m_atoms: u64 = dt.ceilDiv(m, 128);
             const k_atoms: u64 = dt.ceilDiv(k, 512);
             const n_blocks: u64 = dt.ceilDiv(padded_n, 128);
             const k_pitch: u64 = 4 * k_atoms;
-            if (a_scale.ndim != 4 or (try a_scale.checkedDim(2)) != 32 or (try a_scale.checkedDim(3)) != 16) {
-                return error.InvalidScaleShape;
-            }
-            const a_d0 = try a_scale.checkedDim(0);
-            const a_d1 = try a_scale.checkedDim(1);
-            if (a_d0 < m_atoms or (if (m_atoms > 1) a_d1 != k_atoms else a_d1 < k_atoms)) {
-                return error.InvalidScaleShape;
-            }
+            try validateSwizzledAtomPitch(a_scale, m_atoms, k_atoms);
             if (b_scale.ndim != 2 or (try b_scale.checkedDim(0)) < n_blocks or (try b_scale.checkedDim(1)) != k_pitch) {
                 return error.InvalidScaleShape;
             }
@@ -182,20 +215,9 @@ pub fn validatePackedScaleLayout(
             const exp_a1: u64 = if (transpose_a) m_atoms else k_atoms;
             const exp_b0: u64 = if (transpose_a) k_atoms else n_atoms;
             const exp_b1: u64 = if (transpose_a) n_atoms else k_atoms;
-            if (a_scale.ndim != 4 or (try a_scale.checkedDim(2)) != 32 or (try a_scale.checkedDim(3)) != 16) return error.InvalidScaleShape;
-            if (b_scale.ndim != 4 or (try b_scale.checkedDim(2)) != 32 or (try b_scale.checkedDim(3)) != 16) return error.InvalidScaleShape;
-            if ((try a_scale.checkedDim(0)) < exp_a0 or (if (exp_a0 > 1) (try a_scale.checkedDim(1)) != exp_a1 else (try a_scale.checkedDim(1)) < exp_a1)) {
-                return error.InvalidScaleShape;
-            }
-            if ((try b_scale.checkedDim(0)) < exp_b0 or (if (exp_b0 > 1) (try b_scale.checkedDim(1)) != exp_b1 else (try b_scale.checkedDim(1)) < exp_b1)) {
-                return error.InvalidScaleShape;
-            }
-            if (up_scale) |us| {
-                if (us.dl.ndim != 4 or (try us.dl.checkedDim(2)) != 32 or (try us.dl.checkedDim(3)) != 16) return error.InvalidScaleShape;
-                if ((try us.dl.checkedDim(0)) < exp_b0 or (if (exp_b0 > 1) (try us.dl.checkedDim(1)) != exp_b1 else (try us.dl.checkedDim(1)) < exp_b1)) {
-                    return error.InvalidScaleShape;
-                }
-            }
+            try validateSwizzledAtomPitch(a_scale, exp_a0, exp_a1);
+            try validateSwizzledAtomPitch(b_scale, exp_b0, exp_b1);
+            if (up_scale) |us| try validateSwizzledAtomPitch(us.dl, exp_b0, exp_b1);
         },
     }
 }
@@ -920,10 +942,7 @@ pub fn launchProduct(choice: selection.GemmFp8Plan, p: Product, ws: u64, ctx: ho
             if (choice.tail_kernel) |tail_kern| {
                 const rows = m - split_row;
                 const bytes = @as(u64, split_row) * n * 2;
-                const sa_offset = if (choice.recipe == .fp8_rowwise)
-                    @as(u64, split_row) * 4
-                else
-                    @as(u64, split_row / 128) * (p.a_scale.dl.nbytes() / choice.bands);
+                const sa_offset = sm120TailScaleAOffset(choice.recipe, p.a_scale.dl, split_row);
                 const kl = dt.metadata(tail_kern).launch;
                 const cfg: dt.LaunchConfig = .{
                     .grid = .{ choice.tail_bands * dt.ceilDiv(n, 128), 1, 1 },

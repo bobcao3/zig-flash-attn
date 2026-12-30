@@ -284,6 +284,9 @@ pub const gemm_fp8 = struct {
             }
             const block = sp.scaling.isBlock128();
             const atom = block and isScale4DAtom(p.a_scale);
+            if (atom) {
+                try @import("root.zig").validateSwizzledAtomPitch(p.a_scale.dl, dt.ceilDiv(m, 128), dt.ceilDiv(k, 512));
+            }
             _ = try checkedScaleRowsCols(p.a_scale, k, block, atom);
             _ = try checkedScaleRowsCols(p.b_scale, k, block, false);
             if (p.up_scale) |us| _ = try checkedScaleRowsCols(us, k, block, false);

@@ -306,6 +306,9 @@ fn GluProjection(comptime views: bool) type {
                 }
                 const block = sp.scaling.isBlock128();
                 const atom = block and isScale4DAtom(p.a_scale);
+                if (atom) {
+                    try @import("root.zig").validateSwizzledAtomPitch(p.a_scale.dl, dt.ceilDiv(m, 128), dt.ceilDiv(k, 512));
+                }
                 _ = try checkedScaleRowsCols(p.a_scale, k, block, atom);
                 _ = try checkedScaleRowsCols(p.w1_scale, k, block, false);
                 if (views) _ = try checkedScaleRowsCols(p.up_scale, k, block, false);
@@ -317,6 +320,9 @@ fn GluProjection(comptime views: bool) type {
                 }
                 const block = sp.scaling.isBlock128();
                 const atom = block and isScale4DAtom(p.a_scale);
+                if (atom) {
+                    try @import("root.zig").validateSwizzledAtomPitch(p.a_scale.dl, dt.ceilDiv(m, 128), dt.ceilDiv(k, 512));
+                }
                 _ = try checkedScaleRowsCols(p.a_scale, k, block, atom);
                 _ = try checkedScaleRowsCols(p.w1_scale, k, block, false);
                 if (views) _ = try checkedScaleRowsCols(p.up_scale, k, block, false);

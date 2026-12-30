@@ -221,6 +221,7 @@ pub const gemm_mxfp8_qk_rms_norm_rope = struct {
         const sa = try ScaleDescriptor.fromDL(p.a_scale.dl);
         const sb = try ScaleDescriptor.fromDL(p.b_scale.dl);
         try validateScaleShapes(.mxfp8, sa, sb, null, m, n_total, k, false);
+        try @import("root.zig").validatePackedScaleLayout(.mxfp8, false, p.a_scale.dl, p.b_scale.dl, null, m, n_total, k);
         const ka = configs.kernel_abi;
         if (!dt.isAligned(try p.q_out.dl.checkedAddr(), ka.pointerAlign(configs.gemm.Sm89Qkv, "q"))) return error.AlignmentRequired;
         if (!dt.isAligned(try p.kv_out.dl.checkedAddr(), ka.pointerAlign(configs.gemm.Sm89Qkv, "kv"))) return error.AlignmentRequired;

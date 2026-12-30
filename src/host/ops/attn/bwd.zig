@@ -393,6 +393,10 @@ pub const attn_bwd = struct {
         const ws = selected.ws;
         if (ws_bytes < ws.total_bytes) return error.WorkspaceTooSmall;
         if (ws.total_bytes > 0 and env.workspace.ptr == 0) return error.NullPointer;
+        const grid_z: u32 = if (varlen) 1 else batch;
+        if (grid_z > std.math.maxInt(u16) or num_head_q > std.math.maxInt(u16) or num_head_kv > std.math.maxInt(u16)) {
+            return error.GridDimOverflow;
+        }
         const cluster_ctas: u32 = @max(info.cluster_ctas, 1);
         const key_block: u32 = cluster_ctas * info.block_n;
         const num_n_blocks: u32 = if (ws.has_sched_meta)
@@ -401,10 +405,41 @@ pub const attn_bwd = struct {
             try selection.checkedVarlenBlocks(row_k, batch, key_block)
         else
             dt.ceilDiv(row_k, key_block);
-        _ = try dt.toGridDim(@as(u64, cluster_ctas) * num_n_blocks);
-        if (row_q > 0 and varlen and !ws.has_sched_meta) {
-            _ = try selection.checkedVarlenBlocks(row_q, batch, 32);
-            _ = try selection.checkedVarlenBlocks(row_q, batch, @max(info.dq_block_m, info.block_m));
+        _ = try dt.toGridDim(@as(u64, cluster_ctas) * num_n_blocks * ws.head_splits);
+        const ctas_u64 = (@as(u64, cluster_ctas) *| num_n_blocks) *| (@as(u64, num_head_kv) *| grid_z);
+        const num_qhead_splits: u32 = if (info.cluster_ctas == 0)
+            selection.qheadSplits(dev, info, qpk, window, @intCast(@min(ctas_u64, std.math.maxInt(u32))))
+        else
+            1;
+        if (@as(u64, num_head_kv) * num_qhead_splits > std.math.maxInt(u16)) return error.GridDimOverflow;
+        if (info.dq_block_m != 0) {
+            if (row_q > 0) {
+                const dq_blocks: u32 = if (varlen)
+                    try selection.checkedVarlenBlocks(row_q, batch, info.dq_block_m)
+                else
+                    dt.ceilDiv(row_q, info.dq_block_m);
+                _ = try dt.toGridDim(@as(u64, 2) * dq_blocks);
+            }
+            if (num_n_blocks > 0) {
+                _ = try dt.toGridDim(@as(u64, 2) * num_n_blocks);
+            }
+        }
+        if (row_q > 0) {
+            const pre_gx: u32 = if (!varlen or ws.has_sched_meta)
+                dt.ceilDiv(row_q, 32)
+            else
+                try selection.checkedVarlenBlocks(row_q, batch, 32);
+            _ = try dt.toGridDim(pre_gx);
+            const pre_blocks = std.math.mul(u64, @as(u64, pre_gx) * num_head_q, grid_z) catch return error.GridDimOverflow;
+            _ = std.math.mul(u64, pre_blocks, 256) catch return error.GridDimOverflow;
+            const post_gx: u32 = if (!varlen or ws.has_sched_meta)
+                dt.ceilDiv(row_q, 16)
+            else
+                try selection.checkedVarlenBlocks(row_q, batch, 16);
+            _ = try dt.toGridDim(post_gx);
+        }
+        if (ws.use_dkv_accum and row_k > 0) {
+            _ = try dt.toGridDim(dt.ceilDiv(row_k, 16));
         }
         if (entry.source != .flash_bwd_sm80) {
             if (info.bulk_reduce != 0 and ws.total_bytes > 0 and !dt.isAligned(env.workspace.ptr, 16)) {
@@ -549,8 +584,9 @@ pub const attn_bwd = struct {
         const dk_st = if (ws.use_dkv_accum) dka_st else tensorStrides3(dk_dl, varlen);
         const dv_st = if (ws.use_dkv_accum) dka_st else tensorStrides3(dv_dl, varlen);
 
+        const ctas_u64: u64 = (@as(u64, cluster_ctas) *| num_n_blocks) *| (@as(u64, num_head_kv) *| grid_z);
         const num_qhead_splits: u32 = if (info.cluster_ctas == 0)
-            selection.qheadSplits(dev, info, qpk, window, cluster_ctas * num_n_blocks * num_head_kv * grid_z)
+            selection.qheadSplits(dev, info, qpk, window, @intCast(@min(ctas_u64, std.math.maxInt(u32))))
         else
             1;
         const main_gx: u32 = cluster_ctas * num_n_blocks * ws.head_splits;
