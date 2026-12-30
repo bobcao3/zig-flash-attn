@@ -239,7 +239,7 @@ pub const rms_norm = struct {
             list[index] = .{
                 .name = std.fmt.comptimePrint("{s}_sm{d}", .{ instanceName(options), module_arch }),
 
-                .package = .{ .name = "norm", .path = "zig/kernels/norm/root.zig", .imports = &.{ops.hw} },
+                .package = .{ .name = "norm", .path = "src/kernels/norm/root.zig", .imports = &.{ops.hw} },
 
                 .arch = module_arch,
                 .kernels = &final,
@@ -301,7 +301,7 @@ pub const rms_norm_varlen = struct {
             list[index] = .{
                 .name = std.fmt.comptimePrint("{s}_sm{d}", .{ instanceName(options), module_arch }),
 
-                .package = .{ .name = "norm", .path = "zig/kernels/norm/root.zig", .imports = &.{ops.hw} },
+                .package = .{ .name = "norm", .path = "src/kernels/norm/root.zig", .imports = &.{ops.hw} },
 
                 .arch = module_arch,
                 .kernels = &final,
@@ -333,7 +333,7 @@ pub const qk_rms_norm_rope = struct {
     pub const modules: []const ops.DeviceModule = &.{.{
         .name = "qk_rms_norm_rope_sm89",
 
-        .package = .{ .name = "norm", .path = "zig/kernels/norm/root.zig", .imports = &.{ops.hw} },
+        .package = .{ .name = "norm", .path = "src/kernels/norm/root.zig", .imports = &.{ops.hw} },
         .arch = 89,
         .kernels = kernels(),
     }};

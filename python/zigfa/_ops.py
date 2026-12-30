@@ -79,7 +79,7 @@ _SHIMS = torch._inductor.config.aot_inductor.custom_ops_to_c_shims
 for _full_name, _, _cshim_decl in _ENTRIES:
     _SHIMS[getattr(torch.ops.zfa, _full_name).default] = [_cshim_decl]
 
-# Matches `ElementType` in `zig/host/runtime/layout.zig`.
+# Matches `ElementType` in `src/host/runtime/layout.zig`.
 _DTYPE_TO_ELEMENT_ID: dict[torch.dtype, int] = {
     torch.bfloat16: 1,
     torch.float16: 2,

@@ -71,14 +71,14 @@ fn family(comptime name: []const u8, comptime host_source: []const u8, comptime 
     return .{ .name = name, .host_source = host_source, .cases_source = "tests/cases/" ++ name ++ ".zig", .family_deps = deps, .config = cfg };
 }
 pub const families = [_]Family{
-    family("moe", "zig/host/ops/moe.zig", @import("moe.zig"), &.{ "quantize", "activations" }),
-    family("elementwise", "zig/host/ops/elementwise.zig", @import("elementwise.zig"), &.{}),
-    family("norm", "zig/host/ops/norm.zig", @import("norm.zig"), &.{"quantize"}),
-    family("quantize", "zig/host/ops/quantize.zig", @import("quantize.zig"), &.{}),
-    family("activations", "zig/host/ops/activations.zig", @import("activations.zig"), &.{"quantize"}),
-    family("gemm", "zig/host/ops/gemm/root.zig", @import("gemm/root.zig"), &.{ "norm", "quantize", "activations" }),
-    family("attn", "zig/host/ops/attn/root.zig", @import("attn/root.zig"), &.{}),
-    family("conv", "zig/host/ops/conv/root.zig", @import("conv/root.zig"), &.{"gemm"}),
+    family("moe", "src/host/ops/moe.zig", @import("moe.zig"), &.{ "quantize", "activations" }),
+    family("elementwise", "src/host/ops/elementwise.zig", @import("elementwise.zig"), &.{}),
+    family("norm", "src/host/ops/norm.zig", @import("norm.zig"), &.{"quantize"}),
+    family("quantize", "src/host/ops/quantize.zig", @import("quantize.zig"), &.{}),
+    family("activations", "src/host/ops/activations.zig", @import("activations.zig"), &.{"quantize"}),
+    family("gemm", "src/host/ops/gemm/root.zig", @import("gemm/root.zig"), &.{ "norm", "quantize", "activations" }),
+    family("attn", "src/host/ops/attn/root.zig", @import("attn/root.zig"), &.{}),
+    family("conv", "src/host/ops/conv/root.zig", @import("conv/root.zig"), &.{"gemm"}),
 };
 pub const modules: []const device_module.DeviceModule = blk: {
     @setEvalBranchQuota(30_000_000);

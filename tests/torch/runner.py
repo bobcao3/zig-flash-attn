@@ -27,7 +27,7 @@ import torch
 import torch.nn.functional as F
 from torch import Tensor
 
-from . import ensure_src_on_path
+from . import ensure_python_on_path
 
 try:
     import numpy as np
@@ -63,7 +63,7 @@ _TORCH_TO_ELEMENT_TYPE: dict[torch.dtype, str] = {
 if _E8M0_DTYPE is not None:
     _TORCH_TO_ELEMENT_TYPE[_E8M0_DTYPE] = "e8m0"
 
-# Enum name <-> integer tables mirroring zig/host/ops/.
+# Enum name <-> integer tables mirroring src/host/ops/.
 _ENUM_NAME_TO_INT: dict[str, dict[str, int]] = {
     "fp8_scaling": {
         "none": 0,
@@ -151,7 +151,7 @@ def configure_cubin_dir(cubins_dir: str | None) -> None:
 
 
 def _import_zigfa():
-    ensure_src_on_path()
+    ensure_python_on_path()
     import zigfa
 
     return zigfa
@@ -1025,10 +1025,10 @@ def _ref_family_digest(
     deps = [
         _REPO_ROOT / "tests" / "torch" / "runner.py",
         _REPO_ROOT / "tests" / "torch" / "__main__.py",
-        _REPO_ROOT / "src" / "zigfa" / "_ops.py",
-        _REPO_ROOT / "src" / "zigfa" / "quantize.py",
-        _REPO_ROOT / "src" / "zigfa" / "elementwise.py",
-        _REPO_ROOT / "src" / "zigfa" / "_output_allocators.py",
+        _REPO_ROOT / "python" / "zigfa" / "_ops.py",
+        _REPO_ROOT / "python" / "zigfa" / "quantize.py",
+        _REPO_ROOT / "python" / "zigfa" / "elementwise.py",
+        _REPO_ROOT / "python" / "zigfa" / "_output_allocators.py",
         *_ref_family_files(family),
     ]
     for path in deps:
@@ -2354,16 +2354,16 @@ def _bindings_op_cache_key(
     h.update(json.dumps(all_cases, sort_keys=True, separators=(",", ":")).encode("utf-8"))
     h.update(b"\n")
     deps: list[Path] = [
-        _REPO_ROOT / "src" / "zigfa" / "_output_allocators.py",
-        _REPO_ROOT / "src" / "zigfa" / "_ops.py",
-        _REPO_ROOT / "src" / "zigfa" / "__init__.py",
-        _REPO_ROOT / "src" / "zigfa" / f"{family}.py",
+        _REPO_ROOT / "python" / "zigfa" / "_output_allocators.py",
+        _REPO_ROOT / "python" / "zigfa" / "_ops.py",
+        _REPO_ROOT / "python" / "zigfa" / "__init__.py",
+        _REPO_ROOT / "python" / "zigfa" / f"{family}.py",
         _REPO_ROOT / "tests" / "torch" / "runner.py",
         _REPO_ROOT / "tests" / "torch" / "__main__.py",
     ]
     if op_name in ("combine_tokens_bf16", "rms_norm_varlen"):
         for extra_fam in ("moe", "gemm", "quantize", "activations", "norm"):
-            deps.append(_REPO_ROOT / "src" / "zigfa" / f"{extra_fam}.py")
+            deps.append(_REPO_ROOT / "python" / "zigfa" / f"{extra_fam}.py")
         deps.extend(
             [
                 _REPO_ROOT / "tests" / "torch" / "compositions.py",

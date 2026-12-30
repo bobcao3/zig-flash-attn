@@ -4,20 +4,20 @@ Eager callers, compiled PyTorch graphs, and direct TVM FFI clients use the same 
 
 ## Registration
 
-[The catalog](../zig/configs/catalog.zig) connects each family to its device modules, host source, case source, and family dependencies. Its operator array fixes ABI order. The generated `ops_index.zig` imports family modules. [root.zig](../zig/host/root.zig) resolves names against that index and exposes `all_ops` for tests and `bindings` for the shared library and Python generator. The additional two-view GLU binding follows the 34 tested operators. The generated `cases_index.zig` selects each family's `<op>_cases` using the same metadata.
+[The catalog](../src/configs/catalog.zig) connects each family to its device modules, host source, case source, and family dependencies. Its operator array fixes ABI order. The generated `ops_index.zig` imports family modules. [root.zig](../src/host/root.zig) resolves names against that index and exposes `all_ops` for tests and `bindings` for the shared library and Python generator. The additional two-view GLU binding follows the 34 tested operators. The generated `cases_index.zig` selects each family's `<op>_cases` using the same metadata.
 
 | Location | Responsibility |
 | --- | --- |
-| [configs/device_module.zig](../zig/configs/device_module.zig) | Device packages, `DeviceModule`, `KernelSpec`, `LaunchMeta`, and typed `Slots` |
-| [configs/kernel_abi.zig](../zig/configs/kernel_abi.zig) | Native Zig pointer reflection into `HostArgs`, `DeviceParams`, `BodyArgs`, and `Entry` |
-| [kernels/export_entry.zig](../zig/kernels/export_entry.zig) | Shared export loop for one selected module |
-| [host/cdylib.zig](../zig/host/cdylib.zig) | Binding instantiation, `zig_set_profiling_buffer`, and C exports |
-| [runtime/framework.zig](../zig/host/runtime/framework.zig) | The named `host` module visible to family implementations |
-| [runtime/device_table.zig](../zig/host/runtime/device_table.zig) | Device resources, launch geometry, and dense module and kernel tables |
-| [runtime/bind.zig](../zig/host/runtime/bind.zig) and [layout.zig](../zig/host/runtime/layout.zig) | ABI conversion, layout evaluation, validation, and execution |
-| [runtime/context.zig](../zig/host/runtime/context.zig) | Stream-bound operations available to `run` |
-| [runtime/profiling.zig](../zig/host/runtime/profiling.zig) | Caller-owned profiling capture buffer registry for `-Dprofiling=true` builds |
-| [ops/](../zig/host/ops/) | Family selectors, operator specs, and unit tests |
+| [configs/device_module.zig](../src/configs/device_module.zig) | Device packages, `DeviceModule`, `KernelSpec`, `LaunchMeta`, and typed `Slots` |
+| [configs/kernel_abi.zig](../src/configs/kernel_abi.zig) | Native Zig pointer reflection into `HostArgs`, `DeviceParams`, `BodyArgs`, and `Entry` |
+| [kernels/export_entry.zig](../src/kernels/export_entry.zig) | Shared export loop for one selected module |
+| [host/cdylib.zig](../src/host/cdylib.zig) | Binding instantiation, `zig_set_profiling_buffer`, and C exports |
+| [runtime/framework.zig](../src/host/runtime/framework.zig) | The named `host` module visible to family implementations |
+| [runtime/device_table.zig](../src/host/runtime/device_table.zig) | Device resources, launch geometry, and dense module and kernel tables |
+| [runtime/bind.zig](../src/host/runtime/bind.zig) and [layout.zig](../src/host/runtime/layout.zig) | ABI conversion, layout evaluation, validation, and execution |
+| [runtime/context.zig](../src/host/runtime/context.zig) | Stream-bound operations available to `run` |
+| [runtime/profiling.zig](../src/host/runtime/profiling.zig) | Caller-owned profiling capture buffer registry for `-Dprofiling=true` builds |
+| [ops/](../src/host/ops/) | Family selectors, operator specs, and unit tests |
 
 The build gives each family a module root with `configs`, `host`, and the imports in `family_deps`. Relative imports cannot traverse into runtime internals. Elementwise, normalization, quantization, activations, and MoE each occupy a single file. GEMM, attention, and convolution use subdirectories with a root for shared helpers, selection logic, and operator files.
 
@@ -27,15 +27,15 @@ Use one name for each concept across configs, kernels, host runtime, and docs:
 
 | Term | Location | Meaning |
 | --- | --- | --- |
-| `KernelAbi` | `zig/configs/` | Parameter struct for one specialized kernel entry point, using plain Zig pointers and `kernel_abi.TensorMap` |
-| `DeviceModule` | `zig/configs/device_module.zig` | One compiled cubin unit, its package imports, target architectures, and at most 16 `KernelSpec` entries |
-| `KernelSpec` | `zig/configs/device_module.zig` | One kernel entry: domain `Key`, `KernelAbi`, block policy, register and cluster limits, and `LaunchMeta` |
-| `LaunchMeta` | `zig/configs/device_module.zig` | Compile-time launch geometry (`threads`, `shared_bytes`, tile sizes, stages, splits) |
-| `HostArgs` | `zig/configs/kernel_abi.zig` | Host-side argument struct derived from a `KernelAbi` with pointers projected to `u64` |
-| `DeviceParams` | `zig/configs/kernel_abi.zig` | NVPTX kernel parameter struct with pointers projected into `addrspace(.global)` |
-| `Slots` | `zig/host/runtime/device_table.zig` | Exhaustive enum of global kernel IDs sharing one `HostArgs` layout |
-| `AttnFwdSlot` | `zig/host/runtime/device_table.zig` | Typed kernel ID for FlashAttention forward occupancy queries |
-| `host.tma` | `zig/host/runtime/tma.zig` | Pure TMA tensor-map descriptor constants exported on the `host` module (driver-backed encoders live on `host.Context`) |
+| `KernelAbi` | `src/configs/` | Parameter struct for one specialized kernel entry point, using plain Zig pointers and `kernel_abi.TensorMap` |
+| `DeviceModule` | `src/configs/device_module.zig` | One compiled cubin unit, its package imports, target architectures, and at most 16 `KernelSpec` entries |
+| `KernelSpec` | `src/configs/device_module.zig` | One kernel entry: domain `Key`, `KernelAbi`, block policy, register and cluster limits, and `LaunchMeta` |
+| `LaunchMeta` | `src/configs/device_module.zig` | Compile-time launch geometry (`threads`, `shared_bytes`, tile sizes, stages, splits) |
+| `HostArgs` | `src/configs/kernel_abi.zig` | Host-side argument struct derived from a `KernelAbi` with pointers projected to `u64` |
+| `DeviceParams` | `src/configs/kernel_abi.zig` | NVPTX kernel parameter struct with pointers projected into `addrspace(.global)` |
+| `Slots` | `src/host/runtime/device_table.zig` | Exhaustive enum of global kernel IDs sharing one `HostArgs` layout |
+| `AttnFwdSlot` | `src/host/runtime/device_table.zig` | Typed kernel ID for FlashAttention forward occupancy queries |
+| `host.tma` | `src/host/runtime/tma.zig` | Pure TMA tensor-map descriptor constants exported on the `host` module (driver-backed encoders live on `host.Context`) |
 | `-Dprofiling=` | `build.zig` | Build option enabling warp-zone profiling in FlashAttention forward cubins and `libzigfa.so` |
 
 ## Device modules and kernel ABIs
@@ -57,15 +57,15 @@ Use `host.Dim` for scalar extents. Closed `enum(i64)` fields generate allocator 
 
 ## Workspace and scheduling
 
-An explicit workspace tensor takes precedence over the per-stream binding, which takes precedence over the device default. The default budget is zero. [workspace.zig](../zig/host/runtime/workspace.zig) manages caller-owned slices. The runtime allocates no device memory on the launch path. Metadata prepared by an earlier op is passed back as a read-only tensor.
+An explicit workspace tensor takes precedence over the per-stream binding, which takes precedence over the device default. The default budget is zero. [workspace.zig](../src/host/runtime/workspace.zig) manages caller-owned slices. The runtime allocates no device memory on the launch path. Metadata prepared by an earlier op is passed back as a read-only tensor.
 
 A workspace policy provides `exactBytes` for a device query and `boundBytes` for symbolic allocation and numerical CPU checks. Allocation can succeed with no workspace on an architecture lacking a native kernel. Concrete planning rejects an unsupported launch. A caller can supply a smaller budget when another valid schedule fits. Forward attention aligns the base to 256 bytes and subtracts the lost prefix before selection. Backward attention can use a lower-scratch schedule.
 
 ## Driver state
 
-[device.zig](../zig/host/runtime/device.zig) caches compute capability, SM count, memory limits, and resource properties. [registry.zig](../zig/host/runtime/registry.zig) finds cubins relative to the library or the configured directory, retains the owning primary context safely, and validates `profile_zones` parity at module load time (`ProfilingAbiMismatch` when host and cubin profiling modes disagree). The per-device lock protects module loading and increases to dynamic shared memory limits. An acquire load reuses an already published function with enough shared memory.
+[device.zig](../src/host/runtime/device.zig) caches compute capability, SM count, memory limits, and resource properties. [registry.zig](../src/host/runtime/registry.zig) finds cubins relative to the library or the configured directory, retains the owning primary context safely, and validates `profile_zones` parity at module load time (`ProfilingAbiMismatch` when host and cubin profiling modes disagree). The per-device lock protects module loading and increases to dynamic shared memory limits. An acquire load reuses an already published function with enough shared memory.
 
-[driver.zig](../zig/host/runtime/driver.zig) selects the extended CUDA launch API for cluster or programmatic launch attributes and requires `cuModuleGetGlobal_v2` for profiling ABI verification. [tma.zig](../zig/host/runtime/tma.zig) encodes tensor maps for the current launch. Keep [PDL invariants](pdl.md) consistent between selection, launch, and the specialized device body.
+[driver.zig](../src/host/runtime/driver.zig) selects the extended CUDA launch API for cluster or programmatic launch attributes and requires `cuModuleGetGlobal_v2` for profiling ABI verification. [tma.zig](../src/host/runtime/tma.zig) encodes tensor maps for the current launch. Keep [PDL invariants](pdl.md) consistent between selection, launch, and the specialized device body.
 
 ## Verification
 

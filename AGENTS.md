@@ -1,6 +1,6 @@
 # Agent rules
 
-`zig-flash-attn` compiles pure-Zig NVIDIA GPU kernels with the self-hosted NVPTX backend and runs them through one pure-Zig shared library, `libzigfa.so`. Use [README.md](README.md) for the build-step and target-architecture tables, [docs/host-architecture.md](docs/host-architecture.md) for `zig/host/` runtime design, [docs/pytorch-bindings.md](docs/pytorch-bindings.md) for `BindOp` and PyTorch ABI rules, [docs/op-naming.md](docs/op-naming.md) for canonical naming, and [docs/pdl.md](docs/pdl.md) for PDL invariants.
+`zig-flash-attn` compiles pure-Zig NVIDIA GPU kernels with the self-hosted NVPTX backend and runs them through one pure-Zig shared library, `libzigfa.so`. Use [README.md](README.md) for the build-step and target-architecture tables, [docs/host-architecture.md](docs/host-architecture.md) for `src/host/` runtime design, [docs/pytorch-bindings.md](docs/pytorch-bindings.md) for `BindOp` and PyTorch ABI rules, [docs/op-naming.md](docs/op-naming.md) for canonical naming, and [docs/pdl.md](docs/pdl.md) for PDL invariants.
 
 ## Commands
 
@@ -19,11 +19,11 @@ Run these commands from the repository root:
 
 ### Kernel registration
 
-[zig/configs/catalog.zig](zig/configs/catalog.zig) owns family membership, host and case paths, dependency edges and ABI order. Append a public op to `registered_ops`. The suffix of `operators` binds `gemm_glu_quantize_views` without a second standalone case set. Keep existing indices stable. The build generates `ops_index.zig` and `cases_index.zig` and derives reference inputs and cubin dependencies from this catalog.
+[src/configs/catalog.zig](src/configs/catalog.zig) owns family membership, host and case paths, dependency edges and ABI order. Append a public op to `registered_ops`. The suffix of `operators` binds `gemm_glu_quantize_views` without a second standalone case set. Keep existing indices stable. The build generates `ops_index.zig` and `cases_index.zig` and derives reference inputs and cubin dependencies from this catalog.
 
-1. Define the kernel parameter struct in the family config with plain Zig pointers (`[*]const T`, `[*]T`, `[*]allowzero ...`, explicit `align(N)` where stricter than the element alignment) and [TensorMap](zig/configs/kernel_abi.zig). Define a specialization key with a symbol and a device body. Put the key, `KernelAbi`, block policy, and `LaunchMeta` in a [KernelSpec](zig/configs/device_module.zig). Group at most 16 entries in each `DeviceModule` and declare its device package imports. GEMM, attention, and convolution use `zig/configs/gemm/`, `zig/configs/attn/`, and `zig/configs/conv/`.
-2. Implement the device body in `zig/kernels/`. [export_entry.zig](zig/kernels/export_entry.zig) exports every specialization using `kernel_abi.Entry`, which projects plain Zig pointers to `addrspace(.global)` device pointers and preserves addresses of by-value tensor map parameters.
-3. Implement `Params`, `Exec`, `layouts`, `plan`, and `run` in `zig/host/ops/`. Select with typed `device_table.slot(Key)` handles (`device_table.Slots(...)`) and submit with `ctx.launch`. Use the named `host` module and declare inter-family imports in `family_deps`. Only `run` has CUDA capabilities. Follow [the host runtime guide](docs/host-architecture.md) and [binding rules](docs/pytorch-bindings.md) for workspace policies, dimensions, and generated allocators.
+1. Define the kernel parameter struct in the family config with plain Zig pointers (`[*]const T`, `[*]T`, `[*]allowzero ...`, explicit `align(N)` where stricter than the element alignment) and [TensorMap](src/configs/kernel_abi.zig). Define a specialization key with a symbol and a device body. Put the key, `KernelAbi`, block policy, and `LaunchMeta` in a [KernelSpec](src/configs/device_module.zig). Group at most 16 entries in each `DeviceModule` and declare its device package imports. GEMM, attention, and convolution use `src/configs/gemm/`, `src/configs/attn/`, and `src/configs/conv/`.
+2. Implement the device body in `src/kernels/`. [export_entry.zig](src/kernels/export_entry.zig) exports every specialization using `kernel_abi.Entry`, which projects plain Zig pointers to `addrspace(.global)` device pointers and preserves addresses of by-value tensor map parameters.
+3. Implement `Params`, `Exec`, `layouts`, `plan`, and `run` in `src/host/ops/`. Select with typed `device_table.slot(Key)` handles (`device_table.Slots(...)`) and submit with `ctx.launch`. Use the named `host` module and declare inter-family imports in `family_deps`. Only `run` has CUDA capabilities. Follow [the host runtime guide](docs/host-architecture.md) and [binding rules](docs/pytorch-bindings.md) for workspace policies, dimensions, and generated allocators.
 
 ### Test registration
 
@@ -47,10 +47,10 @@ Define `<op>_cases` in `tests/cases/<family>.zig` as `KernelCase(Op.Params)` ent
 
 | Rule | Enforced by |
 | --- | --- |
-| Never dispatch GPU epilogues, activations, or scale formats dynamically with `inline else` or runtime ABI flags. Specialize at compile time in `zig/configs/` and dispatch in `zig/host/ops/`. | Compile-time `@compileError` in [zig/configs/kernel_abi.zig](zig/configs/kernel_abi.zig) and code review |
+| Never dispatch GPU epilogues, activations, or scale formats dynamically with `inline else` or runtime ABI flags. Specialize at compile time in `src/configs/` and dispatch in `src/host/ops/`. | Compile-time `@compileError` in [src/configs/kernel_abi.zig](src/configs/kernel_abi.zig) and code review |
 | Mark compile-time predicates and helpers (`if (comptime ...)`, `comptime ShuffleClamp.fromWidth(...)`, `comptime builtin.optimize.runtimeSafety()`) explicitly in GPU code because stage2 NVPTX (`-fno-llvm`) does not fold runtime calls. | Code review and stdlib fixes in `std.nvptx` and `std.safety` |
-| Keep every `DeviceModule` at `<= 16` kernels by splitting heavy families across device modules so Zig and `ptxas` parallelize across cores. | Compile-time `@compileError` in [zig/configs/device_module.zig](zig/configs/device_module.zig) (`max_kernels_per_module = 16`) |
-| Follow the [docs/op-naming.md](docs/op-naming.md) verb-first dataflow grammar and derive host lookup names from `zig/configs/` builders. | Trigger above and case-ID checks in [tests/host_tests.zig](tests/host_tests.zig) |
+| Keep every `DeviceModule` at `<= 16` kernels by splitting heavy families across device modules so Zig and `ptxas` parallelize across cores. | Compile-time `@compileError` in [src/configs/device_module.zig](src/configs/device_module.zig) (`max_kernels_per_module = 16`) |
+| Follow the [docs/op-naming.md](docs/op-naming.md) verb-first dataflow grammar and derive host lookup names from `src/configs/` builders. | Trigger above and case-ID checks in [tests/host_tests.zig](tests/host_tests.zig) |
 | Keep `build.zig`, `setup.py`, and `pyproject.toml` full-matrix. Never add kernel-slicing build flags or non-ABI `ZIGFA_*` environment variables. | Code review |
 | Do not wrap single `std.nvptx` calls in one-line pass-through helpers such as `GpuMath`. Call `std.nvptx` directly so behavior stays explicit. | Code review |
 | Do not use `std.posix` ([ziglang/zig#31694](https://codeberg.org/ziglang/zig/issues/31694)). Use `std.Io`, `std.c`, or direct OS APIs instead. | Code review |

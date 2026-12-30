@@ -6,9 +6,9 @@
 //!
 //! - `HostLayoutEvaluator` (`is_symbolic = false`, `Extent = u64`) compiles every arithmetic
 //!   helper into plain `u64` inline instructions with zero runtime symbolic tape in `libzigfa.so`.
-//! - Build-time `PythonLayoutEmitter` (in `zig/tools/emit_python_allocators.zig`, never linked
+//! - Build-time `PythonLayoutEmitter` (in `src/tools/emit_python_allocators.zig`, never linked
 //!   into `libzigfa.so`) implements the same evaluator interface with `is_symbolic = true` to
-//!   emit straight-line Python allocators into `src/zigfa/_output_allocators.py`.
+//!   emit straight-line Python allocators into `python/zigfa/_output_allocators.py`.
 
 const std = @import("std");
 const device_table = @import("device_table.zig");

@@ -158,7 +158,7 @@ def ref_qk_rms_norm_rope(
     eps: float,
     head_dim: int,
 ) -> dict[str, Tensor]:
-    """Reference for `qk_rms_norm_rope` matching `zig/kernels/norm/qk_rms_norm_rope.zig`."""
+    """Reference for `qk_rms_norm_rope` matching `src/kernels/norm/qk_rms_norm_rope.zig`."""
     orig_shape = z.shape
     z_cols = orig_shape[-1]
     attn_dim = z_cols // 3

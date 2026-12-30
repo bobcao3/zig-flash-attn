@@ -46,7 +46,7 @@ pub const axpby = struct {
     pub const modules: []const ops.DeviceModule = &.{.{
         .name = "axpby_sm80",
 
-        .package = .{ .name = "elementwise", .path = "zig/kernels/elementwise/root.zig", .imports = &.{ops.hw} },
+        .package = .{ .name = "elementwise", .path = "src/kernels/elementwise/root.zig", .imports = &.{ops.hw} },
         .arch = 80,
         .kernels = &.{
             .{ .Key = Key(.bf16), .block = .required, .max_registers = if (ops.packed_float) 32 else null, .KernelAbi = Axpby, .launch = launch },
@@ -95,7 +95,7 @@ pub const randn = struct {
     pub const modules: []const ops.DeviceModule = &.{.{
         .name = "randn_sm80",
 
-        .package = .{ .name = "elementwise", .path = "zig/kernels/elementwise/root.zig", .imports = &.{ops.hw} },
+        .package = .{ .name = "elementwise", .path = "src/kernels/elementwise/root.zig", .imports = &.{ops.hw} },
         .arch = 80,
         .kernels = &.{
             .{ .Key = Key(.f32), .block = .required, .max_registers = if (ops.packed_float) 32 else null, .KernelAbi = Randn(f32), .launch = .{ .threads = threads, .chunks_per_thread = quadsPerThread(.f32) } },

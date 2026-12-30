@@ -1,5 +1,5 @@
 const std = @import("std");
-const configurations = @import("zig/configs/root.zig");
+const configurations = @import("src/configs/root.zig");
 
 const Source = configurations.Source;
 const dm = configurations.device_module;
@@ -28,9 +28,9 @@ fn batchReferenceInputs(
         "tests/torch/runner.py",
         "tests/torch/__main__.py",
         "tests/torch/reference/_common.py",
-        "src/zigfa/_ops.py",
-        "src/zigfa/quantize.py",
-        "src/zigfa/elementwise.py",
+        "python/zigfa/_ops.py",
+        "python/zigfa/quantize.py",
+        "python/zigfa/elementwise.py",
     }) |path| run.addFileInput(b.path(path));
     inline for (catalog.families) |f| {
         const needed = for (matched) |m| {
@@ -138,7 +138,7 @@ pub fn build(b: *std.Build) void {
 
     const attn_step = b.step("attn", "Build only the FlashAttention kernels");
     const ops_step = b.step("ops", "Build only the GEMM, norm, quantization, GLU, and elementwise kernels");
-    const host_step = b.step("host", "Build libzigfa.so and generate src/zigfa/_output_allocators.py");
+    const host_step = b.step("host", "Build libzigfa.so and generate python/zigfa/_output_allocators.py");
 
     const profiling_opts = b.addOptions();
     profiling_opts.addOption(bool, "profiling", profiling);
@@ -389,8 +389,8 @@ pub fn build(b: *std.Build) void {
         const torch_out = torch_run.addOutputFileArg2("matched.torch.json", .{ .prefix = "--out=" });
         _ = torch_out;
         torch_run.addFileInput(host_artifacts.allocators_py);
-        torch_run.addFileInput(b.path("src/zigfa/_ops.py"));
-        torch_run.addFileInput(b.path("src/zigfa/__init__.py"));
+        torch_run.addFileInput(b.path("python/zigfa/_ops.py"));
+        torch_run.addFileInput(b.path("python/zigfa/__init__.py"));
         torch_run.addFileInput(b.path("tests/torch/runner.py"));
         torch_run.addFileInput(b.path("tests/torch/__main__.py"));
         inline for (catalog.families) |f| {
@@ -398,7 +398,7 @@ pub fn build(b: *std.Build) void {
                 if (std.mem.eql(u8, m.op.family, f.name)) break true;
             } else false;
             if (fam_matched or (has_compositions and !std.mem.eql(u8, f.name, "attn") and !std.mem.eql(u8, f.name, "elementwise"))) {
-                torch_run.addFileInput(b.path("src/zigfa/" ++ f.name ++ ".py"));
+                torch_run.addFileInput(b.path("python/zigfa/" ++ f.name ++ ".py"));
             }
             if (fam_matched) {
                 torch_run.addFileInput(b.path("tests/torch/reference/" ++ f.name ++ ".py"));
@@ -641,9 +641,9 @@ const HostArtifacts = struct {
 };
 
 fn hostRoot(b: *std.Build, configs: *std.Build.Module) *std.Build.Module {
-    const runtime = b.createModule(.{ .root_source_file = b.path("zig/host/runtime/internal.zig"), .link_libc = true });
+    const runtime = b.createModule(.{ .root_source_file = b.path("src/host/runtime/internal.zig"), .link_libc = true });
     runtime.addImport("configs", configs);
-    const host = b.createModule(.{ .root_source_file = b.path("zig/host/runtime/framework.zig") });
+    const host = b.createModule(.{ .root_source_file = b.path("src/host/runtime/framework.zig") });
     host.addImport("runtime", runtime);
     host.addImport("configs", configs);
     const files = b.addWriteFiles();
@@ -662,7 +662,7 @@ fn hostRoot(b: *std.Build, configs: *std.Build.Module) *std.Build.Module {
         for (f.family_deps) |dep| m.addImport(dep, modules.get(dep).?);
         ops_index.addImport(f.name, m);
     }
-    const root = b.createModule(.{ .root_source_file = b.path("zig/host/root.zig"), .target = configs.resolved_target, .optimize = configs.optimize, .link_libc = true });
+    const root = b.createModule(.{ .root_source_file = b.path("src/host/root.zig"), .target = configs.resolved_target, .optimize = configs.optimize, .link_libc = true });
     root.addImport("configs", configs);
     root.addImport("runtime", runtime);
     root.addImport("ops_index", ops_index);
@@ -703,13 +703,13 @@ fn buildHost(
     profiling_mod: *std.Build.Module,
 ) HostArtifacts {
     const host_configs = b.createModule(.{
-        .root_source_file = b.path("zig/configs/root.zig"),
+        .root_source_file = b.path("src/configs/root.zig"),
         .target = host_target,
         .optimize = host_optimize,
         .imports = &.{.{ .name = "profiling_opts", .module = profiling_mod }},
     });
     const meta_mod = hostRoot(b, host_configs);
-    const host_mod = b.createModule(.{ .root_source_file = b.path("zig/host/cdylib.zig"), .target = host_target, .optimize = host_optimize, .link_libc = true });
+    const host_mod = b.createModule(.{ .root_source_file = b.path("src/host/cdylib.zig"), .target = host_target, .optimize = host_optimize, .link_libc = true });
     host_mod.addImport("host", meta_mod);
     host_mod.addImport("runtime", meta_mod.import_table.get("runtime").?);
     const lib = b.addLibrary(.{
@@ -721,18 +721,18 @@ fn buildHost(
 
     // Build-time host tools run on the build machine even when cross-compiling libzigfa.so.
     const native_configs = b.createModule(.{
-        .root_source_file = b.path("zig/configs/root.zig"),
+        .root_source_file = b.path("src/configs/root.zig"),
         .target = native_target,
         .optimize = host_optimize,
         .imports = &.{.{ .name = "profiling_opts", .module = profiling_mod }},
     });
     const native_meta = hostRoot(b, native_configs);
 
-    // Build-time Python allocator codegen: emits src/zigfa/_output_allocators.py
+    // Build-time Python allocator codegen: emits python/zigfa/_output_allocators.py
     const gen_exe = b.addExecutable(.{
         .name = "emit_python_allocators",
         .root_module = b.createModule(.{
-            .root_source_file = b.path("zig/tools/emit_python_allocators.zig"),
+            .root_source_file = b.path("src/tools/emit_python_allocators.zig"),
             .target = native_target,
             .optimize = .debug,
             .imports = &.{
@@ -744,7 +744,7 @@ fn buildHost(
     const run_gen = b.addRunArtifact(gen_exe);
     const allocators_py = run_gen.addOutputFileArg("_output_allocators.py");
     const update_py = b.addUpdateSourceFiles();
-    update_py.addCopyFileToSource(allocators_py, "src/zigfa/_output_allocators.py");
+    update_py.addCopyFileToSource(allocators_py, "python/zigfa/_output_allocators.py");
     step.dependOn(&update_py.step);
 
     return .{
@@ -841,7 +841,7 @@ fn buildTestHost(
     kit_mod: *std.Build.Module,
 ) void {
     const hw_base = b.createModule(.{
-        .root_source_file = b.path("zig/hw/base/root.zig"),
+        .root_source_file = b.path("src/hw/base/root.zig"),
         .target = host_target,
         .optimize = host_optimize,
         .imports = &.{.{ .name = "configs", .module = configs_mod }},
@@ -849,10 +849,10 @@ fn buildTestHost(
     // Zig only discovers tests in the root module. Stage the same family
     // sources under a test index while production keeps isolated module roots.
     const test_files = b.addWriteFiles();
-    _ = test_files.addCopyDirectory(b.path("zig/host/ops"), "ops", .{ .include_extensions = &.{".zig"} });
+    _ = test_files.addCopyDirectory(b.path("src/host/ops"), "ops", .{ .include_extensions = &.{".zig"} });
     var index = std.Io.Writer.Allocating.init(b.allocator);
     inline for (catalog.families) |family| {
-        index.writer.print("pub const {s} = @import(\"{s}\");\n", .{ family.name, family.host_source["zig/host/".len..] }) catch @panic("OOM");
+        index.writer.print("pub const {s} = @import(\"{s}\");\n", .{ family.name, family.host_source["src/host/".len..] }) catch @panic("OOM");
     }
     index.writer.writeAll("test { const ops_index=@This(); @import(\"std\").testing.refAllDecls(ops_index); }\n") catch @panic("OOM");
     const tests = b.createModule(.{ .root_source_file = test_files.add("ops_index.zig", index.written()), .target = host_target, .optimize = host_optimize, .link_libc = true });
@@ -872,9 +872,9 @@ fn buildTestHost(
             .imports = &.{
                 .{ .name = "configs", .module = configs_mod },
                 .{ .name = "hw_base", .module = hw_base },
-                .{ .name = "segments", .module = b.createModule(.{ .root_source_file = b.path("zig/kernels/gemm/mma_sync/segments.zig"), .target = host_target, .optimize = host_optimize }) },
+                .{ .name = "segments", .module = b.createModule(.{ .root_source_file = b.path("src/kernels/gemm/mma_sync/segments.zig"), .target = host_target, .optimize = host_optimize }) },
                 .{ .name = "mbarrier", .module = b.createModule(.{
-                    .root_source_file = b.path("zig/hw/async/mbarrier.zig"),
+                    .root_source_file = b.path("src/hw/async/mbarrier.zig"),
                     .target = host_target,
                     .optimize = host_optimize,
                     .imports = &.{.{ .name = "hw_base", .module = hw_base }},
@@ -1222,7 +1222,7 @@ fn devicePtx(
         .cpu_features = b.fmt("{s}+ptx90", .{cpu}),
     }) catch @panic("invalid target"));
     const device_configs = b.createModule(.{
-        .root_source_file = b.path("zig/configs/root.zig"),
+        .root_source_file = b.path("src/configs/root.zig"),
         .target = device_target,
         .optimize = optimize,
         .imports = &.{.{ .name = "profiling_opts", .module = profiling_mod }},
@@ -1245,7 +1245,7 @@ fn devicePtx(
         }
     }
     const root_mod = b.createModule(.{
-        .root_source_file = b.path("zig/kernels/export_entry.zig"),
+        .root_source_file = b.path("src/kernels/export_entry.zig"),
         .target = device_target,
         .optimize = optimize,
         .imports = &.{
@@ -1327,18 +1327,18 @@ fn addOpsModule(
 
 fn sourceDigest(b: *std.Build) [Sha256.digest_length * 2]u8 {
     const io = b.graph.io;
-    const zig_path = b.root().join(b.allocator, "zig") catch @panic("OOM");
-    var zig_dir = zig_path.root_dir.handle.openDir(io, zig_path.sub_path, .{ .iterate = true }) catch |err|
-        std.process.fatal("unable to open zig/: {t}", .{err});
-    defer zig_dir.close(io);
+    const src_path = b.root().join(b.allocator, "src") catch @panic("OOM");
+    var src_dir = src_path.root_dir.handle.openDir(io, src_path.sub_path, .{ .iterate = true }) catch |err|
+        std.process.fatal("unable to open src/: {t}", .{err});
+    defer src_dir.close(io);
 
     var paths: std.ArrayList([]const u8) = .empty;
     paths.append(b.allocator, "build.zig") catch @panic("OOM");
-    var walker = zig_dir.walk(b.allocator) catch @panic("OOM");
+    var walker = src_dir.walk(b.allocator) catch @panic("OOM");
     defer walker.deinit(io);
-    while (walker.next(io) catch |err| std.process.fatal("unable to walk zig/: {t}", .{err})) |entry| {
+    while (walker.next(io) catch |err| std.process.fatal("unable to walk src/: {t}", .{err})) |entry| {
         if (entry.kind == .file and std.mem.endsWith(u8, entry.basename, ".zig")) {
-            paths.append(b.allocator, b.fmt("zig/{s}", .{entry.path})) catch @panic("OOM");
+            paths.append(b.allocator, b.fmt("src/{s}", .{entry.path})) catch @panic("OOM");
         }
     }
     std.mem.sortUnstable([]const u8, paths.items, {}, lessThan);

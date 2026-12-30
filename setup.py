@@ -47,11 +47,11 @@ def package_version() -> str:
     ]
     sources.extend(
         path
-        for path in (ROOT / "src" / "zigfa").rglob("*.py")
+        for path in (ROOT / "python" / "zigfa").rglob("*.py")
         if path.name != "_output_allocators.py"
     )
-    sources.extend((ROOT / "src" / "zigfa").rglob("py.typed"))
-    sources.extend((ROOT / "zig").rglob("*.zig"))
+    sources.extend((ROOT / "python" / "zigfa").rglob("py.typed"))
+    sources.extend((ROOT / "src").rglob("*.zig"))
     digest = hashlib.sha256()
     for path in sorted(sources, key=lambda p: p.relative_to(ROOT).as_posix()):
         for part in (path.relative_to(ROOT).as_posix().encode(), path.read_bytes()):

@@ -187,7 +187,7 @@ pub const router = struct {
 
             .arch = 80,
             .targets = null,
-            .package = .{ .name = "moe", .path = "zig/kernels/moe/root.zig", .imports = &.{ops.hw} },
+            .package = .{ .name = "moe", .path = "src/kernels/moe/root.zig", .imports = &.{ops.hw} },
             .kernels = &final,
         };
     }
@@ -281,7 +281,7 @@ pub const moe = struct {
 
                 .arch = spec.arch(),
                 .targets = null,
-                .package = if (token) .{ .name = "moe", .path = "zig/kernels/moe/root.zig", .imports = &.{ops.hw} } else gemm_cfg.mma_sync,
+                .package = if (token) .{ .name = "moe", .path = "src/kernels/moe/root.zig", .imports = &.{ops.hw} } else gemm_cfg.mma_sync,
 
                 .kernels = &.{kernel},
             };

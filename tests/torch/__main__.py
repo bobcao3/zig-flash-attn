@@ -6,7 +6,7 @@ import argparse
 import os
 import sys
 
-from . import ensure_src_on_path
+from . import ensure_python_on_path
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -42,7 +42,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
     p_bind = sub.add_parser(
         "test-bindings",
-        help="Verify eager, torch.compile(cpp_wrapper), and grouped AOTInductor through src/zigfa/.",
+        help="Verify eager, torch.compile(cpp_wrapper), and grouped AOTInductor through python/zigfa/.",
     )
     p_bind.add_argument(
         "--op",
@@ -94,7 +94,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
-    ensure_src_on_path()
+    ensure_python_on_path()
     parser = _build_parser()
     args = parser.parse_args(argv)
     if getattr(args, "lib", None):

@@ -126,11 +126,11 @@ pub const DeviceImport = struct {
     path: []const u8,
     imports: []const DeviceImport = &.{},
 };
-pub const hw = DeviceImport{ .name = "hw_base", .path = "zig/hw/base/root.zig" };
-pub const async_hw = DeviceImport{ .name = "hw_async", .path = "zig/hw/async/root.zig", .imports = &.{hw} };
-pub const wgmma = DeviceImport{ .name = "hw_wgmma", .path = "zig/hw/wgmma/root.zig" };
-pub const tcgen05 = DeviceImport{ .name = "hw_tcgen05", .path = "zig/hw/tcgen05/root.zig", .imports = &.{hw} };
-pub const mma120 = DeviceImport{ .name = "hw_mma_sm120", .path = "zig/hw/mma_sm120/mma_sm120.zig" };
+pub const hw = DeviceImport{ .name = "hw_base", .path = "src/hw/base/root.zig" };
+pub const async_hw = DeviceImport{ .name = "hw_async", .path = "src/hw/async/root.zig", .imports = &.{hw} };
+pub const wgmma = DeviceImport{ .name = "hw_wgmma", .path = "src/hw/wgmma/root.zig" };
+pub const tcgen05 = DeviceImport{ .name = "hw_tcgen05", .path = "src/hw/tcgen05/root.zig", .imports = &.{hw} };
+pub const mma120 = DeviceImport{ .name = "hw_mma_sm120", .path = "src/hw/mma_sm120/mma_sm120.zig" };
 pub const DeviceModule = struct {
     name: []const u8,
     package: DeviceImport,

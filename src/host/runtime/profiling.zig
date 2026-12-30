@@ -1,6 +1,6 @@
 //! Caller-owned per-device attention warp-zone profiling capture buffer registry.
 //!
-//! Default buffer address is `0` (disabled / no-op in `zig/attn/profile.zig`).
+//! Default buffer address is `0` (disabled / no-op in `src/attn/profile.zig`).
 //! Callers own all GPU memory; this module never allocates or frees CUDA buffers.
 
 const std = @import("std");

@@ -1,6 +1,6 @@
 # Programmatic Dependent Launch reference
 
-This reference defines the terminology, handoff points, safety invariants, kernel templates, and verification commands for Programmatic Dependent Launch (PDL). It applies to compute capability 9.0 and newer (`sm_90a`, `sm_100f`, and `sm_120f`). PDL uses the PTX `griddepcontrol` instruction (PTX ISA 9.7.13.4) and the CUDA launch attribute `CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION` in `zig/host/runtime/driver.zig`.
+This reference defines the terminology, handoff points, safety invariants, kernel templates, and verification commands for Programmatic Dependent Launch (PDL). It applies to compute capability 9.0 and newer (`sm_90a`, `sm_100f`, and `sm_120f`). PDL uses the PTX `griddepcontrol` instruction (PTX ISA 9.7.13.4) and the CUDA launch attribute `CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION` in `src/host/runtime/driver.zig`.
 
 For operator naming and host dispatch layers, read [the operator naming reference](op-naming.md) and [the host runtime architecture reference](host-architecture.md).
 
@@ -36,7 +36,7 @@ Every PDL kernel and host selector must obey five invariants.
 
 ### Do not access global memory before the Acquire handoff
 
-Never issue a global load, global store, reduction, atomic operation, `cp.async`, TMA load, TMA store, or bulk copy before `ACQBULK`. The rule covers every tensor argument, including weights `B`, `bias`, `residual`, `w`, `r`, `rope`, `qk_scales`, `scale[0]`, and write-only outputs such as `out` in `zig/kernels/elementwise/randn.zig`.
+Never issue a global load, global store, reduction, atomic operation, `cp.async`, TMA load, TMA store, or bulk copy before `ACQBULK`. The rule covers every tensor argument, including weights `B`, `bias`, `residual`, `w`, `r`, `rope`, `qk_scales`, `scale[0]`, and write-only outputs such as `out` in `src/kernels/elementwise/randn.zig`.
 
 A previous kernel can produce `B` during weight quantization or backward `dW` passes. A caching allocator can also recycle a buffer that the previous kernel still reads, then pass that buffer as `out` to the next kernel.
 
@@ -58,7 +58,7 @@ Every warp that stays alive in a CTA must execute `PREEXIT` on every live contro
 
 Call `nvptx.griddepcontrol(.wait)` and `nvptx.griddepcontrol(.launch_dependents)` directly in kernel code. Do not add one-line wrapper functions around `nvptx.griddepcontrol`.
 
-In multi-architecture files that also compile for `sm_80` or `sm_89`, gate both calls on `arch.has_pdl` from `zig/hw/base/arch.zig`:
+In multi-architecture files that also compile for `sm_80` or `sm_89`, gate both calls on `arch.has_pdl` from `src/hw/base/arch.zig`:
 
 ```zig
 	if (comptime arch.has_pdl) nvptx.griddepcontrol(.wait);
@@ -68,7 +68,7 @@ In files that compile only for `sm_90a`, `sm_100f`, or `sm_120f`, call `nvptx.gr
 
 ### Match host launch flags to device support
 
-Set `LaunchConfig.pdl = gen.resources().has_pdl` in every host selector that launches a PDL kernel. The flag `has_pdl` in `zig/host/runtime/device_table.zig` is `false` on `sm80`, `sm86`, and `sm89`, and `true` on `sm90`, `sm100`, and `sm120`.
+Set `LaunchConfig.pdl = gen.resources().has_pdl` in every host selector that launches a PDL kernel. The flag `has_pdl` in `src/host/runtime/device_table.zig` is `false` on `sm80`, `sm86`, and `sm89`, and `true` on `sm90`, `sm100`, and `sm120`.
 
 Apply the same rule to secondary launches (`Amax`, `Reduce`, and composed launches) and tail launches (`tail_launch` and `sm120` square tail bands). Never set `LaunchConfig.pdl = true` on `sm80`, `sm86`, or `sm89`. Never set `LaunchConfig.pdl = true` on a kernel that omits `ACQBULK`.
 
@@ -93,7 +93,7 @@ Match each new or modified kernel to one of the seven archetypes below.
 
 ### Archetype A1, pure compute then store
 
-Applies to `zig/kernels/elementwise/randn.zig`.
+Applies to `src/kernels/elementwise/randn.zig`.
 
 1. Compute thread indices, return if `base >= count`, and run the entire Philox and Box-Muller packing loop into register `words` in the Pre-wait prologue.
 2. Emit `ACQBULK` and `PREEXIT` right before the aligned and tail stores to `out`:
@@ -109,7 +109,7 @@ Applies to `zig/kernels/elementwise/randn.zig`.
 
 ### Archetype A2, single-pass streaming
 
-Applies to `axpby` (`zig/kernels/elementwise/axpby.zig`), `qk_rms_norm_rope` (`zig/kernels/norm/qk_rms_norm_rope.zig`), `BlockQuantizer` (`zig/kernels/quantize/quantize_fp8_swizzled.zig`), `QuantizeRows` and `QuantizeTensorwise` (`zig/kernels/quantize/quantize_fp8_linear.zig`), `BlockGlu` and `RowGlu` (`zig/kernels/activations/glu_quantize.zig`), `bf16Outputs` (`zig/kernels/activations/glu_bwd.zig`), and `Reduce` (`zig/kernels/gemm/gemm_decode_reduce.zig`).
+Applies to `axpby` (`src/kernels/elementwise/axpby.zig`), `qk_rms_norm_rope` (`src/kernels/norm/qk_rms_norm_rope.zig`), `BlockQuantizer` (`src/kernels/quantize/quantize_fp8_swizzled.zig`), `QuantizeRows` and `QuantizeTensorwise` (`src/kernels/quantize/quantize_fp8_linear.zig`), `BlockGlu` and `RowGlu` (`src/kernels/activations/glu_quantize.zig`), `bf16Outputs` (`src/kernels/activations/glu_bwd.zig`), and `Reduce` (`src/kernels/gemm/gemm_decode_reduce.zig`).
 
 1. Compute coordinates, out-of-bounds early returns, alignment flags, and cache policies in the Pre-wait prologue.
 2. Emit `ACQBULK` before the first global load, including scalar loads such as `scale[0]` in `QuantizeTensorwise` and `partials` in `Reduce`.
@@ -119,7 +119,7 @@ Applies to `axpby` (`zig/kernels/elementwise/axpby.zig`), `qk_rms_norm_rope` (`z
 
 ### Archetype A3, multi-pass and CTA-reduced streaming
 
-Applies to `rms_norm` (`zig/kernels/norm/rms_norm.zig`), `TileQuantizer`, `RowQuantizer`, `HeldRowQuantizer`, and `ColumnQuantizer` (`zig/kernels/quantize/quantize_fp8_swizzled.zig`), `QuantizeTiles` (`zig/kernels/quantize/quantize_fp8_linear.zig`), `RowGluQuant` (`zig/kernels/activations/glu_quantize.zig`), and `operands` (`zig/kernels/activations/glu_bwd.zig`).
+Applies to `rms_norm` (`src/kernels/norm/rms_norm.zig`), `TileQuantizer`, `RowQuantizer`, `HeldRowQuantizer`, and `ColumnQuantizer` (`src/kernels/quantize/quantize_fp8_swizzled.zig`), `QuantizeTiles` (`src/kernels/quantize/quantize_fp8_linear.zig`), `RowGluQuant` (`src/kernels/activations/glu_quantize.zig`), and `operands` (`src/kernels/activations/glu_bwd.zig`).
 
 1. Compute tile, row, and column coordinates, alignment flags, and cache policies in the Pre-wait prologue.
 2. Emit `ACQBULK` before any global load or padding-only global store. Some kernels have padding-only branches, such as `first_row >= rows` in `ColumnQuantizer` and `glu_bwd.operands`, or `tile_column * tile >= width` in `TileQuantizer`. Place `ACQBULK` before the branch and emit `PREEXIT` before the padding stores.
@@ -129,7 +129,7 @@ Applies to `rms_norm` (`zig/kernels/norm/rms_norm.zig`), `TileQuantizer`, `RowQu
 
 ### Archetype B, persistent single-role kernels
 
-Applies to `Amax` (`zig/kernels/quantize/quantize_fp8_linear.zig`), `gemm_bf16_sm80` (`zig/kernels/gemm/mma_sync/gemm_bf16_sm80.zig`), `gemm_fp8_sm89` (`zig/kernels/gemm/mma_sync/gemm_fp8_sm89.zig`), and `gemm_decode_sm89` (`zig/kernels/gemm/mma_sync/gemm_decode_sm89.zig`).
+Applies to `Amax` (`src/kernels/quantize/quantize_fp8_linear.zig`), `gemm_bf16_sm80` (`src/kernels/gemm/mma_sync/gemm_bf16_sm80.zig`), `gemm_fp8_sm89` (`src/kernels/gemm/mma_sync/gemm_fp8_sm89.zig`), and `gemm_decode_sm89` (`src/kernels/gemm/mma_sync/gemm_decode_sm89.zig`).
 
 For `Amax`:
 
@@ -144,7 +144,7 @@ For persistent tiled GEMM kernels (`gemm_bf16_sm80`, `gemm_fp8_sm89`, and `Decod
 
 ### Archetype C, warp-specialized cluster WGMMA kernels
 
-Applies to `gemm_fp8_sm90` (`zig/kernels/gemm/wgmma/gemm_fp8_sm90.zig`) and `gemm_decode_sm90` (`zig/kernels/gemm/wgmma/gemm_decode_sm90.zig`).
+Applies to `gemm_fp8_sm90` (`src/kernels/gemm/wgmma/gemm_fp8_sm90.zig`) and `gemm_decode_sm90` (`src/kernels/gemm/wgmma/gemm_decode_sm90.zig`).
 
 For `gemm_fp8_sm90`:
 
@@ -161,7 +161,7 @@ For `gemm_decode_sm90`:
 
 ### Archetype D, warp-specialized `tcgen05` TMEM kernels
 
-Applies to `gemm_fp8_sm100` (`zig/kernels/gemm/tcgen05/gemm_fp8_sm100.zig`) and `gemm_decode_sm100` (`zig/kernels/gemm/tcgen05/gemm_decode_sm100.zig`).
+Applies to `gemm_fp8_sm100` (`src/kernels/gemm/tcgen05/gemm_fp8_sm100.zig`) and `gemm_decode_sm100` (`src/kernels/gemm/tcgen05/gemm_decode_sm100.zig`).
 
 For `gemm_fp8_sm100`:
 
@@ -182,10 +182,10 @@ For `gemm_decode_sm100`:
 
 ### Archetype E, non-persistent warp-specialized GEMM and FlashAttention
 
-Applies to `gemm_fp8_sm120` (`zig/kernels/gemm/sm120/gemm_fp8_sm120.zig`) and FlashAttention (`zig/kernels/attn/body.zig`, `zig/attn/bwd_aux/preprocess.zig`, `zig/attn/bwd_aux/postprocess.zig`, `zig/configs/attn/root.zig`, and `zig/host/ops/attn/`).
+Applies to `gemm_fp8_sm120` (`src/kernels/gemm/sm120/gemm_fp8_sm120.zig`) and FlashAttention (`src/kernels/attn/body.zig`, `src/attn/bwd_aux/preprocess.zig`, `src/attn/bwd_aux/postprocess.zig`, `src/configs/attn/root.zig`, and `src/host/ops/attn/`).
 
 - In `gemm_fp8_sm120`, prefetch `a_map` and `b_map`, initialize `ring`, and call `nvptx.barrierSyncAligned(.work_group, null)`. Then emit `ACQBULK` and `PREEXIT` unconditionally for every variant (`store`, `low_rank`, `glu`, `qk_rms_norm_rope`, `split_k`, and square tail tiles).
-- In `flash_fwd` on `sm_90a` and `sm_100f`, set `result.pdl = 1` in `zig/configs/attn/root.zig` and call `nvptx.griddepcontrol(.wait)` unconditionally before `Forward.Kernel.run`. That order keeps `ACQBULK` ahead of TMEM allocation in `WarpSpecializedKernel` and overlaps dense attention with `qk_rms_norm_rope`.
+- In `flash_fwd` on `sm_90a` and `sm_100f`, set `result.pdl = 1` in `src/configs/attn/root.zig` and call `nvptx.griddepcontrol(.wait)` unconditionally before `Forward.Kernel.run`. That order keeps `ACQBULK` ahead of TMEM allocation in `WarpSpecializedKernel` and overlaps dense attention with `qk_rms_norm_rope`.
 - In `flash_bwd`, `preprocess` emits `ACQBULK` and `PREEXIT` before `clearGridChunks`. The main backward kernels keep their existing per-stage `ACQBULK` and `PREEXIT` calls. Both `postprocess` and `fix_dk` emit `ACQBULK` before reading `cu_seqlens_q` or `dk_states` and emit `PREEXIT` before writing outputs. Keep `LaunchConfig.pdl = false` on `flash_attn_bwd_clear` and `prepare_varlen_num_blocks` because neither kernel emits `ACQBULK`.
 
 ## Verification commands

@@ -1,6 +1,6 @@
 //! Deterministic Philox4x32-10 + exact IEEE-754 RNE non-FTZ Box-Muller Gaussian generator.
 //! Every float instruction explicitly specifies `.rn` without `.ftz` or `.approx` so every SM
-//! produces bit-identical output matching the CPU implementation in `zig/host/ops/elementwise.zig`.
+//! produces bit-identical output matching the CPU implementation in `src/host/ops/elementwise.zig`.
 
 const std = @import("std");
 const nvptx = std.nvptx;

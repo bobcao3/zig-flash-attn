@@ -337,7 +337,7 @@ def _inter_seq_mask(
     wr_i: int,
     device: torch.device,
 ) -> Tensor:
-    """Match `zig/attn/inter_seq/table.zig::SequenceRuns`: window applies only to self-sequence `j == i`."""
+    """Match `src/attn/inter_seq/table.zig::SequenceRuns`: window applies only to self-sequence `j == i`."""
     blocks: list[Tensor] = []
     for j in vis_idx:
         sk_j = cu_k[j + 1] - cu_k[j]

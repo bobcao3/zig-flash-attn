@@ -87,7 +87,7 @@ Every non-attention operator name is strictly verb-first and suffix-composed. Do
 1. **Plain tensors across every boundary.** Quantizers return plain `(values, scales)` tensor tuples; GEMMs accept plain `(a, b, a_scale, b_scale)` tensors. Do not introduce wrapper dataclasses such as `Fp8Pack`.
 2. **Fixed return arity per Python function.** Split Python wrappers when the returned tensor tuple changes (for example `rms_norm` vs `rms_norm_quantize_fp8`), even when multiple wrappers dispatch to one shared Zig C ABI op.
 3. **Split distinct numeric standards; merge scale layouts.** Keep `mxfp8` (`1x32` UE8M0) separate from `fp8` (`tensorwise`/`rowwise`/`block128`/`tile128`). Merge linear and `swizzled_128x4` FP8 variants into `quantize_fp8` and `gemm_fp8`, dispatching from `scale_layout` and scale tensor metadata.
-4. **No hardware, backend, or strategy names.** Never expose `sm80`/`sm89`/`sm90`/`sm100`/`sm120`, `decode_`, `bulk_`, `split_`, or backend names in public or C ABI symbols. All target and tiling decisions stay inside `zig/host/ops/`.
+4. **No hardware, backend, or strategy names.** Never expose `sm80`/`sm89`/`sm90`/`sm100`/`sm120`, `decode_`, `bulk_`, `split_`, or backend names in public or C ABI symbols. All target and tiling decisions stay inside `src/host/ops/`.
 
 ## Forbidden names
 

@@ -25,11 +25,11 @@ Source builds require the following tools:
 
 ## Operators
 
-`zigfa` exports 34 operators across eight families in [`zig/configs/catalog.zig`](zig/configs/catalog.zig). All public Python wrappers live in [`src/zigfa/__init__.py`](src/zigfa/__init__.py) and pass plain `torch.Tensor` values.
+`zigfa` exports 34 operators across eight families in [`src/configs/catalog.zig`](src/configs/catalog.zig). All public Python wrappers live in [`python/zigfa/__init__.py`](python/zigfa/__init__.py) and pass plain `torch.Tensor` values.
 
 ### FlashAttention
 
-The attention family implements FlashAttention-4 forward, backward, variable-length, grouped-query, sliding window, and inter-sequence block-sparse attention. It exposes eight functions in [`src/zigfa/attn.py`](src/zigfa/attn.py):
+The attention family implements FlashAttention-4 forward, backward, variable-length, grouped-query, sliding window, and inter-sequence block-sparse attention. It exposes eight functions in [`python/zigfa/attn.py`](python/zigfa/attn.py):
 
 - `flash_attn_func`
 - `flash_attn_varlen_func`
@@ -42,7 +42,7 @@ The attention family implements FlashAttention-4 forward, backward, variable-len
 
 ### GEMM and fused epilogues
 
-The GEMM family implements BF16, FP8, and MXFP8 matrix multiplication with optional bias, residual, activation, gating, GLU requantization, and QKV normalization epilogues. It exposes 15 functions in [`src/zigfa/gemm.py`](src/zigfa/gemm.py):
+The GEMM family implements BF16, FP8, and MXFP8 matrix multiplication with optional bias, residual, activation, gating, GLU requantization, and QKV normalization epilogues. It exposes 15 functions in [`python/zigfa/gemm.py`](python/zigfa/gemm.py):
 
 - `gemm_bf16` and `gemm_bf16_gated`
 - `gemm_fp8`, `gemm_fp8_fast_accum`, `gemm_fp8_gated`, and `gemm_fp8_gated_fast_accum`
@@ -57,7 +57,7 @@ The dense GLU quantizers accept independent gate and up weights as
 
 ### Grouped GEMM and mixture of experts
 
-[`src/zigfa/moe.py`](src/zigfa/moe.py) provides forward-only operators. Each
+[`python/zigfa/moe.py`](python/zigfa/moe.py) provides forward-only operators. Each
 grouped projection uses one grid for all experts. Inputs and routing maps
 stay on the same CUDA device.
 
@@ -101,7 +101,7 @@ specify logical widths inside padded weights. Each scale atom has shape
 
 ### Normalization and RoPE
 
-The normalization family runs RMSNorm with the register engine only and implements standalone QK RMSNorm with interleaved RoPE. It exposes nine functions in [`src/zigfa/norm.py`](src/zigfa/norm.py):
+The normalization family runs RMSNorm with the register engine only and implements standalone QK RMSNorm with interleaved RoPE. It exposes nine functions in [`python/zigfa/norm.py`](python/zigfa/norm.py):
 
 - `rms_norm`
 - `rms_norm_residual`
@@ -123,21 +123,21 @@ FP32 scales.
 
 ### Quantization
 
-The quantization family implements FP8 and MXFP8 quantizers. It exposes four functions in [`src/zigfa/quantize.py`](src/zigfa/quantize.py):
+The quantization family implements FP8 and MXFP8 quantizers. It exposes four functions in [`python/zigfa/quantize.py`](python/zigfa/quantize.py):
 
 - `quantize_fp8`
 - `quantize_mxfp8`, `quantize_mxfp8_col`, and `quantize_mxfp8_dual`
 
 ### GLU
 
-The activations family implements standalone GLU activations with quantization and backward passes. It exposes four functions in [`src/zigfa/activations.py`](src/zigfa/activations.py):
+The activations family implements standalone GLU activations with quantization and backward passes. It exposes four functions in [`python/zigfa/activations.py`](python/zigfa/activations.py):
 
 - `glu_quantize_fp8` and `glu_quantize_mxfp8`
 - `glu_bwd` and `glu_quantize_mxfp8_bwd`
 
 ### Convolution and pixel shuffle
 
-The convolution family implements variable-size packed 2D convolutions (`1x1` and `3x3`) with ONNX DCR sub-pixel-major layouts, optional skip concatenation, fused SiLU, deterministic split-M weight gradients, and standalone DCR pixel shuffle and unshuffle with full autograd support. It exposes `PackedGrids`, `ConvLayout`, and three functions in [`src/zigfa/conv.py`](src/zigfa/conv.py):
+The convolution family implements variable-size packed 2D convolutions (`1x1` and `3x3`) with ONNX DCR sub-pixel-major layouts, optional skip concatenation, fused SiLU, deterministic split-M weight gradients, and standalone DCR pixel shuffle and unshuffle with full autograd support. It exposes `PackedGrids`, `ConvLayout`, and three functions in [`python/zigfa/conv.py`](python/zigfa/conv.py):
 
 - `conv2d_varlen` (backed by `conv2d_varlen` forward and `conv2d_varlen_bwd` backward)
 - `pixel_shuffle_varlen`
@@ -145,7 +145,7 @@ The convolution family implements variable-size packed 2D convolutions (`1x1` an
 
 ### Elementwise
 
-The elementwise family implements linear combination and bit-exact CPU and GPU keyed Gaussian generation. It exposes two functions in [`src/zigfa/elementwise.py`](src/zigfa/elementwise.py):
+The elementwise family implements linear combination and bit-exact CPU and GPU keyed Gaussian generation. It exposes two functions in [`python/zigfa/elementwise.py`](python/zigfa/elementwise.py):
 
 - `axpby`
 - `randn`
@@ -203,7 +203,7 @@ You can invoke [`build.zig`](build.zig) directly without Python packaging. The b
 | Step | Action |
 | --- | --- |
 | `all` | Build all kernels, `libzigfa.so`, and generated Python output allocators. |
-| `host` | Build `libzigfa.so` and generate `src/zigfa/_output_allocators.py`. |
+| `host` | Build `libzigfa.so` and generate `python/zigfa/_output_allocators.py`. |
 | `attn` | Build only the FlashAttention kernels and manifests. |
 | `ops` | Build only the GEMM, MoE, normalization, quantization, GLU, convolution, and elementwise kernels. |
 | `test-host` | Run CPU layout, multi-architecture workspace bound, negative compile-error, and TUI unit tests without a GPU. |
@@ -229,7 +229,7 @@ zig build test-torch -Dfilter=gemm
 
 ## Target architectures
 
-When you omit `-Dsm`, [`build.zig`](build.zig) and [`zig/configs/device_module.zig`](zig/configs/device_module.zig) assemble default cubins for the following module groups (`test`, `test-torch`, and `bench` auto-target the local GPU SM when `-Dsm` is omitted):
+When you omit `-Dsm`, [`build.zig`](build.zig) and [`src/configs/device_module.zig`](src/configs/device_module.zig) assemble default cubins for the following module groups (`test`, `test-torch`, and `bench` auto-target the local GPU SM when `-Dsm` is omitted):
 
 | Module group | Modules | Default targets |
 | --- | --- | --- |

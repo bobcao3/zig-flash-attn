@@ -275,14 +275,14 @@ pub const AttnKernelKind = enum(u8) {
 const dm = @import("../device_module.zig");
 const fields = @import("fields.zig");
 pub const Instance = struct { source: Source, head_dim: u32, variant_index: u16, variant_name: []const u8, launch: Launch };
-const attn = dm.DeviceImport{ .name = "attn", .path = "zig/attn/root.zig", .imports = &[_]dm.DeviceImport{ dm.hw, dm.async_hw } };
+const attn = dm.DeviceImport{ .name = "attn", .path = "src/attn/root.zig", .imports = &[_]dm.DeviceImport{ dm.hw, dm.async_hw } };
 fn device(comptime source: Source) dm.DeviceImport {
-    const pkg = dm.DeviceImport{ .name = "kernels", .path = "zig/kernels/attn/" ++ @tagName(source.family()) ++ "/root.zig", .imports = &[_]dm.DeviceImport{ dm.hw, dm.async_hw, attn } ++ switch (source.family()) {
+    const pkg = dm.DeviceImport{ .name = "kernels", .path = "src/kernels/attn/" ++ @tagName(source.family()) ++ "/root.zig", .imports = &[_]dm.DeviceImport{ dm.hw, dm.async_hw, attn } ++ switch (source.family()) {
         .mma_sync => .{},
         .wgmma => .{dm.wgmma},
         .tcgen05 => .{dm.tcgen05},
     } };
-    return .{ .name = "attention", .path = "zig/kernels/attn/body.zig", .imports = &.{ pkg, attn } };
+    return .{ .name = "attention", .path = "src/kernels/attn/body.zig", .imports = &.{ pkg, attn } };
 }
 pub fn Key(comptime inst: Instance, comptime role: AttnKernelKind) type {
     return struct {
