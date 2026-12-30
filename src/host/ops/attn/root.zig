@@ -129,11 +129,50 @@ pub fn validateWindowSizes(dev_id: i32, dl: *const host.DLTensor, num_seq: u64) 
     }
 }
 
-pub fn requireTmaAligned(dl: *const host.DLTensor, non_empty: bool) !void {
+/// Computes and validates the 3 TMA BF16 global byte strides `{ sh_bytes, ss_bytes, sb_bytes }`
+/// for a 3D varlen (`[S, H, D]`) or 4D dense (`[B, S, H, D]`) attention tensor.
+/// Active axes (`dim > 1`) must convert to 16-byte-aligned byte strides within the TMA 40-bit limit;
+/// inactive singleton axes (`dim <= 1` or varlen batch) normalize to `d * 2` bytes without overflowing.
+pub fn attnTmaStridesBytes(dl: *const host.DLTensor, varlen: bool) ![3]u64 {
+    const expected_ndim: i32 = if (varlen) 3 else 4;
+    if (dl.ndim != expected_ndim) return error.InvalidRank;
+    const b: u64 = if (varlen) 1 else try dl.checkedDim(0);
+    const s: u64 = if (varlen) try dl.checkedDim(0) else try dl.checkedDim(1);
+    const h: u64 = if (varlen) try dl.checkedDim(1) else try dl.checkedDim(2);
+    const d: u64 = if (varlen) try dl.checkedDim(2) else try dl.checkedDim(3);
+    const max_stride = host.tma.max_global_stride_bytes;
+    const d_bytes = std.math.mul(u64, d, 2) catch return error.InvalidStride;
+    if (d_bytes == 0 or d_bytes % 16 != 0 or d_bytes > max_stride) return error.InvalidStride;
+
+    const st_h = try dl.checkedStride(if (varlen) 1 else 2);
+    const st_s = try dl.checkedStride(if (varlen) 0 else 1);
+    const st_b = if (varlen) @as(u64, 0) else try dl.checkedStride(0);
+
+    const sh_bytes: u64 = if (h > 1) blk: {
+        const v = std.math.mul(u64, st_h, 2) catch return error.InvalidStride;
+        if (v % 16 != 0 or v > max_stride) return error.InvalidStride;
+        break :blk v;
+    } else d_bytes;
+    const ss_bytes: u64 = if (s > 1) blk: {
+        const v = std.math.mul(u64, st_s, 2) catch return error.InvalidStride;
+        if (v % 16 != 0 or v > max_stride) return error.InvalidStride;
+        break :blk v;
+    } else d_bytes;
+    const sb_bytes: u64 = if (!varlen and b > 1) blk: {
+        const v = std.math.mul(u64, st_b, 2) catch return error.InvalidStride;
+        if (v % 16 != 0 or v > max_stride) return error.InvalidStride;
+        break :blk v;
+    } else d_bytes;
+
+    return .{ sh_bytes, ss_bytes, sb_bytes };
+}
+
+pub fn requireTmaAligned(dl: *const host.DLTensor, varlen: bool, non_empty: bool) !void {
     if (!non_empty) return;
     if (dl.data == null) return error.NullPointer;
     const a = try dl.checkedAddr();
     if (!dt.isAligned(a, 16)) return error.AlignmentRequired;
+    _ = try attnTmaStridesBytes(dl, varlen);
 }
 
 pub fn tensorStrides3(dl: *const host.DLTensor, varlen: bool) Strides3 {
@@ -167,23 +206,20 @@ pub fn encodeAttnMap(
     box_rows: u32,
     swizzle_bytes: u32,
 ) !kernel_abi.TensorMap {
-    const b: u64 = if (varlen) 1 else dl.dim(0);
-    const s: u64 = if (varlen) dl.dim(0) else dl.dim(1);
-    const h: u64 = if (varlen) dl.dim(1) else dl.dim(2);
-    const d: u64 = if (varlen) dl.dim(2) else dl.dim(3);
-    const st = tensorStrides3(dl, varlen);
-    const sh: u64 = if (h > 1) st.h else d;
-    const ss: u64 = if (s > 1) st.r else h * sh;
-    const sb: u64 = if (varlen or b <= 1) s * ss else st.b;
+    const b: u64 = if (varlen) 1 else try dl.checkedDim(0);
+    const s: u64 = if (varlen) try dl.checkedDim(0) else try dl.checkedDim(1);
+    const h: u64 = if (varlen) try dl.checkedDim(1) else try dl.checkedDim(2);
+    const d: u64 = if (varlen) try dl.checkedDim(2) else try dl.checkedDim(3);
+    const strides_bytes = try attnTmaStridesBytes(dl, varlen);
     return ctx.encodeTmaAttn4D(
-        dl.addr(),
+        try dl.checkedAddr(),
         b,
         s,
         h,
         d,
-        sb,
-        ss,
-        sh,
+        strides_bytes[2] / 2,
+        strides_bytes[1] / 2,
+        strides_bytes[0] / 2,
         box_cols,
         box_heads,
         box_rows,

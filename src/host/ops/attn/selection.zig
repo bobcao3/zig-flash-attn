@@ -156,6 +156,11 @@ fn varlenBlocksU64(rows: u64, batch: u64, blk: u64) !u64 {
     return (try checkedAddU64(rows, pad)) / blk;
 }
 
+pub fn checkedVarlenBlocks(rows: u32, batch: u32, blk: u32) !u32 {
+    const blocks = try varlenBlocksU64(rows, batch, blk);
+    return dt.toGridDim(blocks);
+}
+
 pub fn varlenBlocks(rows: u32, batch: u32, blk: u32) u32 {
     if (rows == 0 or blk == 0) return 0;
     const num: u64 = @as(u64, rows) + @as(u64, batch) * (blk - 1);
@@ -911,9 +916,13 @@ pub fn computeBwdWorkspace(
     var dkv_or_dk_fix_off: u64 = 0;
     var dk_states_off: u64 = 0;
     if (use_dkv_accum) {
+        _ = std.math.cast(u32, dk_half_elems / 2) orelse return error.ShapeOverflow;
         dkv_or_dk_fix_off = cursor;
         cursor = try checkedAlignUpU64(try checkedAddU64(cursor, dk_accum_bytes), workspace_align);
     } else if (use_dk_fix) {
+        _ = std.math.cast(u32, accum_rows_k) orelse return error.ShapeOverflow;
+        _ = std.math.cast(u32, kv_rows) orelse return error.ShapeOverflow;
+        _ = std.math.cast(u32, state_chunks) orelse return error.ShapeOverflow;
         dkv_or_dk_fix_off = cursor;
         dk_states_off = try checkedAddU64(dkv_or_dk_fix_off, dk_half_bytes);
         cursor = try checkedAlignUpU64(try checkedAddU64(dk_states_off, state_bytes), workspace_align);
@@ -1064,6 +1073,9 @@ pub fn computeInterSeqBwdWorkspace(
     const kv_rows: u64 = try checkedMulU64(num_head_kv, accum_rows_k);
     const dk_half_elems: u64 = try checkedMulU64(kv_rows, head_dim);
     const state_chunks: u64 = try dkStateChunks(kv_rows, head_dim);
+    _ = std.math.cast(u32, accum_rows_k) orelse return error.ShapeOverflow;
+    _ = std.math.cast(u32, kv_rows) orelse return error.ShapeOverflow;
+    _ = std.math.cast(u32, state_chunks) orelse return error.ShapeOverflow;
 
     const lse_bytes: u64 = try checkedMulU64(lse_elems, 4);
     const pivot_bytes: u64 = try checkedMulU64(pivot_stride, 4);

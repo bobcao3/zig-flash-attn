@@ -313,11 +313,11 @@ pub const attn_fwd = struct {
         const selected = try select(dev, .{ .facts = facts, .window = window, .budget = ws_budget });
         const entry = dt.attn_modules[selected.mod_idx];
         if (entry.source != .flash_fwd_sm80) {
-            try requireTmaAligned(q_dl, true);
-            try requireTmaAligned(k_dl, row_k > 0);
-            try requireTmaAligned(v_dl, row_k > 0);
+            try requireTmaAligned(q_dl, varlen, true);
+            try requireTmaAligned(k_dl, varlen, row_k > 0);
+            try requireTmaAligned(v_dl, varlen, row_k > 0);
             if (entry.source == .flash_fwd_sm100) {
-                try requireTmaAligned(o_dl, true);
+                try requireTmaAligned(o_dl, varlen, true);
             }
         }
         return .{

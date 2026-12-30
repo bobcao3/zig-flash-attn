@@ -298,10 +298,11 @@ fn GluProjection(comptime views: bool) type {
                 .views_flag = views,
                 .budget = ws_slice.bytes,
             });
+            const w1_rows_u32 = try dt.toU32(w1_rows);
+            const up_scale_opt: ?host.Tensor = if (views) p.up_scale else null;
             if (choice.sm89_plan) |sp| {
                 if (sp.scaling == .mxfp8) {
-                    if (!p.a_scale.dl.isContiguous() or !p.w1_scale.dl.isContiguous()) return error.ExpectedContiguous;
-                    if (views and !p.up_scale.dl.isContiguous()) return error.ExpectedContiguous;
+                    try @import("root.zig").validatePackedScaleLayout(.mxfp8, false, p.a_scale.dl, p.w1_scale.dl, up_scale_opt, m, w1_rows_u32, k);
                 }
                 const block = sp.scaling.isBlock128();
                 const atom = block and isScale4DAtom(p.a_scale);
@@ -309,10 +310,19 @@ fn GluProjection(comptime views: bool) type {
                 _ = try checkedScaleRowsCols(p.w1_scale, k, block, false);
                 if (views) _ = try checkedScaleRowsCols(p.up_scale, k, block, false);
                 if (!views and b_stride != k) return error.InvalidStride;
+            } else if (choice.mm_plan != null and choice.mm_plan.?.sm89_plan != null) {
+                const sp = choice.mm_plan.?.sm89_plan.?;
+                if (sp.scaling == .mxfp8) {
+                    try @import("root.zig").validatePackedScaleLayout(.mxfp8, false, p.a_scale.dl, p.w1_scale.dl, up_scale_opt, m, w1_rows_u32, k);
+                }
+                const block = sp.scaling.isBlock128();
+                const atom = block and isScale4DAtom(p.a_scale);
+                _ = try checkedScaleRowsCols(p.a_scale, k, block, atom);
+                _ = try checkedScaleRowsCols(p.w1_scale, k, block, false);
+                if (views) _ = try checkedScaleRowsCols(p.up_scale, k, block, false);
             } else {
-                // Non-SM89 fused/composed paths take packed scales without explicit stride parameters.
-                if (!p.a_scale.dl.isContiguous() or !p.w1_scale.dl.isContiguous()) return error.ExpectedContiguous;
-                if (views and !p.up_scale.dl.isContiguous()) return error.ExpectedContiguous;
+                // Non-SM89 fused/composed paths take packed scales with fixed K pitch and no stride parameters.
+                try @import("root.zig").validatePackedScaleLayout(p.format, false, p.a_scale.dl, p.w1_scale.dl, up_scale_opt, m, w1_rows_u32, k);
             }
             if (choice.mm_plan) |mm| {
                 const b_align = requiredBScaleAlign(mm);
@@ -336,7 +346,7 @@ fn GluProjection(comptime views: bool) type {
                     ka.pointerAlign(configs.gemm.Sm120Glu(.mxfp8), "codes"),
                 .sm89_qkv, .sm100_qkv, .sm120_qkv => unreachable,
             };
-            if (!dt.isAligned(p.h_out.dl.addr(), h_out_align)) return error.AlignmentRequired;
+            if (!dt.isAligned(try p.h_out.dl.checkedAddr(), h_out_align)) return error.AlignmentRequired;
             const h_scale_align: u64 = switch (choice.kernel) {
                 .composed => switch (p.format) {
                     .mxfp8, .fp8_block128_e8m0 => ka.pointerAlign(configs.activations.GluBlock(u8), "scales"),
@@ -346,7 +356,7 @@ fn GluProjection(comptime views: bool) type {
                 .sm100_glu => ka.pointerAlign(configs.gemm.Sm100Glu, "h_scales"),
                 else => if (p.format == .fp8_rowwise or p.format == .fp8_block128_f32) @alignOf(f32) else 1,
             };
-            if (!dt.isAligned(p.h_scale_out.dl.addr(), h_scale_align)) return error.AlignmentRequired;
+            if (!dt.isAligned(try p.h_scale_out.dl.checkedAddr(), h_scale_align)) return error.AlignmentRequired;
             if (p.z_out) |zo| {
                 if (!zo.dl.isCuda()) return error.ExpectedCudaTensor;
                 if (zo.dl.device.device_id != dev_id) return error.DeviceMismatch;
@@ -359,7 +369,7 @@ fn GluProjection(comptime views: bool) type {
                     .composed => 16,
                     .sm89_qkv, .sm100_qkv, .sm120_qkv => unreachable,
                 };
-                if (!dt.isAligned(zo.dl.addr(), z_align)) return error.AlignmentRequired;
+                if (!dt.isAligned(try zo.dl.checkedAddr(), z_align)) return error.AlignmentRequired;
             }
             const ws = try requireWorkspaceSlice(ws_slice, choice.total_workspace_bytes);
             return .{

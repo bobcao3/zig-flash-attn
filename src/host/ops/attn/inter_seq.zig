@@ -372,6 +372,7 @@ pub const inter_seq_attn_fwd = struct {
         wr: i32,
         dev: dt.DeviceInfo,
         choice: selection.InterSeqFwdChoice,
+        ws: selection.InterSeqFwdWorkspaceLayout,
     };
     pub fn plan(env: host.PlanEnv, p: Params) !?Exec {
         const q_dl = p.q.dl;
@@ -411,11 +412,12 @@ pub const inter_seq_attn_fwd = struct {
         const wr = std.math.cast(i32, p.window_right) orelse return error.InvalidShape;
 
         const dev = env.dev;
-        const choice = (try select(dev, .{ .num_seq = num_seq, .tq = total_q, .tk = total_k, .hq = num_head_q, .hkv = num_head_kv, .d = head_dim, .budget = env.workspace.bytes })).choice;
+        const selected = try select(dev, .{ .num_seq = num_seq, .tq = total_q, .tk = total_k, .hq = num_head_q, .hkv = num_head_kv, .d = head_dim, .budget = env.workspace.bytes });
+        const choice = selected.choice;
         if (choice.persistent and dt.attn_modules[choice.mod_idx].source != .flash_fwd_persistent_sm80) {
-            try requireTmaAligned(q_dl, true);
-            try requireTmaAligned(k_dl, total_k > 0);
-            try requireTmaAligned(v_dl, total_k > 0);
+            try requireTmaAligned(q_dl, true, true);
+            try requireTmaAligned(k_dl, true, total_k > 0);
+            try requireTmaAligned(v_dl, true, total_k > 0);
         }
         return .{
             .q_dl = q_dl,
@@ -434,6 +436,7 @@ pub const inter_seq_attn_fwd = struct {
             .wr = wr,
             .dev = dev,
             .choice = choice,
+            .ws = selected.ws,
         };
     }
     pub fn run(ctx: host.Context, p: Params, exec: Exec) !void {
@@ -935,17 +938,28 @@ pub const inter_seq_attn_bwd = struct {
         const ws = selected.ws;
         if (env.workspace.bytes < ws.total_bytes) return error.WorkspaceTooSmall;
         if (ws.total_bytes > 0 and env.workspace.ptr == 0) return error.NullPointer;
+        const cluster_ctas: u32 = @max(info.cluster_ctas, 1);
+        const key_block: u32 = cluster_ctas * info.block_n;
+        const num_n_blocks: u32 = if (ws.has_sched_meta)
+            ws.sched_meta_entries
+        else
+            try selection.checkedVarlenBlocks(total_k, num_seq, key_block);
+        _ = try dt.toGridDim(@as(u64, cluster_ctas) * num_n_blocks);
+        if (total_q > 0 and !ws.has_sched_meta) {
+            _ = try selection.checkedVarlenBlocks(total_q, num_seq, 32);
+            _ = try selection.checkedVarlenBlocks(total_q, num_seq, @max(info.dq_block_m, info.block_m));
+        }
         if (entry.source != .flash_bwd_sm80) {
             if (ws.total_bytes > 0 and !dt.isAligned(env.workspace.ptr, 16)) {
                 return error.AlignmentRequired;
             }
-            try requireTmaAligned(q_dl, total_q > 0);
-            try requireTmaAligned(do_dl, total_q > 0);
-            try requireTmaAligned(k_dl, total_k > 0);
-            try requireTmaAligned(v_dl, total_k > 0);
+            try requireTmaAligned(q_dl, true, total_q > 0);
+            try requireTmaAligned(do_dl, true, total_q > 0);
+            try requireTmaAligned(k_dl, true, total_k > 0);
+            try requireTmaAligned(v_dl, true, total_k > 0);
             if (info.dkv_box_rows != 0) {
-                try requireTmaAligned(dk_dl, total_k > 0);
-                try requireTmaAligned(dv_dl, total_k > 0);
+                try requireTmaAligned(dk_dl, true, total_k > 0);
+                try requireTmaAligned(dv_dl, true, total_k > 0);
             }
         }
         return .{

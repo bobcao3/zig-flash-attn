@@ -135,6 +135,71 @@ pub fn validateRuntimeScale(dev_id: i32, dl: *const host.DLTensor) !void {
     }
 }
 
+/// Validates packed scale contiguity and kernel-required padded K pitch for kernels
+/// whose ABI carries no explicit scale stride parameters (SM90, SM100, SM120, and
+/// SM89 MXFP8 / low-rank paths).
+pub fn validatePackedScaleLayout(
+    recipe: selection.Fp8Format,
+    transpose_a: bool,
+    a_scale: *const host.DLTensor,
+    b_scale: *const host.DLTensor,
+    up_scale: ?host.Tensor,
+    m: u32,
+    padded_n: u32,
+    k: u32,
+) !void {
+    if (!a_scale.isContiguous() or !b_scale.isContiguous()) return error.ExpectedContiguous;
+    if (up_scale) |us| if (!us.dl.isContiguous()) return error.ExpectedContiguous;
+    switch (recipe) {
+        .fp8_rowwise => {},
+        .fp8_block128_f32, .fp8_block128_e8m0 => {
+            const m_atoms: u64 = dt.ceilDiv(m, 128);
+            const k_atoms: u64 = dt.ceilDiv(k, 512);
+            const n_blocks: u64 = dt.ceilDiv(padded_n, 128);
+            const k_pitch: u64 = 4 * k_atoms;
+            if (a_scale.ndim != 4 or (try a_scale.checkedDim(2)) != 32 or (try a_scale.checkedDim(3)) != 16) {
+                return error.InvalidScaleShape;
+            }
+            const a_d0 = try a_scale.checkedDim(0);
+            const a_d1 = try a_scale.checkedDim(1);
+            if (a_d0 < m_atoms or (if (m_atoms > 1) a_d1 != k_atoms else a_d1 < k_atoms)) {
+                return error.InvalidScaleShape;
+            }
+            if (b_scale.ndim != 2 or (try b_scale.checkedDim(0)) < n_blocks or (try b_scale.checkedDim(1)) != k_pitch) {
+                return error.InvalidScaleShape;
+            }
+            if (up_scale) |us| {
+                if (us.dl.ndim != 2 or (try us.dl.checkedDim(0)) < n_blocks or (try us.dl.checkedDim(1)) != k_pitch) {
+                    return error.InvalidScaleShape;
+                }
+            }
+        },
+        .mxfp8 => {
+            const m_atoms: u64 = dt.ceilDiv(m, 128);
+            const n_atoms: u64 = dt.ceilDiv(padded_n, 128);
+            const k_atoms: u64 = dt.ceilDiv(k, 128);
+            const exp_a0: u64 = if (transpose_a) k_atoms else m_atoms;
+            const exp_a1: u64 = if (transpose_a) m_atoms else k_atoms;
+            const exp_b0: u64 = if (transpose_a) k_atoms else n_atoms;
+            const exp_b1: u64 = if (transpose_a) n_atoms else k_atoms;
+            if (a_scale.ndim != 4 or (try a_scale.checkedDim(2)) != 32 or (try a_scale.checkedDim(3)) != 16) return error.InvalidScaleShape;
+            if (b_scale.ndim != 4 or (try b_scale.checkedDim(2)) != 32 or (try b_scale.checkedDim(3)) != 16) return error.InvalidScaleShape;
+            if ((try a_scale.checkedDim(0)) < exp_a0 or (if (exp_a0 > 1) (try a_scale.checkedDim(1)) != exp_a1 else (try a_scale.checkedDim(1)) < exp_a1)) {
+                return error.InvalidScaleShape;
+            }
+            if ((try b_scale.checkedDim(0)) < exp_b0 or (if (exp_b0 > 1) (try b_scale.checkedDim(1)) != exp_b1 else (try b_scale.checkedDim(1)) < exp_b1)) {
+                return error.InvalidScaleShape;
+            }
+            if (up_scale) |us| {
+                if (us.dl.ndim != 4 or (try us.dl.checkedDim(2)) != 32 or (try us.dl.checkedDim(3)) != 16) return error.InvalidScaleShape;
+                if ((try us.dl.checkedDim(0)) < exp_b0 or (if (exp_b0 > 1) (try us.dl.checkedDim(1)) != exp_b1 else (try us.dl.checkedDim(1)) < exp_b1)) {
+                    return error.InvalidScaleShape;
+                }
+            }
+        },
+    }
+}
+
 pub fn requiredBiasAlign(choice: selection.GemmFp8Plan) u64 {
     if (choice.sm89_plan) |sp| {
         if (sp.low_rank_kernel != null) return kernel_abi.pointerAlign(configs.gemm.Sm89LowRank, "bias");

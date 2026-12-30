@@ -393,17 +393,30 @@ pub const attn_bwd = struct {
         const ws = selected.ws;
         if (ws_bytes < ws.total_bytes) return error.WorkspaceTooSmall;
         if (ws.total_bytes > 0 and env.workspace.ptr == 0) return error.NullPointer;
+        const cluster_ctas: u32 = @max(info.cluster_ctas, 1);
+        const key_block: u32 = cluster_ctas * info.block_n;
+        const num_n_blocks: u32 = if (ws.has_sched_meta)
+            ws.sched_meta_entries
+        else if (varlen)
+            try selection.checkedVarlenBlocks(row_k, batch, key_block)
+        else
+            dt.ceilDiv(row_k, key_block);
+        _ = try dt.toGridDim(@as(u64, cluster_ctas) * num_n_blocks);
+        if (row_q > 0 and varlen and !ws.has_sched_meta) {
+            _ = try selection.checkedVarlenBlocks(row_q, batch, 32);
+            _ = try selection.checkedVarlenBlocks(row_q, batch, @max(info.dq_block_m, info.block_m));
+        }
         if (entry.source != .flash_bwd_sm80) {
             if (info.bulk_reduce != 0 and ws.total_bytes > 0 and !dt.isAligned(env.workspace.ptr, 16)) {
                 return error.AlignmentRequired;
             }
-            try requireTmaAligned(q_dl, row_q > 0);
-            try requireTmaAligned(do_dl, row_q > 0);
-            try requireTmaAligned(k_dl, row_k > 0);
-            try requireTmaAligned(v_dl, row_k > 0);
+            try requireTmaAligned(q_dl, varlen, row_q > 0);
+            try requireTmaAligned(do_dl, varlen, row_q > 0);
+            try requireTmaAligned(k_dl, varlen, row_k > 0);
+            try requireTmaAligned(v_dl, varlen, row_k > 0);
             if (info.dkv_box_rows != 0) {
-                try requireTmaAligned(dk_dl, row_k > 0);
-                try requireTmaAligned(dv_dl, row_k > 0);
+                try requireTmaAligned(dk_dl, varlen, row_k > 0);
+                try requireTmaAligned(dv_dl, varlen, row_k > 0);
             }
         }
         return .{

@@ -280,8 +280,7 @@ pub const gemm_fp8 = struct {
         const res_stride: u32 = if (p.residual) |r| try checkedFlattenedRowStride(r.dl) else 0;
         if (choice.sm89_plan) |sp| {
             if (sp.scaling == .mxfp8 or sp.low_rank_kernel != null) {
-                if (!p.a_scale.dl.isContiguous() or !p.b_scale.dl.isContiguous()) return error.ExpectedContiguous;
-                if (p.up_scale) |us| if (!us.dl.isContiguous()) return error.ExpectedContiguous;
+                try @import("root.zig").validatePackedScaleLayout(.mxfp8, false, p.a_scale.dl, p.b_scale.dl, p.up_scale, m, padded_n, k);
             }
             const block = sp.scaling.isBlock128();
             const atom = block and isScale4DAtom(p.a_scale);
@@ -293,9 +292,8 @@ pub const gemm_fp8 = struct {
                 if (m > 1 and (res_stride < n or (!r.dl.isF32() and res_stride % 8 != 0))) return error.InvalidStride;
             }
         } else {
-            // Non-SM89 FP8/MXFP8 kernels take packed scales without explicit stride parameters.
-            if (!p.a_scale.dl.isContiguous() or !p.b_scale.dl.isContiguous()) return error.ExpectedContiguous;
-            if (p.up_scale) |us| if (!us.dl.isContiguous()) return error.ExpectedContiguous;
+            // Non-SM89 FP8/MXFP8 kernels take packed scales with fixed K pitch and no stride parameters.
+            try @import("root.zig").validatePackedScaleLayout(choice.recipe, choice.transpose_a, p.a_scale.dl, p.b_scale.dl, p.up_scale, m, padded_n, k);
             try selection.validateStrides(choice, n, out_row_stride, res_stride);
         }
         return .{

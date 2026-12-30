@@ -262,6 +262,7 @@ pub const gemm_mxfp8 = struct {
         }
         const ws = try requireWorkspaceSlice(ws_slice, choice.total_workspace_bytes);
         const res_stride: u32 = if (p.residual) |r| try checkedFlattenedRowStride(r.dl) else 0;
+        try @import("root.zig").validatePackedScaleLayout(.mxfp8, p.transpose_a, p.a_scale.dl, p.b_scale.dl, null, m, padded_n, k);
         if (choice.sm89_plan != null) {
             _ = try checkedScaleRowsCols(p.a_scale, k, false, false);
             _ = try checkedScaleRowsCols(p.b_scale, k, false, false);

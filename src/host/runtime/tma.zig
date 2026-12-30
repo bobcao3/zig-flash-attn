@@ -27,6 +27,9 @@ pub const Constants = struct {
     // CUtensorMapFloatOOBfill
     pub const OOB_FILL_NONE: i32 = 0;
 
+    /// Hardware TMA global stride limit (`cuTensorMapEncodeTiled`: 40-bit byte stride, 16-byte aligned).
+    pub const max_global_stride_bytes: u64 = (@as(u64, 1) << 40) - 16;
+
     pub fn swizzleFromBytes(bytes: u32) i32 {
         std.debug.assert(bytes == 0 or bytes == 32 or bytes == 64 or bytes == 128);
         return switch (bytes) {
@@ -131,8 +134,18 @@ pub fn encodeAttn4D(
     box_rows: u32,
     swizzle_bytes: u32,
 ) !CUtensorMap {
+    const sh_bytes = std.math.mul(u64, sh_elems, 2) catch return error.InvalidStride;
+    const ss_bytes = std.math.mul(u64, ss_elems, 2) catch return error.InvalidStride;
+    const sb_bytes = std.math.mul(u64, sb_elems, 2) catch return error.InvalidStride;
+    if (sh_bytes % 16 != 0 or ss_bytes % 16 != 0 or sb_bytes % 16 != 0 or
+        sh_bytes > Constants.max_global_stride_bytes or
+        ss_bytes > Constants.max_global_stride_bytes or
+        sb_bytes > Constants.max_global_stride_bytes)
+    {
+        return error.InvalidStride;
+    }
     const gdim = [4]u64{ d, h, s, b };
-    const gstr = [3]u64{ sh_elems * 2, ss_elems * 2, sb_elems * 2 };
+    const gstr = [3]u64{ sh_bytes, ss_bytes, sb_bytes };
     const bdim = [4]u32{ box_cols, box_heads, box_rows, 1 };
     return encodeTiled(Constants.DATA_TYPE_BFLOAT16, 4, global_addr, &gdim, &gstr, &bdim, Constants.swizzleFromBytes(swizzle_bytes));
 }
