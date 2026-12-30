@@ -409,6 +409,42 @@ test "bind.tvmFfi and abiWorkCounts reject malformed arguments, trailing stream 
             try std.testing.expectEqualStrings("InvalidRank", std.mem.span(bind.lastError()));
             try std.testing.expectEqual(sentinel_work, work);
         }
+
+        // Inter-sequence operators reject malformed ranks in abiWorkCounts without clobbering out_work.
+        const InterSeqMetaBind = bind.BindOp("zfa", "prepare_inter_seq_meta", host.ops.attn.prepare_inter_seq_meta);
+        const InterSeqFwdBindWc = bind.BindOp("zfa", "inter_seq_attn_fwd", host.ops.attn.inter_seq_attn_fwd);
+        const InterSeqBwdBindWc = bind.BindOp("zfa", "inter_seq_attn_bwd", host.ops.attn.inter_seq_attn_bwd);
+        const bad_is_meta = [_]bind.TVMFFIAny{
+            dl_any.ptr(&cu2d_dl), dl_any.ptr(&i32_dl), dl_any.ptr(&cu2d_dl),
+            dl_any.ptr(&cu2d_dl), dl_any.ptr(&i32_dl), dl_any.ptr(&i32_dl),
+        };
+        work = sentinel_work;
+        try std.testing.expectEqual(@as(c_int, -1), InterSeqMetaBind.abiWorkCounts(&bad_is_meta, bad_is_meta.len, &work));
+        try std.testing.expectEqualStrings("InvalidRank", std.mem.span(bind.lastError()));
+        try std.testing.expectEqual(sentinel_work, work);
+
+        const bad_is_fwd = [_]bind.TVMFFIAny{
+            dl_any.ptr(&r3_dl),   dl_any.ptr(&r3_dl),  dl_any.ptr(&r3_dl),  dl_any.ptr(&i32_dl),
+            dl_any.ptr(&i32_dl),  dl_any.ptr(&i32_dl), dl_any.ptr(&i32_dl), dl_any.none(),
+            dl_any.flt(0.125),    dl_any.int(-1),      dl_any.int(-1),      dl_any.ptr(&r3_dl),
+            dl_any.ptr(&lse2_dl), dl_any.ptr(&r1_dl),
+        };
+        work = sentinel_work;
+        try std.testing.expectEqual(@as(c_int, -1), InterSeqFwdBindWc.abiWorkCounts(&bad_is_fwd, bad_is_fwd.len, &work));
+        try std.testing.expectEqualStrings("InvalidRank", std.mem.span(bind.lastError()));
+        try std.testing.expectEqual(sentinel_work, work);
+
+        const bad_is_bwd = [_]bind.TVMFFIAny{
+            dl_any.ptr(&r3_dl),  dl_any.ptr(&r3_dl),   dl_any.ptr(&r3_dl),  dl_any.ptr(&r3_dl),
+            dl_any.ptr(&r3_dl),  dl_any.ptr(&lse2_dl), dl_any.ptr(&i32_dl), dl_any.ptr(&i32_dl),
+            dl_any.ptr(&i32_dl), dl_any.ptr(&i32_dl),  dl_any.none(),       dl_any.flt(0.125),
+            dl_any.int(-1),      dl_any.int(-1),       dl_any.ptr(&r3_dl),  dl_any.ptr(&r3_dl),
+            dl_any.ptr(&r3_dl),  dl_any.ptr(&r1_dl),
+        };
+        work = sentinel_work;
+        try std.testing.expectEqual(@as(c_int, -1), InterSeqBwdBindWc.abiWorkCounts(&bad_is_bwd, bad_is_bwd.len, &work));
+        try std.testing.expectEqualStrings("InvalidRank", std.mem.span(bind.lastError()));
+        try std.testing.expectEqual(sentinel_work, work);
     }
 
     // Wrong arg counts (N - 1 and N + 2) -> InvalidArgCount.
@@ -1406,18 +1442,6 @@ test "all registered ops validate and plan cleanly on canonical cases and reject
                             exec.selected.ws.total_bytes
                         else if (comptime @hasField(ExecT, "ws") and @typeInfo(@FieldType(ExecT, "ws")) == .@"struct")
                             exec.ws.total_bytes
-                        else if (comptime ExecT == host.ops.attn.inter_seq_attn_fwd.Exec)
-                            (try host.ops.attn.selection.computeInterSeqFwdWorkspace(
-                                exec.dev,
-                                host.runtime.device_table.attn_modules[exec.choice.mod_idx].launch,
-                                exec.choice.persistent,
-                                exec.choice.packing,
-                                exec.num_seq,
-                                exec.total_q,
-                                exec.head_dim,
-                                exec.dev.sm_count,
-                                reduced_budget,
-                            )).total_bytes
                         else
                             @compileError("unhandled Exec workspace extraction for " ++ @typeName(ExecT));
                         try std.testing.expect(required_ws <= reduced_budget);
@@ -1621,6 +1645,31 @@ test "gemm_fp8.plan, attn_fwd.plan, and scale validation enforce alignment, TMA,
     try std.testing.expect((try host.ops.attn.attn_fwd.plan(attn_env, attn_pad_vec)) != null);
     try std.testing.expect((try host.ops.attn.attn_fwd.plan(attn_env80, attn_pad_vec)) != null);
 
+    // Misaligned LSE base address (byte_offset = 2) is rejected; singleton TMA stride normalization never overflows.
+    const lse_misaligned = makeDL(0x40000, .f32, &lse_sh, null, tl.kDLCUDA, 0, 2);
+    var attn_bad_lse = attn_ok_p;
+    attn_bad_lse.lse = .{ .dl = &lse_misaligned };
+    try std.testing.expectError(error.AlignmentRequired, host.ops.attn.attn_fwd.plan(attn_env, attn_bad_lse));
+
+    var sgl_sh = [_]i64{ 1, 2, 1, 128 };
+    var sgl_ovf_st = [_]i64{ 0, @as(i64, 1) << 62, 128, 1 };
+    var sgl_ok_st = [_]i64{ 0, 128, 1, 1 };
+    var sgl_lse_sh = [_]i64{ 1, 1, 2 };
+    const sgl_ovf_dl = makeDL(0x10000, .bf16, &sgl_sh, &sgl_ovf_st, tl.kDLCUDA, 0, 0);
+    const sgl_ok_dl = makeDL(0x10000, .bf16, &sgl_sh, &sgl_ok_st, tl.kDLCUDA, 0, 0);
+    const sgl_lse_dl = makeDL(0x40000, .f32, &sgl_lse_sh, null, tl.kDLCUDA, 0, 0);
+    try std.testing.expectError(error.InvalidStride, host.ops.attn.attnTmaStridesBytes(&sgl_ovf_dl, false));
+    try std.testing.expectEqual([3]u64{ 256, 256, 256 }, try host.ops.attn.attnTmaStridesBytes(&sgl_ok_dl, false));
+    var sgl_ovf_p = attn_ok_p;
+    sgl_ovf_p.q = .{ .dl = &sgl_ovf_dl };
+    sgl_ovf_p.k = .{ .dl = &sgl_ok_dl };
+    sgl_ovf_p.v = .{ .dl = &sgl_ok_dl };
+    sgl_ovf_p.out = .{ .dl = &sgl_ok_dl };
+    sgl_ovf_p.lse = .{ .dl = &sgl_lse_dl };
+    try std.testing.expectError(error.InvalidStride, host.ops.attn.attn_fwd.plan(attn_env, sgl_ovf_p));
+    sgl_ovf_p.q = .{ .dl = &sgl_ok_dl };
+    try std.testing.expect((try host.ops.attn.attn_fwd.plan(attn_env, sgl_ovf_p)) != null);
+
     // Near-maxInt(u64) workspace pointer with 1 byte never overflows alignment rounding.
     try std.testing.expectError(
         error.WorkspaceRequired,
@@ -1663,7 +1712,38 @@ test "gemm_fp8.plan, attn_fwd.plan, and scale validation enforce alignment, TMA,
     fp8_100_bcast.a_scale = .{ .dl = &sc_bcast };
     try std.testing.expectError(error.ExpectedContiguous, host.ops.gemm.gemm_fp8.plan(env100, fp8_100_bcast));
 
-    // QKV planning rejects dim > maxInt(u32) / 3 before multiplying 3 * dim.
+    // Packed block128 FP8 kernels on SM120 (f32) and SM100 (e8m0) require 4-element padded K pitch on b_scale:
+    // M=N=K=256 -> k_blocks=2, k_pitch=4 -> [2, 2] must reject while [2, 4] succeeds.
+    const dev120 = DeviceInfo.synthetic(120, 128);
+    const env120: host.runtime.context.PlanEnv = .{ .dev = dev120, .workspace = .{ .ptr = 0x50000, .bytes = 16 * 1024 * 1024 } };
+    var fp8_256x256_sh = [_]i64{ 256, 256 };
+    var sa_atom_sh = [_]i64{ 2, 1, 32, 16 };
+    var sb_short_sh = [_]i64{ 2, 2 };
+    var sb_pad_sh = [_]i64{ 2, 4 };
+    const fp8_256_mat = makeDL(0x10000, .fp8_e4m3, &fp8_256x256_sh, null, tl.kDLCUDA, 0, 0);
+    const sa_f32_atom = makeDL(0x40000, .f32, &sa_atom_sh, null, tl.kDLCUDA, 0, 0);
+    const sb_f32_short = makeDL(0x48000, .f32, &sb_short_sh, null, tl.kDLCUDA, 0, 0);
+    const sb_f32_pad = makeDL(0x48000, .f32, &sb_pad_sh, null, tl.kDLCUDA, 0, 0);
+    var sm120_b128 = fp8_100_base;
+    sm120_b128.a = .{ .dl = &fp8_256_mat };
+    sm120_b128.b = .{ .dl = &fp8_256_mat };
+    sm120_b128.a_scale = .{ .dl = &sa_f32_atom };
+    sm120_b128.b_scale = .{ .dl = &sb_f32_short };
+    try std.testing.expectError(error.InvalidScaleShape, host.ops.gemm.gemm_fp8.plan(env120, sm120_b128));
+    sm120_b128.b_scale = .{ .dl = &sb_f32_pad };
+    try std.testing.expect((try host.ops.gemm.gemm_fp8.plan(env120, sm120_b128)) != null);
+
+    const sa_e8m0_atom = makeDL(0x40000, .e8m0, &sa_atom_sh, null, tl.kDLCUDA, 0, 0);
+    const sb_e8m0_short = makeDL(0x48000, .e8m0, &sb_short_sh, null, tl.kDLCUDA, 0, 0);
+    const sb_e8m0_pad = makeDL(0x48000, .e8m0, &sb_pad_sh, null, tl.kDLCUDA, 0, 0);
+    var sm100_b128 = sm120_b128;
+    sm100_b128.a_scale = .{ .dl = &sa_e8m0_atom };
+    sm100_b128.b_scale = .{ .dl = &sb_e8m0_short };
+    try std.testing.expectError(error.InvalidScaleShape, host.ops.gemm.gemm_fp8.plan(env100, sm100_b128));
+    sm100_b128.b_scale = .{ .dl = &sb_e8m0_pad };
+    try std.testing.expect((try host.ops.gemm.gemm_fp8.plan(env100, sm100_b128)) != null);
+
+    // QKV planning rejects dim > maxInt(u32) / 3 before multiplying 3 * dim, and rejects mismatched b.dim(0) != 3 * dim.
     var qkv_a_sh = [_]i64{ 16, 128 };
     var qkv_b_sh = [_]i64{ 3 * (@as(i64, 1) << 31), 128 };
     var qkv_q_sh = [_]i64{ 16, @as(i64, 1) << 31 };
@@ -1688,6 +1768,27 @@ test "gemm_fp8.plan, attn_fwd.plan, and scale validation enforce alignment, TMA,
         .fast_accum = false,
         .q_out = .{ .dl = &qkv_q },
         .kv_out = .{ .dl = &qkv_kv },
+        .z_out = null,
+        .workspace = null,
+    }));
+    var qkv_b_bad_sh = [_]i64{ 256, 128 };
+    var qkv_q_ok_sh = [_]i64{ 16, 128 };
+    var qkv_kv_ok_sh = [_]i64{ 16, 256 };
+    const qkv_b_bad = makeDL(0x20000, .fp8_e4m3, &qkv_b_bad_sh, null, tl.kDLCUDA, 0, 0);
+    const qkv_q_ok = makeDL(0x30000, .bf16, &qkv_q_ok_sh, null, tl.kDLCUDA, 0, 0);
+    const qkv_kv_ok = makeDL(0x40000, .bf16, &qkv_kv_ok_sh, null, tl.kDLCUDA, 0, 0);
+    try std.testing.expectError(error.ShapeMismatch, host.ops.gemm.gemm_mxfp8_qk_rms_norm_rope.plan(env100, .{
+        .a = .{ .dl = &qkv_a },
+        .b = .{ .dl = &qkv_b_bad },
+        .a_scale = .{ .dl = &qkv_sc },
+        .b_scale = .{ .dl = &qkv_sc },
+        .qk_scales = .{ .dl = &qkv_rope },
+        .rope = .{ .dl = &qkv_rope },
+        .head_dim = 128,
+        .eps = 1e-6,
+        .fast_accum = false,
+        .q_out = .{ .dl = &qkv_q_ok },
+        .kv_out = .{ .dl = &qkv_kv_ok },
         .z_out = null,
         .workspace = null,
     }));
@@ -1943,6 +2044,90 @@ test "gemm_fp8.plan, attn_fwd.plan, and scale validation enforce alignment, TMA,
         .lse = .{ .dl = &lse2_empty_dl },
         .workspace = .{ .dl = &is_ws_dl },
     })) == null);
+    // One-sided empty inter-sequence: num_seq == 0 with empty Q but non-empty K rejects; empty bwd returns null.
+    try std.testing.expectError(error.InvalidBatch, host.ops.attn.inter_seq_attn_fwd.plan(is_env, .{
+        .q = .{ .dl = &q3_empty_dl },
+        .k = .{ .dl = &q3_dl },
+        .v = .{ .dl = &q3_dl },
+        .cu_seqlens_q = .{ .dl = &cu1_dl },
+        .cu_seqlens_k = .{ .dl = &cu1_dl },
+        .visibility_bits = .{ .dl = &vis0_dl },
+        .cu_visible_k = .{ .dl = &cu1_dl },
+        .window_sizes = null,
+        .softmax_scale = 0.088388,
+        .window_left = -1,
+        .window_right = -1,
+        .out = .{ .dl = &q3_empty_dl },
+        .lse = .{ .dl = &lse2_empty_dl },
+        .workspace = .{ .dl = &is_ws_dl },
+    }));
+    try std.testing.expect((try host.ops.attn.inter_seq_attn_bwd.plan(is_env, .{
+        .q = .{ .dl = &q3_empty_dl },
+        .k = .{ .dl = &q3_empty_dl },
+        .v = .{ .dl = &q3_empty_dl },
+        .out = .{ .dl = &q3_empty_dl },
+        .dout = .{ .dl = &q3_empty_dl },
+        .lse = .{ .dl = &lse2_empty_dl },
+        .cu_seqlens_q = .{ .dl = &cu1_dl },
+        .cu_seqlens_k = .{ .dl = &cu1_dl },
+        .visibility_bits_t = .{ .dl = &vis0_dl },
+        .cu_visible_q = .{ .dl = &cu1_dl },
+        .window_sizes = null,
+        .softmax_scale = 0.088388,
+        .window_left = -1,
+        .window_right = -1,
+        .dq = .{ .dl = &q3_empty_dl },
+        .dk = .{ .dl = &q3_empty_dl },
+        .dv = .{ .dl = &q3_empty_dl },
+        .workspace = .{ .dl = &is_ws_dl },
+    })) == null);
+    // Inter-sequence backward with total_k=2^27, hkv=8, d=128 exceeds u32 dk_state_chunks -> rejected during plan & workspace query.
+    var is_bwd_q1_sh = [_]i64{ 1, 8, 128 };
+    var is_bwd_kbig_sh = [_]i64{ 1 << 27, 8, 128 };
+    var is_bwd_lse1_sh = [_]i64{ 8, 1 };
+    const is_bwd_q1 = makeDL(0x10000, .bf16, &is_bwd_q1_sh, null, tl.kDLCUDA, 0, 0);
+    const is_bwd_kbig = makeDL(0x20000, .bf16, &is_bwd_kbig_sh, null, tl.kDLCUDA, 0, 0);
+    const is_bwd_lse1 = makeDL(0x40000, .f32, &is_bwd_lse1_sh, null, tl.kDLCUDA, 0, 0);
+    try std.testing.expectError(error.ShapeOverflow, host.ops.attn.inter_seq_attn_bwd.plan(
+        .{ .dev = dev89, .workspace = .{ .ptr = 0x100000, .bytes = std.math.maxInt(u64) } },
+        .{
+            .q = .{ .dl = &is_bwd_q1 },
+            .k = .{ .dl = &is_bwd_kbig },
+            .v = .{ .dl = &is_bwd_kbig },
+            .out = .{ .dl = &is_bwd_q1 },
+            .dout = .{ .dl = &is_bwd_q1 },
+            .lse = .{ .dl = &is_bwd_lse1 },
+            .cu_seqlens_q = .{ .dl = &cu2_dl },
+            .cu_seqlens_k = .{ .dl = &cu2_dl },
+            .visibility_bits_t = .{ .dl = &vis1_dl },
+            .cu_visible_q = .{ .dl = &cu2_dl },
+            .window_sizes = null,
+            .softmax_scale = 0.088388,
+            .window_left = -1,
+            .window_right = -1,
+            .dq = .{ .dl = &is_bwd_q1 },
+            .dk = .{ .dl = &is_bwd_kbig },
+            .dv = .{ .dl = &is_bwd_kbig },
+            .workspace = .{ .dl = &is_ws_dl },
+        },
+    ));
+    const InterSeqBwdBind = bind.BindOp("zfa", "inter_seq_attn_bwd", host.ops.attn.inter_seq_attn_bwd);
+    const ovf_is_bwd_flat = [_]i64{
+        @backingInt(tl.ElementType.bf16), 3, 1, 8, 128, // q
+        @backingInt(tl.ElementType.bf16), 3, 1 << 27, 8, 128, // k
+        @backingInt(tl.ElementType.bf16), 3, 1 << 27, 8, 128, // v
+        @backingInt(tl.ElementType.bf16), 3, 1, 8, 128, // out
+        @backingInt(tl.ElementType.bf16), 3, 1, 8, 128, // dout
+        @backingInt(tl.ElementType.f32), 2, 8, 1, // lse
+        @backingInt(tl.ElementType.i32), 1, 2, // cu_seqlens_q
+        @backingInt(tl.ElementType.i32), 1, 2, // cu_seqlens_k
+        @backingInt(tl.ElementType.i32), 2, 1, 1, // visibility_bits_t
+        @backingInt(tl.ElementType.i32), 1, 2, // cu_visible_q
+        0, 0, // window_sizes
+        -1, -1, // window_left, window_right
+        0, 0, 0, 0, // dq, dk, dv, workspace
+    };
+    try std.testing.expectEqual(std.math.maxInt(u64), InterSeqBwdBind.abiWorkspaceBytes(dev89, 0, &ovf_is_bwd_flat, ovf_is_bwd_flat.len));
 
     // Flat workspace queries reject u32-overflowing attention dims, i32-overflowing windows, exact-workspace u64/u32 overflows, and overflowing leading products.
     const AttnFwdBind = bind.BindOp("zfa", "attn_fwd", host.ops.attn.attn_fwd);
@@ -2116,14 +2301,22 @@ fn fuzzFlatWorkspaceArgs(_: void, smith: *std.testing.Smith) !void {
             words[i] = std.mem.readInt(i64, raw[i * 8 ..][0..8], .little);
         }
         const ptr: ?[*]const i64 = if (count > 0) &words else null;
+        const err_canary: [*:0]const u8 = "fuzz_error_canary";
         inline for (.{ GemmBf16Bind, AttnFwdBind, SortBind }) |B| {
+            bind.setLastError(err_canary);
             const first = B.abiWorkspaceBytes(dev, 0, ptr, @intCast(count));
             if (first == std.math.maxInt(u64)) {
-                try std.testing.expect(std.mem.span(bind.lastError()).len > 0);
+                const msg = std.mem.span(bind.lastError());
+                try std.testing.expect(msg.len > 0);
+                try std.testing.expect(!std.mem.eql(u8, msg, std.mem.span(err_canary)));
             } else {
                 try std.testing.expectEqual(first, B.abiWorkspaceBytes(dev, 0, ptr, @intCast(count)));
                 if (count > 0) {
+                    bind.setLastError(err_canary);
                     try std.testing.expectEqual(std.math.maxInt(u64), B.abiWorkspaceBytes(dev, 0, ptr, @intCast(count - 1)));
+                    const trunc_msg = std.mem.span(bind.lastError());
+                    try std.testing.expect(trunc_msg.len > 0);
+                    try std.testing.expect(!std.mem.eql(u8, trunc_msg, std.mem.span(err_canary)));
                 }
             }
         }

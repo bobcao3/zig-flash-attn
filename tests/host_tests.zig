@@ -312,7 +312,6 @@ test "Attention and QKV selector edge cases: SM120 QKV k-alignment, twoCtaHeadSp
                 const bwd_idx = try attn.selectAttnBwd(dev100, facts, attn.Window.unbounded, unlimited_ws);
                 const bwd_info = host.runtime.device_table.attn_modules[bwd_idx].launch;
                 const splits_unb = attn.twoCtaHeadSplits(dev100, bwd_info, facts, attn.Window.unbounded);
-                try std.testing.expect(splits_unb >= 1 and splits_unb <= qpk);
                 try std.testing.expectEqual(@as(u32, 0), qpk % splits_unb);
                 if (varlen) try std.testing.expectEqual(@as(u32, 1), splits_unb);
                 const splits_causal = attn.twoCtaHeadSplits(dev100, bwd_info, facts, .{ .left = -1, .right = 0 });
@@ -929,20 +928,31 @@ test "host boundary regressions: head-split bwd budget, swizzled scale alignment
     }
     try std.testing.expect(verified_bwd_fallback);
 
-    // Constrained-budget SM100 backward: 2-CTA head-split override downgrades or rejects cleanly under tight budgets.
+    // Constrained-budget SM100 backward: discover a shape activating head-split, then verify downgrade and below-min rejection.
     const dev100 = DeviceInfo.synthetic(100, 148);
-    const sm100_bwd_facts = attn_sel.ShapeFacts.init(false, 1, 4096, 4096, 16, 2, 128, 4096, 4096);
-    const sm100_full_idx = try attn_sel.selectAttnBwd(dev100, sm100_bwd_facts, attn_sel.Window.unbounded, std.math.maxInt(u64));
-    const sm100_full_ws = try attn_sel.computeBwdWorkspace(dev100, host.runtime.device_table.attn_modules[sm100_full_idx].launch, sm100_bwd_facts, attn_sel.Window.unbounded, std.math.maxInt(u64));
-    const sm100_tight_budget = sm100_full_ws.total_bytes - 1;
-    if (attn_sel.selectAttnBwd(dev100, sm100_bwd_facts, attn_sel.Window.unbounded, sm100_tight_budget)) |sm100_fb_idx| {
-        const sm100_fb_ws = try attn_sel.computeBwdWorkspace(dev100, host.runtime.device_table.attn_modules[sm100_fb_idx].launch, sm100_bwd_facts, attn_sel.Window.unbounded, sm100_tight_budget);
-        try std.testing.expect(sm100_fb_ws.total_bytes <= sm100_tight_budget);
-    } else |err| {
-        try std.testing.expectEqual(error.WorkspaceTooSmall, err);
+    var verified_sm100_bwd = false;
+    for ([_]u32{ 4096, 8192 }) |seq| {
+        for ([_]u32{ 16, 32 }) |hq| {
+            const sm100_bwd_facts = attn_sel.ShapeFacts.init(false, 1, seq, seq, hq, 2, 128, seq, seq);
+            const sm100_full_idx = try attn_sel.selectAttnBwd(dev100, sm100_bwd_facts, attn_sel.Window.unbounded, std.math.maxInt(u64));
+            const sm100_full_ws = try attn_sel.computeBwdWorkspace(dev100, host.runtime.device_table.attn_modules[sm100_full_idx].launch, sm100_bwd_facts, attn_sel.Window.unbounded, std.math.maxInt(u64));
+            if (sm100_full_ws.head_splits <= 1) continue;
+            const sm100_tight_budget = sm100_full_ws.total_bytes - 1;
+            if (attn_sel.selectAttnBwd(dev100, sm100_bwd_facts, attn_sel.Window.unbounded, sm100_tight_budget)) |sm100_fb_idx| {
+                const sm100_fb_ws = try attn_sel.computeBwdWorkspace(dev100, host.runtime.device_table.attn_modules[sm100_fb_idx].launch, sm100_bwd_facts, attn_sel.Window.unbounded, sm100_tight_budget);
+                try std.testing.expect(sm100_fb_ws.total_bytes <= sm100_tight_budget);
+                try std.testing.expect(sm100_fb_ws.total_bytes < sm100_full_ws.total_bytes);
+            } else |err| {
+                try std.testing.expectEqual(error.WorkspaceTooSmall, err);
+            }
+            try std.testing.expectError(error.WorkspaceRequired, attn_sel.selectAttnBwd(dev100, sm100_bwd_facts, attn_sel.Window.unbounded, 0));
+            try std.testing.expectError(error.WorkspaceTooSmall, attn_sel.selectAttnBwd(dev100, sm100_bwd_facts, attn_sel.Window.unbounded, 256));
+            verified_sm100_bwd = true;
+            break;
+        }
+        if (verified_sm100_bwd) break;
     }
-    try std.testing.expectError(error.WorkspaceRequired, attn_sel.selectAttnBwd(dev100, sm100_bwd_facts, attn_sel.Window.unbounded, 0));
-    try std.testing.expectError(error.WorkspaceTooSmall, attn_sel.selectAttnBwd(dev100, sm100_bwd_facts, attn_sel.Window.unbounded, 256));
+    try std.testing.expect(verified_sm100_bwd);
 
     var shape2 = [_]i64{ 128, 512 };
     var strides2 = [_]i64{ 512, 1 };

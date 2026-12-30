@@ -1378,10 +1378,17 @@ test "report_gen flags stale cubin hash only for affected arch and op" {
     try cur_h.put(a, "gemm_fp8_rowwise_sm120", "changed_120_fp8");
     try std.testing.expectEqual(Freshness.stale, classifyFreshness("gemm_fp8", 120, &run_h, &cur_h, 1));
     try std.testing.expectEqual(Freshness.unchanged_sass, classifyFreshness("gemm_mxfp8", 120, &run_h, &cur_h, 1));
-    // Direct positive and negative dependency isolation across real module stems on SM89, SM100, and SM120.
+    // Direct positive and negative dependency isolation across real module stems on SM89, SM90, SM100, and SM120.
     try std.testing.expect(cubinMatchesOpForArch("gemm_mxfp8", 89, "gemm_mxfp8_low_rank_sm89"));
     try std.testing.expect(!cubinMatchesOpForArch("gemm_mxfp8", 89, "gemm_fp8_rowwise_sm89"));
     try std.testing.expect(!cubinMatchesOpForArch("gemm_mxfp8", 89, "gemm_mxfp8_glu_quantize_sm89"));
+    try std.testing.expect(cubinMatchesOpForArch("gemm_fp8", 90, "gemm_fp8_sm90"));
+    try std.testing.expect(cubinMatchesOpForArch("gemm_fp8", 90, "gemm_decode_fp8_rowwise_sm90"));
+    try std.testing.expect(cubinMatchesOpForArch("gemm_fp8", 90, "gemm_fp8_rowwise_sm89"));
+    try std.testing.expect(!cubinMatchesOpForArch("gemm_fp8", 90, "gemm_fp8_sm100"));
+    try std.testing.expect(!cubinMatchesOpForArch("gemm_fp8", 90, "gemm_fp8_rowwise_sm120"));
+    try std.testing.expect(!cubinMatchesOpForArch("gemm_mxfp8", 90, "gemm_fp8_sm90"));
+    try std.testing.expect(!cubinMatchesOpForArch("gemm_mxfp8", 90, "gemm_mxfp8_sm89"));
     try std.testing.expect(!cubinMatchesOpForArch("gemm_mxfp8", 120, "gemm_fp8_block128_f32_sm120"));
     try std.testing.expect(!cubinMatchesOpForArch("gemm_mxfp8", 120, "gemm_fp8_block128_e8m0_sm120"));
     try std.testing.expect(cubinMatchesOpForArch("gemm_mxfp8", 120, "gemm_mxfp8_sm120"));
