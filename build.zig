@@ -1420,12 +1420,14 @@ fn negativeTests(b: *std.Build, step: *std.Build.Step, target: std.Build.Resolve
     });
     const GuardKind = enum { configs_only, configs_and_host, kernel_abi_only };
     const Guard = struct {
+        name: []const u8,
         kind: GuardKind,
         source: []const u8,
         expected: []const u8,
     };
     const guards = [_]Guard{
         .{
+            .name = "absent_specialization_key",
             .kind = .configs_only,
             .source =
             \\const dm = @import("configs").device_module;
@@ -1438,6 +1440,7 @@ fn negativeTests(b: *std.Build, step: *std.Build.Step, target: std.Build.Resolve
             .expected = "absent specialization key",
         },
         .{
+            .name = "duplicate_specialization_key",
             .kind = .configs_only,
             .source =
             \\const cfg = @import("configs");
@@ -1455,6 +1458,7 @@ fn negativeTests(b: *std.Build, step: *std.Build.Step, target: std.Build.Resolve
             .expected = "duplicate specialization key",
         },
         .{
+            .name = "duplicate_kernel_symbol",
             .kind = .configs_only,
             .source =
             \\const cfg = @import("configs");
@@ -1476,6 +1480,7 @@ fn negativeTests(b: *std.Build, step: *std.Build.Step, target: std.Build.Resolve
             .expected = "duplicate kernel symbol",
         },
         .{
+            .name = "runtime_specialization_field",
             .kind = .kernel_abi_only,
             .source =
             \\const kernel_abi = @import("kernel_abi");
@@ -1487,6 +1492,7 @@ fn negativeTests(b: *std.Build, step: *std.Build.Step, target: std.Build.Resolve
             .expected = "runtime specialization field: activation",
         },
         .{
+            .name = "launch_arg_mismatch",
             .kind = .configs_and_host,
             .source =
             \\const cfg = @import("configs");
@@ -1500,9 +1506,10 @@ fn negativeTests(b: *std.Build, step: *std.Build.Step, target: std.Build.Resolve
             \\}
             \\
             ,
-            .expected = ", found 'invalid4.WrongArgs'",
+            .expected = ", found 'launch_arg_mismatch.WrongArgs'",
         },
         .{
+            .name = "single_item_abi_pointer",
             .kind = .kernel_abi_only,
             .source =
             \\const kernel_abi = @import("kernel_abi");
@@ -1515,8 +1522,8 @@ fn negativeTests(b: *std.Build, step: *std.Build.Step, target: std.Build.Resolve
         },
     };
     const files = b.addWriteFiles();
-    for (guards, 0..) |guard, i| {
-        const file = files.add(b.fmt("ops/invalid{d}.zig", .{i}), guard.source);
+    for (guards) |guard| {
+        const file = files.add(b.fmt("ops/{s}.zig", .{guard.name}), guard.source);
         const imports: []const std.Build.Module.Import = switch (guard.kind) {
             .configs_only => &.{.{ .name = "configs", .module = configs }},
             .configs_and_host => &.{
@@ -1526,7 +1533,7 @@ fn negativeTests(b: *std.Build, step: *std.Build.Step, target: std.Build.Resolve
             .kernel_abi_only => &.{.{ .name = "kernel_abi", .module = kernel_abi_mod }},
         };
         const check = b.addObject(.{
-            .name = b.fmt("invalid{d}", .{i}),
+            .name = guard.name,
             .root_module = b.createModule(.{
                 .root_source_file = file,
                 .target = target,

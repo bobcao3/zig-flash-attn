@@ -2320,18 +2320,22 @@ test "JSONL round-trip, Chrome trace parsing, and RGB plot rasterization" {
     }
     try std.testing.expectEqual(@as(usize, 2), x_events);
 
-    // RGB plot rasterizers produce non-blank rendered RGB data & valid PNGs
+    // RGB plot rasterizers render plotted data points (controlled data mutations alter RGB output) & valid PNGs
     const pal = Palette.forMode(false);
     const roof = try renderRooflineRgb(gpa, sol, &rows, pal);
     defer gpa.free(roof.rgb);
     try std.testing.expectEqual(@as(usize, roof.width) * roof.height * 3, roof.rgb.len);
-    var roof_non_bg: usize = 0;
-    const roof_bg = roof.rgb[0..3];
-    var pi: usize = 0;
-    while (pi + 3 <= roof.rgb.len) : (pi += 3) {
-        if (!std.mem.eql(u8, roof.rgb[pi .. pi + 3], roof_bg)) roof_non_bg += 1;
-    }
-    try std.testing.expect(roof_non_bg > 0);
+    const roof_empty = try renderRooflineRgb(gpa, sol, &.{}, pal);
+    defer gpa.free(roof_empty.rgb);
+    try std.testing.expectEqual(roof.rgb.len, roof_empty.rgb.len);
+    try std.testing.expect(!std.mem.eql(u8, roof.rgb, roof_empty.rgb));
+    var shifted_rows = rows;
+    shifted_rows[0].achieved_tflops = 120.0;
+    shifted_rows[0].arithmetic_intensity = 40.0;
+    shifted_rows[0].median_us = 850.0;
+    const roof_shifted = try renderRooflineRgb(gpa, sol, &shifted_rows, pal);
+    defer gpa.free(roof_shifted.rgb);
+    try std.testing.expect(!std.mem.eql(u8, roof.rgb, roof_shifted.rgb));
     const png_bytes = try kit.media.png.encode(gpa, roof.rgb, roof.width, roof.height);
     defer gpa.free(png_bytes);
     try std.testing.expect(std.mem.startsWith(u8, png_bytes, "\x89PNG\r\n\x1a\n"));
@@ -2339,11 +2343,8 @@ test "JSONL round-trip, Chrome trace parsing, and RGB plot rasterization" {
     const scale = try renderScalingRgb(gpa, "qkv", &rows, loaded, pal);
     defer gpa.free(scale.rgb);
     try std.testing.expectEqual(@as(usize, scale.width) * scale.height * 3, scale.rgb.len);
-    var scale_non_bg: usize = 0;
-    const scale_bg = scale.rgb[0..3];
-    pi = 0;
-    while (pi + 3 <= scale.rgb.len) : (pi += 3) {
-        if (!std.mem.eql(u8, scale.rgb[pi .. pi + 3], scale_bg)) scale_non_bg += 1;
-    }
-    try std.testing.expect(scale_non_bg > 0);
+    const scale_shifted = try renderScalingRgb(gpa, "qkv", &shifted_rows, loaded, pal);
+    defer gpa.free(scale_shifted.rgb);
+    try std.testing.expectEqual(scale.rgb.len, scale_shifted.rgb.len);
+    try std.testing.expect(!std.mem.eql(u8, scale.rgb, scale_shifted.rgb));
 }

@@ -506,7 +506,7 @@ test "parseActivityRecord decodes independent CUPTI Kernel7..13 and Memset..5 by
     try std.testing.expectEqual(@as(?ActivitySample, null), parseActivityRecord(mbuf[0 .. memset_min_bytes - 1]));
 }
 
-test "summarizeTrialRecords excludes flush, separates span from kernel sum, and chooseWarmReplayCount handles degenerate inputs" {
+test "summarizeTrialRecords excludes flush and separates span from kernel sum; flushTrial propagates operational failures" {
     const samples = [_]ActivitySample{
         .{ .start_ns = 0, .end_ns = 260_000, .stream_id = 13, .is_kernel = true, .is_flush = true },
         .{ .start_ns = 261_000, .end_ns = 262_000, .stream_id = 13, .is_kernel = false, .is_flush = false },
@@ -525,24 +525,93 @@ test "summarizeTrialRecords excludes flush, separates span from kernel sum, and 
     try std.testing.expectEqual(@as(u32, 0), empty.record_count);
     try std.testing.expectEqual(@as(usize, 2), empty.dropped);
 
-    for ([_]f64{ 0.0, -5.0, std.math.nan(f64), std.math.inf(f64), 0.1, 500.0 }) |probe| {
-        const c = chooseWarmReplayCount(probe);
-        try std.testing.expect(c >= 1 and c <= 64);
-    }
+    // Operational failure injection on flushTrial: dropped-record query error and callback collection failure.
+    const Stubs = struct {
+        fn okEnable(_: c_int) callconv(.c) c_int {
+            return CUPTI_SUCCESS;
+        }
+        fn okFlush(_: u32) callconv(.c) c_int {
+            return CUPTI_SUCCESS;
+        }
+        fn okDropped(_: ?*anyopaque, _: u32, out: *usize) callconv(.c) c_int {
+            out.* = 0;
+            return CUPTI_SUCCESS;
+        }
+        fn failDropped(_: ?*anyopaque, _: u32, _: *usize) callconv(.c) c_int {
+            return 1;
+        }
+    };
+    var timer: CuptiTimer = .{
+        .api_version = 28,
+        .activity_enable = Stubs.okEnable,
+        .activity_disable = Stubs.okEnable,
+        .activity_flush_all = Stubs.okFlush,
+        .get_num_dropped = Stubs.failDropped,
+        .memset_enabled = true,
+    };
+    try std.testing.expectError(error.CuptiDroppedQueryFailed, timer.flushTrial());
+
+    timer.get_num_dropped = Stubs.okDropped;
+    lockSpin();
+    g_collection_failed = true;
+    unlockSpin();
+    try std.testing.expectError(error.CuptiCollectionFailed, timer.flushTrial());
+    // Subsequent clean trial succeeds after failure flag resets.
+    const clean = try timer.flushTrial();
+    try std.testing.expectEqual(@as(u32, 0), clean.record_count);
 }
 
-fn fuzzParseActivityRecord(_: void, smith: *std.testing.Smith) !void {
+fn fuzzParseActivityRecordRaw(_: void, smith: *std.testing.Smith) !void {
     var buf: [256]u8 align(8) = undefined;
     const len = smith.slice(&buf);
-    // Clear the external C string pointer field before fuzzing so arbitrary fuzz bytes are never dereferenced.
-    if (len >= kernel_off_name + @sizeOf(usize)) {
-        @memset(buf[kernel_off_name .. kernel_off_name + @sizeOf(usize)], 0);
+    const slice = buf[0..len];
+
+    // Independent oracle over raw little-endian bytes (no mutation/zeroing of pointer field).
+    const got = parseActivityRecordRaw(slice);
+    if (len < 4) {
+        try std.testing.expectEqual(@as(?RawActivityRecord, null), got);
+        return;
     }
-    if (parseActivityRecord(buf[0..len])) |sample| {
-        try std.testing.expect(sample.end_ns >= sample.start_ns);
+    const kind = std.mem.readInt(u32, slice[0..4], .little);
+    if (kind == 3 or kind == 10) {
+        if (len < 160) {
+            try std.testing.expectEqual(@as(?RawActivityRecord, null), got);
+            return;
+        }
+        const s = std.mem.readInt(u64, slice[16..24], .little);
+        const e = std.mem.readInt(u64, slice[24..32], .little);
+        if (e < s or (s == 0 and e == 0)) {
+            try std.testing.expectEqual(@as(?RawActivityRecord, null), got);
+        } else {
+            const rec = got.?;
+            try std.testing.expect(rec.is_kernel);
+            try std.testing.expectEqual(s, rec.start_ns);
+            try std.testing.expectEqual(e, rec.end_ns);
+            try std.testing.expectEqual(std.mem.readInt(u32, slice[48..52], .little), rec.stream_id);
+            try std.testing.expectEqual(std.mem.readInt(u32, slice[156..160], .little), rec.graph_id);
+            try std.testing.expectEqual(std.mem.readInt(usize, slice[104..][0..@sizeOf(usize)], .little), rec.name_addr);
+        }
+    } else if (kind == 2) {
+        if (len < 48) {
+            try std.testing.expectEqual(@as(?RawActivityRecord, null), got);
+            return;
+        }
+        const s = std.mem.readInt(u64, slice[16..24], .little);
+        const e = std.mem.readInt(u64, slice[24..32], .little);
+        if (e < s or (s == 0 and e == 0)) {
+            try std.testing.expectEqual(@as(?RawActivityRecord, null), got);
+        } else {
+            const rec = got.?;
+            try std.testing.expect(!rec.is_kernel);
+            try std.testing.expectEqual(s, rec.start_ns);
+            try std.testing.expectEqual(e, rec.end_ns);
+            try std.testing.expectEqual(std.mem.readInt(u32, slice[40..44], .little), rec.stream_id);
+        }
+    } else {
+        try std.testing.expectEqual(@as(?RawActivityRecord, null), got);
     }
 }
 
-test "fuzz parseActivityRecord bounded binary decoding" {
-    try std.testing.fuzz({}, fuzzParseActivityRecord, .{});
+test "fuzz parseActivityRecordRaw bounded binary decoding against independent oracle" {
+    try std.testing.fuzz({}, fuzzParseActivityRecordRaw, .{});
 }

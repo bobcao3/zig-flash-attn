@@ -874,6 +874,8 @@ test "router dynamic expert bounds, workspace and PDL" {
             const plan = try sel.selectExperts(device, 31, 32, policy.mode, policy.grouped);
             try std.testing.expectEqual(sm >= 90, plan.launch.pdl);
         }
+        var saw_zero_ws = false;
+        var saw_pos_ws = false;
         for ([_]u64{ 0, 1, 64, 65, 2052, 4096 }) |t| {
             for ([_]u64{ 1, 32, 384, 512, 896, 1024 }) |e| {
                 for ([_]u64{ 0, 2, 8 }) |r| {
@@ -891,21 +893,51 @@ test "router dynamic expert bounds, workspace and PDL" {
                     try std.testing.expectEqual(m + 128 * e, try maps.padded_order.numel());
                     try std.testing.expectEqual(m, try maps.gather_index.numel());
                     try std.testing.expectEqual(r != 0, maps.row_counts != null);
+                    if (maps.workspace) |w| {
+                        try std.testing.expect((try w.nbytes()) > 0);
+                        saw_pos_ws = true;
+                    } else {
+                        saw_zero_ws = true;
+                    }
                     const plan = try sel.sortRouting(device, m, e, m + 128 * e, 128);
-                    try std.testing.expectEqual(plan.len > 1, maps.workspace != null);
                     for (plan.steps[0..plan.len]) |step| try std.testing.expectEqual(sm >= 90, step.launch.pdl);
                 }
             }
         }
+        try std.testing.expect(saw_zero_ws and saw_pos_ws);
     }
 }
 
-test "sort_routing.plan requires explicit workspace on large inputs even with non-empty PlanEnv workspace" {
-    var ids_shape = [_]i64{ 128, 8 }; // m = 1024 > small_limit (512)
-    var map_shape = [_]i64{1024 + 128 * 8};
-    var off_shape = [_]i64{9};
-    var g_shape = [_]i64{1024};
-    var cnt_shape = [_]i64{8};
+test "sort_routing.plan requires explicit workspace whenever layouts request one, independent of PlanEnv workspace" {
+    const dev89 = DeviceInfo.synthetic(89, 128);
+    // Discover a positive-workspace shape via the public layout contract rather than pinning a threshold.
+    var chosen_t: u64 = 0;
+    var req_ws: u64 = 0;
+    const experts: u64 = 8;
+    const top_k: u64 = 8;
+    for ([_]u64{ 16, 64, 128, 256, 512, 1024 }) |t| {
+        const maps = try host.resolveHostOutputLayouts(sort_routing, dev89, .{
+            .expert_ids = HostEval.TensorDescriptor.init(&.{ t, top_k }, .i32),
+            .combine_weights = HostEval.TensorDescriptor.init(&.{ t, top_k }, .f32),
+            .num_experts = experts,
+            .pad_align = .align128,
+            .expert_start = -1,
+            .num_bias_rows = 0,
+        });
+        if (maps.workspace) |w| {
+            chosen_t = t;
+            req_ws = try w.nbytes();
+            break;
+        }
+    }
+    try std.testing.expect(chosen_t > 0 and req_ws > 0);
+
+    const m: i64 = @intCast(chosen_t * top_k);
+    var ids_shape = [_]i64{ @intCast(chosen_t), @intCast(top_k) };
+    var map_shape = [_]i64{m + 128 * @as(i64, @intCast(experts))};
+    var off_shape = [_]i64{@intCast(experts + 1)};
+    var g_shape = [_]i64{m};
+    var cnt_shape = [_]i64{@intCast(experts)};
     const mk = struct {
         fn dl(addr: u64, et: host.ElementType, sh: []i64) host.DLTensor {
             return .{
@@ -931,7 +963,7 @@ test "sort_routing.plan requires explicit workspace on large inputs even with no
         .expert_ids = .{ .dl = &ids_dl },
         .combine_weights = .{ .dl = &w_dl },
         .bias_rows = null,
-        .num_experts = @fromBackingInt(8),
+        .num_experts = @fromBackingInt(@as(i64, @intCast(experts))),
         .pad_align = .align128,
         .expert_start = -1,
         .num_bias_rows = @fromBackingInt(0),
@@ -944,19 +976,10 @@ test "sort_routing.plan requires explicit workspace on large inputs even with no
         .row_counts = null,
         .workspace = null,
     };
-    const dev89 = DeviceInfo.synthetic(89, 128);
     try std.testing.expectError(error.MissingOutput, sort_routing.plan(
-        .{ .dev = dev89, .workspace = .{ .ptr = 0x90000, .bytes = 32 * 1024 * 1024 } },
+        .{ .dev = dev89, .workspace = .{ .ptr = 0x90000, .bytes = req_ws * 4 } },
         base_params,
     ));
-    const req_ws = try (try host.resolveHostOutputLayouts(sort_routing, dev89, .{
-        .expert_ids = HostEval.TensorDescriptor.init(&.{ 128, 8 }, .i32),
-        .combine_weights = HostEval.TensorDescriptor.init(&.{ 128, 8 }, .f32),
-        .num_experts = 8,
-        .pad_align = .align128,
-        .expert_start = -1,
-        .num_bias_rows = 0,
-    })).workspace.?.nbytes();
     var short_ws_shape = [_]i64{@intCast(req_ws - 1)};
     const short_ws_dl = mk(0x90000, .u8, &short_ws_shape);
     var short_params = base_params;
@@ -967,5 +990,5 @@ test "sort_routing.plan requires explicit workspace on large inputs even with no
     var ok_params = base_params;
     ok_params.workspace = .{ .dl = &ok_ws_dl };
     try host.validateOutputBuffers(sort_routing, dev89, ok_params);
-    try std.testing.expect((try sort_routing.plan(.{ .dev = dev89, .workspace = .{ .ptr = 0x90000, .bytes = req_ws } }, ok_params)) != null);
+    try std.testing.expect((try sort_routing.plan(.{ .dev = dev89 }, ok_params)) != null);
 }

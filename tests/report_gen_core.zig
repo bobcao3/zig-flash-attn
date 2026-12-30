@@ -1317,16 +1317,25 @@ test "report_gen flags stale cubin hash only for affected arch and op" {
     try cur_h.put(a, "conv2d_varlen_bwd_prep_sm80", "same_prep");
     try run_h.put(a, "pixel_shuffle_varlen_sm80", "old_shuf");
     try cur_h.put(a, "pixel_shuffle_varlen_sm80", "new_shuf");
+    try run_h.put(a, "flash_fwd_persistent_sm89_hd64", "old_meta");
+    try cur_h.put(a, "flash_fwd_persistent_sm89_hd64", "old_meta");
 
     try std.testing.expectEqual(Freshness.stale, classifyFreshness("gemm_bf16", 100, &run_h, &cur_h, 0));
     try std.testing.expectEqual(Freshness.stale, classifyFreshness("gemm_bf16", 89, &run_h, &cur_h, 1));
     // Changing gemm_fp8_sm100 invalidates sm_100 but keeps sm_89 unchanged_sass.
     try std.testing.expectEqual(Freshness.stale, classifyFreshness("gemm_fp8", 100, &run_h, &cur_h, 1));
     try std.testing.expectEqual(Freshness.unchanged_sass, classifyFreshness("gemm_fp8", 89, &run_h, &cur_h, 1));
-    // SM100 FP8 fallback also tracks gemm_fp8_sm89 changes when sm100 cubin itself is unchanged.
+    // SM100 FP8 fallback tracks gemm_fp8_sm89 changes, while SM100 gemm_mxfp8 stays unaffected by sm89.
     try cur_h.put(a, "gemm_fp8_sm100", "old_100");
     try cur_h.put(a, "gemm_fp8_sm89", "changed_89");
     try std.testing.expectEqual(Freshness.stale, classifyFreshness("gemm_fp8", 100, &run_h, &cur_h, 1));
+    try std.testing.expectEqual(Freshness.unchanged_sass, classifyFreshness("gemm_mxfp8", 100, &run_h, &cur_h, 1));
+    // prepare_inter_seq_meta tracks inter-sequence metadata cubin changes and ignores unrelated ops.
+    try std.testing.expectEqual(Freshness.unchanged_sass, classifyFreshness("prepare_inter_seq_meta", 89, &run_h, &cur_h, 1));
+    try cur_h.put(a, "flash_fwd_persistent_sm89_hd64", "new_meta");
+    try std.testing.expectEqual(Freshness.stale, classifyFreshness("prepare_inter_seq_meta", 89, &run_h, &cur_h, 0));
+    // Zero matching cubins in a non-empty current cubin map never certifies fresh.
+    try std.testing.expectEqual(Freshness.stale, classifyFreshness("rms_norm", 89, &run_h, &cur_h, 0));
     // FlashAttention and Conv family cubins match their respective ops.
     try std.testing.expectEqual(Freshness.stale, classifyFreshness("attn_fwd", 89, &run_h, &cur_h, 0));
     try std.testing.expectEqual(Freshness.stale, classifyFreshness("conv2d_varlen", 89, &run_h, &cur_h, 0));
@@ -1334,12 +1343,18 @@ test "report_gen flags stale cubin hash only for affected arch and op" {
     try std.testing.expectEqual(Freshness.stale, classifyFreshness("pixel_shuffle_varlen", 89, &run_h, &cur_h, 0));
     try std.testing.expectEqual(Freshness.stale, classifyFreshness("pixel_unshuffle_varlen", 89, &run_h, &cur_h, 0));
 
-    // Out-of-range u32 calibration integers do not panic parseJsonlContent.
-    const ovf_jsonl = "{\"kind\":\"sol_calibration\",\"device_name\":\"GPU\",\"sm_arch\":999999999999,\"sm_count\":999999999999,\"l2_cache_bytes\":999999999999}\n";
+    // Out-of-range u32 integers and huge/non-integral JSON floats (e.g. 1e30, 2^64, 1.5, -1.0) never panic.
+    const ovf_jsonl =
+        "{\"kind\":\"sol_calibration\",\"device_name\":\"GPU\",\"sm_arch\":999999999999,\"sm_count\":1e30,\"l2_cache_bytes\":18446744073709551616.0}\n" ++
+        "{\"kind\":\"bench_case\",\"op_name\":\"axpby\",\"family\":\"elementwise\",\"case_id\":\"c0\",\"shape\":\"1\",\"median_us\":1.0,\"flop_count\":1e30,\"read_bytes\":1.5,\"write_bytes\":-4.0}\n";
     const parsed_ovf = try parseJsonlContent(a, ovf_jsonl);
     try std.testing.expectEqual(@as(u32, 0), parsed_ovf.sm_arch);
     try std.testing.expectEqual(@as(u32, 0), parsed_ovf.sm_count);
     try std.testing.expectEqual(@as(u32, 0), parsed_ovf.l2_cache_bytes);
+    try std.testing.expectEqual(@as(usize, 1), parsed_ovf.cases.items.len);
+    try std.testing.expectEqual(@as(?u64, null), parsed_ovf.cases.items[0].flop_count);
+    try std.testing.expectEqual(@as(?u64, null), parsed_ovf.cases.items[0].read_bytes);
+    try std.testing.expectEqual(@as(?u64, null), parsed_ovf.cases.items[0].write_bytes);
 }
 
 test "hashCubinDir filters managed cubin directories by manifests and preserves unmanaged staging dirs" {
@@ -1386,4 +1401,8 @@ test "hashCubinDir filters managed cubin directories by manifests and preserves 
     try std.testing.expectEqual(@as(usize, 2), unmanaged_hashes.count());
     try std.testing.expect(unmanaged_hashes.contains("gemm_fp8_sm100"));
     try std.testing.expect(unmanaged_hashes.contains("flash_fwd_sm120_hd64"));
+
+    // 3. Unexpected open/read errors (e.g. a regular file passed as cubins_dir) propagate instead of yielding an empty map.
+    const not_a_dir = try std.fs.path.join(a, &.{ tmp_root, "unmanaged", "gemm_fp8_sm100.cubin" });
+    try std.testing.expectError(error.NotDir, hashCubinDir(a, io, not_a_dir));
 }

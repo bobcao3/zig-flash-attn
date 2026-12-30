@@ -501,21 +501,75 @@ pub fn fillCpuCAbi(
     return 0;
 }
 
-test "elementwise selectors enforce arch support, PDL parity, and grid overflow" {
+test "elementwise selectors enforce arch support, full work coverage, PDL parity, and grid overflow" {
     const all_arches = [_]u32{ 80, 86, 89, 90, 100, 103, 120, 121 };
     for (all_arches) |arch| {
         const dev = host.DeviceInfo.synthetic(arch, 132);
-        const axpby_plan = try selection.selectAxpby(dev, .bf16, 1 << 20, true, true, false, false, false);
-        try std.testing.expect(axpby_plan.launch.grid[0] > 0);
+        const axpby_count: u64 = (1 << 20) + 3; // includes scalar tail beyond full 16B chunks
+        const axpby_plan = try selection.selectAxpby(dev, .bf16, axpby_count, true, true, false, false, false);
+        const ax_meta = device_table.metadata(axpby_plan.kernel).launch;
+        const ax_chunks_covered = @as(u64, axpby_plan.launch.grid[0]) * ax_meta.threads * ax_meta.chunks_per_thread;
+        try std.testing.expect(ax_chunks_covered >= axpby_count / 8);
         try std.testing.expectEqual(arch >= 90, axpby_plan.launch.pdl);
-        const randn_plan = try selection.selectRandn(dev, .bf16, 4096 * 4096);
-        try std.testing.expect(randn_plan.launch.grid[0] > 0);
+
+        const randn_count: u64 = 4096 * 4096 + 7;
+        const randn_plan = try selection.selectRandn(dev, .bf16, randn_count);
+        const rn_meta = device_table.metadata(randn_plan.kernel).launch;
+        const rn_elems_covered = @as(u64, randn_plan.launch.grid[0]) * rn_meta.threads * rn_meta.chunks_per_thread * 4;
+        try std.testing.expect(rn_elems_covered >= randn_count);
         try std.testing.expectEqual(arch >= 90, randn_plan.launch.pdl);
+
         try std.testing.expectError(error.GridDimOverflow, selection.selectRandn(dev, .f32, @as(u64, std.math.maxInt(i32)) * 256 * 8 + 1));
         try std.testing.expectError(error.GridDimOverflow, selection.selectAxpby(dev, .f32, @as(u64, std.math.maxInt(i32)) * 64 * 4 * 4 + 16, true, true, false, false, false));
     }
     try std.testing.expectError(error.UnsupportedArch, selection.selectRandn(host.DeviceInfo.synthetic(75, 68), .bf16, 1024));
     try std.testing.expectError(error.UnsupportedArch, selection.selectAxpby(host.DeviceInfo.synthetic(75, 68), .bf16, 1024, true, true, false, false, false));
+}
+
+test "axpby.plan always supplies valid aligned non-null pointers for inactive operands across all coefficient pairs" {
+    const dev89 = host.DeviceInfo.synthetic(89, 142);
+    var shape = [_]i64{1027}; // odd count exercises both vector and scalar tail paths
+    const mk = struct {
+        fn dl(addr: u64, sh: []i64) host.DLTensor {
+            return .{
+                .data = if (addr == 0) null else @ptrFromInt(addr),
+                .device = .{ .device_type = host.layout.kDLCUDA, .device_id = 0 },
+                .ndim = 1,
+                .dtype = .{ .code = host.layout.kDLBfloat, .bits = 16, .lanes = 1 },
+                .shape = sh.ptr,
+                .strides = null,
+                .byte_offset = 0,
+            };
+        }
+    }.dl;
+    const x_dl = mk(0x10000, &shape);
+    const y_dl = mk(0x20000, &shape);
+    const out_dl = mk(0x30000, &shape);
+    const null_dl = mk(0, &shape);
+
+    for ([_]f64{ 0.0, 1.5 }) |alpha| {
+        for ([_]f64{ 0.0, -0.5 }) |beta| {
+            const exec = (try axpby.plan(.{ .dev = dev89 }, .{
+                .x = .{ .dl = if (alpha == 0.0) &null_dl else &x_dl },
+                .y = .{ .dl = if (beta == 0.0) &null_dl else &y_dl },
+                .alpha = alpha,
+                .beta = beta,
+                .out = .{ .dl = &out_dl },
+            })).?;
+            try std.testing.expect(exec.args.x != 0 and (exec.args.x & 15) == 0);
+            try std.testing.expect(exec.args.y != 0 and (exec.args.y & 15) == 0);
+            try std.testing.expectEqual(@as(u64, 0x30000), exec.args.out);
+            if (alpha == 0.0) try std.testing.expectEqual(exec.args.out, exec.args.x) else try std.testing.expectEqual(@as(u64, 0x10000), exec.args.x);
+            if (beta == 0.0) try std.testing.expectEqual(exec.args.out, exec.args.y) else try std.testing.expectEqual(@as(u64, 0x20000), exec.args.y);
+        }
+    }
+    try std.testing.expectError(error.NullPointer, axpby.plan(.{ .dev = dev89 }, .{
+        .x = .{ .dl = &null_dl },
+        .y = .{ .dl = &y_dl },
+        .alpha = 1.0,
+        .beta = 0.0,
+        .out = .{ .dl = &out_dl },
+    }));
 }
 
 test "CPU randn runs without a GPU device, skips zero-length outputs, and overwrites deterministically" {

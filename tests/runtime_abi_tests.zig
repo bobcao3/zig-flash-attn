@@ -125,13 +125,18 @@ test "DLTensor arithmetic, contiguity, and OutputBuffer.validateDL cover all six
     const dl_neg_st_u8 = makeDL(0x20000, .u8, &sh2, &neg_st, tl.kDLCUDA, 0, 0);
     try std.testing.expectError(error.InvalidStride, ob_contig.validateDL(&dl_neg_st_u8));
 
-    // Zero-element output permits null data pointer.
+    // Zero-element output permits null data pointer for both .contiguous and .row_major_strided.
     const ob_zero = makeOutBuf(&.{ 0, 8 }, .bf16, .contiguous, .output);
     var sh_zero = [_]i64{ 0, 8 };
     const dl_zero_null = makeDL(0, .bf16, &sh_zero, null, tl.kDLCUDA, 0, 0);
     try ob_zero.validateDL(&dl_zero_null);
+    const ob_zero_rms = makeOutBuf(&.{ 2, 0, 8 }, .bf16, .row_major_strided, .output);
+    var sh_zero_rms = [_]i64{ 2, 0, 8 };
+    var st_zero_rms = [_]i64{ 0, 0, 1 };
+    const dl_zero_rms = makeDL(0, .bf16, &sh_zero_rms, &st_zero_rms, tl.kDLCUDA, 0, 0);
+    try ob_zero_rms.validateDL(&dl_zero_rms);
 
-    // 3. .row_major_strided (3D): allows padded penultimate stride, rejects inner stride != 1 or broken outer stride.
+    // 3. .row_major_strided (3D): allows padded penultimate stride, rejects inner stride != 1, broken outer stride, or span overflow.
     const ob_rms = makeOutBuf(&.{ 2, 4, 8 }, .bf16, .row_major_strided, .output);
     var sh3 = [_]i64{ 2, 4, 8 };
     var st3_padded = [_]i64{ 4 * 16, 16, 1 };
@@ -146,8 +151,11 @@ test "DLTensor arithmetic, contiguity, and OutputBuffer.validateDL cover all six
     try std.testing.expectError(error.ExpectedContiguous, ob_rms.validateDL(&dl_rms_bad_outer));
     const dl_rms_overlap = makeDL(0x20000, .bf16, &sh3, &st3_overlap, tl.kDLCUDA, 0, 0);
     try std.testing.expectError(error.InvalidStride, ob_rms.validateDL(&dl_rms_overlap));
+    // Strided output whose physical span overflows u64 even though logical nbytes (128B) fits.
+    const dl_rms_span_ovf = makeDL(0x20000, .bf16, &sh3, &st3_padded, tl.kDLCUDA, 0, std.math.maxInt(u64) - 0x20000 - 150);
+    try std.testing.expectError(error.AddressOverflow, ob_rms.validateDL(&dl_rms_span_ovf));
 
-    // .row_major_strided across singleton middle axis: zero outer stride would alias writable rows.
+    // .row_major_strided across singleton middle axis: zero outer stride aliases rows; non-collapsible 4D gap rejected.
     const ob_rms_sing = makeOutBuf(&.{ 2, 1, 8 }, .bf16, .row_major_strided, .output);
     var sh3_sing = [_]i64{ 2, 1, 8 };
     var st3_sing_alias = [_]i64{ 0, 0, 1 };
@@ -156,6 +164,11 @@ test "DLTensor arithmetic, contiguity, and OutputBuffer.validateDL cover all six
     try std.testing.expectError(error.InvalidStride, ob_rms_sing.validateDL(&dl_rms_sing_alias));
     const dl_rms_sing_ok = makeDL(0x20000, .bf16, &sh3_sing, &st3_sing_ok, tl.kDLCUDA, 0, 0);
     try ob_rms_sing.validateDL(&dl_rms_sing_ok);
+    const ob_rms_4d = makeOutBuf(&.{ 2, 1, 2, 8 }, .bf16, .row_major_strided, .output);
+    var sh4_sing = [_]i64{ 2, 1, 2, 8 };
+    var st4_gap = [_]i64{ 48, 0, 16, 1 };
+    const dl_rms_4d_gap = makeDL(0x20000, .bf16, &sh4_sing, &st4_gap, tl.kDLCUDA, 0, 0);
+    try std.testing.expectError(error.ExpectedContiguous, ob_rms_4d.validateDL(&dl_rms_4d_gap));
 
     // 4. .col_major_2d: stride(0) == 1, stride(1) >= rows.
     const ob_col = makeOutBuf(&.{ 4, 8 }, .f32, .col_major_2d, .output);
@@ -169,12 +182,20 @@ test "DLTensor arithmetic, contiguity, and OutputBuffer.validateDL cover all six
     const dl_col_bad1 = makeDL(0x20000, .f32, &sh2, &st_col_bad1, tl.kDLCUDA, 0, 0);
     try std.testing.expectError(error.InvalidStride, ob_col.validateDL(&dl_col_bad1));
 
-    // 5. .last_axis_contiguous: accepts arbitrary outer gaps, rejects stride(last) != 1.
+    // 5. .last_axis_contiguous: accepts non-overlapping outer gaps/transposes, rejects stride(last) != 1 or overlapping writable axes.
     const ob_lac = makeOutBuf(&.{ 2, 4, 8 }, .bf16, .last_axis_contiguous, .output);
     const dl_lac_ok = makeDL(0x20000, .bf16, &sh3, &st3_bad_outer, tl.kDLCUDA, 0, 0);
     try ob_lac.validateDL(&dl_lac_ok);
     const dl_lac_bad = makeDL(0x20000, .bf16, &sh3, &st3_bad_inner, tl.kDLCUDA, 0, 0);
     try std.testing.expectError(error.InvalidStride, ob_lac.validateDL(&dl_lac_bad));
+    const ob_lac_4d = makeOutBuf(&.{ 1, 128, 8, 128 }, .bf16, .last_axis_contiguous, .output);
+    var sh_attn = [_]i64{ 1, 128, 8, 128 };
+    var st_attn_zero_seq = [_]i64{ 0, 0, 128, 1 };
+    var st_attn_bhsd = [_]i64{ 128 * 8 * 128, 128, 128 * 128, 1 };
+    const dl_lac_zero_seq = makeDL(0x20000, .bf16, &sh_attn, &st_attn_zero_seq, tl.kDLCUDA, 0, 0);
+    try std.testing.expectError(error.InvalidStride, ob_lac_4d.validateDL(&dl_lac_zero_seq));
+    const dl_lac_bhsd = makeDL(0x20000, .bf16, &sh_attn, &st_attn_bhsd, tl.kDLCUDA, 0, 0);
+    try ob_lac_4d.validateDL(&dl_lac_bhsd);
 
     // 6. .trailing_singleton_or_1d: accepts contiguous [M], [M, 1], [B, S, 1]; rejects strided 1D/2D and negative dims.
     const ob_ts = makeOutBuf(&.{ 2, 8, 1 }, .f32, .trailing_singleton_or_1d, .output);
@@ -281,6 +302,70 @@ test "bind.tvmFfi and abiWorkCounts reject malformed arguments, trailing stream 
     try std.testing.expectEqual(@as(c_int, -1), RandnBind.abiWorkCounts(&bad_ndim_args, 4, &work));
     try std.testing.expectEqualStrings("InvalidRank", std.mem.span(bind.lastError()));
     try std.testing.expectEqual(sentinel_work, work);
+
+    // Operator-specific rank and FLOP-overflow metadata in abiWorkCounts return -1 and preserve out_work canary.
+    {
+        const ConvBind = bind.BindOp("zfa", "conv2d_varlen", host.ops.conv.conv2d_varlen);
+        const MoeCombineBind = bind.BindOp("zfa", "combine_tokens_bf16", host.ops.moe.combine_tokens_bf16);
+        const AttnFwdBind = bind.BindOp("zfa", "attn_fwd", host.ops.attn.attn_fwd);
+        var r1_sh = [_]i64{8};
+        var r2_sh = [_]i64{ 4, 8 };
+        var r1_dl = makeDL(0x10000, .bf16, &r1_sh, null, tl.kDLCUDA, 0, 0);
+        var r2_dl = makeDL(0x20000, .bf16, &r2_sh, null, tl.kDLCUDA, 0, 0);
+        var i32_dl = makeDL(0x30000, .i32, &r1_sh, null, tl.kDLCUDA, 0, 0);
+        var f32_dl = makeDL(0x40000, .f32, &r1_sh, null, tl.kDLCUDA, 0, 0);
+        const dl_any = struct {
+            fn ptr(d: *tl.DLTensor) bind.TVMFFIAny {
+                return .{ .type_index = bind.kTVMFFIDLTensorPtr, .zero_padding = 0, .payload = .{ .v_ptr = d } };
+            }
+            fn none() bind.TVMFFIAny {
+                return .{ .type_index = bind.kTVMFFINone, .zero_padding = 0, .payload = .{ .v_uint64 = 0 } };
+            }
+            fn int(v: i64) bind.TVMFFIAny {
+                return .{ .type_index = bind.kTVMFFIInt, .zero_padding = 0, .payload = .{ .v_int64 = v } };
+            }
+            fn flt(v: f64) bind.TVMFFIAny {
+                return .{ .type_index = bind.kTVMFFIFloat, .zero_padding = 0, .payload = .{ .v_float64 = v } };
+            }
+        };
+        // Rank-1 weight on conv2d_varlen -> InvalidRank (no panic on weight.dim(1)).
+        const conv_args = [_]bind.TVMFFIAny{
+            dl_any.ptr(&r2_dl), dl_any.ptr(&r1_dl), dl_any.none(),      dl_any.ptr(&i32_dl),
+            dl_any.int(3),      dl_any.int(0),      dl_any.int(1),      dl_any.int(0),
+            dl_any.int(1),      dl_any.int(0),      dl_any.int(4),      dl_any.int(1),
+            dl_any.int(0),      dl_any.int(0),      dl_any.ptr(&r2_dl), dl_any.none(),
+        };
+        work = sentinel_work;
+        try std.testing.expectEqual(@as(c_int, -1), ConvBind.abiWorkCounts(&conv_args, conv_args.len, &work));
+        try std.testing.expectEqualStrings("InvalidRank", std.mem.span(bind.lastError()));
+        try std.testing.expectEqual(sentinel_work, work);
+
+        // Rank-1 y on combine_tokens_bf16 -> InvalidRank (no panic on y.dim(1)).
+        const comb_args = [_]bind.TVMFFIAny{
+            dl_any.ptr(&r1_dl), dl_any.ptr(&i32_dl), dl_any.ptr(&i32_dl), dl_any.ptr(&f32_dl),
+            dl_any.int(2),      dl_any.ptr(&r2_dl),
+        };
+        work = sentinel_work;
+        try std.testing.expectEqual(@as(c_int, -1), MoeCombineBind.abiWorkCounts(&comb_args, comb_args.len, &work));
+        try std.testing.expectEqualStrings("InvalidRank", std.mem.span(bind.lastError()));
+        try std.testing.expectEqual(sentinel_work, work);
+
+        // Attention shape B=H=1, Sq=Sk=2^28, D=64 has valid tensor nbytes (32 GiB) but overflows 4*B*H*Sq*Sk*D -> ShapeOverflow.
+        var big_q_sh = [_]i64{ 1, 1 << 28, 1, 64 };
+        var big_lse_sh = [_]i64{ 1, 1, 1 << 28 };
+        var big_q_dl = makeDL(0x10000, .bf16, &big_q_sh, null, tl.kDLCUDA, 0, 0);
+        var big_lse_dl = makeDL(0x20000, .f32, &big_lse_sh, null, tl.kDLCUDA, 0, 0);
+        const attn_args = [_]bind.TVMFFIAny{
+            dl_any.ptr(&big_q_dl), dl_any.ptr(&big_q_dl), dl_any.ptr(&big_q_dl), dl_any.none(),
+            dl_any.none(),         dl_any.int(1 << 28),   dl_any.int(1 << 28),   dl_any.flt(0.125),
+            dl_any.int(-1),        dl_any.int(-1),        dl_any.ptr(&big_q_dl), dl_any.ptr(&big_lse_dl),
+            dl_any.none(),
+        };
+        work = sentinel_work;
+        try std.testing.expectEqual(@as(c_int, -1), AttnFwdBind.abiWorkCounts(&attn_args, attn_args.len, &work));
+        try std.testing.expectEqualStrings("ShapeOverflow", std.mem.span(bind.lastError()));
+        try std.testing.expectEqual(sentinel_work, work);
+    }
 
     // Wrong arg counts (N - 1 and N + 2) -> InvalidArgCount.
     try std.testing.expectEqual(@as(c_int, -1), RandnBind.tvmFfi(null, &valid_none_stream, 3, &res));
@@ -572,7 +657,16 @@ test "bind.Abi.fillDL checks all seven AOTI getters, device tags, CShim borrowed
     try std.testing.expectEqual(@intFromPtr(&opt_scale_siv), Mock.deleted_sivs[0]);
     try std.testing.expectEqual(@as(usize, 3), Mock.deleted_count);
     try std.testing.expectEqual(@as(usize, 3), Mock.deleted_at_check);
-    try std.testing.expectEqualSlices(usize, &.{ 0x1000, 0x3000, 0x2000 }, Mock.deleted_handles[0..3]);
+    // Verify the released-handle multiset (exactly once each) without pinning incidental deletion order.
+    var seen_h1: usize = 0;
+    var seen_h2: usize = 0;
+    var seen_h3: usize = 0;
+    for (Mock.deleted_handles[0..3]) |h| {
+        if (h == 0x1000) seen_h1 += 1 else if (h == 0x2000) seen_h2 += 1 else if (h == 0x3000) seen_h3 += 1 else return error.UnexpectedHandle;
+    }
+    try std.testing.expectEqual(@as(usize, 1), seen_h1);
+    try std.testing.expectEqual(@as(usize, 1), seen_h2);
+    try std.testing.expectEqual(@as(usize, 1), seen_h3);
     try std.testing.expectEqual(@as(usize, 1), Mock.check_failures);
 
     // 5. CShimWrapper uses borrowed handles (must NOT call del_tensor on success or failure).
@@ -1244,12 +1338,21 @@ test "all registered ops validate and plan cleanly on canonical cases and reject
             if (ws_bytes > 0 and comptime (@hasDecl(Op, "allocate_workspace") and Op.allocate_workspace)) {
                 const orig_ws_dim = shapes[wi][0];
                 if (orig_ws_dim > 0) {
+                    // Independently shrink explicit workspace while PlanEnv workspace remains ample.
                     shapes[wi][0] = orig_ws_dim - 1;
-                    defer shapes[wi][0] = orig_ws_dim;
-                    try std.testing.expectError(error.WorkspaceTooSmall, Op.plan(.{
-                        .dev = dev,
-                        .workspace = .{ .ptr = ws_ptr, .bytes = ws_bytes - 1 },
-                    }, params));
+                    try std.testing.expectError(error.WorkspaceTooSmall, Op.plan(env, params));
+                    shapes[wi][0] = orig_ws_dim;
+                }
+            } else if (ws_bytes > 0 and comptime (!@hasDecl(Op, "allocate_workspace") or !Op.allocate_workspace)) {
+                // Independently shrink PlanEnv workspace while explicit tensor metadata remains intact.
+                const reduced = Op.plan(.{
+                    .dev = dev,
+                    .workspace = .{ .ptr = ws_ptr, .bytes = ws_bytes - 1 },
+                }, params);
+                if (reduced) |opt_exec| {
+                    try std.testing.expect(opt_exec != null);
+                } else |err| {
+                    try std.testing.expect(err == error.WorkspaceTooSmall or err == error.WorkspaceRequired);
                 }
             }
         }
@@ -1454,35 +1557,370 @@ test "gemm_fp8.plan, attn_fwd.plan, and scale validation enforce alignment, TMA,
     };
     try std.testing.expectError(error.InvalidBatch, bind.validateOutputBuffers(host.ops.attn.attn_fwd, dev90, attn_empty_cu));
     try std.testing.expectError(error.InvalidBatch, host.ops.attn.attn_fwd.plan(attn_env, attn_empty_cu));
+
+    // Negative strides on direct Op.plan calls return error.InvalidStride (never assert-panic).
+    var neg_a_st = [_]i64{ -512, 1 };
+    var neg_a_dl = makeDL(0x10000, .fp8_e4m3, &a_sh, &neg_a_st, tl.kDLCUDA, 0, 0);
+    var mxfp8_neg = mxfp8_base;
+    mxfp8_neg.a = .{ .dl = &neg_a_dl };
+    try std.testing.expectError(error.InvalidStride, host.ops.gemm.gemm_fp8.plan(.{ .dev = dev89 }, mxfp8_neg));
+
+    var neg_q_st = [_]i64{ 128 * 8 * 128, 8 * 128, 128, -1 };
+    var neg_q_dl = makeDL(0x10000, .bf16, &q_sh, &neg_q_st, tl.kDLCUDA, 0, 0);
+    var attn_neg = attn_ok_p;
+    attn_neg.q = .{ .dl = &neg_q_dl };
+    try std.testing.expectError(error.InvalidStride, host.ops.attn.attn_fwd.plan(attn_env, attn_neg));
+
+    // FP8/MXFP8 padded input pitches: aligned K+16 accepted; unaligned K+8 rejected; oversized 2D scale stride rejected; SM89 unaligned out_stride rejected.
+    var pad16_st = [_]i64{ 528, 1 };
+    var pad8_st = [_]i64{ 520, 1 };
+    var bad_out_st = [_]i64{ 260, 1 };
+    const a_pad16 = makeDL(0x10000, .fp8_e4m3, &a_sh, &pad16_st, tl.kDLCUDA, 0, 0);
+    const a_pad8 = makeDL(0x10000, .fp8_e4m3, &a_sh, &pad8_st, tl.kDLCUDA, 0, 0);
+    const out_pad4 = makeDL(0x30000, .bf16, &out_sh, &bad_out_st, tl.kDLCUDA, 0, 0);
+    var mxfp8_pad16 = mxfp8_base;
+    mxfp8_pad16.a = .{ .dl = &a_pad16 };
+    try std.testing.expect((try host.ops.gemm.gemm_fp8.plan(.{ .dev = dev89 }, mxfp8_pad16)) != null);
+    var mxfp8_pad8 = mxfp8_base;
+    mxfp8_pad8.a = .{ .dl = &a_pad8 };
+    try std.testing.expectError(error.InvalidStride, host.ops.gemm.gemm_fp8.plan(.{ .dev = dev89 }, mxfp8_pad8));
+    var mxfp8_bad_out = mxfp8_base;
+    mxfp8_bad_out.out = .{ .dl = &out_pad4 };
+    try std.testing.expectError(error.InvalidStride, host.ops.gemm.gemm_fp8.plan(.{ .dev = dev89 }, mxfp8_bad_out));
+    var huge_sc_st = [_]i64{ @as(i64, 1) << 33, 1 };
+    const huge_b_sc = makeDL(0x70004, .e8m0, &b_2d_sc_sh, &huge_sc_st, tl.kDLCUDA, 0, 0);
+    var bad_sc_stride = base_2d;
+    bad_sc_stride.b_scale = .{ .dl = &huge_b_sc };
+    try std.testing.expectError(error.InvalidStride, host.ops.gemm.gemm_fp8.plan(.{ .dev = dev89 }, bad_sc_stride));
+
+    // Attention dtype, paired cu_seqlens, empty K/V, row_q==0 metadata, and inter-sequence metadata/window checks.
+    const q_f16 = makeDL(0x10000, .f16, &q_sh, null, tl.kDLCUDA, 0, 0);
+    var attn_f16 = attn_ok_p;
+    attn_f16.q = .{ .dl = &q_f16 };
+    attn_f16.k = .{ .dl = &q_f16 };
+    attn_f16.v = .{ .dl = &q_f16 };
+    attn_f16.out = .{ .dl = &q_f16 };
+    try std.testing.expectError(error.InvalidDtype, bind.validateOutputBuffers(host.ops.attn.attn_fwd, dev90, attn_f16));
+    try std.testing.expectError(error.InvalidDtype, host.ops.attn.attn_fwd.plan(attn_env, attn_f16));
+    var attn_mixed = attn_ok_p;
+    attn_mixed.k = .{ .dl = &q_f16 };
+    try std.testing.expectError(error.InvalidDtype, host.ops.attn.attn_fwd.plan(attn_env, attn_mixed));
+
+    // One-sided cu_seqlens_k without cu_seqlens_q is rejected; bad cu_seqlens with row_q == 0 is still rejected.
+    var cu2_sh = [_]i64{2};
+    var cu3_sh = [_]i64{3};
+    const cu2_dl = makeDL(0x60000, .i32, &cu2_sh, null, tl.kDLCUDA, 0, 0);
+    const cu3_dl = makeDL(0x61000, .i32, &cu3_sh, null, tl.kDLCUDA, 0, 0);
+    var attn_one_sided = attn_ok_p;
+    attn_one_sided.cu_seqlens_k = .{ .dl = &cu2_dl };
+    try std.testing.expectError(error.InvalidBatch, bind.validateOutputBuffers(host.ops.attn.attn_fwd, dev90, attn_one_sided));
+    try std.testing.expectError(error.InvalidBatch, host.ops.attn.attn_fwd.plan(attn_env, attn_one_sided));
+    var q3_zero_sh = [_]i64{ 0, 8, 128 };
+    var lse2_zero_sh = [_]i64{ 8, 0 };
+    const q3_zero_dl = makeDL(0, .bf16, &q3_zero_sh, null, tl.kDLCUDA, 0, 0);
+    const lse2_zero_dl = makeDL(0, .f32, &lse2_zero_sh, null, tl.kDLCUDA, 0, 0);
+    var attn_zero_bad_cu = attn_empty_cu;
+    attn_zero_bad_cu.q = .{ .dl = &q3_zero_dl };
+    attn_zero_bad_cu.out = .{ .dl = &q3_zero_dl };
+    attn_zero_bad_cu.lse = .{ .dl = &lse2_zero_dl };
+    attn_zero_bad_cu.cu_seqlens_q = .{ .dl = &cu2_dl };
+    attn_zero_bad_cu.cu_seqlens_k = .{ .dl = &cu3_dl };
+    try std.testing.expectError(error.ShapeMismatch, host.ops.attn.attn_fwd.plan(attn_env, attn_zero_bad_cu));
+
+    // Empty K/V (row_k == 0, null data) passes validation and plan cleanly without unchecked addr() panic.
+    var kv_empty_sh = [_]i64{ 1, 0, 8, 128 };
+    const kv_empty_dl = makeDL(0, .bf16, &kv_empty_sh, null, tl.kDLCUDA, 0, 0);
+    var attn_empty_kv = attn_ok_p;
+    attn_empty_kv.k = .{ .dl = &kv_empty_dl };
+    attn_empty_kv.v = .{ .dl = &kv_empty_dl };
+    try bind.validateOutputBuffers(host.ops.attn.attn_fwd, dev90, attn_empty_kv);
+    try std.testing.expect((try host.ops.attn.attn_fwd.plan(attn_env, attn_empty_kv)) != null);
+
+    // Backward attention rejects non-unit innermost LSE stride.
+    var lse_bad_st = [_]i64{ 8 * 256, 256, 2 };
+    const lse_bad_dl = makeDL(0x40000, .f32, &lse_sh, &lse_bad_st, tl.kDLCUDA, 0, 0);
+    try std.testing.expectError(error.InvalidStride, host.ops.attn.attn_bwd.plan(attn_env, .{
+        .q = .{ .dl = &q_ok },
+        .k = .{ .dl = &q_ok },
+        .v = .{ .dl = &q_ok },
+        .out = .{ .dl = &q_ok },
+        .dout = .{ .dl = &q_ok },
+        .lse = .{ .dl = &lse_bad_dl },
+        .cu_seqlens_q = null,
+        .cu_seqlens_k = null,
+        .max_seqlen_q = @fromBackingInt(128),
+        .max_seqlen_k = @fromBackingInt(128),
+        .softmax_scale = 0.088388,
+        .window_left = -1,
+        .window_right = -1,
+        .dq = .{ .dl = &q_ok },
+        .dk = .{ .dl = &q_ok },
+        .dv = .{ .dl = &q_ok },
+        .workspace = .{ .dl = &lse_ok },
+    }));
+
+    // prepare_inter_seq_meta validates visibility_bits shape and returns non-null Exec for num_seq == 0 to zero prefix[0].
+    var cu1_sh = [_]i64{1};
+    var vis0_sh = [_]i64{ 0, 0 };
+    var vis_bad_sh = [_]i64{ 2, 1 };
+    const cu1_dl = makeDL(0x62000, .i32, &cu1_sh, null, tl.kDLCUDA, 0, 0);
+    const vis0_dl = makeDL(0, .i32, &vis0_sh, null, tl.kDLCUDA, 0, 0);
+    const vis_bad_dl = makeDL(0x63000, .i32, &vis_bad_sh, null, tl.kDLCUDA, 0, 0);
+    const meta0_exec = (try host.ops.attn.prepare_inter_seq_meta.plan(.{ .dev = dev89 }, .{
+        .cu_seqlens_q = .{ .dl = &cu1_dl },
+        .cu_seqlens_k = .{ .dl = &cu1_dl },
+        .visibility_bits = .{ .dl = &vis0_dl },
+        .visibility_bits_t = .{ .dl = &vis0_dl },
+        .cu_visible_k = .{ .dl = &cu1_dl },
+        .cu_visible_q = .{ .dl = &cu1_dl },
+    })).?;
+    try std.testing.expectEqual(@as(u32, 0), meta0_exec.num_seq);
+    try std.testing.expectError(error.ShapeMismatch, host.ops.attn.prepare_inter_seq_meta.plan(.{ .dev = dev89 }, .{
+        .cu_seqlens_q = .{ .dl = &cu1_dl },
+        .cu_seqlens_k = .{ .dl = &cu1_dl },
+        .visibility_bits = .{ .dl = &vis_bad_dl },
+        .visibility_bits_t = .{ .dl = &vis0_dl },
+        .cu_visible_k = .{ .dl = &cu1_dl },
+        .cu_visible_q = .{ .dl = &cu1_dl },
+    }));
+
+    // inter_seq_attn_fwd validates window_sizes length and rejects short window tensors.
+    var vis1_sh = [_]i64{ 1, 1 };
+    var win_ok_sh = [_]i64{ 2, 1 };
+    var win_short_sh = [_]i64{1};
+    const vis1_dl = makeDL(0x64000, .i32, &vis1_sh, null, tl.kDLCUDA, 0, 0);
+    const win_ok_dl = makeDL(0x65000, .i32, &win_ok_sh, null, tl.kDLCUDA, 0, 0);
+    const win_short_dl = makeDL(0x66000, .i32, &win_short_sh, null, tl.kDLCUDA, 0, 0);
+    var is_ws_sh = [_]i64{16 * 1024 * 1024};
+    const is_ws_dl = makeDL(0x100000, .u8, &is_ws_sh, null, tl.kDLCUDA, 0, 0);
+    const is_env: host.runtime.context.PlanEnv = .{ .dev = dev89, .workspace = .{ .ptr = 0x100000, .bytes = 16 * 1024 * 1024 } };
+    try std.testing.expect((try host.ops.attn.inter_seq_attn_fwd.plan(is_env, .{
+        .q = .{ .dl = &q3_dl },
+        .k = .{ .dl = &q3_dl },
+        .v = .{ .dl = &q3_dl },
+        .cu_seqlens_q = .{ .dl = &cu2_dl },
+        .cu_seqlens_k = .{ .dl = &cu2_dl },
+        .visibility_bits = .{ .dl = &vis1_dl },
+        .cu_visible_k = .{ .dl = &cu2_dl },
+        .window_sizes = .{ .dl = &win_ok_dl },
+        .softmax_scale = 0.088388,
+        .window_left = -1,
+        .window_right = -1,
+        .out = .{ .dl = &q3_dl },
+        .lse = .{ .dl = &lse2_dl },
+        .workspace = .{ .dl = &is_ws_dl },
+    })) != null);
+    try std.testing.expectError(error.ShapeMismatch, host.ops.attn.inter_seq_attn_fwd.plan(is_env, .{
+        .q = .{ .dl = &q3_dl },
+        .k = .{ .dl = &q3_dl },
+        .v = .{ .dl = &q3_dl },
+        .cu_seqlens_q = .{ .dl = &cu2_dl },
+        .cu_seqlens_k = .{ .dl = &cu2_dl },
+        .visibility_bits = .{ .dl = &vis1_dl },
+        .cu_visible_k = .{ .dl = &cu2_dl },
+        .window_sizes = .{ .dl = &win_short_dl },
+        .softmax_scale = 0.088388,
+        .window_left = -1,
+        .window_right = -1,
+        .out = .{ .dl = &q3_dl },
+        .lse = .{ .dl = &lse2_dl },
+        .workspace = .{ .dl = &is_ws_dl },
+    }));
+
+    // Flat workspace queries reject u32-overflowing attention dims, i32-overflowing windows, and overflowing leading products.
+    const AttnFwdBind = bind.BindOp("zfa", "attn_fwd", host.ops.attn.attn_fwd);
+    const GemmBf16Bind = bind.BindOp("zfa", "gemm_bf16", host.ops.gemm.gemm_bf16);
+    const et_bf16: i64 = @backingInt(tl.ElementType.bf16);
+    const big_attn_flat = [_]i64{
+        et_bf16, 4, 1, @as(i64, 1) << 32, 8, 128, // q: Sq = 2^32
+        et_bf16, 4, 1, 128, 8, 128, // k
+        et_bf16, 4, 1, 128, 8, 128, // v
+        0, 0, // cu_seqlens_q
+        0, 0, // cu_seqlens_k
+        128, 128, // max_seqlen_q, max_seqlen_k
+        -1, -1, // window_left, window_right
+        0, 0, 0, // out, lse, workspace
+    };
+    try std.testing.expectEqual(std.math.maxInt(u64), AttnFwdBind.abiWorkspaceBytes(dev90, 0, &big_attn_flat, big_attn_flat.len));
+    var big_win_flat = big_attn_flat;
+    big_win_flat[3] = 128;
+    big_win_flat[24] = std.math.maxInt(i64);
+    try std.testing.expectEqual(std.math.maxInt(u64), AttnFwdBind.abiWorkspaceBytes(dev90, 0, &big_win_flat, big_win_flat.len));
+    const ovf_gemm_flat = [_]i64{
+        et_bf16, 3, @as(i64, 1) << 32, @as(i64, 1) << 32, 128, // a: leading product overflows u64
+        et_bf16, 2, 128, 128, // b
+        0,       0, 0,   0,
+        0,       0, 0,   0,
+        0,       0, 0,
+    };
+    try std.testing.expectEqual(std.math.maxInt(u64), GemmBf16Bind.abiWorkspaceBytes(dev89, 0, &ovf_gemm_flat, ovf_gemm_flat.len));
+
+    // Uppercase SHA-256 hex in ref meta normalizes to lowercase for bitwise parity with sha256Hex.
+    const raw_bytes = [_]u8{ 1, 2, 3, 4 };
+    const lower_hex = hash_keys.sha256Hex(&raw_bytes);
+    var upper_hex: [64]u8 = undefined;
+    for (lower_hex, 0..) |c, i| upper_hex[i] = std.ascii.toUpper(c);
+    var json_buf: [256]u8 = undefined;
+    const upper_meta_json = try std.fmt.bufPrint(
+        &json_buf,
+        "{{\"outputs\":{{\"out\":{{\"sha256\":\"{s}\",\"nbytes\":4,\"element_type\":\"u8\"}}}}}}",
+        .{upper_hex},
+    );
+    const parsed_upper = try ref_compare.parseRefFieldMetaJson(std.testing.allocator, upper_meta_json, "out");
+    try std.testing.expectEqualSlices(u8, &lower_hex, &parsed_upper.sha256);
 }
 
 fn fuzzFlatWorkspaceArgs(_: void, smith: *std.testing.Smith) !void {
     const GemmBf16Bind = bind.BindOp("zfa", "gemm_bf16", host.ops.gemm.gemm_bf16);
+    const AttnFwdBind = bind.BindOp("zfa", "attn_fwd", host.ops.attn.attn_fwd);
+    const SortBind = bind.BindOp("zfa", "sort_routing", host.ops.moe.sort_routing);
     const dev = DeviceInfo.synthetic(89, 142);
-    var raw: [256]u8 = undefined;
-    const len = smith.slice(&raw);
-    const count = len / @sizeOf(i64);
-    var words: [32]i64 = undefined;
-    for (0..count) |i| {
-        words[i] = std.mem.readInt(i64, raw[i * 8 ..][0..8], .little);
+    const mode = smith.value(u8) % 4;
+    if (mode == 0) {
+        // Structured gemm_bf16 valid + controlled mutation checked against resolveHostOutputLayouts oracle.
+        const m: u64 = 1 + @as(u64, smith.value(u16) % 512);
+        const n: u64 = 16 * (1 + @as(u64, smith.value(u8) % 16));
+        const k: u64 = 16 * (1 + @as(u64, smith.value(u8) % 16));
+        const et_bf16: i64 = @backingInt(tl.ElementType.bf16);
+        var flat = [_]i64{
+            et_bf16,                       2, @intCast(m), @intCast(k),
+            et_bf16,                       2, @intCast(n), @intCast(k),
+            0,                             0, 0,           0,
+            0,                             0, 0,           0,
+            @intCast(smith.value(u8) % 4), 0, 0,
+        };
+        const expected_layouts = try bind.resolveHostOutputLayouts(host.ops.gemm.gemm_bf16, dev, .{
+            .a = tl.HostLayoutEvaluator.TensorDescriptor.init(&.{ m, k }, .bf16),
+            .b = tl.HostLayoutEvaluator.TensorDescriptor.init(&.{ n, k }, .bf16),
+            .activation = @fromBackingInt(@intCast(flat[16])),
+        });
+        const expected_ws: u64 = if (expected_layouts.workspace) |w| try w.nbytes() else 0;
+        try std.testing.expectEqual(expected_ws, GemmBf16Bind.abiWorkspaceBytes(dev, 0, &flat, flat.len));
+        // Mutating activation out of enum range or truncating args must return failure sentinel.
+        flat[16] = 99;
+        try std.testing.expectEqual(std.math.maxInt(u64), GemmBf16Bind.abiWorkspaceBytes(dev, 0, &flat, flat.len));
+        flat[16] = 0;
+        try std.testing.expectEqual(std.math.maxInt(u64), GemmBf16Bind.abiWorkspaceBytes(dev, 0, &flat, flat.len - 1));
+    } else if (mode == 1) {
+        // Structured attn_fwd valid + controlled window/rank mutation checked against resolveHostOutputLayouts.
+        const b: u64 = 1 + @as(u64, smith.value(u8) % 4);
+        const sq: u64 = 16 * (1 + @as(u64, smith.value(u8) % 16));
+        const sk: u64 = 16 * (1 + @as(u64, smith.value(u8) % 16));
+        const et_bf16: i64 = @backingInt(tl.ElementType.bf16);
+        var flat = [_]i64{
+            et_bf16, 4,  @intCast(b), @intCast(sq), 8,            128,
+            et_bf16, 4,  @intCast(b), @intCast(sk), 4,            128,
+            et_bf16, 4,  @intCast(b), @intCast(sk), 4,            128,
+            0,       0,  0,           0,            @intCast(sq), @intCast(sk),
+            -1,      -1, 0,           0,            0,
+        };
+        const expected_layouts = try bind.resolveHostOutputLayouts(host.ops.attn.attn_fwd, dev, .{
+            .q = tl.HostLayoutEvaluator.TensorDescriptor.init(&.{ b, sq, 8, 128 }, .bf16),
+            .k = tl.HostLayoutEvaluator.TensorDescriptor.init(&.{ b, sk, 4, 128 }, .bf16),
+            .v = tl.HostLayoutEvaluator.TensorDescriptor.init(&.{ b, sk, 4, 128 }, .bf16),
+            .max_seqlen_q = sq,
+            .max_seqlen_k = sk,
+            .softmax_scale = 0.088388,
+            .window_left = -1,
+            .window_right = -1,
+        });
+        const expected_ws: u64 = if (expected_layouts.workspace) |w| try w.nbytes() else 0;
+        try std.testing.expectEqual(expected_ws, AttnFwdBind.abiWorkspaceBytes(dev, 0, &flat, flat.len));
+        // Out-of-i32 window rejected cleanly.
+        flat[24] = std.math.maxInt(i64);
+        try std.testing.expectEqual(std.math.maxInt(u64), AttnFwdBind.abiWorkspaceBytes(dev, 0, &flat, flat.len));
+    } else if (mode == 2) {
+        // Structured sort_routing valid + bad pad_align mutation checked against resolveHostOutputLayouts.
+        const t: u64 = 1 + @as(u64, smith.value(u16) % 256);
+        const e: u64 = 1 + @as(u64, smith.value(u8) % 16);
+        const et_i32: i64 = @backingInt(tl.ElementType.i32);
+        const et_f32: i64 = @backingInt(tl.ElementType.f32);
+        var flat = [_]i64{
+            et_i32, 2, @intCast(t), 4,
+            et_f32, 2, @intCast(t), 4,
+            0,      0, @intCast(e), 1,
+            -1,     0, 0,           0,
+            0,      0, 0,           0,
+            0,      0,
+        };
+        const expected_layouts = try bind.resolveHostOutputLayouts(host.ops.moe.sort_routing, dev, .{
+            .expert_ids = tl.HostLayoutEvaluator.TensorDescriptor.init(&.{ t, 4 }, .i32),
+            .combine_weights = tl.HostLayoutEvaluator.TensorDescriptor.init(&.{ t, 4 }, .f32),
+            .num_experts = e,
+            .pad_align = .align128,
+            .expert_start = -1,
+            .num_bias_rows = 0,
+        });
+        const expected_ws: u64 = if (expected_layouts.workspace) |w| try w.nbytes() else 0;
+        try std.testing.expectEqual(expected_ws, SortBind.abiWorkspaceBytes(dev, 0, &flat, flat.len));
+        flat[11] = 77; // invalid PadAlign enum
+        try std.testing.expectEqual(std.math.maxInt(u64), SortBind.abiWorkspaceBytes(dev, 0, &flat, flat.len));
+    } else {
+        // Raw unstructured fuzz words across all 3 decoders must never panic.
+        var raw: [256]u8 = undefined;
+        const len = smith.slice(&raw);
+        const count = len / @sizeOf(i64);
+        var words: [32]i64 = undefined;
+        for (0..count) |i| {
+            words[i] = std.mem.readInt(i64, raw[i * 8 ..][0..8], .little);
+        }
+        const ptr: ?[*]const i64 = if (count > 0) &words else null;
+        _ = GemmBf16Bind.abiWorkspaceBytes(dev, 0, ptr, @intCast(count));
+        _ = AttnFwdBind.abiWorkspaceBytes(dev, 0, ptr, @intCast(count));
+        _ = SortBind.abiWorkspaceBytes(dev, 0, ptr, @intCast(count));
     }
-    _ = GemmBf16Bind.abiWorkspaceBytes(dev, 0, if (count > 0) &words else null, @intCast(count));
 }
 
-test "fuzz bind.abiWorkspaceBytes flat-arg decoder" {
+test "fuzz bind.abiWorkspaceBytes flat-arg decoders against layout oracle" {
     try std.testing.fuzz({}, fuzzFlatWorkspaceArgs, .{});
 }
 
 fn fuzzRefFieldMetaJson(_: void, smith: *std.testing.Smith) !void {
-    var raw: [512]u8 = undefined;
-    const len = smith.slice(&raw);
-    _ = ref_compare.parseRefFieldMetaJson(std.testing.allocator, raw[0..len], "out") catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => {},
-    };
+    const mode = smith.value(u8) % 3;
+    if (mode == 0) {
+        // Structured valid JSON with arbitrary hex case, nbytes, element_type, and has_bin must parse identically.
+        var digest: [32]u8 = undefined;
+        for (&digest) |*b| b.* = smith.value(u8);
+        const lower = std.fmt.bytesToHex(digest, .lower);
+        var mixed: [64]u8 = undefined;
+        for (lower, 0..) |c, i| mixed[i] = if ((smith.value(u8) & 1) != 0) std.ascii.toUpper(c) else c;
+        const nbytes: u64 = smith.value(u32);
+        const ets = [_]tl.ElementType{ .f32, .bf16, .f16, .fp8_e4m3, .u8, .i32 };
+        const et = ets[smith.value(u8) % ets.len];
+        const has_bin = smith.value(bool);
+        var buf: [256]u8 = undefined;
+        const json_txt = try std.fmt.bufPrint(
+            &buf,
+            "{{\"outputs\":{{\"out\":{{\"sha256\":\"{s}\",\"nbytes\":{d},\"element_type\":\"{s}\",\"has_bin\":{s}}}}}}}",
+            .{ mixed, nbytes, et.jsonName(), if (has_bin) "true" else "false" },
+        );
+        const parsed = try ref_compare.parseRefFieldMetaJson(std.testing.allocator, json_txt, "out");
+        try std.testing.expectEqualSlices(u8, &lower, &parsed.sha256);
+        try std.testing.expectEqual(nbytes, parsed.nbytes);
+        try std.testing.expectEqual(et, parsed.element_type);
+        try std.testing.expectEqual(has_bin, parsed.has_bin);
+    } else if (mode == 1) {
+        // Controlled invalid mutations (bad hex char or negative nbytes) must always be rejected.
+        var bad_hex: [64]u8 = @splat('a');
+        bad_hex[smith.value(u8) % 64] = 'g';
+        var buf: [256]u8 = undefined;
+        const bad_json = if (smith.value(bool))
+            try std.fmt.bufPrint(&buf, "{{\"outputs\":{{\"out\":{{\"sha256\":\"{s}\",\"nbytes\":16,\"element_type\":\"f32\"}}}}}}", .{bad_hex})
+        else
+            try std.fmt.bufPrint(&buf, "{{\"outputs\":{{\"out\":{{\"sha256\":\"{s}\",\"nbytes\":-1,\"element_type\":\"f32\"}}}}}}", .{@as([64]u8, @splat('0'))});
+        try std.testing.expectError(error.InvalidRefMeta, ref_compare.parseRefFieldMetaJson(std.testing.allocator, bad_json, "out"));
+    } else {
+        // Arbitrary bytes must never panic or leak.
+        var raw: [512]u8 = undefined;
+        const len = smith.slice(&raw);
+        _ = ref_compare.parseRefFieldMetaJson(std.testing.allocator, raw[0..len], "out") catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => {},
+        };
+    }
 }
 
-test "fuzz ref_compare.parseRefFieldMetaJson" {
+test "fuzz ref_compare.parseRefFieldMetaJson against structured oracle" {
     try std.testing.fuzz({}, fuzzRefFieldMetaJson, .{
         .corpus = &.{
             "{\"outputs\":{\"out\":{\"sha256\":\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\",\"nbytes\":16,\"element_type\":\"f32\"}}}",
@@ -1493,14 +1931,52 @@ test "fuzz ref_compare.parseRefFieldMetaJson" {
 
 fn fuzzRegistryManifestParsers(_: void, smith: *std.testing.Smith) !void {
     const reg = host.runtime.registry;
-    var raw: [512]u8 = undefined;
-    const len = smith.slice(&raw);
-    const slice = raw[0..len];
-    _ = reg.opsManifestAllows(slice, "axpby_sm80");
-    _ = reg.kernelsManifestAllows(slice, "flash_fwd_sm80_hd64");
+    const mode = smith.value(u8) % 2;
+    if (mode == 0) {
+        // Differential oracle over generated ops & kernels manifests.
+        const names = [_][]const u8{ "axpby_sm80", "gemm_fp8_sm89", "gemm_fp8_sm100", "flash_fwd_sm80_hd64", "flash_fwd_sm120_hd128" };
+        var ops_buf: [512]u8 = undefined;
+        var ops_len: usize = 0;
+        var ops_seen: [names.len]bool = @splat(false);
+        var ops_active: [names.len]bool = @splat(false);
+
+        var kern_buf: [512]u8 = undefined;
+        var kern_len: usize = 0;
+        var kern_active: [names.len]bool = @splat(false);
+
+        const n_lines: usize = smith.value(u8) % 6;
+        for (0..n_lines) |_| {
+            const idx = smith.value(u8) % names.len;
+            const has_target = smith.value(bool);
+            if (!ops_seen[idx]) {
+                ops_seen[idx] = true;
+                ops_active[idx] = has_target;
+                const line = if (has_target)
+                    std.fmt.bufPrint(ops_buf[ops_len..], "# targets {s} sm_89\n", .{names[idx]}) catch break
+                else
+                    std.fmt.bufPrint(ops_buf[ops_len..], "# targets {s}\n", .{names[idx]}) catch break;
+                ops_len += line.len;
+            }
+            if (smith.value(bool)) {
+                kern_active[idx] = true;
+                const kline = std.fmt.bufPrint(kern_buf[kern_len..], "{s} 128\n", .{names[idx]}) catch break;
+                kern_len += kline.len;
+            }
+        }
+        for (names, 0..) |name, i| {
+            try std.testing.expectEqual(ops_active[i], reg.opsManifestAllows(ops_buf[0..ops_len], name));
+            try std.testing.expectEqual(kern_active[i], reg.kernelsManifestAllows(kern_buf[0..kern_len], name));
+        }
+    } else {
+        var raw: [512]u8 = undefined;
+        const len = smith.slice(&raw);
+        const slice = raw[0..len];
+        _ = reg.opsManifestAllows(slice, "axpby_sm80");
+        _ = reg.kernelsManifestAllows(slice, "flash_fwd_sm80_hd64");
+    }
 }
 
-test "fuzz registry manifest parsers" {
+test "fuzz registry manifest parsers against differential oracle" {
     try std.testing.fuzz({}, fuzzRegistryManifestParsers, .{
         .corpus = &.{
             "# targets axpby_sm80 sm_89\r\n",

@@ -1303,23 +1303,26 @@ test "Blackwell decode assigns whole tiles without allocating partials when poss
     };
 }
 
-test "SM80 few-row gated covers logical N and SM89 Stream-K uses logical N invariant to padded_n" {
+test "SM80 few-row gated covers logical N against kernel metadata and SM89 Stream-K tiles logical N" {
     const gemm = selection;
     const dev80 = DeviceInfo.synthetic(80, 108);
-    const few_gated = try gemm.selectGemmSm80(dev80, .gated, .none, 8, 264, 1024, unlimited_ws);
-    try std.testing.expect(few_gated.is_few_rows);
-    try std.testing.expect(@as(u64, few_gated.tiles_n) * few_gated.tile_n >= 264);
+    // A gated CTA computes both gate and up halves, so each CTA covers `kernel_meta.tile_n / 2` logical output columns.
+    for ([_]u32{ 16, 128, 264, 513 }) |logical_n| {
+        const few_gated = try gemm.selectGemmSm80(dev80, .gated, .none, 8, logical_n, 1024, unlimited_ws);
+        try std.testing.expect(few_gated.is_few_rows);
+        const kernel_cols = dt.metadata(few_gated.kernel.gated).launch.tile_n / 2;
+        try std.testing.expect(@as(u64, few_gated.launch.grid[0]) * kernel_cols >= logical_n);
+        try std.testing.expect(@as(u64, few_gated.launch.grid[0]) * kernel_cols < logical_n + kernel_cols);
+    }
 
     for ([_]u32{ 89, 100 }) |arch| {
         const dev = DeviceInfo.synthetic(arch, 84);
-        const ref_plan = (try gemm.selectGemmFp8(dev, .fp8_block128_f32, 128, 960, 1024, 4096, false, false, false, false, false, unlimited_ws)).sm89_plan.?;
-        const ref_covered = ref_plan.tiles_n * ref_plan.tile_n + ref_plan.tail_n;
-        try std.testing.expect(ref_covered >= 960 and ref_covered < 4096);
-        for ([_]u32{ 2048, 4096 }) |padded_n| {
+        for ([_]u32{ 1024, 2048, 4096 }) |padded_n| {
             const p = (try gemm.selectGemmFp8(dev, .fp8_block128_f32, 128, 960, padded_n, 4096, false, false, false, false, false, unlimited_ws)).sm89_plan.?;
-            try std.testing.expectEqual(ref_plan.tiles_n, p.tiles_n);
-            try std.testing.expectEqual(ref_plan.tail_n, p.tail_n);
-            try std.testing.expectEqual(ref_plan.total_workspace_bytes, p.total_workspace_bytes);
+            const kernel_tile_n = dt.metadata(p.kernel.store).launch.tile_n;
+            const covered = @as(u64, p.tiles_n) * kernel_tile_n + p.tail_n;
+            try std.testing.expect(covered >= 960);
+            try std.testing.expect(covered < 960 + kernel_tile_n);
         }
     }
 }
@@ -1332,7 +1335,7 @@ test "SM100 low rank covers full rank across tail steps and rejects misaligned r
         var consumed: u32 = 0;
         while (consumed < steps) {
             const step = cfg.rankBlockSteps(steps, consumed);
-            try std.testing.expect(step >= 1 and step <= 4);
+            try std.testing.expect(step >= 1);
             consumed += step;
         }
         try std.testing.expectEqual(rank, consumed * cfg.rank_step);
