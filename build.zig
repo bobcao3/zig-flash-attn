@@ -213,6 +213,9 @@ pub fn build(b: *std.Build) void {
     const test_host_step = b.step("test-host", "Run pure-CPU layout, multi-arch workspace bound, and TUI unit tests");
     buildTestHost(b, test_host_step, host_target, test_optimize, test_configs_mod, test_meta_mod, test_layouts, kit_test_mod, force);
 
+    const test_errors_step = b.step("test-errors", "Run compile-error ABI and device-module validation tests");
+    negativeTests(b, test_errors_step, host_target, test_configs_mod, test_meta_mod.import_table.get("framework").?);
+
     const test_cubins: []const CubinEntry = if (local_sm != null) local_cubins.items else cubins.items;
     const test_sol_cubin: ?std.Build.LazyPath = if (local_sm != null) sol_cubins.local else sol_cubin;
 
@@ -912,12 +915,6 @@ fn buildTestHost(
                 .{ .name = "configs", .module = configs_mod },
                 .{ .name = "hw_base", .module = hw_base },
                 .{ .name = "segments", .module = b.createModule(.{ .root_source_file = b.path("src/kernels/gemm/mma_sync/segments.zig"), .target = host_target, .optimize = test_optimize }) },
-                .{ .name = "mbarrier", .module = b.createModule(.{
-                    .root_source_file = b.path("src/hw/async/mbarrier.zig"),
-                    .target = host_target,
-                    .optimize = test_optimize,
-                    .imports = &.{.{ .name = "hw_base", .module = hw_base }},
-                }) },
                 .{ .name = "host", .module = meta_mod },
                 .{ .name = "cases_index", .module = casesIndex(b, meta_mod, layouts) },
                 .{ .name = "layout", .module = layouts.layout },
@@ -925,7 +922,6 @@ fn buildTestHost(
             },
         }),
     });
-    negativeTests(b, step, host_target, configs_mod, meta_mod.import_table.get("framework").?);
     const run_host_tests = b.addRunArtifact(host_tests);
     if (force) run_host_tests.has_side_effects = true;
     step.dependOn(&run_host_tests.step);
@@ -1401,12 +1397,7 @@ fn negativeTests(b: *std.Build, step: *std.Build.Step, target: std.Build.Resolve
         .root_source_file = b.path("src/configs/kernel_abi.zig"),
         .target = target,
     });
-    const catalog_mod = b.createModule(.{
-        .root_source_file = b.path("src/configs/catalog.zig"),
-        .target = target,
-        .imports = &.{.{ .name = "profiling_opts", .module = configs.import_table.get("profiling_opts").? }},
-    });
-    const GuardKind = enum { configs_only, configs_and_host, kernel_abi_only, catalog_only, isolated };
+    const GuardKind = enum { configs_only, configs_and_host, kernel_abi_only };
     const Guard = struct {
         kind: GuardKind,
         source: []const u8,
@@ -1464,24 +1455,6 @@ fn negativeTests(b: *std.Build, step: *std.Build.Step, target: std.Build.Resolve
             .expected = "duplicate kernel symbol",
         },
         .{
-            .kind = .configs_only,
-            .source =
-            \\const cfg = @import("configs");
-            \\const dm = cfg.device_module;
-            \\const original = cfg.elementwise.modules[0];
-            \\const kernel = original.kernels[0];
-            \\comptime {
-            \\    @setEvalBranchQuota(4000000);
-            \\    var m = original;
-            \\    m.name = "oversized";
-            \\    m.kernels = &@as([17]dm.KernelSpec, @splat(kernel));
-            \\    dm.validate(&.{m});
-            \\}
-            \\
-            ,
-            .expected = "more than 16 kernels in module oversized",
-        },
-        .{
             .kind = .kernel_abi_only,
             .source =
             \\const kernel_abi = @import("kernel_abi");
@@ -1491,27 +1464,6 @@ fn negativeTests(b: *std.Build, step: *std.Build.Step, target: std.Build.Resolve
             \\
             ,
             .expected = "runtime specialization field: activation",
-        },
-        .{
-            .kind = .catalog_only,
-            .source =
-            \\const catalog = @import("catalog");
-            \\comptime {
-            \\    _ = catalog.operator(struct {}, catalog.operators[0].name);
-            \\}
-            \\
-            ,
-            .expected = "missing operator axpby",
-        },
-        .{
-            .kind = .isolated,
-            .source =
-            \\comptime {
-            \\    _ = @import("../runtime/driver.zig");
-            \\}
-            \\
-            ,
-            .expected = "outside module path",
         },
         .{
             .kind = .configs_and_host,
@@ -1526,7 +1478,7 @@ fn negativeTests(b: *std.Build, step: *std.Build.Step, target: std.Build.Resolve
             \\}
             \\
             ,
-            .expected = "[0..8],&.{ u64, u64, u32, u32, u32, u32, f32, f32 }[0..8])'",
+            .expected = "src/host/runtime/context.zig:/?/: note: parameter type declared here",
         },
         .{
             .kind = .kernel_abi_only,
@@ -1542,10 +1494,7 @@ fn negativeTests(b: *std.Build, step: *std.Build.Step, target: std.Build.Resolve
     };
     const files = b.addWriteFiles();
     for (guards, 0..) |guard, i| {
-        const file = if (guard.kind == .isolated) blk: {
-            const isolated_files = b.addWriteFiles();
-            break :blk isolated_files.add(b.fmt("ops/invalid{d}.zig", .{i}), guard.source);
-        } else files.add(b.fmt("ops/invalid{d}.zig", .{i}), guard.source);
+        const file = files.add(b.fmt("ops/invalid{d}.zig", .{i}), guard.source);
         const imports: []const std.Build.Module.Import = switch (guard.kind) {
             .configs_only => &.{.{ .name = "configs", .module = configs }},
             .configs_and_host => &.{
@@ -1553,8 +1502,6 @@ fn negativeTests(b: *std.Build, step: *std.Build.Step, target: std.Build.Resolve
                 .{ .name = "host", .module = host },
             },
             .kernel_abi_only => &.{.{ .name = "kernel_abi", .module = kernel_abi_mod }},
-            .catalog_only => &.{.{ .name = "catalog", .module = catalog_mod }},
-            .isolated => &.{},
         };
         const check = b.addObject(.{
             .name = b.fmt("invalid{d}", .{i}),

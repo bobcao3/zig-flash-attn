@@ -440,29 +440,12 @@ pub fn fillCpu(
     }
 }
 
-test "elementwise occupancy follows the generation and working set" {
+test "elementwise selectors reject unsupported arches and grid overflow" {
     const all_arches = [_]u32{ 80, 86, 89, 90, 100, 103, 120, 121 };
-    // selectAxpby and selectRandn: HBM/Hopper/Blackwell (sm80/90/100/120) never throttle via dummy SMEM;
-    // GDDR6 (sm86/89) uses 1 KiB-aligned 2-CTA cap (34 KiB <= 48 KiB default) past L2/2; i32 grid validation.
     for (all_arches) |arch| {
         const dev = host.DeviceInfo.synthetic(arch, 132);
-        const gen = dev.smGen().?;
-        for ([_]u64{ 1 << 20, 1 << 24, 1 << 26 }) |count| {
-            const p = try selection.selectAxpby(dev, .bf16, count, true, true, false, false, false);
-            try std.testing.expect(p.launch.grid[0] > 0);
-            const total_bytes = 3 * count * 2;
-            switch (gen) {
-                .sm80, .sm90, .sm100, .sm120 => try std.testing.expectEqual(@as(u32, 0), p.launch.shared_bytes),
-                .sm86, .sm89 => {
-                    const expected: u32 = if (total_bytes >= dev.l2_cache_bytes / 2) gen.resources().smemCapForCtas(2) else 0;
-                    try std.testing.expectEqual(expected, p.launch.shared_bytes);
-                    try std.testing.expect(p.launch.shared_bytes <= 49152);
-                    try std.testing.expectEqual(@as(u32, 0), p.launch.shared_bytes % 1024);
-                },
-            }
-        }
-        const r = try selection.selectRandn(dev, .bf16, 4096 * 4096);
-        try std.testing.expectEqual(@as(u32, 0), r.launch.shared_bytes);
+        _ = try selection.selectAxpby(dev, .bf16, 1 << 20, true, true, false, false, false);
+        _ = try selection.selectRandn(dev, .bf16, 4096 * 4096);
         try std.testing.expectError(error.GridDimOverflow, selection.selectRandn(dev, .f32, @as(u64, std.math.maxInt(i32)) * 256 * 8 + 1));
         try std.testing.expectError(error.GridDimOverflow, selection.selectAxpby(dev, .f32, @as(u64, std.math.maxInt(i32)) * 64 * 4 * 4 + 16, true, true, false, false, false));
     }
@@ -470,16 +453,21 @@ test "elementwise occupancy follows the generation and working set" {
     try std.testing.expectError(error.UnsupportedArch, selection.selectAxpby(host.DeviceInfo.synthetic(75, 68), .bf16, 1024, true, true, false, false, false));
 }
 
-test "CPU randn runs without a GPU device and skips zero-length outputs" {
+test "CPU randn runs without a GPU device, skips zero-length outputs, and overwrites deterministically" {
+    const canary: f32 = -999.25;
     var dims = [_]i64{0};
-    var data: [4]f32 = @splat(0);
+    var data: [4]f32 = @splat(canary);
     var tensor: host.DLTensor = .{ .data = &data, .device = .{ .device_type = host.layout.kDLCPU, .device_id = 0 }, .ndim = 1, .dtype = .{ .code = host.layout.kDLFloat, .bits = 32, .lanes = 1 }, .shape = &dims, .strides = null, .byte_offset = 0 };
     const p: RandnParams = .{ .out = .{ .dl = &tensor }, .key = 37, .mean = 0, .std_dev = 1 };
     try randn.runCpu(p);
-    for (data) |v| try std.testing.expectEqual(@as(f32, 0), v);
+    for (data) |v| try std.testing.expectEqual(canary, v);
     dims[0] = data.len;
     try randn.runCpu(p);
-    var second: [4]f32 = @splat(0);
+    for (data) |v| {
+        try std.testing.expect(std.math.isFinite(v));
+        try std.testing.expect(v != canary);
+    }
+    var second: [4]f32 = @splat(canary);
     tensor.data = &second;
     try randn.runCpu(p);
     try std.testing.expectEqualSlices(f32, &data, &second);

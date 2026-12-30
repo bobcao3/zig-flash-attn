@@ -2299,11 +2299,18 @@ test "JSONL round-trip, Chrome trace parsing, and RGB plot rasterization" {
     }
     try std.testing.expectEqual(@as(usize, 2), x_events);
 
-    // RGB plot rasterizers produce valid RGB dimensions & PNGs
+    // RGB plot rasterizers produce non-blank rendered RGB data & valid PNGs
     const pal = Palette.forMode(false);
     const roof = try renderRooflineRgb(gpa, sol, &rows, pal);
     defer gpa.free(roof.rgb);
     try std.testing.expectEqual(@as(usize, roof.width) * roof.height * 3, roof.rgb.len);
+    var roof_non_bg: usize = 0;
+    const roof_bg = roof.rgb[0..3];
+    var pi: usize = 0;
+    while (pi + 3 <= roof.rgb.len) : (pi += 3) {
+        if (!std.mem.eql(u8, roof.rgb[pi .. pi + 3], roof_bg)) roof_non_bg += 1;
+    }
+    try std.testing.expect(roof_non_bg > 0);
     const png_bytes = try kit.media.png.encode(gpa, roof.rgb, roof.width, roof.height);
     defer gpa.free(png_bytes);
     try std.testing.expect(std.mem.startsWith(u8, png_bytes, "\x89PNG\r\n\x1a\n"));
@@ -2311,4 +2318,11 @@ test "JSONL round-trip, Chrome trace parsing, and RGB plot rasterization" {
     const scale = try renderScalingRgb(gpa, "qkv", &rows, loaded, pal);
     defer gpa.free(scale.rgb);
     try std.testing.expectEqual(@as(usize, scale.width) * scale.height * 3, scale.rgb.len);
+    var scale_non_bg: usize = 0;
+    const scale_bg = scale.rgb[0..3];
+    pi = 0;
+    while (pi + 3 <= scale.rgb.len) : (pi += 3) {
+        if (!std.mem.eql(u8, scale.rgb[pi .. pi + 3], scale_bg)) scale_non_bg += 1;
+    }
+    try std.testing.expect(scale_non_bg > 0);
 }

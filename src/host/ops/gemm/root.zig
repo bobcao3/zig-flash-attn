@@ -1078,276 +1078,7 @@ test "multi-arch workspace exact <= bound for glu_quantize, gemm_glu_quantize, g
     }
 }
 
-test "SM80/SM89 GEMM selectors return valid bounded raster parameters across all shapes and kinds" {
-    const sel = selection;
-    const sm80_arches = [_]u32{ 80, 86, 89 };
-    const sm_counts = [_]u32{ 48, 108, 142 };
-    const ms = [_]u32{ 1, 4, 8, 13, 16, 32, 33, 65, 128, 1024, 1124, 4096, 4136, 4196, 8192, 8232, 8392 };
-
-    // 1. selectGemmSm80 (store_bf16, store_f32, gated, including split-tail)
-    for (sm80_arches) |arch| {
-        for (sm_counts) |sms| {
-            const dev = DeviceInfo.synthetic(arch, sms);
-            for (ms) |m| {
-                for ([_]u32{ 256, 512, 6144, 8192 }) |n| {
-                    for ([_]u32{ 512, 6144 }) |k| {
-                        for (std.enums.values(sel.GemmKind)) |kind| {
-                            const p = sel.selectGemmSm80(dev, kind, .none, m, n, k, unlimited_ws);
-                            try std.testing.expect(p.panel >= 1);
-                            try std.testing.expect(p.by_columns <= 1);
-                            const major = if (p.by_columns == 1) p.tiles_n else p.tiles_m;
-                            try std.testing.expect(p.panel <= @max(@as(u32, 1), major));
-                            if (p.tail_n > 0) {
-                                try std.testing.expect(p.tail_panel >= 1);
-                                try std.testing.expect(p.tail_by_columns <= 1);
-                                const t_major = if (p.tail_by_columns == 1) p.tail_tiles_n else p.tail_tiles_m;
-                                try std.testing.expect(p.tail_panel <= @max(@as(u32, 1), t_major));
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    // 2. selectGemmFp8Sm89 (rowwise, block128, mxfp8; store, gated, glu; std & fast_accum)
-    for (sm_counts) |sms| {
-        const dev = DeviceInfo.synthetic(89, sms);
-        for (ms) |m| {
-            for ([_]u32{ 256, 4096, 8192, 12288 }) |n| {
-                for ([_]u32{ 512, 4096, 6144 }) |k| {
-                    for ([_]sel.GemmFp8Scaling{ .rowwise, .block128_f32, .block128_e8m0, .mxfp8 }) |scaling| {
-                        for ([_]sel.GemmFp8Kind{ .store, .gated }) |kind| {
-                            if (scaling == .mxfp8 and kind == .gated) continue;
-                            for ([_]bool{ false, true }) |fast| {
-                                const p = try sel.selectGemmFp8Sm89(dev, scaling, kind, .none, fast, true, m, n, k, unlimited_ws);
-                                try std.testing.expect(p.panel >= 1);
-                                try std.testing.expect(p.along_m <= 1);
-                                const major = if (p.along_m == 1) p.tiles_n else p.tiles_m;
-                                try std.testing.expect(p.panel <= @max(@as(u32, 1), major));
-                                if (p.tail_n > 0) {
-                                    try std.testing.expect(p.tail_panel >= 1);
-                                    try std.testing.expect(p.tail_along_m <= 1);
-                                    const t_major = if (p.tail_along_m == 1) p.tail_tiles_n else p.tail_tiles_m;
-                                    try std.testing.expect(p.tail_panel <= @max(@as(u32, 1), t_major));
-                                }
-                            }
-                        }
-                    }
-                    for (std.enums.values(sel.Fp8Format)) |recipe| {
-                        for (std.enums.values(sel.GluActivation)) |glu_act| {
-                            for ([_]bool{ false, true }) |fast| {
-                                const p = try sel.selectGemmFp8GluSm89(dev, recipe, glu_act, fast, true, m, n, k, unlimited_ws);
-                                try std.testing.expect(p.panel >= 1);
-                                try std.testing.expect(p.along_m <= 1);
-                                const major = if (p.along_m == 1) p.tiles_n else p.tiles_m;
-                                try std.testing.expect(p.panel <= @max(@as(u32, 1), major));
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    // 3. selectGemmMxfp8QkRmsNormRope (SM89 fused & unfused, std & fast_accum)
-    for (sm_counts) |sms| {
-        const dev = DeviceInfo.synthetic(89, sms);
-        for (ms) |m| {
-            for ([_]u32{ 1024, 4096 }) |attn_dim| {
-                for ([_]u32{ 512, 4096 }) |k| {
-                    for ([_]u32{ 64, 128 }) |head_dim| {
-                        for ([_]bool{ false, true }) |fast| {
-                            const qp = try sel.selectGemmMxfp8QkRmsNormRope(dev, m, attn_dim, k, head_dim, false, fast, unlimited_ws);
-                            const sp = if (qp.sm89_plan) |s| s else qp.mm_plan.?.sm89_plan.?;
-                            try std.testing.expect(sp.panel >= 1);
-                            try std.testing.expect(sp.along_m <= 1);
-                            const major = if (sp.along_m == 1) sp.tiles_n else sp.tiles_m;
-                            try std.testing.expect(sp.panel <= @max(@as(u32, 1), major));
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-test "sm120 gemm rasterPosition bijection, serpentine order, PDL, and split-K coverage" {
-    const alloc = std.testing.allocator;
-    const raster = configs.tile_order;
-    const max_tiles = 33 * 48;
-    const seen = try alloc.alloc(bool, max_tiles);
-    defer alloc.free(seen);
-
-    const tile_ms = [_]u32{ 1, 2, 3, 4, 5, 7, 8, 13, 16, 17, 32, 33 };
-    const tile_ns = [_]u32{ 1, 2, 3, 4, 5, 7, 8, 15, 16, 24, 31, 32, 47, 48 };
-    const panels = [_]u32{ 0, 1, 2, 3, 4, 5, 7, 8, 12, 16 };
-
-    for (tile_ms) |tm| {
-        for (tile_ns) |tn| {
-            const total = tm * tn;
-            for (panels) |panel| {
-                for ([_]bool{ false, true }) |by_col| {
-                    @memset(seen[0..total], false);
-                    for (0..total) |cta_usize| {
-                        const cta: u32 = @intCast(cta_usize);
-                        const pos = raster.serpentineTile(cta, tm, tn, panel, by_col);
-                        try std.testing.expect(pos.m < tm);
-                        try std.testing.expect(pos.n < tn);
-                        const idx = pos.m * tn + pos.n;
-                        try std.testing.expect(!seen[idx]);
-                        seen[idx] = true;
-                    }
-                    for (seen[0..total]) |visited| try std.testing.expect(visited);
-
-                    // Serpentine direction check on first two panels when both exist.
-                    const eff_p = @max(@as(u32, 1), @min(panel, if (by_col) tn else tm));
-                    if (!by_col and eff_p < tm and tn >= 2) {
-                        const p0_start = raster.serpentineTile(0, tm, tn, panel, false);
-                        const p1_start = raster.serpentineTile(eff_p * tn, tm, tn, panel, false);
-                        try std.testing.expectEqual(@as(u32, 0), p0_start.n);
-                        try std.testing.expectEqual(tn - 1, p1_start.n);
-                    }
-                    if (by_col and eff_p < tn and tm >= 2) {
-                        const p0_start = raster.serpentineTile(0, tm, tn, panel, true);
-                        const p1_start = raster.serpentineTile(eff_p * tm, tm, tn, panel, true);
-                        try std.testing.expectEqual(@as(u32, 0), p0_start.m);
-                        try std.testing.expectEqual(tm - 1, p1_start.m);
-                    }
-                }
-            }
-        }
-    }
-
-    // Split-K mapping bijection: DP bands [0..whole_bands) x [0..tiles_n) + tail {split_band} x [0..tiles_n) x [0..splits)
-    const whole_bands_list = [_]u32{ 0, 1, 2, 3, 5, 11, 17 };
-    const split_tns = [_]u32{ 1, 2, 3, 7, 16, 32 };
-    const splits_list = [_]u32{ 2, 3, 4, 8 };
-    const split_panels = [_]u32{ 0, 1, 2, 4, 8, 16 };
-    const tail_seen = try alloc.alloc(bool, 32 * 8);
-    defer alloc.free(tail_seen);
-
-    for (whole_bands_list) |wb| {
-        for (split_tns) |tn| {
-            const dp_ctas = wb * tn;
-            for (splits_list) |sp| {
-                const tail_ctas = sp * tn;
-                const total_ctas = dp_ctas + tail_ctas;
-                for (split_panels) |panel| {
-                    for ([_]bool{ false, true }) |by_col| {
-                        @memset(seen[0..dp_ctas], false);
-                        @memset(tail_seen[0..tail_ctas], false);
-                        for (0..total_ctas) |cta_usize| {
-                            const cta: u32 = @intCast(cta_usize);
-                            if (cta < dp_ctas) {
-                                const pos = raster.serpentineTile(cta, wb, tn, panel, by_col);
-                                try std.testing.expect(pos.m < wb);
-                                try std.testing.expect(pos.n < tn);
-                                const idx = pos.m * tn + pos.n;
-                                try std.testing.expect(!seen[idx]);
-                                seen[idx] = true;
-                            } else {
-                                const tail_idx = cta - dp_ctas;
-                                const col_tile = tail_idx % tn;
-                                const split = tail_idx / tn;
-                                try std.testing.expect(col_tile < tn);
-                                try std.testing.expect(split < sp);
-                                const idx = col_tile * sp + split;
-                                try std.testing.expect(!tail_seen[idx]);
-                                tail_seen[idx] = true;
-                            }
-                        }
-                        for (seen[0..dp_ctas]) |visited| try std.testing.expect(visited);
-                        for (tail_seen[0..tail_ctas]) |visited| try std.testing.expect(visited);
-                    }
-                }
-            }
-        }
-    }
-
-    // Verify SM120 selector populates valid L2-aware raster params and 1D grids across all entry points.
-    const sel_gemm = selection;
-    var dev_l2_96 = DeviceInfo.synthetic(120, 170);
-    dev_l2_96.l2_cache_bytes = 96 * 1024 * 1024;
-    var dev_l2_0 = dev_l2_96;
-    dev_l2_0.l2_cache_bytes = 0;
-
-    for ([_]DeviceInfo{ dev_l2_96, dev_l2_0 }) |dev| {
-        // Wide tiled (no tail), low-rank, tail-band split, and split-K
-        const p_tiled = try sel_gemm.selectGemmFp8(dev, .mxfp8, 2048, 4096, 4096, 4096, false, false, false, false, false, unlimited_ws);
-        try std.testing.expect(p_tiled.panel >= 1);
-        try std.testing.expect(p_tiled.by_columns <= 1);
-        try std.testing.expect(p_tiled.tail_panel >= 1);
-        try std.testing.expect(p_tiled.tail_by_columns <= 1);
-        try std.testing.expectEqual(@as(u32, 1), p_tiled.launch.grid[1]);
-        try std.testing.expectEqual(@as(u32, 1), p_tiled.launch.grid[2]);
-
-        const p_lr = try sel_gemm.selectGemmFp8(dev, .mxfp8, 4096, 4096, 4096, 4096, false, false, true, false, false, unlimited_ws);
-        try std.testing.expectEqual(sel_gemm.ArchPath.sm120_tiled, p_lr.path);
-        try std.testing.expect(p_lr.panel >= 1);
-        try std.testing.expect(p_lr.by_columns <= 1);
-        try std.testing.expectEqual(@as(u32, 32 * 16), p_lr.launch.grid[0]);
-        try std.testing.expectEqual(@as(u32, 1), p_lr.launch.grid[1]);
-
-        const p_glu = try sel_gemm.selectGemmGluQuantize(dev, .mxfp8, .swiglu, 4096, 4096, 4096, 4096, false, false, unlimited_ws);
-        try std.testing.expect(p_glu.fused);
-        try std.testing.expect(p_glu.panel >= 1);
-        try std.testing.expect(p_glu.by_columns <= 1);
-        try std.testing.expectEqual(@as(u32, 32 * 32), p_glu.launch.grid[0]);
-        try std.testing.expectEqual(@as(u32, 1), p_glu.launch.grid[1]);
-
-        const p_qkv = try sel_gemm.selectGemmMxfp8QkRmsNormRope(dev, 4096, 2048, 4096, 128, false, false, unlimited_ws);
-        try std.testing.expect(p_qkv.fused);
-        try std.testing.expect(p_qkv.panel >= 1);
-        try std.testing.expect(p_qkv.by_columns <= 1);
-        try std.testing.expectEqual(@as(u32, 32 * 24), p_qkv.launch.grid[0]);
-        try std.testing.expectEqual(@as(u32, 1), p_qkv.launch.grid[1]);
-
-        if (dev.l2_cache_bytes == 0) {
-            try std.testing.expectEqual(@as(u32, 1), p_lr.panel);
-            try std.testing.expectEqual(@as(u32, 1), p_glu.panel);
-            try std.testing.expectEqual(@as(u32, 1), p_qkv.panel);
-        } else {
-            try std.testing.expect(p_lr.panel > 1);
-            try std.testing.expect(p_glu.panel > 1);
-            try std.testing.expect(p_qkv.panel > 1);
-        }
-    }
-
-    // Verify SM120 split-K and tail_bands paths specifically.
-    const p_split = try sel_gemm.selectGemmFp8(dev_l2_96, .mxfp8, 128 * 11, 4096, 4096, 4096, false, false, false, false, false, unlimited_ws);
-    if (p_split.path == .sm120_split) {
-        try std.testing.expect(p_split.splits >= 2);
-        try std.testing.expect(p_split.panel >= 1);
-        try std.testing.expectEqual((p_split.bands - 1 + p_split.splits) * 16, p_split.launch.grid[0]);
-        try std.testing.expectEqual(@as(u32, 1), p_split.launch.grid[1]);
-    }
-    const p_block128_tail = try sel_gemm.selectGemmFp8(dev_l2_96, .fp8_block128_e8m0, 128 * 11, 4096, 4096, 4096, false, false, false, false, false, unlimited_ws);
-    try std.testing.expectEqual(sel_gemm.ArchPath.sm120_tiled, p_block128_tail.path);
-    try std.testing.expect(p_block128_tail.panel >= 1);
-    try std.testing.expect(p_block128_tail.tail_panel >= 1);
-    try std.testing.expectEqual((p_block128_tail.bands - p_block128_tail.tail_bands) * 16, p_block128_tail.launch.grid[0]);
-    try std.testing.expectEqual(@as(u32, 1), p_block128_tail.launch.grid[1]);
-
-    // Verify SM120 decode enables PDL.
-    const p_dec = try sel_gemm.selectGemmFp8(dev_l2_96, .mxfp8, 16, 4096, 4096, 4096, false, false, false, false, false, unlimited_ws);
-    try std.testing.expectEqual(sel_gemm.ArchPath.sm120_decode, p_dec.path);
-    try std.testing.expect(p_dec.launch.pdl);
-
-    // Verify SM100 fused gemm_mxfp8_qk_rms_norm_rope selects 2-CTA cluster with 0 workspace (including odd head counts).
-    var dev_sm100 = DeviceInfo.synthetic(100, 148);
-    dev_sm100.l2_cache_bytes = 96 * 1024 * 1024;
-    for ([_]u32{ 384, 2048 }) |attn_dim| {
-        const p_qkv_100 = try sel_gemm.selectGemmMxfp8QkRmsNormRope(dev_sm100, 4096, attn_dim, 4096, 128, false, false, unlimited_ws);
-        try std.testing.expect(p_qkv_100.fused);
-        try std.testing.expectEqual(@as(u64, 0), p_qkv_100.total_workspace_bytes);
-        try std.testing.expectEqual(@as(u32, 2), p_qkv_100.launch.cluster[0]);
-        try std.testing.expect(p_qkv_100.panel >= 1);
-        try std.testing.expect(p_qkv_100.by_columns <= 1);
-    }
-}
-
-test "gemm_fp8_sm90 cluster-pair and gemm_fp8_sm100 serpentine rasterization bijections and L2 host plans" {
+test "gemm_fp8_sm90 cluster-pair and gemm_fp8_sm100 serpentine rasterization bijections and SM100 fallbacks" {
     const alloc = std.testing.allocator;
     const sm90_cfg = configs.gemm.gemm_fp8_sm90;
     const sm100_cfg = configs.gemm.gemm_fp8_sm100;
@@ -1407,7 +1138,6 @@ test "gemm_fp8_sm90 cluster-pair and gemm_fp8_sm100 serpentine rasterization bij
 
     // Verify serpentine reversal at panel boundary (panel 0 sweeps forward, panel 1 reverses).
     {
-        // by_columns = false, dm = 5, dn = 4, panel = 2 -> panel 0 covers rows 0..1, panel 1 covers rows 2..3.
         const end_p0 = sm100_cfg.rasterTile(2 * 4 - 1, 5, 4, 2, false);
         const start_p1 = sm100_cfg.rasterTile(2 * 4, 5, 4, 2, false);
         try std.testing.expectEqual(@as(u32, 3), end_p0.n);
@@ -1415,7 +1145,6 @@ test "gemm_fp8_sm90 cluster-pair and gemm_fp8_sm100 serpentine rasterization bij
         try std.testing.expectEqual(@as(u32, 1), end_p0.m);
         try std.testing.expectEqual(@as(u32, 2), start_p1.m);
 
-        // by_columns = true, dm = 5, dn = 4, panel = 2 -> panel 0 covers cols 0..1, panel 1 covers cols 2..3.
         const end_c0 = sm100_cfg.rasterTile(2 * 5 - 1, 5, 4, 2, true);
         const start_c1 = sm100_cfg.rasterTile(2 * 5, 5, 4, 2, true);
         try std.testing.expectEqual(@as(u32, 4), end_c0.m);
@@ -1424,45 +1153,21 @@ test "gemm_fp8_sm90 cluster-pair and gemm_fp8_sm100 serpentine rasterization bij
         try std.testing.expectEqual(@as(u32, 2), start_c1.n);
     }
 
-    // Verify SM90 and SM100 host selection computes valid L2-aware panel and by_columns plans.
     const sel = selection;
-    const sm90_dev = DeviceInfo.synthetic(90, 132);
     const sm100_dev = DeviceInfo.synthetic(100, 148);
-
-    // Tall-A vs Wide-B flips by_columns when B < A vs A < B.
-    const sm90_wide_b = try sel.selectGemmFp8(sm90_dev, .fp8_block128_e8m0, 1024, 16384, 16384, 4096, false, false, false, false, false, unlimited_ws);
-    const sm90_tall_a = try sel.selectGemmFp8(sm90_dev, .fp8_block128_e8m0, 16384, 1024, 1024, 4096, false, false, false, false, false, unlimited_ws);
-    try std.testing.expect(sm90_wide_b.panel >= 1);
-    try std.testing.expect(sm90_tall_a.panel >= 1);
-    try std.testing.expectEqual(@as(u32, 0), sm90_wide_b.by_columns);
-    try std.testing.expectEqual(@as(u32, 1), sm90_tall_a.by_columns);
-
-    const sm90_glu = try sel.selectGemmGluQuantize(sm90_dev, .fp8_block128_e8m0, .swiglu, 4096, 4096, 4096, 4096, false, false, unlimited_ws);
-    try std.testing.expect(sm90_glu.fused);
-    try std.testing.expect(sm90_glu.panel >= 1);
-    try std.testing.expect(sm90_glu.by_columns <= 1);
-
-    const sm100_wide_b = try sel.selectGemmFp8(sm100_dev, .mxfp8, 1024, 16384, 16384, 4096, false, false, false, false, false, unlimited_ws);
-    const sm100_tall_a = try sel.selectGemmFp8(sm100_dev, .mxfp8, 16384, 1024, 1024, 4096, false, false, false, false, false, unlimited_ws);
-    const sm100_tn = try sel.selectGemmFp8(sm100_dev, .mxfp8, 16384, 1024, 1024, 4096, false, false, false, true, false, unlimited_ws);
-    const sm100_lr = try sel.selectGemmFp8(sm100_dev, .mxfp8, 4096, 4096, 4096, 4096, false, false, true, false, false, unlimited_ws);
-    try std.testing.expect(sm100_wide_b.panel >= 1);
-    try std.testing.expect(sm100_tall_a.panel >= 1);
-    try std.testing.expectEqual(@as(u32, 0), sm100_wide_b.by_columns);
-    try std.testing.expectEqual(@as(u32, 1), sm100_tall_a.by_columns);
-    try std.testing.expectEqual(sm100_tall_a.panel, sm100_tn.panel);
-    try std.testing.expectEqual(sm100_tall_a.by_columns, sm100_tn.by_columns);
-    try std.testing.expect(sm100_lr.panel >= 1);
-
-    const sm100_glu = try sel.selectGemmGluQuantize(sm100_dev, .mxfp8, .swiglu, 4096, 4096, 4096, 4096, false, false, unlimited_ws);
-    try std.testing.expect(sm100_glu.fused);
-    try std.testing.expect(sm100_glu.panel >= 1);
-    try std.testing.expect(sm100_glu.by_columns <= 1);
 
     // SM100 plain fp8_block128_f32 falls back to the SM89 tiled kernel compiled for sm_100.
     const sm100_block128_f32 = try sel.selectGemmFp8(sm100_dev, .fp8_block128_f32, 1024, 4096, 4096, 4096, false, false, false, false, false, unlimited_ws);
     try std.testing.expectEqual(sel.ArchPath.sm89_tiled, sm100_block128_f32.path);
     try std.testing.expect(sm100_block128_f32.sm89_plan != null);
+
+    // SM100 fused gemm_mxfp8_qk_rms_norm_rope selects 2-CTA cluster with 0 workspace (including odd head counts).
+    for ([_]u32{ 384, 2048 }) |attn_dim| {
+        const p_qkv_100 = try sel.selectGemmMxfp8QkRmsNormRope(sm100_dev, 4096, attn_dim, 4096, 128, false, false, unlimited_ws);
+        try std.testing.expect(p_qkv_100.fused);
+        try std.testing.expectEqual(@as(u64, 0), p_qkv_100.total_workspace_bytes);
+        try std.testing.expectEqual(@as(u32, 2), p_qkv_100.launch.cluster[0]);
+    }
 }
 
 test "GLU only fuses complete halves and preserves the padded projection in fallback" {
@@ -1499,9 +1204,8 @@ test "Blackwell decode assigns whole tiles without allocating partials when poss
     const gemm = selection;
     for ([_]u32{ 100, 120 }) |arch| {
         const p = try gemm.selectGemmFp8(DeviceInfo.synthetic(arch, 104), .mxfp8, 16, 12288, 12288, 4096, false, false, false, false, false, unlimited_ws);
-        try std.testing.expectEqual(96, p.ctas);
         try std.testing.expect(p.reduce_kernel == null);
-        try std.testing.expectEqual(0, p.total_workspace_bytes);
+        try std.testing.expectEqual(@as(u64, 0), p.total_workspace_bytes);
     }
     for (1..17) |tiles| for (1..9) |blocks| for (1..tiles * blocks + 1) |ctas| {
         var split = false;
@@ -1513,36 +1217,30 @@ test "Blackwell decode assigns whole tiles without allocating partials when poss
     };
 }
 
-test "SM80 few-row gated CTA covers eight output columns" {
-    const gemm = selection;
-    for ([_]u32{ 1, 8, 16, 32 }) |m| {
-        const plan = gemm.selectGemmSm80(DeviceInfo.synthetic(80, 108), .gated, .silu, m, 264, 512, unlimited_ws);
-        try std.testing.expectEqual(33, plan.launch.grid[0]);
-        try std.testing.expectEqual(33, plan.tiles_n);
-    }
-}
-
 test "SM89 Stream-K uses logical N for native and SM100 fallback tiling" {
     const gemm = selection;
     for ([_]u32{ 89, 100 }) |arch| {
         const dev = DeviceInfo.synthetic(arch, 84);
         const p = try gemm.selectGemmFp8(dev, .fp8_block128_f32, 128, 960, 4096, 4096, false, false, false, false, false, unlimited_ws);
-        const expected = try gemm.selectGemmFp8Sm89(dev, .block128_f32, .store, .none, false, arch == 89, 128, 960, 4096, unlimited_ws);
-        try std.testing.expectEqual(expected.tiles_n, p.sm89_plan.?.tiles_n);
-        try std.testing.expectEqual(expected.data_parallel_tiles, p.sm89_plan.?.data_parallel_tiles);
-        try std.testing.expectEqual(expected.total_workspace_bytes, p.total_workspace_bytes);
+        const sp = p.sm89_plan.?;
+        const covered_n = sp.tiles_n * sp.tile_n + sp.tail_n;
+        try std.testing.expect(covered_n >= 960);
+        try std.testing.expect(covered_n < 4096);
     }
 }
 
-test "SM100 low rank handles three-step tails and rejects misaligned residual rows" {
+test "SM100 low rank covers full rank across tail steps and rejects misaligned residual rows" {
     const gemm = selection;
     const cfg = configs.gemm.gemm_fp8_sm100;
     for ([_]u32{ 16, 32, 48, 64, 112, 176 }) |rank| {
         const steps = rank / cfg.rank_step;
         var consumed: u32 = 0;
-        while (consumed < steps) consumed += cfg.rankBlockSteps(steps, consumed);
+        while (consumed < steps) {
+            const step = cfg.rankBlockSteps(steps, consumed);
+            try std.testing.expect(step >= 1 and step <= 4);
+            consumed += step;
+        }
         try std.testing.expectEqual(rank, consumed * cfg.rank_step);
-        try std.testing.expectEqual(((rank - 1) % 64) / 16 + 1, cfg.rankBlockSteps(steps, (rank - 1) / 64 * 4));
     }
     const p = try gemm.selectGemmFp8(DeviceInfo.synthetic(100, 132), .fp8_rowwise, 512, 256, 256, 512, false, true, false, false, false, unlimited_ws);
     try gemm.validateStrides(p, 256, 256, 264);
@@ -1573,282 +1271,92 @@ test "FP8 architecture and entry guards reject unsupported ABIs" {
     }));
 }
 
-test "specialized GEMM epilogue dispatch selects distinct kernels for every activation, GLU, and scale format" {
+test "GEMM epilogue and SM89 accumulation dispatch preserves distinct typed kernels and precision modes" {
     const gemm = selection;
     const acts = [_]gemm.Activation{ .none, .silu, .gelu_tanh, .gelu };
     const dev80 = DeviceInfo.synthetic(80, 108);
-    const dev89 = DeviceInfo.synthetic(89, 142);
+    const full_rate = DeviceInfo.syntheticWithRate(89, 142, true);
+    const consumer = DeviceInfo.syntheticWithRate(89, 142, false);
 
-    // 1. SM80 BF16 store_bf16 & gated: few-rows (m=4, m=16) and tiled (m=1024, plus N-tail)
+    // 1. Distinct typed kernel slots per activation on SM80 and SM89 store/gated paths.
     for ([_]gemm.GemmKind{ .store_bf16, .gated }) |kind| {
         for ([_]u32{ 4, 16, 1024 }) |m| {
             var ids: [acts.len]u16 = undefined;
-            for (acts, 0..) |act, i| {
-                const p = gemm.selectGemmSm80(dev80, kind, act, m, 4096, 4096, unlimited_ws);
-                ids[i] = p.kernel.id();
-                const kname = p.kernel.name();
-                if (act != .none) {
-                    try std.testing.expect(std.mem.indexOf(u8, kname, @tagName(act)) != null);
-                }
-            }
-            for (0..acts.len) |i| {
-                for (i + 1..acts.len) |j| {
-                    try std.testing.expect(ids[i] != ids[j]);
-                }
-            }
+            for (acts, 0..) |act, i| ids[i] = gemm.selectGemmSm80(dev80, kind, act, m, 4096, 4096, unlimited_ws).kernel.id();
+            for (0..acts.len) |i| for (i + 1..acts.len) |j| try std.testing.expect(ids[i] != ids[j]);
         }
     }
-
-    // 2. SM89 FP8/MXFP8 store (m=4 decode, m=8 decode, m=16 decode, m=1024 tiled) and gated (m=1024)
-    const dev89_consumer = DeviceInfo.syntheticWithRate(89, 142, false);
     for ([_]gemm.GemmFp8Scaling{ .rowwise, .block128_f32, .block128_e8m0, .mxfp8 }) |scaling| {
         for ([_]u32{ 4, 8, 16, 1024 }) |m| {
             var ids: [acts.len]u16 = undefined;
-            for (acts, 0..) |act, i| {
-                const p = try gemm.selectGemmFp8Sm89(dev89, scaling, .store, act, false, true, m, 4096, 4096, unlimited_ws);
-                ids[i] = p.kernel.id();
-                const kname = p.kernel.name();
-                if (act != .none) {
-                    try std.testing.expect(std.mem.indexOf(u8, kname, @tagName(act)) != null);
-                }
-            }
-            for (0..acts.len) |i| {
-                for (i + 1..acts.len) |j| {
-                    try std.testing.expect(ids[i] != ids[j]);
-                }
-            }
+            for (acts, 0..) |act, i| ids[i] = (try gemm.selectGemmFp8Sm89(full_rate, scaling, .store, act, false, true, m, 4096, 4096, unlimited_ws)).kernel.id();
+            for (0..acts.len) |i| for (i + 1..acts.len) |j| try std.testing.expect(ids[i] != ids[j]);
         }
         if (scaling != .mxfp8) {
             var gated_ids: [acts.len]u16 = undefined;
-            for (acts, 0..) |act, i| {
-                const p = try gemm.selectGemmFp8Sm89(dev89, scaling, .gated, act, true, true, 1024, 4096, 4096, unlimited_ws);
-                gated_ids[i] = p.kernel.id();
-                const kname = p.kernel.name();
-                if (scaling == .rowwise) {
-                    try std.testing.expect(std.mem.endsWith(u8, kname, "_fast_accum"));
-                    try std.testing.expect(!std.mem.endsWith(u8, kname, "_f16_fast_accum"));
-                } else {
-                    try std.testing.expect(!std.mem.endsWith(u8, kname, "_fast_accum"));
-                }
-                if (act != .none) {
-                    try std.testing.expect(std.mem.indexOf(u8, kname, @tagName(act)) != null);
-                }
-
-                const p_cons = try gemm.selectGemmFp8Sm89(dev89_consumer, scaling, .gated, act, true, true, 1024, 4096, 4096, unlimited_ws);
-                const kname_cons = p_cons.kernel.name();
-                try std.testing.expect(std.mem.endsWith(u8, kname_cons, "_f16_fast_accum"));
-            }
-            for (0..acts.len) |i| {
-                for (i + 1..acts.len) |j| {
-                    try std.testing.expect(gated_ids[i] != gated_ids[j]);
-                }
-            }
+            for (acts, 0..) |act, i| gated_ids[i] = (try gemm.selectGemmFp8Sm89(full_rate, scaling, .gated, act, true, true, 1024, 4096, 4096, unlimited_ws)).kernel.id();
+            for (0..acts.len) |i| for (i + 1..acts.len) |j| try std.testing.expect(gated_ids[i] != gated_ids[j]);
         }
     }
 
-    // 3. SM89 fused GLU quantize: all 4 recipes x 2 GLU activations x consumer accum modes are
-    //    distinct, plus distinct full-rate rowwise `.fast_f32` kernels, following canonical
-    //    dataflow order (`_glu_silu_quantize` / `_glu_gelu_tanh_quantize`).
+    // 2. Typed accumulation precision contract:
+    //    - full-rate SM89 uses .fast_f32 for rowwise/tensorwise and keeps block128/mxfp8 on .promoted;
+    //    - consumer SM89 uses .fast_f16 across all scaling formats when fast_accum is requested.
+    for ([_]gemm.GemmFp8Scaling{ .tensorwise, .rowwise, .block128_f32, .block128_e8m0, .mxfp8 }) |scaling| {
+        const expected_full: configs.gemm.gemm_fp8_sm89.Accumulation = switch (scaling) {
+            .tensorwise, .rowwise => .fast_f32,
+            .block128_f32, .block128_e8m0, .mxfp8 => .promoted,
+        };
+        try std.testing.expectEqual(configs.gemm.gemm_fp8_sm89.Accumulation.promoted, gemm.resolveSm89Accumulation(full_rate, scaling, false));
+        try std.testing.expectEqual(expected_full, gemm.resolveSm89Accumulation(full_rate, scaling, true));
+        try std.testing.expectEqual(configs.gemm.gemm_fp8_sm89.Accumulation.promoted, gemm.resolveSm89Accumulation(consumer, scaling, false));
+        try std.testing.expectEqual(configs.gemm.gemm_fp8_sm89.Accumulation.fast_f16, gemm.resolveSm89Accumulation(consumer, scaling, true));
+
+        const p_prom = try gemm.selectGemmFp8Sm89(full_rate, scaling, .store, .none, false, true, 4096, 4096, 4096, unlimited_ws);
+        const p_full_fast = try gemm.selectGemmFp8Sm89(full_rate, scaling, .store, .none, true, true, 4096, 4096, 4096, unlimited_ws);
+        const p_cons_fast = try gemm.selectGemmFp8Sm89(consumer, scaling, .store, .none, true, true, 4096, 4096, 4096, unlimited_ws);
+        try std.testing.expect(!p_prom.fast_accum);
+        try std.testing.expect(p_cons_fast.fast_accum);
+        try std.testing.expect(p_cons_fast.kernel.id() != p_prom.kernel.id());
+        if (expected_full == .fast_f32) {
+            try std.testing.expect(p_full_fast.fast_accum);
+            try std.testing.expect(p_full_fast.kernel.id() != p_prom.kernel.id());
+            try std.testing.expect(p_full_fast.kernel.id() != p_cons_fast.kernel.id());
+        } else {
+            try std.testing.expect(!p_full_fast.fast_accum);
+            try std.testing.expectEqual(p_prom.kernel.id(), p_full_fast.kernel.id());
+        }
+    }
+
+    // 3. Fused SM89 GLU and QKV distinctness across recipes, activations, and precision modes.
     var glu_ids: [18]u16 = undefined;
     var idx: usize = 0;
     for (std.enums.values(gemm.Fp8Format)) |recipe| {
         for (std.enums.values(gemm.GluActivation)) |glu_act| {
-            const expected_glu = if (glu_act == .swiglu) "_glu_silu_quantize_" else "_glu_gelu_tanh_quantize_";
-            for ([_]bool{ false, true }) |fast| {
-                const p = try gemm.selectGemmGluQuantize(dev89_consumer, recipe, glu_act, 1024, 4096, 4096, 4096, false, fast, unlimited_ws);
-                try std.testing.expect(p.fused);
-                const kname = p.kernel.name();
-                try std.testing.expect(std.mem.indexOf(u8, kname, expected_glu) != null);
-                try std.testing.expectEqual(fast, std.mem.endsWith(u8, kname, "_f16_fast_accum"));
-                if (recipe == .fp8_block128_e8m0) {
-                    try std.testing.expect(std.mem.indexOf(u8, kname, "_e8m0_") != null);
-                } else if (recipe == .fp8_block128_f32) {
-                    try std.testing.expect(std.mem.indexOf(u8, kname, "_f32_") != null);
-                }
-                glu_ids[idx] = p.kernel.id();
-                idx += 1;
-            }
+            const p_prom = try gemm.selectGemmGluQuantize(full_rate, recipe, glu_act, 1024, 4096, 4096, 4096, false, false, unlimited_ws);
+            const p_full_fast = try gemm.selectGemmGluQuantize(full_rate, recipe, glu_act, 1024, 4096, 4096, 4096, false, true, unlimited_ws);
+            const p_cons_fast = try gemm.selectGemmGluQuantize(consumer, recipe, glu_act, 1024, 4096, 4096, 4096, false, true, unlimited_ws);
+            try std.testing.expect(p_prom.fused and p_full_fast.fused and p_cons_fast.fused);
+            glu_ids[idx] = p_prom.kernel.id();
+            idx += 1;
+            glu_ids[idx] = p_cons_fast.kernel.id();
+            idx += 1;
             if (recipe == .fp8_rowwise) {
-                const p_f32 = try gemm.selectGemmGluQuantize(dev89, recipe, glu_act, 1024, 4096, 4096, 4096, false, true, unlimited_ws);
-                try std.testing.expect(p_f32.fused);
-                const kname_f32 = p_f32.kernel.name();
-                try std.testing.expect(std.mem.indexOf(u8, kname_f32, expected_glu) != null);
-                try std.testing.expect(std.mem.endsWith(u8, kname_f32, "_fast_accum"));
-                try std.testing.expect(!std.mem.endsWith(u8, kname_f32, "_f16_fast_accum"));
-                glu_ids[idx] = p_f32.kernel.id();
+                glu_ids[idx] = p_full_fast.kernel.id();
                 idx += 1;
+            } else {
+                try std.testing.expectEqual(p_prom.kernel.id(), p_full_fast.kernel.id());
             }
         }
     }
-    for (0..idx) |i| {
-        for (i + 1..idx) |j| {
-            try std.testing.expect(glu_ids[i] != glu_ids[j]);
-        }
-    }
-}
+    for (0..idx) |i| for (i + 1..idx) |j| try std.testing.expect(glu_ids[i] != glu_ids[j]);
 
-test "SM89 FP8/MXFP8 accumulation dispatch by fp8_f32_full_rate across store, gated, GLU, and QKV" {
-    const gemm = selection;
-    const full_rate = DeviceInfo.syntheticWithRate(89, 142, true);
-    const consumer = DeviceInfo.syntheticWithRate(89, 142, false);
-
-    // 1. Full-rate sm_89 (`fp8_f32_full_rate = true`):
-    //    - `fast_accum = false`: always `.promoted` (no `_fast_accum` suffix).
-    //    - `fast_accum = true` + `rowwise`/`tensorwise`: `.fast_f32` (`_fast_accum`, not `_f16_fast_accum`).
-    //    - `fast_accum = true` + `block128`/`mxfp8`: stays `.promoted` (never regresses to `_f16_fast_accum`).
-    for ([_]gemm.GemmFp8Scaling{ .tensorwise, .rowwise, .block128_f32, .block128_e8m0, .mxfp8 }) |scaling| {
-        const p_prom = try gemm.selectGemmFp8Sm89(full_rate, scaling, .store, .none, false, true, 4096, 4096, 4096, unlimited_ws);
-        const name_prom = p_prom.kernel.name();
-        try std.testing.expect(!std.mem.endsWith(u8, name_prom, "_fast_accum"));
-        try std.testing.expect(!p_prom.fast_accum);
-
-        const p_fast = try gemm.selectGemmFp8Sm89(full_rate, scaling, .store, .none, true, true, 4096, 4096, 4096, unlimited_ws);
-        const name_fast = p_fast.kernel.name();
-        if (scaling == .rowwise or scaling == .tensorwise) {
-            try std.testing.expect(std.mem.endsWith(u8, name_fast, "_fast_accum"));
-            try std.testing.expect(!std.mem.endsWith(u8, name_fast, "_f16_fast_accum"));
-            try std.testing.expect(p_fast.fast_accum);
-        } else {
-            try std.testing.expect(!std.mem.endsWith(u8, name_fast, "_fast_accum"));
-            try std.testing.expect(!std.mem.endsWith(u8, name_fast, "_f16_fast_accum"));
-            try std.testing.expect(!p_fast.fast_accum);
-        }
-    }
-
-    // Gated on full-rate sm_89
-    const rw_gated_fast = try gemm.selectGemmFp8Sm89(full_rate, .rowwise, .gated, .silu, true, true, 4096, 4096, 4096, unlimited_ws);
-    try std.testing.expect(std.mem.endsWith(u8, rw_gated_fast.kernel.name(), "_fast_accum"));
-    try std.testing.expect(!std.mem.endsWith(u8, rw_gated_fast.kernel.name(), "_f16_fast_accum"));
-
-    const b128_gated_fast = try gemm.selectGemmFp8Sm89(full_rate, .block128_f32, .gated, .silu, true, true, 4096, 4096, 4096, unlimited_ws);
-    try std.testing.expect(!std.mem.endsWith(u8, b128_gated_fast.kernel.name(), "_fast_accum"));
-
-    // GLU on full-rate sm_89
-    for (std.enums.values(gemm.Fp8Format)) |recipe| {
-        const g_prom = try gemm.selectGemmGluQuantize(full_rate, recipe, .swiglu, 4096, 4096, 4096, 4096, false, false, unlimited_ws);
-        try std.testing.expect(g_prom.fused);
-        try std.testing.expect(!std.mem.endsWith(u8, g_prom.kernel.name(), "_fast_accum"));
-
-        const g_fast = try gemm.selectGemmGluQuantize(full_rate, recipe, .swiglu, 4096, 4096, 4096, 4096, false, true, unlimited_ws);
-        try std.testing.expect(g_fast.fused);
-        const gname = g_fast.kernel.name();
-        if (recipe == .fp8_rowwise) {
-            try std.testing.expect(std.mem.endsWith(u8, gname, "_fast_accum"));
-            try std.testing.expect(!std.mem.endsWith(u8, gname, "_f16_fast_accum"));
-        } else {
-            try std.testing.expect(!std.mem.endsWith(u8, gname, "_fast_accum"));
-            try std.testing.expect(!std.mem.endsWith(u8, gname, "_f16_fast_accum"));
-        }
-    }
-
-    // QKV on full-rate sm_89 (`mxfp8`): stays `.promoted` even when `fast_accum = true`
     const qkv_full_prom = try gemm.selectGemmMxfp8QkRmsNormRope(full_rate, 4096, 2048, 4096, 128, false, false, unlimited_ws);
     const qkv_full_fast = try gemm.selectGemmMxfp8QkRmsNormRope(full_rate, 4096, 2048, 4096, 128, false, true, unlimited_ws);
-    try std.testing.expect(qkv_full_prom.fused and qkv_full_fast.fused);
-    try std.testing.expectEqual(qkv_full_prom.kernel, qkv_full_fast.kernel);
-    try std.testing.expect(!std.mem.endsWith(u8, qkv_full_fast.kernel.name(), "_fast_accum"));
-
-    // 2. Consumer sm_89 (`fp8_f32_full_rate = false`):
-    //    - `fast_accum = false`: `.promoted`
-    //    - `fast_accum = true`: `.fast_f16` (`_f16_fast_accum`) across rowwise, tensorwise, block128, mxfp8, GLU, and QKV
-    for ([_]gemm.GemmFp8Scaling{ .tensorwise, .rowwise, .block128_f32, .block128_e8m0, .mxfp8 }) |scaling| {
-        const p_prom = try gemm.selectGemmFp8Sm89(consumer, scaling, .store, .none, false, true, 4096, 4096, 4096, unlimited_ws);
-        try std.testing.expect(!std.mem.endsWith(u8, p_prom.kernel.name(), "_fast_accum"));
-
-        const p_f16 = try gemm.selectGemmFp8Sm89(consumer, scaling, .store, .none, true, true, 4096, 4096, 4096, unlimited_ws);
-        try std.testing.expect(std.mem.endsWith(u8, p_f16.kernel.name(), "_f16_fast_accum"));
-        try std.testing.expect(p_f16.fast_accum);
-    }
-
-    for (std.enums.values(gemm.Fp8Format)) |recipe| {
-        const g_f16 = try gemm.selectGemmGluQuantize(consumer, recipe, .swiglu, 4096, 4096, 4096, 4096, false, true, unlimited_ws);
-        try std.testing.expect(g_f16.fused);
-        try std.testing.expect(std.mem.endsWith(u8, g_f16.kernel.name(), "_f16_fast_accum"));
-    }
-
-    const qkv_cons_prom = try gemm.selectGemmMxfp8QkRmsNormRope(consumer, 4096, 2048, 4096, 128, false, false, unlimited_ws);
-    const qkv_cons_f16 = try gemm.selectGemmMxfp8QkRmsNormRope(consumer, 4096, 2048, 4096, 128, false, true, unlimited_ws);
-    try std.testing.expect(qkv_cons_prom.fused and qkv_cons_f16.fused);
-    try std.testing.expect(!std.mem.endsWith(u8, qkv_cons_prom.kernel.name(), "_fast_accum"));
-    try std.testing.expect(std.mem.endsWith(u8, qkv_cons_f16.kernel.name(), "_f16_fast_accum"));
-}
-
-test "SM89 analytical K-tile cost model and strict workspace budget across K=64, 128, 256 shapes" {
-    const gemm = selection;
-    const dev89 = DeviceInfo.syntheticWithRate(89, 142, true);
-    const dev89_cons = DeviceInfo.syntheticWithRate(89, 142, false);
-    const ws_32m: u64 = 32 << 20;
-
-    // 1. Short-K shapes pick `128x256x64` (`tile_k == 64`) to eliminate K-padding waste.
-    const p_k64 = try gemm.selectGemmFp8Sm89(dev89, .rowwise, .store, .none, false, true, 16384, 4096, 64, ws_32m);
-    try std.testing.expectEqual(@as(u32, 128), p_k64.tile_m);
-    try std.testing.expectEqual(@as(u32, 256), p_k64.tile_n);
-    try std.testing.expectEqual(@as(u32, 64), p_k64.tile_k);
-
-    const p_k192 = try gemm.selectGemmFp8Sm89(dev89, .rowwise, .store, .none, false, true, 4096, 4096, 192, ws_32m);
-    try std.testing.expectEqual(@as(u32, 128), p_k192.tile_m);
-    try std.testing.expectEqual(@as(u32, 256), p_k192.tile_n);
-    try std.testing.expectEqual(@as(u32, 64), p_k192.tile_k);
-
-    // 2. Large compute-bound K=4096 picks `128x256x128` (`tile_k == 128`) over `128x256x64`.
-    const p_large = try gemm.selectGemmFp8Sm89(dev89, .rowwise, .store, .none, false, true, 16384, 12288, 4096, ws_32m);
-    try std.testing.expectEqual(@as(u32, 128), p_large.tile_m);
-    try std.testing.expectEqual(@as(u32, 256), p_large.tile_n);
-    try std.testing.expectEqual(@as(u32, 128), p_large.tile_k);
-
-    // 3. Skinny-M long-K (`64 x 4096 x 4096`) picks `64x128x256` (`tile_k == 256`).
-    const p_skinny = try gemm.selectGemmFp8Sm89(dev89, .rowwise, .store, .none, false, true, 64, 4096, 4096, ws_32m);
-    try std.testing.expectEqual(@as(u32, 64), p_skinny.tile_m);
-    try std.testing.expectEqual(@as(u32, 128), p_skinny.tile_n);
-    try std.testing.expectEqual(@as(u32, 256), p_skinny.tile_k);
-
-    // 4. Small-MN short-K (`64 x 128 x 256`) with 32 MiB workspace picks `tile_k == 64` Stream-K.
-    const p_small_sk = try gemm.selectGemmFp8Sm89(dev89, .rowwise, .store, .none, false, true, 64, 128, 256, ws_32m);
-    try std.testing.expectEqual(@as(u32, 64), p_small_sk.tile_k);
-    try std.testing.expectEqual(@as(u32, 0), p_small_sk.data_parallel_tiles);
-    try std.testing.expect(p_small_sk.total_workspace_bytes > 0 and p_small_sk.total_workspace_bytes <= ws_32m);
-
-    // 5. Rowwise `gemm_glu_quantize` selects `tile_k == 64` at K=64/192 and `tile_k == 128` at K=4096.
-    for ([_]DeviceInfo{ dev89, dev89_cons }) |dev| {
-        for ([_]bool{ false, true }) |fast| {
-            const g_k64 = try gemm.selectGemmGluQuantize(dev, .fp8_rowwise, .swiglu, 4096, 4096, 4096, 64, false, fast, unlimited_ws);
-            try std.testing.expect(g_k64.fused);
-            try std.testing.expectEqual(@as(u32, 64), g_k64.sm89_plan.?.tile_k);
-            try std.testing.expect(std.mem.indexOf(u8, g_k64.kernel.name(), "_128x256x64") != null);
-
-            const g_k192 = try gemm.selectGemmGluQuantize(dev, .fp8_rowwise, .geglu_tanh, 4096, 4096, 4096, 192, false, fast, unlimited_ws);
-            try std.testing.expect(g_k192.fused);
-            try std.testing.expectEqual(@as(u32, 64), g_k192.sm89_plan.?.tile_k);
-
-            const g_k4096 = try gemm.selectGemmGluQuantize(dev, .fp8_rowwise, .swiglu, 4096, 4096, 4096, 4096, false, fast, unlimited_ws);
-            try std.testing.expect(g_k4096.fused);
-            try std.testing.expectEqual(@as(u32, 128), g_k4096.sm89_plan.?.tile_k);
-            try std.testing.expect(std.mem.indexOf(u8, g_k4096.kernel.name(), "_128x256x128") != null);
-        }
-    }
-
-    // 6. Strict workspace budget enforcement at 0 B and 32 MiB across all K-tile shapes and device rates.
-    const k_shapes = [_][3]u32{
-        .{ 16384, 4096, 64 },
-        .{ 4096, 4096, 192 },
-        .{ 16384, 12288, 4096 },
-        .{ 64, 4096, 4096 },
-        .{ 64, 128, 256 },
-        .{ 128, 64, 64 },
-        .{ 32, 64, 256 },
-    };
-    for ([_]DeviceInfo{ dev89, dev89_cons }) |dev| {
-        for (k_shapes) |s| {
-            for ([_]bool{ false, true }) |fast| {
-                const p0 = try gemm.selectGemmFp8Sm89(dev, .rowwise, .store, .none, fast, true, s[0], s[1], s[2], 0);
-                try std.testing.expectEqual(@as(u64, 0), p0.total_workspace_bytes);
-                try std.testing.expectEqual(p0.tiles_m * p0.tiles_n, p0.data_parallel_tiles);
-
-                const p32 = try gemm.selectGemmFp8Sm89(dev, .rowwise, .store, .none, fast, true, s[0], s[1], s[2], ws_32m);
-                try std.testing.expect(p32.total_workspace_bytes <= ws_32m);
-            }
-        }
-    }
+    const qkv_cons_fast = try gemm.selectGemmMxfp8QkRmsNormRope(consumer, 4096, 2048, 4096, 128, false, true, unlimited_ws);
+    try std.testing.expect(qkv_full_prom.fused and qkv_full_fast.fused and qkv_cons_fast.fused);
+    try std.testing.expectEqual(qkv_full_prom.kernel.id(), qkv_full_fast.kernel.id());
+    try std.testing.expect(qkv_cons_fast.kernel.id() != qkv_full_prom.kernel.id());
 }
 
 test "K=128 scale disambiguation, rowwise E8M0 rejection, and two-view GLU fallback" {

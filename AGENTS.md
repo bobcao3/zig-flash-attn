@@ -6,7 +6,7 @@
 
 Run these commands from the repository root:
 
-- Pure-CPU invariants, layout/workspace bounds, and negative compile-error checks without a GPU or Python use `zig build test-host`.
+- Pure-CPU invariants and layout/workspace tests without a GPU or Python use `zig build test-host`; compile-error ABI and device-module checks use `zig build test-errors`.
 - Single-target kernel iteration uses `zig build ops -Dsm=<target>` or `zig build attn -Dsm=<target>`. Omit `-Dsm` to assemble all default targets.
 - GPU accuracy and PyTorch binding verification use `zig build test -Dfilter=<op_or_family>` and `zig build test-torch -Dfilter=<op_or_family>`. When `-Dsm` is omitted, `test`, `test-torch`, and `bench` auto-target the local GPU SM from `nvidia-smi` while `zig build`, `ops`, `attn`, `all`, and `test-bundle` remain full-matrix. Pass `-Dpython=<path>` when PyTorch is not in `python3`, and pass `-Dforce` to bypass cached GPU results.
 - After rebuilding the local self-hosted `zig` compiler in `../zig` without changing its commit version string, set fresh `ZIG_GLOBAL_CACHE_DIR` and `ZIG_LOCAL_CACHE_DIR` so Zig does not reuse stale PTX or cubins.
@@ -27,7 +27,7 @@ Run these commands from the repository root:
 
 ### Test registration
 
-Define `<op>_cases` in `tests/cases/<family>.zig` as `KernelCase(Op.Params)` entries. Include shape and input rules, output tolerances, at least one benchmark, and dynamic groups where applicable. Add a `ref_<op>` in `tests/torch/reference/<family>.py` and dispatch the public API in `tests/torch/runner.py`. Colocate CPU tests with the family. Keep cross-family, catalog, and ABI checks in [tests/host_tests.zig](tests/host_tests.zig). Run `zig build test-host` for these checks and the negative compilation tests.
+Define `<op>_cases` in `tests/cases/<family>.zig` as `KernelCase(Op.Params)` entries. Include shape and input rules, output tolerances, at least one benchmark, and dynamic groups where applicable. Add a `ref_<op>` in `tests/torch/reference/<family>.py` and dispatch the public API in `tests/torch/runner.py`. Colocate CPU tests with the family. Keep cross-family, catalog, and ABI checks in [tests/host_tests.zig](tests/host_tests.zig). Run `zig build test-host` for pure-CPU checks and `zig build test-errors` for negative compilation tests.
 
 ### Cached PyTorch reference system
 

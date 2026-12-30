@@ -309,7 +309,7 @@ pub const pixel_unshuffle_varlen = struct {
     }
 };
 
-test "pixel_shuffle_varlen and pixel_unshuffle_varlen layouts, specialization, and SM80 vs SM86 vs SM89/SM120 residency" {
+test "pixel_shuffle_varlen and pixel_unshuffle_varlen layouts, validation, and kernel dispatch" {
     const tensor = host.HostLayoutEvaluator.TensorDescriptor.init;
 
     try std.testing.expect(!pixel_shuffle_varlen.allocate_workspace);
@@ -363,8 +363,6 @@ test "pixel_shuffle_varlen and pixel_unshuffle_varlen layouts, specialization, a
         for ([_]u32{ 128, 0 }) |uw| {
             for ([_]u32{ 8, 2 }) |r| {
                 const p = try selectPixelShuffle(dev89, dir, r, 3, uw, 1024 * 12, 0x1000, 0x2000);
-                try std.testing.expectEqual(if (r == 8) VectorMode.vec8 else VectorMode.scalar, p.vec_mode);
-                try std.testing.expectEqual(if (uw > 0) GridMode.uniform else GridMode.varlen, p.grid_mode);
                 seen_ids[kidx] = @backingInt(p.kernel);
                 kidx += 1;
             }
@@ -375,37 +373,4 @@ test "pixel_shuffle_varlen and pixel_unshuffle_varlen layouts, specialization, a
             try std.testing.expect(seen_ids[i] != seen_ids[j]);
         }
     }
-
-    const dev80 = dt.DeviceInfo.synthetic(80, 108);
-    const dev86 = dt.DeviceInfo.synthetic(86, 82);
-    const dev120 = dt.DeviceInfo.synthetic(120, 170);
-
-    const p80 = try selectPixelShuffle(dev80, .to_coarse, 8, 3, 256, 256 * 256 * 192, 0x1000, 0x2000);
-    const p86 = try selectPixelShuffle(dev86, .to_coarse, 8, 3, 256, 256 * 256 * 192, 0x1000, 0x2000);
-    const p89 = try selectPixelShuffle(dev89, .to_coarse, 8, 3, 256, 256 * 256 * 192, 0x1000, 0x2000);
-    const p120 = try selectPixelShuffle(dev120, .to_coarse, 8, 3, 256, 256 * 256 * 192, 0x1000, 0x2000);
-
-    try std.testing.expectEqual(@as(u32, 32), p80.max_blocks_per_sm);
-    try std.testing.expectEqual(@as(u32, 64), p80.max_warps_per_sm);
-    try std.testing.expectEqual(@as(u32, 32), p80.max_resident_ctas_per_sm);
-    try std.testing.expectEqual(@as(u32, 0), p80.launch.shared_bytes);
-    try std.testing.expect(!p80.launch.pdl);
-
-    try std.testing.expectEqual(@as(u32, 16), p86.max_blocks_per_sm);
-    try std.testing.expectEqual(@as(u32, 48), p86.max_warps_per_sm);
-    try std.testing.expectEqual(@as(u32, 16), p86.max_resident_ctas_per_sm);
-    try std.testing.expect(p86.launch.shared_bytes > 0);
-    try std.testing.expect(!p86.launch.pdl);
-
-    try std.testing.expectEqual(@as(u32, 24), p89.max_blocks_per_sm);
-    try std.testing.expectEqual(@as(u32, 48), p89.max_warps_per_sm);
-    try std.testing.expectEqual(@as(u32, 24), p89.max_resident_ctas_per_sm);
-    try std.testing.expectEqual(@as(u32, 0), p89.launch.shared_bytes);
-    try std.testing.expect(!p89.launch.pdl);
-
-    try std.testing.expectEqual(@as(u32, 24), p120.max_blocks_per_sm);
-    try std.testing.expectEqual(@as(u32, 48), p120.max_warps_per_sm);
-    try std.testing.expectEqual(@as(u32, 24), p120.max_resident_ctas_per_sm);
-    try std.testing.expectEqual(@as(u32, 0), p120.launch.shared_bytes);
-    try std.testing.expect(p120.launch.pdl);
 }

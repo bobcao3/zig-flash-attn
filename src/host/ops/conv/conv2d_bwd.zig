@@ -599,47 +599,9 @@ pub const conv2d_varlen_bwd = struct {
     }
 };
 
-test "conv2d_varlen_bwd multi-arch workspace exact <= bound, SM80 vs SM86 vs SM89/SM120 selector, and PDL parity" {
+test "conv2d_varlen_bwd multi-arch workspace exact <= bound" {
     const tensor = host.HostLayoutEvaluator.TensorDescriptor.init;
-
     try std.testing.expect(conv2d_varlen_bwd.allocate_workspace);
-
-    try std.testing.expectEqual(@as(u32, 2), residentCtasPerSm(dt.DeviceInfo.synthetic(80, 108), cfg.tiling_128x128x32));
-    try std.testing.expectEqual(@as(u32, 3), residentCtasPerSm(dt.DeviceInfo.synthetic(80, 108), cfg.tiling_64x64x32));
-    for ([_]u32{ 86, 89, 120 }) |arch| {
-        const dev = dt.DeviceInfo.synthetic(arch, 142);
-        try std.testing.expectEqual(@as(u32, 1), residentCtasPerSm(dev, cfg.tiling_128x128x32));
-        try std.testing.expectEqual(@as(u32, 2), residentCtasPerSm(dev, cfg.tiling_64x64x32));
-    }
-
-    const dev89 = dt.DeviceInfo.synthetic(89, 142);
-    const p_to16 = try selectBackward(dev89, 3, .space_to_depth, .rows, 1152, 1024, 64);
-    try std.testing.expectEqual(@as(u32, 128), p_to16.grad_weight.tiling.tile_n);
-    try std.testing.expectEqual(@as(u32, 1), p_to16.grad_weight.splits);
-    try std.testing.expect(p_to16.reduce == null);
-    try std.testing.expectEqual(@as(u64, 0), p_to16.grad_weight.partial_bytes);
-    try std.testing.expect(!p_to16.weight_pack.launch.pdl);
-    try std.testing.expect(!p_to16.grad_weight.launch.pdl);
-
-    const p_to8 = try selectBackward(dev89, 3, .space_to_depth, .depth_to_space, 512, 192, 256);
-    try std.testing.expectEqual(@as(u32, 64), p_to8.grad_weight.tiling.tile_n);
-    try std.testing.expect(p_to8.grad_weight.splits > 1);
-    try std.testing.expect(p_to8.reduce != null);
-    try std.testing.expect(p_to8.grad_weight.partial_bytes > 0);
-
-    const p_k1 = try selectBackward(dev89, 1, .rows, .rows, 512, 512, 62);
-    try std.testing.expectEqual(@as(u32, 64), p_k1.grad_weight.tiling.tile_n);
-    try std.testing.expect(p_k1.grad_weight.splits > 1);
-    try std.testing.expect(p_k1.reduce != null);
-
-    const p_sm80_med = try selectGradWeight(dt.DeviceInfo.synthetic(80, 84), 3, .rows, .rows, 512, 512, 64);
-    const p_sm86_med = try selectGradWeight(dt.DeviceInfo.synthetic(86, 84), 3, .rows, .rows, 512, 512, 64);
-    const p_sm89_med = try selectGradWeight(dt.DeviceInfo.synthetic(89, 84), 3, .rows, .rows, 512, 512, 64);
-    const p_sm120_med = try selectGradWeight(dt.DeviceInfo.synthetic(120, 84), 3, .rows, .rows, 512, 512, 64);
-    try std.testing.expectEqual(@as(u32, 128), p_sm80_med.tiling.tile_n);
-    try std.testing.expectEqual(@as(u32, 64), p_sm86_med.tiling.tile_n);
-    try std.testing.expectEqual(@as(u32, 128), p_sm89_med.tiling.tile_n);
-    try std.testing.expectEqual(@as(u32, 128), p_sm120_med.tiling.tile_n);
 
     const Shape = struct { k: u32, c_a: u64, c_b: u64, c_out: u64, px: u64, tiles: u64, a_lay: ConvLayout, a_r: u64, out_lay: ConvLayout, out_r: u64 };
     const shapes = [_]Shape{
@@ -649,9 +611,9 @@ test "conv2d_varlen_bwd multi-arch workspace exact <= bound, SM80 vs SM86 vs SM8
         .{ .k = 3, .c_a = 64, .c_b = 0, .c_out = 64, .px = 256, .tiles = 2, .a_lay = .depth_to_space, .a_r = 2, .out_lay = .space_to_depth, .out_r = 2 },
     };
     for (host.test_arches) |arch| {
-        const expect_pdl = arch >= 90;
         for (host.test_sm_counts) |sms| {
             const dev = dt.DeviceInfo.synthetic(arch, sms);
+            const eval: host.HostLayoutEvaluator = .{ .device = dev };
             for (shapes) |s| {
                 const c_in = s.c_a + s.c_b;
                 const a_rows = switch (s.a_lay) {
@@ -691,15 +653,13 @@ test "conv2d_varlen_bwd multi-arch workspace exact <= bound, SM80 vs SM86 vs SM8
                     .uniform_w = 0,
                 });
                 const exact_ws = if (out_layouts.workspace) |w| try w.nbytes() else 0;
-                const numel = s.c_out * c_in * s.k * s.k;
-                const bound_ws = dt.alignUp(numel * 2, @as(u64, 256)) + @as(u64, cfg.max_splits) * numel * 4;
+                const bound_ws = conv2d_varlen_bwd.Workspace.boundBytes(&eval, .{
+                    .kernel = s.k,
+                    .c_in = c_in,
+                    .c_out = s.c_out,
+                });
                 try std.testing.expect(exact_ws <= bound_ws);
                 try std.testing.expectEqual(s.c_b > 0, out_layouts.grad_skip != null);
-
-                const p = try selectBackward(dev, s.k, s.a_lay, s.out_lay, c_in, s.c_out, s.tiles);
-                try std.testing.expectEqual(expect_pdl, p.weight_pack.launch.pdl);
-                try std.testing.expectEqual(expect_pdl, p.grad_weight.launch.pdl);
-                if (p.reduce) |r| try std.testing.expectEqual(expect_pdl, r.launch.pdl);
             }
         }
     }

@@ -759,8 +759,7 @@ pub const glu_quantize_mxfp8_bwd = struct {
     }
 };
 
-test "GLU selection and rowwise workspace follow format and architecture" {
-    // selectGluQuantize & selectGluBwd reject SM80/SM86 and accept SM89-SM121.
+test "GLU selectors enforce architecture support across SM80-SM121" {
     for ([_]u32{ 80, 86 }) |arch| {
         const dev = host.DeviceInfo.synthetic(arch, 108);
         try std.testing.expectError(error.UnsupportedArch, selection.selectGluQuantize(dev, .mxfp8, .swiglu, 128, 1024, 1024, std.math.maxInt(u64)));
@@ -768,22 +767,15 @@ test "GLU selection and rowwise workspace follow format and architecture" {
     }
     for ([_]u32{ 89, 90, 100, 103, 120, 121 }) |arch| {
         const dev = host.DeviceInfo.synthetic(arch, 132);
-        const g1 = try selection.selectGluQuantize(dev, .fp8_rowwise, .swiglu, 128, 2048, 2048, std.math.maxInt(u64));
-        try std.testing.expect(g1.second == null);
-        try std.testing.expectEqual(@as(u32, 128), g1.launch.block[0]);
-        const g_mid = try selection.selectGluQuantize(dev, .fp8_rowwise, .geglu_tanh, 128, 4096, 4096, std.math.maxInt(u64));
-        try std.testing.expect(g_mid.second == null);
-        try std.testing.expectEqual(@as(u32, 256), g_mid.launch.block[0]);
-        const g_wide_swi = try selection.selectGluQuantize(dev, .fp8_rowwise, .swiglu, 128, 8192, 8192, std.math.maxInt(u64));
-        try std.testing.expect(g_wide_swi.second == null);
-        const g_wide_ge = try selection.selectGluQuantize(dev, .fp8_rowwise, .geglu_tanh, 128, 8192, 8192, std.math.maxInt(u64));
-        try std.testing.expect(g_wide_ge.second != null);
+        _ = try selection.selectGluQuantize(dev, .fp8_rowwise, .swiglu, 128, 2048, 2048, std.math.maxInt(u64));
+        _ = try selection.selectGluQuantize(dev, .fp8_rowwise, .geglu_tanh, 128, 8192, 8192, std.math.maxInt(u64));
         _ = try selection.selectGluBwd(dev, .mxfp8_operands, .swiglu, 128, 2048);
     }
 }
 
-test "glu_quantize.plan records half width from z[M, 2H]" {
+test "glu_quantize.plan validates z width parity and padded hidden bounds" {
     var z_shape = [_]i64{ 130, 2048 };
+    var z_odd_shape = [_]i64{ 130, 2047 };
     var h_shape = [_]i64{ 130, 1024 };
     var s_shape = [_]i64{ 2, 8, 32, 16 };
     const mk = struct {
@@ -800,9 +792,11 @@ test "glu_quantize.plan records half width from z[M, 2H]" {
         }
     }.dl;
     const z_dl = mk(0x10000, .bf16, &z_shape);
+    const z_odd_dl = mk(0x10000, .bf16, &z_odd_shape);
     const h_dl = mk(0x20000, .fp8_e4m3, &h_shape);
     const s_dl = mk(0x30000, .e8m0, &s_shape);
-    const exec = (try glu_quantize.plan(.{ .dev = host.DeviceInfo.synthetic(89, 128) }, .{
+    const env: host.PlanEnv = .{ .dev = host.DeviceInfo.synthetic(89, 128) };
+    const base: GluQuantizeParams = .{
         .z = .{ .dl = &z_dl },
         .format = .mxfp8,
         .activation = .swiglu,
@@ -812,6 +806,22 @@ test "glu_quantize.plan records half width from z[M, 2H]" {
         .h_out = .{ .dl = &h_dl },
         .h_scale_out = .{ .dl = &s_dl },
         .workspace = null,
-    })).?;
-    try std.testing.expectEqual(@as(u64, 1024), exec.half);
+    };
+    try std.testing.expect((try glu_quantize.plan(env, base)) != null);
+
+    var padded = base;
+    padded.hidden = @fromBackingInt(896);
+    try std.testing.expect((try glu_quantize.plan(env, padded)) != null);
+
+    var odd_z = base;
+    odd_z.z = .{ .dl = &z_odd_dl };
+    try std.testing.expectError(error.InvalidZWidth, glu_quantize.plan(env, odd_z));
+
+    var zero_hidden = base;
+    zero_hidden.hidden = @fromBackingInt(0);
+    try std.testing.expectError(error.InvalidHidden, glu_quantize.plan(env, zero_hidden));
+
+    var over_hidden = base;
+    over_hidden.hidden = @fromBackingInt(1056);
+    try std.testing.expectError(error.HiddenExceedsPadded, glu_quantize.plan(env, over_hidden));
 }

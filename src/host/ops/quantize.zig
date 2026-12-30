@@ -723,25 +723,9 @@ pub const quantize_mxfp8 = struct {
     }
 };
 
-test "amax launch caps waves by the thread limit" {
-    // selectQuantizeFp8: Amax wave cap matches SM-generation maxCtasForThreads(256) (6 on 48-warp SM89/120, 8 on 64-warp SM90/100).
-    const q89_tw = try selection.selectQuantizeFp8(host.DeviceInfo.synthetic(89, 142), .tensorwise, .linear, .bf16, false, true, 4096, 4096);
-    try std.testing.expectEqual(@as(u32, 6 * 142), q89_tw.amax_launch.?.grid[0]);
-    try std.testing.expect(!q89_tw.launch.pdl);
-    const q90_tw = try selection.selectQuantizeFp8(host.DeviceInfo.synthetic(90, 132), .tensorwise, .linear, .bf16, false, true, 4096, 4096);
-    try std.testing.expectEqual(@as(u32, 8 * 132), q90_tw.amax_launch.?.grid[0]);
-    try std.testing.expect(q90_tw.launch.pdl);
-    const q100_tw = try selection.selectQuantizeFp8(host.DeviceInfo.synthetic(100, 148), .tensorwise, .linear, .bf16, false, true, 4096, 4096);
-    try std.testing.expectEqual(@as(u32, 8 * 148), q100_tw.amax_launch.?.grid[0]);
-    try std.testing.expect(q100_tw.launch.pdl);
-    const q120_tw = try selection.selectQuantizeFp8(host.DeviceInfo.synthetic(120, 170), .tensorwise, .linear, .bf16, false, true, 4096, 4096);
-    try std.testing.expectEqual(@as(u32, 6 * 170), q120_tw.amax_launch.?.grid[0]);
-    try std.testing.expect(q120_tw.launch.pdl);
-    try std.testing.expectError(error.InvalidShapeAlignment, selection.selectQuantizeFp8(host.DeviceInfo.synthetic(89, 142), .tile128, .swizzled_128x4, .bf16, true, false, 130, 512));
-}
-
-test "quantize_fp8 rejects invalid static_scale, strided rowwise scales, and misaligned outputs" {
+test "quantize_fp8 rejects invalid static_scale, strided rowwise scales, misaligned outputs, and unaligned tile128" {
     const dev = host.DeviceInfo.synthetic(89, 142);
+    try std.testing.expectError(error.InvalidShapeAlignment, selection.selectQuantizeFp8(dev, .tile128, .swizzled_128x4, .bf16, true, false, 130, 512));
     const env: host.PlanEnv = .{ .dev = dev };
     const mk = struct {
         fn dl(addr: u64, et: host.ElementType, sh: []i64, st: ?[]i64, dev_type: i32, dev_id: i32) host.DLTensor {

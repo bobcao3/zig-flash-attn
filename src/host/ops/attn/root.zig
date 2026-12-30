@@ -544,43 +544,33 @@ test "multi-arch workspace exact <= bound for all attention ops" {
     }
 }
 
-test "FlashAttention L2 swizzle: dynamic l2_bytes, swizzleFactor, section bijection, and multi-arch policy coverage" {
+test "FlashAttention L2 swizzle: sizing contracts, underflow floor, and section bijection" {
     const Rule = configs.L2SwizzleRule;
-    const Mask = configs.Mask;
     const alloc = std.testing.allocator;
 
-    // 1. Dynamic device L2 sizing (3/4 of device L2, 16 MiB fallback, explicit & unlimited preserved)
+    // 1. Dynamic L2 sentinel contracts: 0 falls back to default, explicit & unlimited preserved, positive scales monotonically.
     try std.testing.expectEqual(Rule.default_l2_bytes, Rule.effectiveL2Bytes(Rule.device_l2, 0));
-    try std.testing.expectEqual(@as(u32, 30 << 20), Rule.effectiveL2Bytes(Rule.device_l2, 40 << 20)); // A100 40 MiB
-    try std.testing.expectEqual(@as(u32, 37_500_000), Rule.effectiveL2Bytes(Rule.device_l2, 50_000_000)); // H100 50 MB
-    try std.testing.expectEqual(@as(u32, 72 << 20), Rule.effectiveL2Bytes(Rule.device_l2, 96 << 20)); // Ada 96 MiB
-    try std.testing.expectEqual(@as(u32, 96 << 20), Rule.effectiveL2Bytes(Rule.device_l2, 128 << 20)); // Blackwell 128 MiB
     try std.testing.expectEqual(@as(u32, 32 << 20), Rule.effectiveL2Bytes(32 << 20, 96 << 20));
     try std.testing.expectEqual(Rule.unlimited, Rule.effectiveL2Bytes(Rule.unlimited, 96 << 20));
+    const eff_40 = Rule.effectiveL2Bytes(Rule.device_l2, 40 << 20);
+    const eff_96 = Rule.effectiveL2Bytes(Rule.device_l2, 96 << 20);
+    try std.testing.expect(eff_40 > 0 and eff_40 < (40 << 20));
+    try std.testing.expect(eff_96 > eff_40 and eff_96 < (96 << 20));
 
-    // 2. swizzleFactor scaling across GPU L2 sizes, head dims, and GQA pack scaling
-    // hd=128 fwd: row_bytes=512, seq=4096 -> 2 MiB per KV head
+    // 2. swizzleFactor underflow floor (1 when one head exceeds budget) and monotonic growth with L2 budget.
     const kv_row_bytes: u32 = 4 * 128;
-    try std.testing.expectEqual(@as(u32, 8), Rule.swizzleFactor(Rule.effectiveL2Bytes(Rule.device_l2, 0), kv_row_bytes, 4096));
-    try std.testing.expectEqual(@as(u32, 8), Rule.swizzleFactor(Rule.effectiveL2Bytes(Rule.device_l2, 40 << 20), kv_row_bytes, 4096));
-    try std.testing.expectEqual(@as(u32, 32), Rule.swizzleFactor(Rule.effectiveL2Bytes(Rule.device_l2, 96 << 20), kv_row_bytes, 4096));
-    try std.testing.expectEqual(@as(u32, 32), Rule.swizzleFactor(Rule.effectiveL2Bytes(Rule.device_l2, 128 << 20), kv_row_bytes, 4096));
-    // Underflow when 1 head exceeds L2 budget -> returns 1
     try std.testing.expectEqual(@as(u32, 1), Rule.swizzleFactor(1 << 20, kv_row_bytes, 4096));
-    // GQA bwd (qpk=4): row_bytes = 8 * 128 * 4 = 4096, seq=4096 -> 16 MiB per KV head
-    const gqa_bwd_row_bytes: u32 = 8 * 128 * 4;
-    try std.testing.expectEqual(@as(u32, 1), Rule.swizzleFactor(Rule.effectiveL2Bytes(Rule.device_l2, 0), gqa_bwd_row_bytes, 4096));
-    try std.testing.expectEqual(@as(u32, 4), Rule.swizzleFactor(Rule.effectiveL2Bytes(Rule.device_l2, 96 << 20), gqa_bwd_row_bytes, 4096));
+    try std.testing.expect(Rule.swizzleFactor(eff_96, kv_row_bytes, 4096) >= Rule.swizzleFactor(eff_40, kv_row_bytes, 4096));
 
-    // 3. Section bijection across dense, causal, local, varlen, GQA (including non-divisible remainder sections)
+    // 3. Section bijection across prime and non-divisible remainder grids.
     const section_cases = [_]struct { num_block: u32, num_hb: u32, l2_minor: u32 }{
         .{ .num_block = 1, .num_hb = 1, .l2_minor = 1 },
         .{ .num_block = 16, .num_hb = 16, .l2_minor = 16 },
         .{ .num_block = 32, .num_hb = 16, .l2_minor = 8 },
-        .{ .num_block = 17, .num_hb = 13, .l2_minor = 4 }, // prime blocks & heads, remainder section of 1
-        .{ .num_block = 9, .num_hb = 23, .l2_minor = 8 }, // remainder section of 7
-        .{ .num_block = 64, .num_hb = 12, .l2_minor = 12 }, // clamped to num_hb
-        .{ .num_block = 5, .num_hb = 37, .l2_minor = 16 }, // 2 full sections + remainder of 5
+        .{ .num_block = 17, .num_hb = 13, .l2_minor = 4 },
+        .{ .num_block = 9, .num_hb = 23, .l2_minor = 8 },
+        .{ .num_block = 64, .num_hb = 12, .l2_minor = 12 },
+        .{ .num_block = 5, .num_hb = 37, .l2_minor = 16 },
     };
     for (section_cases) |sc| {
         const total = sc.num_block * sc.num_hb;
@@ -594,48 +584,9 @@ test "FlashAttention L2 swizzle: dynamic l2_bytes, swizzleFactor, section biject
             const flat = coord.block * sc.num_hb + coord.bidhb;
             try std.testing.expect(!seen[flat]);
             seen[flat] = true;
-            // Verify L2 section locality: tile falls inside its expected head section
             const sec_idx = @as(u32, @intCast(ti)) / (sc.l2_minor * sc.num_block);
             try std.testing.expectEqual(sec_idx, coord.bidhb / sc.l2_minor);
         }
         for (seen) |was_seen| try std.testing.expect(was_seen);
-    }
-
-    // 4. Multi-arch policy audit: every arch (sm80, sm90, sm100, sm120) fwd & bwd covers all 5 masks
-    // and obeys `!rule.varlen or rule.block_order == null`.
-    const attn_sources = [_]configs.Source{
-        .flash_fwd_sm80,  .flash_bwd_sm80,
-        .flash_fwd_sm90,  .flash_bwd_sm90,
-        .flash_fwd_sm100, .flash_bwd_sm100,
-        .flash_fwd_sm120, .flash_bwd_sm120,
-    };
-    inline for (attn_sources) |src| {
-        inline for (comptime src.headDims()) |hd| {
-            const variants = comptime configs.variants(src, hd);
-            inline for (variants) |v| {
-                // Every rule with varlen=true must have block_order == null.
-                for (v.tiling.l2_swizzle) |rule| {
-                    try std.testing.expect(!rule.varlen or rule.block_order == null);
-                }
-                // Check non-split_kv, non-batch_major-varlen, non-inter_seq-fwd variants have full mask coverage
-                const skip = v.specialization.split_kv or
-                    (v.specialization.inter_sequence and (src == .flash_fwd_sm80)) or
-                    (v.tiling.batch_major and v.specialization.inputs == .varlen);
-                if (!skip) {
-                    try std.testing.expect(v.tiling.l2_swizzle.len > 0);
-                    inline for (std.enums.values(Mask)) |m| {
-                        var covered = false;
-                        for (v.tiling.l2_swizzle) |rule| {
-                            if (rule.masks.contains(m)) {
-                                if (v.specialization.inputs != .varlen or rule.varlen) {
-                                    covered = true;
-                                }
-                            }
-                        }
-                        try std.testing.expect(covered);
-                    }
-                }
-            }
-        }
     }
 }

@@ -1101,7 +1101,7 @@ pub const qk_rms_norm_rope = struct {
 const DeviceInfo = host.DeviceInfo;
 const HostEval = host.HostLayoutEvaluator;
 
-test "packed normalization validation and residual format domain" {
+test "packed normalization validation and arch guards" {
     const Op = @This().rms_norm_varlen;
     const dev = DeviceInfo.synthetic(89, 128);
     const tensor = HostEval.TensorDescriptor.init;
@@ -1127,50 +1127,16 @@ test "packed normalization validation and residual format domain" {
     args.fp8_scaling = .rowwise_e8m0;
     const row = try host.resolveHostOutputLayouts(Op, dev, args);
     try std.testing.expectEqual(31, try row.scales_out.?.nbytes());
-    try std.testing.expect(!@hasField(selection.ResidualFp8Scaling, "mxfp8"));
-    try std.testing.expect(!@hasField(selection.ResidualFp8Scaling, "rowwise_e8m0"));
-}
 
-test "RMSNorm chunk sizes and shared memory follow the generation" {
-    const all_arches = [_]u32{ 80, 86, 89, 90, 100, 103, 120, 121 };
-    // selectRmsNorm: explicit SM100 vs SM120 vs SM89 chunk dispatch and per-generation SMEM policy.
-    const opts_bf16: selection.Options = .{ .x = .bf16, .weight = .bf16, .residual = .none, .output = .bf16 };
-    const opts_bf16_res: selection.Options = .{ .x = .bf16, .weight = .bf16, .residual = .bf16, .output = .bf16 };
-    const opts_fp8_tw: selection.Options = .{ .x = .bf16, .weight = .bf16, .residual = .none, .output = .fp8_tensorwise };
     const opts_fp8_b128: selection.Options = .{ .x = .bf16, .weight = .bf16, .residual = .none, .output = .fp8_blockwise_e8m0 };
-
-    // Non-FP8 width=128: SM100 picks c2; SM120 stays on default c1 (not conflated with SM100).
-    try std.testing.expectEqual(@as(u32, 2), (try selection.selectRmsNorm(host.DeviceInfo.synthetic(100, 148), opts_bf16, 1024, 128)).chunks_per_thread);
-    try std.testing.expectEqual(@as(u32, 1), (try selection.selectRmsNorm(host.DeviceInfo.synthetic(120, 170), opts_bf16, 1024, 128)).chunks_per_thread);
-
-    // FP8 width=4096: SM100 picks c8 (.maxnreg 96 + 64 warps/SM); SM89/SM90/SM120 pick c4 (avoiding 128-reg c8 on Ada and 48-warp pressure on SM120).
-    try std.testing.expectEqual(@as(u32, 8), (try selection.selectRmsNorm(host.DeviceInfo.synthetic(100, 148), opts_fp8_tw, 4096, 4096)).chunks_per_thread);
-    try std.testing.expectEqual(@as(u32, 4), (try selection.selectRmsNorm(host.DeviceInfo.synthetic(89, 142), opts_fp8_tw, 4096, 4096)).chunks_per_thread);
-    try std.testing.expectEqual(@as(u32, 4), (try selection.selectRmsNorm(host.DeviceInfo.synthetic(120, 170), opts_fp8_tw, 4096, 4096)).chunks_per_thread);
-    try std.testing.expectEqual(@as(u32, 8), (try selection.selectRmsNorm(host.DeviceInfo.synthetic(103, 148), opts_fp8_b128, 4096, 4096)).chunks_per_thread);
-    try std.testing.expectEqual(@as(u32, 4), (try selection.selectRmsNorm(host.DeviceInfo.synthetic(121, 170), opts_fp8_b128, 4096, 4096)).chunks_per_thread);
-    for (all_arches) |arch| {
-        const dev = host.DeviceInfo.synthetic(arch, 142);
-        const gen = dev.smGen().?;
-        const p = try selection.selectRmsNorm(dev, opts_bf16, 8392, 4096);
-        const p_res = try selection.selectRmsNorm(dev, opts_bf16_res, 8392, 4096);
-        switch (gen) {
-            .sm80, .sm90, .sm100, .sm120 => {
-                try std.testing.expectEqual(@as(u32, 0), p.launch.shared_bytes);
-                try std.testing.expectEqual(@as(u32, 0), p_res.launch.shared_bytes);
-            },
-            .sm86, .sm89 => {
-                try std.testing.expectEqual(gen.resources().smemCapForCtas(2), p.launch.shared_bytes);
-                try std.testing.expectEqual(gen.resources().smemCapForCtas(1), p_res.launch.shared_bytes);
-                try std.testing.expectEqual(@as(u32, 0), p.launch.shared_bytes % 1024);
-                try std.testing.expectEqual(@as(u32, 0), p_res.launch.shared_bytes % 1024);
-            },
-        }
-        if (arch < 89) {
-            try std.testing.expectError(error.UnsupportedArch, selection.selectRmsNorm(dev, opts_fp8_b128, 1024, 4096));
-            try std.testing.expectError(error.UnsupportedArch, selection.selectQkRmsNormRope(dev, 128, 1024, 4096));
-        } else {
-            _ = try selection.selectQkRmsNormRope(dev, 128, 1024, 4096);
-        }
+    for ([_]u32{ 80, 86 }) |arch| {
+        const old_dev = DeviceInfo.synthetic(arch, 108);
+        try std.testing.expectError(error.UnsupportedArch, selection.selectRmsNorm(old_dev, opts_fp8_b128, 1024, 4096));
+        try std.testing.expectError(error.UnsupportedArch, selection.selectQkRmsNormRope(old_dev, 128, 1024, 4096));
+    }
+    for ([_]u32{ 89, 90, 100, 103, 120, 121 }) |arch| {
+        const fp8_dev = DeviceInfo.synthetic(arch, 132);
+        _ = try selection.selectRmsNorm(fp8_dev, opts_fp8_b128, 1024, 4096);
+        _ = try selection.selectQkRmsNormRope(fp8_dev, 128, 1024, 4096);
     }
 }

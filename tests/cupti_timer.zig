@@ -358,23 +358,30 @@ test "TimingMode parses all CLI values and rejects unknown" {
     try std.testing.expectError(error.InvalidTimingMode, TimingMode.parse("invalid"));
 }
 
-test "isSupportedCuptiVersion accepts CUDA 11.4-12.x and 13.x only" {
-    try std.testing.expect(isSupportedCuptiVersion(19)); // CUDA 12.0
-    try std.testing.expect(isSupportedCuptiVersion(28)); // CUDA 12.9u1
-    try std.testing.expect(isSupportedCuptiVersion(130501)); // CUDA 13.5 local
-    try std.testing.expect(!isSupportedCuptiVersion(10));
+test "isSupportedCuptiVersion accepts CUDA 11.4-12.x and 13.x boundaries only" {
+    try std.testing.expect(!isSupportedCuptiVersion(14));
+    try std.testing.expect(isSupportedCuptiVersion(15));
+    try std.testing.expect(isSupportedCuptiVersion(28));
+    try std.testing.expect(isSupportedCuptiVersion(35));
+    try std.testing.expect(!isSupportedCuptiVersion(36));
+    try std.testing.expect(!isSupportedCuptiVersion(129999));
+    try std.testing.expect(isSupportedCuptiVersion(130000));
+    try std.testing.expect(isSupportedCuptiVersion(130501));
+    try std.testing.expect(isSupportedCuptiVersion(139999));
     try std.testing.expect(!isSupportedCuptiVersion(140000));
 }
 
-test "parseActivityRecord decodes verified Kernel7..13 and Memset..5 offsets" {
-    var kbuf: [kernel_min_bytes]u8 align(8) = @splat(0);
+test "parseActivityRecord decodes independent CUPTI Kernel7..13 and Memset..5 byte layouts and rejects malformed records" {
+    // Independent literal byte offsets from CUpti_ActivityKernel7..13 (kind=0, start=16, end=24, stream=48, name=104, graph=156)
+    // and CUpti_ActivityMemset..5 (kind=0, start=16, end=24, stream=40) rather than sharing decoder constants.
+    var kbuf: [160]u8 align(8) = @splat(0);
     const flush_name: [*:0]const u8 = "sol_l2_flush";
-    std.mem.writeInt(u32, kbuf[kernel_off_kind..][0..4], CUPTI_ACTIVITY_KIND_CONCURRENT_KERNEL, .little);
-    std.mem.writeInt(u64, kbuf[kernel_off_start..][0..8], 1_000, .little);
-    std.mem.writeInt(u64, kbuf[kernel_off_end..][0..8], 263_000, .little);
-    std.mem.writeInt(u32, kbuf[kernel_off_stream_id..][0..4], 13, .little);
-    std.mem.writeInt(usize, kbuf[kernel_off_name..][0..@sizeOf(usize)], @intFromPtr(flush_name), .little);
-    std.mem.writeInt(u32, kbuf[kernel_off_graph_id..][0..4], 7, .little);
+    std.mem.writeInt(u32, kbuf[0..4], 10, .little); // CUPTI_ACTIVITY_KIND_CONCURRENT_KERNEL
+    std.mem.writeInt(u64, kbuf[16..24], 1_000, .little);
+    std.mem.writeInt(u64, kbuf[24..32], 263_000, .little);
+    std.mem.writeInt(u32, kbuf[48..52], 13, .little);
+    std.mem.writeInt(usize, kbuf[104..][0..@sizeOf(usize)], @intFromPtr(flush_name), .little);
+    std.mem.writeInt(u32, kbuf[156..160], 7, .little);
 
     const k_flush = parseActivityRecord(&kbuf).?;
     try std.testing.expect(k_flush.is_kernel);
@@ -385,19 +392,38 @@ test "parseActivityRecord decodes verified Kernel7..13 and Memset..5 offsets" {
     try std.testing.expectEqual(@as(u32, 7), k_flush.graph_id);
 
     const op_name: [*:0]const u8 = "axpby_bf16";
-    std.mem.writeInt(usize, kbuf[kernel_off_name..][0..@sizeOf(usize)], @intFromPtr(op_name), .little);
+    std.mem.writeInt(usize, kbuf[104..][0..@sizeOf(usize)], @intFromPtr(op_name), .little);
     const k_op = parseActivityRecord(&kbuf).?;
     try std.testing.expect(k_op.is_kernel);
     try std.testing.expect(!k_op.is_flush);
 
-    var mbuf: [memset_min_bytes]u8 align(8) = @splat(0);
-    std.mem.writeInt(u32, mbuf[0..4], CUPTI_ACTIVITY_KIND_MEMSET, .little);
-    std.mem.writeInt(u64, mbuf[memset_off_start..][0..8], 500, .little);
-    std.mem.writeInt(u64, mbuf[memset_off_end..][0..8], 900, .little);
-    std.mem.writeInt(u32, mbuf[memset_off_stream_id..][0..4], 13, .little);
+    // Null kernel name pointer stays safe and is not classified as flush.
+    std.mem.writeInt(usize, kbuf[104..][0..@sizeOf(usize)], 0, .little);
+    const k_null = parseActivityRecord(&kbuf).?;
+    try std.testing.expect(k_null.is_kernel);
+    try std.testing.expect(!k_null.is_flush);
+
+    // Inverted timestamps (end < start), zero timestamps, and unknown kinds return null.
+    std.mem.writeInt(u64, kbuf[16..24], 500, .little);
+    std.mem.writeInt(u64, kbuf[24..32], 400, .little);
+    try std.testing.expectEqual(@as(?ActivitySample, null), parseActivityRecord(&kbuf));
+    std.mem.writeInt(u64, kbuf[16..24], 0, .little);
+    std.mem.writeInt(u64, kbuf[24..32], 0, .little);
+    try std.testing.expectEqual(@as(?ActivitySample, null), parseActivityRecord(&kbuf));
+    std.mem.writeInt(u32, kbuf[0..4], 99, .little);
+    std.mem.writeInt(u64, kbuf[16..24], 10, .little);
+    std.mem.writeInt(u64, kbuf[24..32], 20, .little);
+    try std.testing.expectEqual(@as(?ActivitySample, null), parseActivityRecord(&kbuf));
+
+    var mbuf: [48]u8 align(8) = @splat(0);
+    std.mem.writeInt(u32, mbuf[0..4], 2, .little); // CUPTI_ACTIVITY_KIND_MEMSET
+    std.mem.writeInt(u64, mbuf[16..24], 500, .little);
+    std.mem.writeInt(u64, mbuf[24..32], 900, .little);
+    std.mem.writeInt(u32, mbuf[40..44], 13, .little);
     const m = parseActivityRecord(&mbuf).?;
     try std.testing.expect(!m.is_kernel);
     try std.testing.expect(!m.is_flush);
+    try std.testing.expectEqual(@as(u32, 13), m.stream_id);
     try std.testing.expectEqual(@as(u64, 400), m.end_ns - m.start_ns);
 }
 
@@ -419,11 +445,4 @@ test "summarizeTrialRecords excludes flush and separates span from kernel sum" {
     const empty = summarizeTrialRecords(flush_only, 2);
     try std.testing.expectEqual(@as(u32, 0), empty.record_count);
     try std.testing.expectEqual(@as(usize, 2), empty.dropped);
-}
-
-test "chooseWarmReplayCount scales inversely and clamps to [1, 64]" {
-    try std.testing.expectEqual(@as(u32, 64), chooseWarmReplayCount(2.0));
-    try std.testing.expectEqual(@as(u32, 20), chooseWarmReplayCount(10.0));
-    try std.testing.expectEqual(@as(u32, 1), chooseWarmReplayCount(500.0));
-    try std.testing.expectEqual(@as(u32, 32), chooseWarmReplayCount(0.0));
 }

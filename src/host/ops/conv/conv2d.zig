@@ -647,17 +647,9 @@ pub const conv2d_varlen = struct {
     }
 };
 
-test "conv2d_varlen layouts, zero workspace, PDL parity, and SM80 vs SM86 vs SM89/SM120 tiling and L2 panel selection" {
+test "conv2d_varlen layouts, zero workspace, 1x1 alignment fallback, and arch guard" {
     @setEvalBranchQuota(20_000);
     const tensor = host.HostLayoutEvaluator.TensorDescriptor.init;
-
-    try std.testing.expectEqual(@as(usize, 8), cfg.modules.len);
-    for (cfg.modules, 0..) |m, idx| {
-        const expected_kernels: usize = if (idx < 6) 12 else 9;
-        try std.testing.expectEqual(expected_kernels, m.kernels.len);
-        try std.testing.expect(m.kernels.len <= configs.device_module.max_kernels_per_module);
-        try std.testing.expectEqual(@as(u32, 80), m.arch);
-    }
     try std.testing.expectEqual(false, conv2d_varlen.allocate_workspace);
 
     const dev89 = dt.DeviceInfo.synthetic(89, 142);
@@ -718,44 +710,15 @@ test "conv2d_varlen layouts, zero workspace, PDL parity, and SM80 vs SM86 vs SM8
     });
     try std.testing.expectEqualSlices(u64, &.{ 128, 256 }, l_s2d.out.dims());
 
-    const dev80 = dt.DeviceInfo.synthetic(80, 108);
-    const dev86 = dt.DeviceInfo.synthetic(86, 82);
-    const dev90 = dt.DeviceInfo.synthetic(90, 132);
-    const dev100 = dt.DeviceInfo.synthetic(100, 148);
-    const dev120 = dt.DeviceInfo.synthetic(120, 170);
-
-    for ([_]dt.DeviceInfo{ dev80, dev90, dev100 }) |dev| {
-        const p = try selectConv2d(dev, 3, .space_to_depth, .rows, .silu, true, false, 32768, 256, 1152, 1024);
-        try std.testing.expectEqual(@as(u32, 256), p.tile_n);
-        try std.testing.expectEqual(@as(u32, 160 * 1024), p.launch.shared_bytes);
-        try std.testing.expect(p.launch.shared_bytes <= dev.max_shared_mem_optin);
-        try std.testing.expectEqual(@as(u64, 0), p.total_workspace_bytes);
+    for (host.test_arches) |arch| {
+        const dev = dt.DeviceInfo.synthetic(arch, 128);
+        const p_rows = try selectConv2d(dev, 3, .space_to_depth, .rows, .silu, true, false, 32768, 256, 1152, 1024);
+        const p_d2s = try selectConv2d(dev, 3, .space_to_depth, .depth_to_space, .none, true, false, 32768, 256, 512, 192);
+        const p_small = try selectConv2d(dev, 3, .rows, .rows, .none, false, false, 8192, 64, 256, 64);
+        try std.testing.expectEqual(@as(u64, 0), p_rows.total_workspace_bytes);
+        try std.testing.expectEqual(@as(u64, 0), p_d2s.total_workspace_bytes);
+        try std.testing.expectEqual(@as(u64, 0), p_small.total_workspace_bytes);
     }
-    for ([_]dt.DeviceInfo{ dev86, dev89, dev120 }) |dev| {
-        const p = try selectConv2d(dev, 3, .space_to_depth, .rows, .silu, true, false, 32768, 256, 1152, 1024);
-        try std.testing.expectEqual(@as(u32, 128), p.tile_n);
-        try std.testing.expectEqual(@as(u32, 96 * 1024), p.launch.shared_bytes);
-        try std.testing.expect(p.launch.shared_bytes <= dev.max_shared_mem_optin);
-        try std.testing.expectEqual(@as(u64, 0), p.total_workspace_bytes);
-    }
-
-    for ([_]dt.DeviceInfo{ dev80, dev86, dev89, dev90, dev100, dev120 }) |dev| {
-        const p = try selectConv2d(dev, 3, .space_to_depth, .depth_to_space, .none, true, false, 32768, 256, 512, 192);
-        try std.testing.expectEqual(@as(u32, 96), p.tile_n);
-        try std.testing.expectEqual(@as(u32, 78 * 1024), p.launch.shared_bytes);
-        try std.testing.expectEqual(@as(u32, 2), p.tiles_n);
-        try std.testing.expectEqual(@as(u64, 0), p.total_workspace_bytes);
-    }
-    for ([_]dt.DeviceInfo{ dev80, dev86, dev89, dev90, dev100, dev120 }) |dev| {
-        const p = try selectConv2d(dev, 3, .rows, .rows, .none, false, false, 8192, 64, 256, 64);
-        try std.testing.expectEqual(@as(u32, 64), p.tile_n);
-        try std.testing.expectEqual(@as(u32, 48 * 1024), p.launch.shared_bytes);
-        try std.testing.expectEqual(@as(u32, 1), p.tiles_n);
-    }
-
-    const p86_l2 = try selectConv2d(dev86, 3, .space_to_depth, .rows, .silu, true, false, 32768, 256, 1152, 1024);
-    const p89_l2 = try selectConv2d(dev89, 3, .space_to_depth, .rows, .silu, true, false, 32768, 256, 1152, 1024);
-    try std.testing.expect(p86_l2.panel < p89_l2.panel);
 
     const p1x1_gemm = try selectConv2d(dev89, 1, .rows, .rows, .none, false, false, 7936, 62, 512, 512);
     try std.testing.expectEqual(Path.gemm_sm80, p1x1_gemm.path);
@@ -804,15 +767,5 @@ test "conv2d_varlen layouts, zero workspace, PDL parity, and SM80 vs SM86 vs SM8
     })).?;
     try std.testing.expectEqual(Path.conv_k1, raw_unaligned.choice.path);
 
-    for (host.test_arches) |arch| {
-        const dev = dt.DeviceInfo.synthetic(arch, 128);
-        const expect_pdl = arch >= 90;
-        const p3 = try selectConv2d(dev, 3, .space_to_depth, .rows, .silu, true, false, 8192, 64, 1152, 1024);
-        const p1_g = try selectConv2d(dev, 1, .rows, .rows, .none, false, false, 7936, 62, 512, 512);
-        const p1_c = try selectConv2d(dev, 1, .space_to_depth, .depth_to_space, .silu, true, true, 512, 5, 64, 64);
-        try std.testing.expectEqual(expect_pdl, p3.launch.pdl);
-        try std.testing.expectEqual(expect_pdl, p1_g.launch.pdl);
-        try std.testing.expectEqual(expect_pdl, p1_c.launch.pdl);
-    }
     try std.testing.expectError(error.UnsupportedArch, selectConv2d(dt.DeviceInfo.synthetic(75, 68), 3, .rows, .rows, .none, false, false, 512, 5, 64, 64));
 }

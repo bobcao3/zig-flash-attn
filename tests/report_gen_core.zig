@@ -1188,7 +1188,7 @@ test "report_gen merges priority runs, computes baseline delta, and checks cubin
     const m_randn = randn_case.results.get(report.devices[0].id).?;
     try std.testing.expectEqual(Freshness.unchanged_sass, m_randn.freshness);
 
-    // Verify JSON serialization with synthetic coverage fixtures + safe HTML script-tag injection.
+    // Verify JSON serialization structurally with std.json so formatting changes survive, plus HTML script-tag escaping.
     const synthetic_coverage = [_]OpCoverage{
         .{ .op = "gemm_bf16", .family = "gemm", .tests = 10, .benchmarks = 4 },
         .{ .op = "randn", .family = "elementwise", .tests = 6, .benchmarks = 2 },
@@ -1196,12 +1196,18 @@ test "report_gen merges priority runs, computes baseline delta, and checks cubin
     var aw: std.Io.Writer.Allocating = .init(a);
     try writeReportJson(&aw.writer, report, &synthetic_coverage);
     const json_str = aw.written();
-    try std.testing.expect(std.mem.indexOf(u8, json_str, "\"coverage\":[") != null);
-    try std.testing.expect(std.mem.indexOf(u8, json_str, "\"gemm_bf16\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, json_str, "\"devices_benched\":[\"sm100_nvidia_b200\"]") != null);
+    const parsed_json = try std.json.parseFromSlice(std.json.Value, a, json_str, .{});
+    const root_obj = parsed_json.value.object;
+    const cov_arr = root_obj.get("coverage").?.array.items;
+    try std.testing.expectEqual(@as(usize, 2), cov_arr.len);
+    try std.testing.expectEqualStrings("gemm_bf16", cov_arr[0].object.get("op").?.string);
+    const devs_benched = cov_arr[0].object.get("devices_benched").?.array.items;
+    try std.testing.expectEqual(@as(usize, 1), devs_benched.len);
+    try std.testing.expectEqualStrings("sm100_nvidia_b200", devs_benched[0].string);
 
     const html = try injectHtmlTemplate(a, "<html><script>__REPORT_DATA_JSON__</script></html>", "{\"x\":\"</script>\"}");
     try std.testing.expect(std.mem.indexOf(u8, html, "<\\/script>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, html, "\"</script>\"") == null);
 }
 
 test "report_gen flags stale cubin hash only for affected arch and op" {

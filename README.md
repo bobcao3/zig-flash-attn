@@ -206,7 +206,8 @@ You can invoke [`build.zig`](build.zig) directly without Python packaging. The b
 | `host` | Build `libzigfa.so` and generate `python/zigfa/_output_allocators.py`. |
 | `attn` | Build only the FlashAttention kernels and manifests. |
 | `ops` | Build only the GEMM, MoE, normalization, quantization, GLU, convolution, and elementwise kernels. |
-| `test-host` | Run CPU layout, multi-architecture workspace bound, negative compile-error, and TUI unit tests without a GPU. |
+| `test-host` | Run CPU layout, multi-architecture workspace bound, and TUI unit tests without a GPU. |
+| `test-errors` | Run compile-error ABI and device-module validation tests without a GPU. |
 | `test` | Run cached GPU accuracy verification with warm 1-process-per-GPU reference generation. |
 | `test-torch` | Run warm 1-process-per-GPU PyTorch eager, `cpp_wrapper`, and AOTInductor checks. |
 | `bench` | Run live speed-of-light calibration and cold-L2 GPU benchmarks. |

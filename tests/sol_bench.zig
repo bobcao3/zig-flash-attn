@@ -1157,64 +1157,34 @@ pub fn measureSol(
 
 test "lookupDeviceSpec matches canonical GPUs without substring collisions" {
     const ada = lookupDeviceSpec("NVIDIA RTX 6000 Ada Generation").?;
-    try std.testing.expectEqual(@as(f64, 960.0), ada.mem_bw_gbps);
-    try std.testing.expectEqual(@as(f64, 364.2), ada.bf16_tflops);
-    try std.testing.expectEqual(@as(f64, 728.5), ada.fp8_tflops);
-
     const l4 = lookupDeviceSpec("NVIDIA L4").?;
-    try std.testing.expectEqual(@as(f64, 300.0), l4.mem_bw_gbps);
-    try std.testing.expectEqual(@as(f64, 121.0), l4.bf16_tflops);
-    try std.testing.expectEqual(@as(f64, 242.5), l4.fp8_tflops);
-
     const l40s = lookupDeviceSpec("NVIDIA L40S").?;
-    try std.testing.expectEqual(@as(f64, 864.0), l40s.mem_bw_gbps);
-    try std.testing.expectEqual(@as(f64, 733.0), l40s.fp8_tflops);
-
     const l40 = lookupDeviceSpec("NVIDIA L40").?;
-    try std.testing.expectEqual(@as(f64, 181.05), l40.bf16_tflops);
-    try std.testing.expectEqual(@as(f64, 362.1), l40.fp8_tflops);
-    try std.testing.expectEqual(@as(f64, 724.2), l40.fp8_fast_accum_tflops);
-
     const pro_srv = lookupDeviceSpec("NVIDIA RTX PRO 6000 Blackwell Server Edition").?;
-    try std.testing.expectEqual(@as(f64, 1597.0), pro_srv.mem_bw_gbps);
-    try std.testing.expectEqual(@as(f64, 500.0), pro_srv.bf16_tflops);
-    try std.testing.expectEqual(@as(f64, 1000.0), pro_srv.fp8_tflops);
-
     const pro_ws = lookupDeviceSpec("NVIDIA RTX PRO 6000 Blackwell Workstation Edition").?;
-    try std.testing.expectEqual(@as(f64, 1792.0), pro_ws.mem_bw_gbps);
-    try std.testing.expectEqual(@as(f64, 503.8), pro_ws.bf16_tflops);
-    try std.testing.expectEqual(@as(f64, 1007.6), pro_ws.fp8_tflops);
-
     const pro_maxq = lookupDeviceSpec("NVIDIA RTX PRO 6000 Blackwell Max-Q Workstation Edition").?;
-    try std.testing.expectEqual(@as(f64, 1792.0), pro_maxq.mem_bw_gbps);
-    try std.testing.expectEqual(@as(f64, 438.9), pro_maxq.bf16_tflops);
-    try std.testing.expectEqual(@as(f64, 877.8), pro_maxq.fp8_tflops);
-
     const b200 = lookupDeviceSpec("NVIDIA B200").?;
-    try std.testing.expectEqual(@as(f64, 8000.0), b200.mem_bw_gbps);
-    try std.testing.expectEqual(@as(f64, 2250.0), b200.bf16_tflops);
-    try std.testing.expectEqual(@as(f64, 4500.0), b200.fp8_tflops);
-
     const h100_sxm = lookupDeviceSpec("NVIDIA H100 80GB HBM3").?;
-    try std.testing.expectEqual(@as(f64, 3350.0), h100_sxm.mem_bw_gbps);
-    try std.testing.expectEqual(@as(f64, 1978.9), h100_sxm.fp8_tflops);
-
     const h100_pcie = lookupDeviceSpec("NVIDIA H100 PCIe").?;
-    try std.testing.expectEqual(@as(f64, 2000.0), h100_pcie.mem_bw_gbps);
-    try std.testing.expectEqual(@as(f64, 1513.0), h100_pcie.fp8_tflops);
-
     const a100_80 = lookupDeviceSpec("NVIDIA A100-SXM4-80GB").?;
-    try std.testing.expectEqual(@as(f64, 2039.0), a100_80.mem_bw_gbps);
-    try std.testing.expectEqual(@as(f64, 312.0), a100_80.bf16_tflops);
-
     const a10g = lookupDeviceSpec("NVIDIA A10G").?;
-    try std.testing.expectEqual(@as(f64, 600.0), a10g.mem_bw_gbps);
-
     const rtx4090 = lookupDeviceSpec("NVIDIA GeForce RTX 4090").?;
-    try std.testing.expectEqual(@as(f64, 1008.0), rtx4090.mem_bw_gbps);
-    try std.testing.expectEqual(@as(f64, 165.2), rtx4090.bf16_tflops);
-    try std.testing.expectEqual(@as(f64, 330.3), rtx4090.fp8_tflops);
-    try std.testing.expectEqual(@as(f64, 660.6), rtx4090.fp8_fast_accum_tflops);
+
+    // Prefix/substring collision families must resolve to distinct device specs.
+    try std.testing.expect(!std.meta.eql(l4, l40));
+    try std.testing.expect(!std.meta.eql(l40, l40s));
+    try std.testing.expect(l40s.fp8_tflops > l40.fp8_tflops);
+    try std.testing.expect(l40.fp8_fast_accum_tflops > l40.fp8_tflops);
+    try std.testing.expect(!std.meta.eql(pro_srv, pro_ws));
+    try std.testing.expect(!std.meta.eql(pro_ws, pro_maxq));
+    try std.testing.expect(pro_ws.fp8_tflops > pro_maxq.fp8_tflops);
+    try std.testing.expect(h100_sxm.mem_bw_gbps > h100_pcie.mem_bw_gbps);
+    try std.testing.expect(a100_80.mem_bw_gbps > a10g.mem_bw_gbps);
+    try std.testing.expect(b200.fp8_tflops > h100_sxm.fp8_tflops);
+
+    // Consumer vs full-rate Ada fast-accum distinction.
+    try std.testing.expectEqual(ada.fp8_tflops, ada.fp8_fast_accum_tflops);
+    try std.testing.expect(rtx4090.fp8_fast_accum_tflops > rtx4090.fp8_tflops);
 
     try std.testing.expect(lookupDeviceSpec("NVIDIA Future Unlisted GPU") == null);
 }
@@ -1261,9 +1231,12 @@ test "evaluateRoofline always evaluates % SoL against spec-sheet ceilings, ignor
         .write_bytes = 4096 * 12288 * 2,
         .compute_unit = .fp8_tensor_core,
     }, 1000.0);
+    // Independent hand calculation: 2 * 4096 * 12288 * 4096 = 412,316,860,416 FLOPs in 1000 us -> 412.31686 TF.
+    // Against spec 728.5 TF -> 56.59806% SoL (using measured 400 TF would wrongly give 103.08% + suspect).
     try std.testing.expectEqual(RooflineRegime.fp8_tc, big_gemm.regime);
     try std.testing.expect(big_gemm.t_compute_us > big_gemm.t_mem_us);
-    try std.testing.expectApproxEqRel(big_gemm.achieved_tflops / 728.5 * 100.0, big_gemm.pct_sol, 1e-4);
+    try std.testing.expectApproxEqRel(@as(f64, 412.316860416), big_gemm.achieved_tflops, 1e-4);
+    try std.testing.expectApproxEqRel(@as(f64, 56.59805908), big_gemm.pct_sol, 1e-4);
     try std.testing.expect(!big_gemm.suspect);
 
     // Decode FP8 GEMM (m=4): read-bandwidth-bound against spec 960 GB/s

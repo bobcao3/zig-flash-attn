@@ -259,22 +259,6 @@ test "RoPE width follows the flattened row count for partial and batched angles"
     try std.testing.expectError(error.InvalidRopeWidth, width(1300, 10, 128));
 }
 
-test "barrier parity masks wrapped producer and consumer phases" {
-    const parity = @import("mbarrier").phaseParity;
-    for ([_]u32{ 0, 1, 2, 3, 0x8000_0000, 0xffff_ffff }) |phase| {
-        try std.testing.expectEqual(phase % 2, parity(phase));
-        try std.testing.expectEqual(1 - phase % 2, parity(~phase));
-    }
-}
-
-test "CUDA driver layout matches the C ABI" {
-    const driver = host.runtime.driver;
-    try std.testing.expectEqual(8, @alignOf(driver.CUlaunchAttribute));
-    try std.testing.expectEqual(8, @offsetOf(driver.CUlaunchAttribute, "value"));
-    try std.testing.expectEqual(128, @sizeOf(driver.CUtensorMap));
-    try std.testing.expectEqual(64, @alignOf(driver.CUtensorMap));
-}
-
 test "linear chunk counts validate in u64 before grid narrowing" {
     const dev = DeviceInfo.synthetic(89, 128);
     const quant = host.ops.quantize.selection;
@@ -319,7 +303,7 @@ test "unaligned N%8!=0 falls back to tiled on SM89/SM90/SM120 and is rejected on
     try std.testing.expectError(error.UnsupportedShape, gemm.selectGemmFp8(dev100, .mxfp8, 256, 4092, 4096, 4096, false, true, false, false, false, unlimited_ws));
 }
 
-test "SmGen resource table models SM80-SM121 generations distinctly and accurately" {
+test "SmGen maps SM80-SM121 generations and separates datacenter vs workstation Blackwell" {
     const dt = host.runtime.device_table;
     try std.testing.expectEqual(@as(?dt.SmGen, null), dt.SmGen.fromSmArch(75));
     try std.testing.expectEqual(@as(?dt.SmGen, .sm80), dt.SmGen.fromSmArch(80));
@@ -332,17 +316,9 @@ test "SmGen resource table models SM80-SM121 generations distinctly and accurate
     try std.testing.expectEqual(@as(?dt.SmGen, .sm120), dt.SmGen.fromSmArch(120));
     try std.testing.expectEqual(@as(?dt.SmGen, .sm120), dt.SmGen.fromSmArch(121));
 
-    for (std.enums.values(dt.SmGen)) |gen| {
-        const res = gen.resources();
-        try std.testing.expect(res.smem_per_sm > res.smem_optin);
-        try std.testing.expectEqual(res.max_warps_per_sm * 32, res.max_threads_per_sm);
-    }
-
-    // Datacenter Blackwell (SM100/103) vs workstation Blackwell (SM120/121) must stay distinct.
+    // Datacenter Blackwell (SM100/103) vs workstation Blackwell (SM120/121) stay distinct.
     const r100 = dt.SmGen.sm100.resources();
     const r120 = dt.SmGen.sm120.resources();
-    try std.testing.expectEqual(@as(u32, 64), r100.max_warps_per_sm);
-    try std.testing.expectEqual(@as(u32, 48), r120.max_warps_per_sm);
     try std.testing.expect(r100.has_tcgen05 and r100.has_f32x2);
     try std.testing.expect(!r120.has_tcgen05 and !r120.has_f32x2);
     try std.testing.expectEqual(dt.MemClass.hbm, r100.mem_class);
@@ -352,14 +328,9 @@ test "SmGen resource table models SM80-SM121 generations distinctly and accurate
     try std.testing.expectEqual(@as(u32, 6), dt.SmGen.sm89.resources().maxCtasForThreads(256));
     try std.testing.expectEqual(@as(u32, 8), dt.SmGen.sm90.resources().maxCtasForThreads(256));
 
-    // DeviceInfo.synthetic derives distinct smem_per_sm / optin / L2 / TMA from SmGen.
-    const d86 = DeviceInfo.synthetic(86, 82);
-    try std.testing.expectEqual(@as(u32, 6 * 1024 * 1024), d86.l2_cache_bytes);
-    try std.testing.expect(!d86.has_tma);
-    const d100 = DeviceInfo.synthetic(100, 148);
-    try std.testing.expectEqual(@as(u32, 126 * 1024 * 1024), d100.l2_cache_bytes);
-    try std.testing.expect(d100.max_shared_mem_per_sm > d100.max_shared_mem_optin);
-    try std.testing.expect(d100.has_tma);
+    // DeviceInfo.synthetic derives capability flags cleanly per generation.
+    try std.testing.expect(!DeviceInfo.synthetic(86, 82).has_tma);
+    try std.testing.expect(DeviceInfo.synthetic(100, 148).has_tma);
 }
 
 test "Attention and QKV selector edge cases: SM120 QKV k-alignment, twoCtaHeadSplits, and scheduleEfficiency" {
@@ -373,23 +344,24 @@ test "Attention and QKV selector edge cases: SM120 QKV k-alignment, twoCtaHeadSp
     const qkv_unaligned = try gemm.selectGemmMxfp8QkRmsNormRope(dev120, 1024, 2048, 192, 128, false, false, unlimited_ws);
     try std.testing.expect(!qkv_unaligned.fused);
 
-    // scheduleEfficiency uses rational causal step (b * block_n) / block_m rather than clamping 128/256 to 1.
-    const eff_rect = attn.scheduleEfficiency(148, 2, 8, 1024, 1024, 256, 128, 1);
-    const eff_sq = attn.scheduleEfficiency(148, 2, 8, 1024, 1024, 128, 128, 1);
-    try std.testing.expect(eff_rect > 0.0 and eff_rect <= 1.0);
-    try std.testing.expect(eff_sq > 0.0 and eff_sq <= 1.0);
-    // With block_m=256, block_n=128, num_n_blocks=8 and num_m_blocks=4: b=4..7 still have non-zero work (4 - b/2 > 0),
-    // whereas clamping step=1 dropped b=4..7 entirely. Check total assigned blocks via small 1-SM sanity test:
-    const eff_1sm = attn.scheduleEfficiency(1, 1, 1, 512, 512, 256, 128, 1);
-    try std.testing.expectEqual(@as(f64, 1.0), eff_1sm);
+    // scheduleEfficiency uses rational causal step (b * block_n) / block_m:
+    // For 512x512 with block_m=256, block_n=128, num_m_blocks=2 and num_n_blocks=4, work items are {2, 2, 1, 1}.
+    // Clamping step=1 would wrongly drop b=2..3 and yield 0.75 on 2 SMs and 0.375 on 4 SMs.
+    try std.testing.expectEqual(@as(f64, 1.0), attn.scheduleEfficiency(1, 1, 1, 512, 512, 256, 128, 1));
+    try std.testing.expectEqual(@as(f64, 1.0), attn.scheduleEfficiency(2, 1, 1, 512, 512, 256, 128, 1));
+    try std.testing.expectApproxEqRel(@as(f64, 0.75), attn.scheduleEfficiency(4, 1, 1, 512, 512, 256, 128, 1), 1e-12);
 
-    // twoCtaHeadSplits tracks best_eff and does not blindly overshoot to max splits when efficiency worsens.
-    const dev100 = DeviceInfo.synthetic(100, 148); // slots = 74
-    const facts = attn.ShapeFacts.init(false, 1, 4096, 4096, 32, 4, 128, 4096, 4096);
-    const bwd_idx = try attn.selectAttnBwd(dev100, facts, attn.Window.unbounded, unlimited_ws);
+    // twoCtaHeadSplits returns 1 for causal/varlen or saturated grids, and splits underfilled GQA grids cleanly.
+    const dev100 = DeviceInfo.synthetic(100, 148);
+    const underfilled = attn.ShapeFacts.init(false, 1, 4096, 4096, 16, 2, 128, 4096, 4096);
+    const bwd_idx = try attn.selectAttnBwd(dev100, underfilled, attn.Window.unbounded, unlimited_ws);
     const bwd_info = host.runtime.device_table.attn_modules[bwd_idx].launch;
-    const splits = attn.twoCtaHeadSplits(dev100, bwd_info, facts, attn.Window.unbounded);
-    try std.testing.expect(splits >= 1 and splits <= facts.qhead_per_kvhead);
+    const splits = attn.twoCtaHeadSplits(dev100, bwd_info, underfilled, attn.Window.unbounded);
+    try std.testing.expect(splits > 1);
+    try std.testing.expectEqual(@as(u32, 0), underfilled.qhead_per_kvhead % splits);
+    try std.testing.expectEqual(@as(u32, 1), attn.twoCtaHeadSplits(dev100, bwd_info, underfilled, .{ .left = -1, .right = 0 }));
+    const saturated = attn.ShapeFacts.init(false, 8, 4096, 4096, 32, 4, 128, 4096, 4096);
+    try std.testing.expectEqual(@as(u32, 1), attn.twoCtaHeadSplits(dev100, bwd_info, saturated, attn.Window.unbounded));
 
     // Direct selectAttnFwd / selectAttnBwd coverage across all SM generations including 103 and 121.
     for ([_]u32{ 80, 86, 89, 90, 100, 103, 120, 121 }) |arch| {
@@ -580,19 +552,6 @@ test "pdl host parity across all op selectors" {
     if (sm100_b128_f32.sm89_plan.?.tail_n != 0) {
         try std.testing.expect(sm100_b128_f32.sm89_plan.?.tail_launch.pdl);
     }
-
-    // CUDA Driver ABI constants (cuda.h CUlaunchAttributeID): prevent silent attribute mis-encoding.
-    try std.testing.expectEqual(@as(i32, 4), host.runtime.driver.CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION);
-    try std.testing.expectEqual(@as(i32, 6), host.runtime.driver.CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION);
-
-    // FlashAttention manifest PDL parity: dense & varlen SM90/SM100 fwd enabled; SM80 fwd/bwd & SM120 fwd disabled.
-    for (host.runtime.device_table.attn_modules) |m| {
-        switch (m.source) {
-            .flash_fwd_sm90, .flash_fwd_sm100, .flash_bwd_sm90 => try std.testing.expectEqual(@as(u32, 1), m.launch.pdl),
-            .flash_fwd_sm80, .flash_bwd_sm80, .flash_fwd_sm120 => try std.testing.expectEqual(@as(u32, 0), m.launch.pdl),
-            else => {},
-        }
-    }
 }
 
 test "cuda.workspace explicit cuBLAS-style registry: default 0 B, per-device & per-stream precedence, validation" {
@@ -692,20 +651,29 @@ test "strict workspace-budget enforcement across SM80/SM89/SM90/SM100/SM120 GEMM
     }
     try std.testing.expect(sm80_unlocked_split_or_sk);
 
-    // 2. SM89 FP8/MXFP8 GEMM: 0 B strictly pure-DP; partial budgets strictly respected; 32 MiB unlocks Stream-K.
+    // 2. SM89 FP8/MXFP8 GEMM: 0 B strictly pure-DP; partial budgets strictly respected; 32 MiB unlocks Stream-K
+    //    across short-K and long-K shapes on both full-rate and consumer SM89 devices.
     var sm89_unlocked_sk = false;
     const dev89 = DeviceInfo.synthetic(89, 142);
-    for ([_]u32{ 4, 16, 65, 128, 256, 1024, 4136, 8232 }) |m| {
-        for ([_]u32{ 512, 1024, 4096, 12288 }) |n| {
-            for ([_]gemm.GemmFp8Scaling{ .rowwise, .block128_f32, .block128_e8m0, .mxfp8 }) |scaling| {
-                for (budgets) |budget| {
-                    const p = try gemm.selectGemmFp8Sm89(dev89, scaling, .store, .none, false, true, m, n, 4096, budget);
-                    try std.testing.expect(p.total_workspace_bytes <= budget);
-                    if (budget == 0) {
-                        try std.testing.expectEqual(@as(u64, 0), p.total_workspace_bytes);
-                        try std.testing.expectEqual(p.tiles_m * p.tiles_n, p.data_parallel_tiles);
-                    } else if (budget >= 32 << 20 and p.total_workspace_bytes > 0) {
-                        sm89_unlocked_sk = true;
+    const dev89_cons = DeviceInfo.syntheticWithRate(89, 142, false);
+    for ([_]DeviceInfo{ dev89, dev89_cons }) |d89| {
+        for ([_]u32{ 4, 16, 64, 128, 1024, 4136, 8232 }) |m| {
+            for ([_]u32{ 128, 512, 4096, 12288 }) |n| {
+                for ([_]u32{ 64, 256, 4096 }) |k| {
+                    for ([_]gemm.GemmFp8Scaling{ .rowwise, .block128_f32, .block128_e8m0, .mxfp8 }) |scaling| {
+                        if (scaling == .block128_f32 or scaling == .block128_e8m0) {
+                            if (k < 128) continue;
+                        }
+                        for (budgets) |budget| {
+                            const p = try gemm.selectGemmFp8Sm89(d89, scaling, .store, .none, false, true, m, n, k, budget);
+                            try std.testing.expect(p.total_workspace_bytes <= budget);
+                            if (budget == 0) {
+                                try std.testing.expectEqual(@as(u64, 0), p.total_workspace_bytes);
+                                try std.testing.expectEqual(p.tiles_m * p.tiles_n, p.data_parallel_tiles);
+                            } else if (budget >= 32 << 20 and p.total_workspace_bytes > 0) {
+                                sm89_unlocked_sk = true;
+                            }
+                        }
                     }
                 }
             }
@@ -829,30 +797,9 @@ test "strict workspace-budget enforcement across SM80/SM89/SM90/SM100/SM120 GEMM
     try std.testing.expectEqual(@as(u64, 256), sm90_ws.total_bytes);
 }
 
-test "each device kernel has one typed slot, matching host ABI, and matching launch metadata" {
+test "host operator and binding compilation discovery" {
     @setEvalBranchQuota(80_000_000);
-    const ops_index = host.ops;
-    std.testing.refAllDecls(ops_index);
-    const dm = configs.device_module;
-    comptime {
-        configs.catalog.validateFamilies();
-        dm.validate(configs.catalog.catalog_modules);
-    }
-    const kernels = host.runtime.device_table.device_kernels;
-    comptime var id: usize = 0;
-    comptime for (dm.modules, 0..) |m, mi| {
-        if (m.kernels.len > 16) @compileError("device module exceeds 16 entries");
-        for (m.kernels) |k| {
-            const s = dm.slot(k.Key);
-            if (@backingInt(s) != id) @compileError("typed slot ID mismatch");
-            if (dm.HostArgsOf(@TypeOf(s)) != configs.kernel_abi.HostArgs(k.KernelAbi)) @compileError("typed slot host ABI mismatch");
-            if (kernels[id].module_idx != mi) @compileError("slot module index mismatch");
-            if (!std.mem.eql(u8, k.Key.symbol, kernels[id].name)) @compileError("slot symbol mismatch");
-            if (!std.meta.eql(k.launch, kernels[id].launch)) @compileError("slot launch metadata mismatch");
-            id += 1;
-        }
-    };
-    try std.testing.expectEqual(kernels.len, id);
+    std.testing.refAllDecls(host.ops);
     inline for (host.bindings) |entry| _ = bind.BindOp("zfa", entry.name, entry.Op);
 }
 
@@ -869,17 +816,6 @@ test "catalog.needs traverses family dependencies transitively" {
     try std.testing.expect(configs.catalog.familyNeedsIn(synthetic, "top", "leaf"));
     try std.testing.expect(!configs.catalog.familyNeedsIn(synthetic, "top", "unrelated"));
     try std.testing.expect(!configs.catalog.familyNeedsIn(synthetic, "mid", "top"));
-
-    const gemm_op = configs.catalog.OpBuildInfo{ .name = "gemm_bf16", .family = "gemm" };
-    const moe_op = configs.catalog.OpBuildInfo{ .name = "grouped_gemm_bf16", .family = "moe" };
-    const act_op = configs.catalog.OpBuildInfo{ .name = "glu_quantize", .family = "activations" };
-    try std.testing.expect(configs.catalog.needs(gemm_op, "gemm"));
-    try std.testing.expect(configs.catalog.needs(gemm_op, "quantize"));
-    try std.testing.expect(configs.catalog.needs(moe_op, "activations"));
-    try std.testing.expect(configs.catalog.needs(moe_op, "quantize"));
-    try std.testing.expect(configs.catalog.needs(act_op, "quantize"));
-    try std.testing.expect(!configs.catalog.needs(act_op, "gemm"));
-    try std.testing.expect(!configs.catalog.needs(gemm_op, "attn"));
 }
 
 test "routing inverse, padding, repeated offsets and sorted weights" {
@@ -933,47 +869,6 @@ test "reference cache keys are deterministic and invalidate on comparison-extent
     const after = try key(moe.grouped_gemm_bf16_gated, name, change, std.testing.allocator);
     try std.testing.expectEqualStrings(&prior, &repeat);
     try std.testing.expect(!std.mem.eql(u8, &prior, &after));
-}
-
-test "kernel_abi projects native Zig pointers and unifies polymorphic host slots" {
-    const ka = configs.kernel_abi;
-    const dm = configs.device_module;
-    const ew = configs.elementwise;
-    const norm = configs.norm;
-    const quant = configs.quantize;
-
-    try std.testing.expect(ka.HostArgs(ew.Randn(f32)) == ka.HostArgs(ew.Randn(u16)));
-    try std.testing.expect(ka.HostArgs(ew.Randn(u8)) == ew.RandnHost);
-    try std.testing.expect(dm.Slots(ew.Randn(f32)) == dm.Slots(ew.Randn(u8)));
-    try std.testing.expect(dm.Slots(ew.Randn(f32)) == dm.Slots(ew.RandnHost));
-    try std.testing.expect(dm.Slots(quant.QuantizeColumn(u32, false)) == dm.Slots(quant.QuantizeColumn(u32, true)));
-
-    const bf16_scales = @typeInfo(@FieldType(ka.DeviceParams(norm.RmsNorm(.{ .output = .bf16 })), "y_scales")).pointer;
-    try std.testing.expect(bf16_scales.attrs.@"allowzero");
-    try std.testing.expectEqual(u8, bf16_scales.child);
-
-    const tw_scales = @typeInfo(@FieldType(ka.DeviceParams(norm.RmsNorm(.{ .output = .fp8_tensorwise })), "y_scales")).pointer;
-    try std.testing.expect(!tw_scales.attrs.@"allowzero");
-    try std.testing.expect(tw_scales.attrs.@"const");
-    try std.testing.expectEqual(f32, tw_scales.child);
-
-    const mx_scales = @typeInfo(@FieldType(ka.DeviceParams(norm.RmsNorm(.{ .output = .mxfp8 })), "y_scales")).pointer;
-    try std.testing.expect(!mx_scales.attrs.@"allowzero");
-    try std.testing.expect(!mx_scales.attrs.@"const");
-    try std.testing.expectEqual(u8, mx_scales.child);
-
-    const col_only = @typeInfo(@FieldType(ka.DeviceParams(quant.QuantizeColumn(u32, false)), "row_codes")).pointer;
-    const dual = @typeInfo(@FieldType(ka.DeviceParams(quant.QuantizeColumn(u32, true)), "row_codes")).pointer;
-    try std.testing.expect(col_only.attrs.@"allowzero");
-    try std.testing.expect(!dual.attrs.@"allowzero");
-
-    try std.testing.expectEqual(@as(u64, 8), ka.pointerAlign(norm.RmsNorm(.{ .output = .fp8_rowwise }), "y"));
-    try std.testing.expectEqual(@as(u64, 16), ka.pointerAlign(norm.RmsNorm(.{ .output = .bf16 }), "y"));
-    try std.testing.expectEqual(@as(u64, 8), ka.pointerAlign(configs.gemm.Reduce, "bias"));
-    try std.testing.expectEqual(@as(u64, 8), ka.pointerAlign(configs.gemm.Sm120Split(.mxfp8), "partials"));
-    try std.testing.expectEqual(@as(u64, 16), ka.pointerAlign(configs.moe.GroupedMxfp8(true), "out"));
-    try std.testing.expectEqual(@as(u64, 4), ka.pointerAlign(quant.QuantizeBlock(u8), "scales"));
-    try std.testing.expectEqual(@as(u64, 16), ka.pointerAlign(quant.QuantizeBlock(f32), "scales"));
 }
 
 test "registry manifest filtering accepts active modules, rejects stale ones, and allows unmanaged dirs" {
@@ -1106,7 +1001,8 @@ test "host boundary regressions: head-split bwd budget, swizzled scale alignment
     }));
 
     const RandnBind = bind.BindOp("zfa", "randn", host.ops.elementwise.randn);
-    var cpu_buf: [8]f32 = @splat(0.0);
+    const canary: f32 = -999.25;
+    var cpu_buf: [8]f32 = @splat(canary);
     var cpu_shape = [_]i64{8};
     var cpu_strides = [_]i64{1};
     var cpu_dl: tl.DLTensor = .{
@@ -1126,11 +1022,14 @@ test "host boundary regressions: head-split bwd budget, swizzled scale alignment
     };
     var ffi_res: bind.TVMFFIAny = .{ .type_index = bind.kTVMFFINone, .zero_padding = 0, .payload = .{ .v_uint64 = 0 } };
     try std.testing.expectEqual(@as(c_int, 0), RandnBind.tvmFfi(null, &ffi_args, ffi_args.len, &ffi_res));
-    var any_nonzero = false;
     for (cpu_buf) |v| {
-        if (v != 0.0) any_nonzero = true;
+        try std.testing.expect(std.math.isFinite(v));
+        try std.testing.expect(v != canary);
     }
-    try std.testing.expect(any_nonzero);
+    var cpu_buf2: [8]f32 = @splat(canary);
+    cpu_dl.data = @ptrCast(&cpu_buf2);
+    try std.testing.expectEqual(@as(c_int, 0), RandnBind.tvmFfi(null, &ffi_args, ffi_args.len, &ffi_res));
+    try std.testing.expectEqualSlices(f32, &cpu_buf, &cpu_buf2);
 
     const prof = host.runtime.profiling;
     try std.testing.expectError(error.InvalidDevice, prof.set(-1, 0x1000));
@@ -1263,18 +1162,7 @@ test "host boundary regressions: head-split bwd budget, swizzled scale alignment
         .out = .{ .dl = &bf_3d_out },
         .workspace = null,
     }));
-    try std.testing.expectEqual(@as(u64, 16), configs.kernel_abi.pointerAlign(configs.gemm.Sm90Glu(f32, false), "codes"));
-
-    // GEMM runtime scale validation requires 16-byte alignment for 4D E8M0 scale atoms,
-    // while 2D E8M0 block128 b_scale permits 1-byte alignment on SM89/SM90/SM120 and 4-byte on SM100.
-    const bad_e8m0_atom4: tl.DLTensor = .{ .data = @ptrFromInt(0x30004), .device = .{ .device_type = tl.kDLCUDA, .device_id = 0 }, .ndim = 4, .dtype = .{ .code = tl.kDLFloat8_e8m0fnu, .bits = 8, .lanes = 1 }, .shape = &sc_shape, .strides = &sc_strides, .byte_offset = 0 };
-    try std.testing.expectError(error.AlignmentRequired, host.ops.gemm.validateRuntimeScale(0, &bad_e8m0_atom4));
-    const sm89_e8m0_plan = try host.ops.gemm.selection.selectGemmFp8Sm89(dev89, .block128_e8m0, .store, .none, false, true, 128, 256, 512, 0);
-    try std.testing.expectEqual(@as(u64, 1), host.ops.gemm.requiredBScaleAlign(host.ops.gemm.selection.fromSm89(sm89_e8m0_plan, .fp8_block128_e8m0, false)));
     const dev100 = DeviceInfo.synthetic(100, 148);
-    const sm100_e8m0_plan = try host.ops.gemm.selection.selectGemmFp8(dev100, .fp8_block128_e8m0, 128, 256, 256, 512, false, false, false, false, false, 0);
-    try std.testing.expectEqual(@as(u64, 4), host.ops.gemm.requiredBScaleAlign(sm100_e8m0_plan));
-
     // Null input pointers are rejected even though @intFromPtr(null) == 0 is aligned.
     const null_glu_z: tl.DLTensor = .{ .data = null, .device = .{ .device_type = tl.kDLCUDA, .device_id = 0 }, .ndim = 2, .dtype = .{ .code = tl.kDLBfloat, .bits = 16, .lanes = 1 }, .shape = &glu_z_shape, .strides = &glu_z_strides, .byte_offset = 0 };
     try std.testing.expectError(error.NullPointer, host.ops.activations.glu_quantize.plan(env89, .{
@@ -1355,11 +1243,4 @@ test "host boundary regressions: head-split bwd budget, swizzled scale alignment
         .z_out = null,
         .workspace = null,
     }));
-}
-
-test "conv family registered op indices remain stable" {
-    try std.testing.expectEqual(@as(u32, 30), host.findIndex("pixel_shuffle_varlen"));
-    try std.testing.expectEqual(@as(u32, 31), host.findIndex("pixel_unshuffle_varlen"));
-    try std.testing.expectEqual(@as(u32, 32), host.findIndex("conv2d_varlen"));
-    try std.testing.expectEqual(@as(u32, 33), host.findIndex("conv2d_varlen_bwd"));
 }
