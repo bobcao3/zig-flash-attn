@@ -154,6 +154,8 @@ pub fn opsManifestAllows(content: []const u8, module_name: []const u8) bool {
     return false;
 }
 
+extern "c" fn ferror(stream: *std.c.FILE) c_int;
+
 fn readOptionalFileC(path_z: [*:0]const u8) !?[]u8 {
     const fp = std.c.fopen(path_z, "rb") orelse return null;
     defer _ = std.c.fclose(fp);
@@ -163,10 +165,14 @@ fn readOptionalFileC(path_z: [*:0]const u8) !?[]u8 {
     const max_manifest_bytes = 8 * 1024 * 1024;
     while (true) {
         const n = std.c.fread(&chunk, 1, chunk.len, fp);
-        if (n == 0) break;
-        if (buf.items.len + n > max_manifest_bytes) return error.CubinLoadFailed;
-        try buf.appendSlice(std.heap.c_allocator, chunk[0..n]);
-        if (n < chunk.len) break;
+        if (n > 0) {
+            if (buf.items.len + n > max_manifest_bytes) return error.CubinLoadFailed;
+            try buf.appendSlice(std.heap.c_allocator, chunk[0..n]);
+        }
+        if (n < chunk.len) {
+            if (ferror(fp) != 0) return error.CubinLoadFailed;
+            break;
+        }
     }
     return try buf.toOwnedSlice(std.heap.c_allocator);
 }
@@ -258,9 +264,11 @@ pub fn getFunction(device_id: i32, kernel_id: u16, requested: u32) !driver.CUfun
     defer _ = drv.cuCtxPopCurrent(&popped);
 
     const m_idx = k_entry.module_idx;
+    std.debug.assert(m_idx < dt.device_modules.len);
     if (cache.device_mods[m_idx] == null) {
         cache.device_mods[m_idx] = try loadModuleFile(drv, dt.device_modules[m_idx]);
     }
+    std.debug.assert(cache.device_mods[m_idx] != null);
 
     var func: driver.CUfunction = @ptrFromInt(again);
     if (func == null and (drv.cuModuleGetFunction(&func, cache.device_mods[m_idx], k_entry.name.ptr) != driver.CUDA_SUCCESS or func == null))
@@ -268,6 +276,7 @@ pub fn getFunction(device_id: i32, kernel_id: u16, requested: u32) !driver.CUfun
     if (required > 0) {
         if (drv.cuFuncSetAttribute(func, driver.CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, @intCast(required)) != driver.CUDA_SUCCESS)
             return error.CudaSetSmemFailed;
+        std.debug.assert(required >= limit.load(.monotonic));
         limit.store(required, .release);
     }
     cache.device_funcs[kernel_id].store(@intFromPtr(func), .release);

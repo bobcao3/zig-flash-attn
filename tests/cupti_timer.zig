@@ -152,9 +152,10 @@ pub fn summarizeTrialRecords(samples: []const ActivitySample, dropped: usize) Tr
 pub fn chooseWarmReplayCount(single_probe_us: f64) u32 {
     if (!std.math.isFinite(single_probe_us) or single_probe_us <= 0.0) return 32;
     const raw = @ceil(200.0 / single_probe_us);
-    if (raw >= 64.0) return 64;
-    if (raw <= 1.0) return 1;
-    return @intFromFloat(raw);
+    const count: u32 = if (raw >= 64.0) 64 else if (raw <= 1.0) 1 else @intFromFloat(raw);
+    std.debug.assert(count >= 1);
+    std.debug.assert(count <= 64);
+    return count;
 }
 
 // ============================================================================

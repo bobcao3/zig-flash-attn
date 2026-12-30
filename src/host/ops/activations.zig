@@ -381,6 +381,8 @@ pub const glu_quantize = struct {
         const dev = env.dev;
         const ws_slice = env.workspace;
         const choice = try select(dev, .{ .format = format, .activation = act, .rows = rows, .padded = padded, .hidden = hidden, .budget = ws_slice.bytes });
+        std.debug.assert(half * 2 == z_cols);
+        std.debug.assert(choice.workspace_bytes <= ws_slice.bytes);
         return .{
             .choice = choice,
             .half = half,
@@ -461,10 +463,12 @@ pub const glu_quantize = struct {
             if (!w.dl.isCuda()) return error.ExpectedCudaTensor;
             if (w.dl.device.device_id != dev.device_id) return error.DeviceMismatch;
             if (!w.dl.isContiguous()) return error.ExpectedContiguous;
-            if (w.dl.nbytes() == 0) break :blk .{};
+            const wb = try w.dl.checkedNbytes();
+            if (wb == 0) break :blk .{};
             if (w.dl.data == null) return error.NullPointer;
-            if (!dt.isAligned(w.dl.addr(), 16)) return error.AlignmentRequired;
-            break :blk .{ .ptr = w.dl.addr(), .bytes = w.dl.nbytes() };
+            const wa = try w.dl.checkedAddr();
+            if (!dt.isAligned(wa, 16)) return error.AlignmentRequired;
+            break :blk .{ .ptr = wa, .bytes = wb };
         } else .{};
         const choice = try select(dev, .{ .format = format, .activation = act, .rows = rows, .padded = padded, .hidden = hidden, .budget = ws_slice.bytes });
         try submit(choice, ws_slice, z, rows, padded, row_stride_elems, hi_offset_elems, format, act, gate_first, clamp_limit, hidden_i64, h_out, h_scale_out, ctx, zero_pad);

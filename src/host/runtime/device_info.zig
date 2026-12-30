@@ -70,7 +70,10 @@ pub const ArchResources = struct {
 
     /// Maximum resident CTAs per SM limited by threads/block and block-slot count.
     pub fn maxCtasForThreads(self: ArchResources, threads: u32) u32 {
-        return @min(self.max_blocks_per_sm, self.max_threads_per_sm / @max(1, threads));
+        std.debug.assert(threads > 0);
+        const ctas = @min(self.max_blocks_per_sm, self.max_threads_per_sm / @max(1, threads));
+        std.debug.assert(ctas <= self.max_blocks_per_sm);
+        return ctas;
     }
 
     /// Dynamic shared memory (1 KiB hardware granularity) that caps resident CTAs/SM
@@ -78,7 +81,10 @@ pub const ArchResources = struct {
     pub fn smemCapForCtas(self: ArchResources, max_ctas: u32) u32 {
         if (max_ctas == 0) return 0;
         const raw = self.smem_per_sm / (max_ctas + 1) + 1;
-        return @min(alignUp(raw, @as(u32, 1024)), self.smem_optin);
+        const cap = @min(alignUp(raw, @as(u32, 1024)), self.smem_optin);
+        std.debug.assert(cap % 1024 == 0);
+        std.debug.assert(cap <= self.smem_optin);
+        return cap;
     }
 };
 
@@ -216,6 +222,27 @@ const arch_resources = [_]ArchResources{
         .qkv_b_map_rows = 256,
     },
 };
+
+comptime {
+    std.debug.assert(arch_resources.len == std.enums.values(SmGen).len);
+    for (arch_resources) |r| {
+        std.debug.assert(r.max_warps_per_sm > 0);
+        std.debug.assert(r.max_warps_per_sm * 32 == r.max_threads_per_sm);
+        std.debug.assert(r.max_blocks_per_sm > 0);
+        std.debug.assert(r.regs_per_sm > 0);
+        std.debug.assert(r.smem_optin > 0);
+        std.debug.assert(r.smem_per_sm > r.smem_optin);
+        std.debug.assert(r.smem_optin % 1024 == 0);
+        std.debug.assert(r.default_l2_bytes > 0);
+        std.debug.assert(r.fused_proj_cluster_ctas >= 1);
+        std.debug.assert(r.fused_proj_tile_m_factor >= 1);
+        std.debug.assert(r.glu_b_map_rows > 0);
+        std.debug.assert(r.qkv_b_map_rows > 0);
+        if (r.has_tcgen05) std.debug.assert(r.has_tma);
+        if (r.has_pdl) std.debug.assert(r.has_tma);
+        if (r.has_tma) std.debug.assert(r.has_fp8);
+    }
+}
 
 pub const DeviceInfo = struct {
     device_id: i32,

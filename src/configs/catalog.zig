@@ -48,6 +48,52 @@ pub const registered_ops = [_]OpBuildInfo{
 /// The two-view projection shares the GLU case set but has its own binding.
 pub const operators = registered_ops ++ [_]OpBuildInfo{.{ .name = "gemm_glu_quantize_views", .family = "gemm" }};
 
+// Pin all public operator ABI indices at compile time so existing indices never shift.
+comptime {
+    const expected_order = [_][]const u8{
+        "axpby",
+        "randn",
+        "rms_norm",
+        "rms_norm_residual",
+        "qk_rms_norm_rope",
+        "quantize_fp8",
+        "quantize_mxfp8",
+        "glu_quantize",
+        "glu_bwd",
+        "glu_quantize_mxfp8_bwd",
+        "gemm_bf16",
+        "gemm_fp8",
+        "gemm_mxfp8",
+        "gemm_glu_quantize",
+        "gemm_mxfp8_qk_rms_norm_rope",
+        "attn_fwd",
+        "attn_bwd",
+        "prepare_inter_seq_meta",
+        "inter_seq_attn_fwd",
+        "inter_seq_attn_bwd",
+        "grouped_gemm_bf16",
+        "grouped_gemm_bf16_gated",
+        "dispatch_tokens_bf16",
+        "combine_tokens_bf16",
+        "dispatch_tokens_mxfp8",
+        "grouped_gemm_mxfp8",
+        "grouped_gemm_mxfp8_glu_quantize",
+        "rms_norm_varlen",
+        "select_experts",
+        "sort_routing",
+        "pixel_shuffle_varlen",
+        "pixel_unshuffle_varlen",
+        "conv2d_varlen",
+        "conv2d_varlen_bwd",
+    };
+    if (registered_ops.len < expected_order.len) @compileError("registered_ops shrank");
+    for (expected_order, 0..) |name, idx| {
+        if (!std.mem.eql(u8, registered_ops[idx].name, name)) {
+            @compileError("registered_ops index drift for " ++ name);
+        }
+    }
+}
+
 pub const Family = struct {
     name: []const u8,
     host_source: []const u8,

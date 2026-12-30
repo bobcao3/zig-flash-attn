@@ -8,6 +8,45 @@ const builtin = @import("builtin");
 pub const TensorMap = extern struct { bytes: [128]u8 align(64) = @splat(0) };
 pub const max_arguments = 48;
 
+comptime {
+    std.debug.assert(@sizeOf(TensorMap) == 128);
+    std.debug.assert(@alignOf(TensorMap) == 64);
+
+    // Verify pointer projection, HostArgs unification across element types, and natural vs explicit
+    // NVPTX pointer alignment (PTX ISA 9.7.8.7) on synthetic structs.
+    const SynthA = struct {
+        in: [*]const u16,
+        out: [*]align(16) u8,
+        opt: [*]allowzero const @Vector(2, u32),
+        n: u32,
+        map: TensorMap,
+    };
+    const SynthB = struct {
+        in: [*]const f32,
+        out: [*]u32,
+        opt: [*]allowzero u8,
+        n: u32,
+        map: TensorMap,
+    };
+    std.debug.assert(HostArgs(SynthA) == HostArgs(SynthB));
+    std.debug.assert(@FieldType(HostArgs(SynthA), "in") == u64);
+    std.debug.assert(@FieldType(HostArgs(SynthA), "out") == u64);
+    std.debug.assert(@FieldType(HostArgs(SynthA), "opt") == u64);
+    std.debug.assert(@FieldType(HostArgs(SynthA), "map") == TensorMap);
+    std.debug.assert(@FieldType(BodyArgs(SynthA), "map") == *const TensorMap);
+
+    const dev_in = @typeInfo(@FieldType(DeviceParams(SynthA), "in")).pointer;
+    const dev_opt = @typeInfo(@FieldType(DeviceParams(SynthA), "opt")).pointer;
+    std.debug.assert(dev_in.attrs.@"const");
+    std.debug.assert(!dev_in.attrs.@"allowzero");
+    std.debug.assert(dev_opt.attrs.@"const");
+    std.debug.assert(dev_opt.attrs.@"allowzero");
+
+    std.debug.assert(pointerAlign(SynthA, "in") == 2);
+    std.debug.assert(pointerAlign(SynthA, "out") == 16);
+    std.debug.assert(pointerAlign(SynthA, "opt") == 8);
+}
+
 const is_nvptx = builtin.cpu.arch.isNvptx();
 
 pub fn validate(comptime P: type) void {

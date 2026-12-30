@@ -46,6 +46,11 @@ pub fn getInfo(device_id: i32) !dt.DeviceInfo {
         return error.CudaDeviceQueryFailed;
     }
 
+    if (major <= 0 or minor < 0 or sm_count <= 0 or max_smem_optin < 0 or max_smem_sm < max_smem_optin or l2_bytes < 0) {
+        slot.state.store(0, .release);
+        return error.CudaDeviceQueryFailed;
+    }
+
     const sm_arch: u32 = @intCast(major * 10 + minor);
     const has_tma = if (dt.SmGen.fromSmArch(sm_arch)) |gen| gen.resources().has_tma else false;
     var fp8_f32_full_rate = true;

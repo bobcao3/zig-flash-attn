@@ -223,6 +223,8 @@ fn selectConv2dWithGemm(
         const total_ctas = try std.math.mul(u64, tiles_m, tiles_n);
         const grid_x = try dt.toGridDim(@max(@as(u64, 1), total_ctas));
         const raster = chooseConvRaster(dev, res, tiles_m, tiles_n, tiling.tile_m, tiling.tile_n, c_in, 1);
+        std.debug.assert(tiling.sharedBytes() <= max_smem);
+        std.debug.assert(@as(u64, tiles_n) * tiling.tile_n >= c_out);
         return .{
             .path = .conv_k1,
             .kernel = k1KernelSlot(a_layout, out_layout, activation),
@@ -291,6 +293,8 @@ fn selectConv2dWithGemm(
     const total_ctas = try std.math.mul(u64, tiles_m, tiles_n);
     const grid_x = try dt.toGridDim(@max(@as(u64, 1), total_ctas));
     const raster = chooseConvRaster(dev, res, tiles_m, tiles_n, chosen.tile_m, chosen.tile_n, c_in, 3);
+    std.debug.assert(chosen.sharedBytes() <= max_smem);
+    std.debug.assert(@as(u64, tiles_n) * chosen.tile_n >= c_out);
 
     return .{
         .path = .conv_k3,

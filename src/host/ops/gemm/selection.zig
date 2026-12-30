@@ -408,6 +408,10 @@ fn chooseRaster(
             }
         }
     }
+    std.debug.assert(best_by_col <= 1);
+    const chosen_major = if (best_by_col == 1) tiles_n else tiles_m;
+    std.debug.assert(best_panel >= 1);
+    std.debug.assert(best_panel <= @max(@as(u32, 1), chosen_major));
     return .{ .panel = best_panel, .by_columns = best_by_col };
 }
 
@@ -440,6 +444,7 @@ fn selectGemmSm80Core(
         // A gated projection computes both the gate and up weights per CTA.
         const columns = if (kind == .gated) kl.tile_n / 2 else kl.tile_n;
         const tiles_n = dt.ceilDiv(n, columns);
+        std.debug.assert(@as(u64, tiles_n) * columns >= n);
         return .{
             .kernel = kern,
             .kind = kind,
@@ -610,6 +615,9 @@ fn selectGemmSm80Core(
     }
 
     const tail_n: u32 = if (best_tail != null) n - best_body_tn * best_tile.tile_n else 0;
+    std.debug.assert(total_ws <= max_workspace_bytes);
+    std.debug.assert(@as(u64, tiles_m) * best_tile.tile_m >= m);
+    std.debug.assert(@as(u64, tiles_n) * block_cols + tail_n >= n);
     return .{
         .kernel = best_tile.kernel,
         .kind = kind,
@@ -764,6 +772,7 @@ fn sm89Candidates(scaling: GemmFp8Scaling, accum: sm89.Accumulation, gated: bool
 }
 
 fn sm89DecodeKernel(scaling: GemmFp8Scaling, activation: Activation, m: u32) dt.Slots(configs.gemm.Sm89StoreHost) {
+    std.debug.assert(scaling != .mxfp8);
     const act = toSm89Act(activation);
     return switch (scaling) {
         .block128_f32 => switch (act) {
@@ -998,7 +1007,7 @@ pub fn selectGemmFp8Sm89(
     const has_pdl = gen.resources().has_pdl;
     if (!gen.resources().has_fp8) return error.UnsupportedOnArch;
     if (kind == .gated and scaling == .mxfp8) return error.UnsupportedScaling;
-    if (kind == .glu) unreachable;
+    std.debug.assert(kind != .glu);
     const sms = @max(@as(u32, 1), dev.sm_count);
     const effective_scaling: GemmFp8Scaling = if (scaling == .tensorwise) .rowwise else scaling;
     const is_gated = (kind == .gated);
@@ -1176,6 +1185,9 @@ pub fn selectGemmFp8Sm89(
         total_ws = counters_offset + @as(u64, tiles - best_dp) * 4;
     }
 
+    std.debug.assert(total_ws <= max_workspace_bytes);
+    std.debug.assert(@as(u64, tm) * best_tile.tile_m >= m);
+    std.debug.assert(@as(u64, tn) * best_tile.tile_n + tail_n >= n);
     return .{
         .kernel = best_tile.kernel,
         .low_rank_kernel = best_tile.low_rank_kernel,
@@ -1297,6 +1309,7 @@ fn decodeSm100Kernel(recipe: Fp8Format, token_tile: u32) dt.Slots(configs.gemm.S
 }
 
 fn gemmFp8Sm100Kernel(recipe: Fp8Format, transpose_a: bool, has_low_rank: bool) GemmFp8Kernel {
+    std.debug.assert(recipe != .fp8_block128_f32);
     const cfg = configs.gemm.gemm_fp8_sm100;
     if (transpose_a) return .{ .sm100_store = dt.slot(cfg.Key(.mxfp8, .gemm_tn)) };
     if (has_low_rank) return .{ .sm100_low_rank = dt.slot(cfg.Key(.mxfp8, .gemm_low_rank)) };

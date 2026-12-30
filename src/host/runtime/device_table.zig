@@ -138,3 +138,65 @@ pub const AttnFwdSlot = blk: {
     }
     break :blk @Enum(u16, .exhaustive, names[0..n], ids[0..n]);
 };
+
+comptime {
+    @setEvalBranchQuota(40_000_000);
+    // Every compiled device kernel has one typed slot, matching host ABI, and matching metadata.
+    var id: u16 = 0;
+    for (configs.device_module.modules) |m| {
+        for (m.kernels) |k| {
+            const s = slot(k.Key);
+            std.debug.assert(@backingInt(s) == id);
+            std.debug.assert(configs.device_module.HostArgsOf(@TypeOf(s)) == configs.kernel_abi.HostArgs(k.KernelAbi));
+            const entry = metadata(s);
+            std.debug.assert(std.mem.eql(u8, entry.name, k.Key.symbol));
+            std.debug.assert(entry.arch == m.arch);
+            std.debug.assert(std.meta.eql(entry.launch, k.launch));
+            id += 1;
+        }
+    }
+    std.debug.assert(device_kernels.len == id);
+
+    // FlashAttention manifest PDL parity: SM90/SM100 dense/varlen enabled; SM80 and SM120 fwd disabled.
+    for (attn_modules) |m| {
+        switch (m.source) {
+            .flash_fwd_sm90, .flash_fwd_sm100, .flash_bwd_sm90 => std.debug.assert(m.launch.pdl == 1),
+            .flash_fwd_sm80, .flash_bwd_sm80, .flash_fwd_sm120 => std.debug.assert(m.launch.pdl == 0),
+            else => {},
+        }
+    }
+
+    // FlashAttention L2 swizzle policies: varlen rules leave block_order null and eligible variants cover all masks.
+    const attn_sources = [_]configs.Source{
+        .flash_fwd_sm80,  .flash_bwd_sm80,
+        .flash_fwd_sm90,  .flash_bwd_sm90,
+        .flash_fwd_sm100, .flash_bwd_sm100,
+        .flash_fwd_sm120, .flash_bwd_sm120,
+    };
+    for (attn_sources) |src| {
+        for (src.headDims()) |hd| {
+            for (configs.variants(src, hd)) |v| {
+                for (v.tiling.l2_swizzle) |rule| {
+                    std.debug.assert(!rule.varlen or rule.block_order == null);
+                }
+                const skip = v.specialization.split_kv or
+                    (v.specialization.inter_sequence and (src == .flash_fwd_sm80)) or
+                    (v.tiling.batch_major and v.specialization.inputs == .varlen);
+                if (!skip) {
+                    std.debug.assert(v.tiling.l2_swizzle.len > 0);
+                    for (std.enums.values(configs.Mask)) |mask| {
+                        var covered = false;
+                        for (v.tiling.l2_swizzle) |rule| {
+                            if (rule.masks.contains(mask)) {
+                                if (v.specialization.inputs != .varlen or rule.varlen) {
+                                    covered = true;
+                                }
+                            }
+                        }
+                        std.debug.assert(covered);
+                    }
+                }
+            }
+        }
+    }
+}

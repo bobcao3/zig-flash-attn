@@ -60,6 +60,10 @@ pub const CUtensorMap = @import("configs").kernel_abi.TensorMap;
 comptime {
     if (@alignOf(CUlaunchAttribute) != 8 or @offsetOf(CUlaunchAttribute, "value") != 8 or @sizeOf(CUlaunchAttribute) != 72)
         @compileError("CUlaunchAttribute layout mismatch");
+    if (@sizeOf(CUtensorMap) != 128 or @alignOf(CUtensorMap) != 64)
+        @compileError("CUtensorMap layout mismatch");
+    if (CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION != 4 or CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION != 6)
+        @compileError("CUlaunchAttributeID constant mismatch");
 }
 
 const FnCuInit = *const fn (u32) callconv(.c) CUresult;
@@ -239,8 +243,19 @@ pub fn launch(
     stream: CUstream,
 ) !void {
     if (cfg.grid[0] == 0 or cfg.grid[1] == 0 or cfg.grid[2] == 0) return;
+    std.debug.assert(cfg.block[0] > 0);
+    std.debug.assert(cfg.block[1] > 0);
+    std.debug.assert(cfg.block[2] > 0);
+    std.debug.assert(cfg.cluster[0] > 0);
+    std.debug.assert(cfg.cluster[1] > 0);
+    std.debug.assert(cfg.cluster[2] > 0);
     const drv = try get();
     const use_cluster = cfg.cluster[0] > 1 or cfg.cluster[1] > 1 or cfg.cluster[2] > 1;
+    if (use_cluster) {
+        std.debug.assert(cfg.grid[0] % cfg.cluster[0] == 0);
+        std.debug.assert(cfg.grid[1] % cfg.cluster[1] == 0);
+        std.debug.assert(cfg.grid[2] % cfg.cluster[2] == 0);
+    }
     if (!use_cluster and !cfg.pdl) {
         const rc = drv.cuLaunchKernel(
             func,
@@ -264,6 +279,7 @@ pub fn launch(
     var attrs: [2]CUlaunchAttribute = undefined;
     var n_attrs: u32 = 0;
     if (use_cluster) {
+        std.debug.assert(n_attrs < attrs.len);
         attrs[n_attrs] = .{
             .id = CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION,
             .value = .{ .cluster_dim = .{ .x = cfg.cluster[0], .y = cfg.cluster[1], .z = cfg.cluster[2] } },
@@ -271,12 +287,14 @@ pub fn launch(
         n_attrs += 1;
     }
     if (cfg.pdl) {
+        std.debug.assert(n_attrs < attrs.len);
         attrs[n_attrs] = .{
             .id = CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION,
             .value = .{ .programmatic_stream_serialization_allowed = 1 },
         };
         n_attrs += 1;
     }
+    std.debug.assert(n_attrs == @as(u32, @intFromBool(use_cluster)) + @as(u32, @intFromBool(cfg.pdl)));
     const ex_cfg = CUlaunchConfig{
         .grid_dim_x = cfg.grid[0],
         .grid_dim_y = cfg.grid[1],

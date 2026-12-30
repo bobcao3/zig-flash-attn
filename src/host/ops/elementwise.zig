@@ -121,6 +121,9 @@ pub const selection = struct {
                 0,
         };
 
+        std.debug.assert(gx > 0);
+        std.debug.assert(shared_bytes % 1024 == 0);
+        std.debug.assert(shared_bytes <= dev.max_shared_mem_optin);
         return .{
             .kernel = kernel,
             .launch = .{

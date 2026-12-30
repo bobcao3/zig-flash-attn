@@ -200,10 +200,17 @@ pub fn buildHeatmap(
     shape: []const u64,
 ) !?Heatmap2D {
     if (shape.len < 2) return null;
+    const elem_size: usize = @intCast(et.byteSize());
+    if (got_bytes.len != ref_bytes.len or got_bytes.len % elem_size != 0) return error.BufferSizeMismatch;
     const cols: u64 = shape[shape.len - 1];
     var rows: u64 = 1;
-    for (shape[0 .. shape.len - 1]) |d| rows *= d;
+    for (shape[0 .. shape.len - 1]) |d| {
+        rows = std.math.mul(u64, rows, d) catch return error.BufferSizeMismatch;
+    }
     if (rows == 0 or cols == 0) return null;
+    const total_u64 = std.math.mul(u64, rows, cols) catch return error.BufferSizeMismatch;
+    const n_elems: usize = got_bytes.len / elem_size;
+    if (total_u64 != n_elems) return error.BufferSizeMismatch;
 
     const hm_w: u32 = @intCast(@min(cols, 64));
     const hm_h: u32 = @intCast(@min(rows, 32));
@@ -211,7 +218,7 @@ pub fn buildHeatmap(
     @memset(vals, 0.0);
 
     var max_v: f32 = 0.0;
-    const total: usize = @intCast(rows * cols);
+    const total: usize = n_elems;
     const step: usize = @max(@as(usize, 1), total / 262144);
     var idx: usize = 0;
     while (idx < total) : (idx += step) {
@@ -272,6 +279,13 @@ pub fn compareBuffers(
         return error.BufferSizeMismatch;
     }
     const n_elems: usize = got_bytes.len / elem_size;
+    if (shape.len > 0) {
+        var shape_elems: u64 = 1;
+        for (shape) |d| {
+            shape_elems = std.math.mul(u64, shape_elems, d) catch return error.BufferSizeMismatch;
+        }
+        if (shape_elems != n_elems) return error.BufferSizeMismatch;
+    }
     var res: CompareResult = .{
         .passed = true,
         .tolerance_label = toleranceName(tol),
@@ -411,18 +425,41 @@ pub fn readRefFieldMeta(
     const parsed = try std.json.parseFromSlice(std.json.Value, gpa, meta_bytes, .{});
     defer parsed.deinit();
 
-    const root = parsed.value.object;
-    const outputs = (root.get("outputs") orelse return error.InvalidRefMeta).object;
-    const field_val = (outputs.get(field_name) orelse return error.MissingRefField).object;
+    const root = switch (parsed.value) {
+        .object => |o| o,
+        else => return error.InvalidRefMeta,
+    };
+    const outputs = switch (root.get("outputs") orelse return error.InvalidRefMeta) {
+        .object => |o| o,
+        else => return error.InvalidRefMeta,
+    };
+    const field_val = switch (outputs.get(field_name) orelse return error.MissingRefField) {
+        .object => |o| o,
+        else => return error.InvalidRefMeta,
+    };
 
-    const sha_str = (field_val.get("sha256") orelse return error.InvalidRefMeta).string;
+    const sha_str = switch (field_val.get("sha256") orelse return error.InvalidRefMeta) {
+        .string => |s| s,
+        else => return error.InvalidRefMeta,
+    };
     if (sha_str.len != 64) return error.InvalidRefMeta;
     var sha_hex: [64]u8 = undefined;
     @memcpy(&sha_hex, sha_str);
 
-    const nbytes_val = (field_val.get("nbytes") orelse return error.InvalidRefMeta).integer;
-    const et_str = (field_val.get("element_type") orelse return error.InvalidRefMeta).string;
-    const has_bin = if (field_val.get("has_bin")) |v| v.bool else true;
+    const nbytes_val = switch (field_val.get("nbytes") orelse return error.InvalidRefMeta) {
+        .integer => |n| n,
+        else => return error.InvalidRefMeta,
+    };
+    if (nbytes_val < 0) return error.InvalidRefMeta;
+
+    const et_str = switch (field_val.get("element_type") orelse return error.InvalidRefMeta) {
+        .string => |s| s,
+        else => return error.InvalidRefMeta,
+    };
+    const has_bin = if (field_val.get("has_bin")) |v| switch (v) {
+        .bool => |b| b,
+        else => return error.InvalidRefMeta,
+    } else true;
 
     return .{
         .sha256 = sha_hex,
@@ -446,6 +483,7 @@ pub fn compareAgainstCache(
     is_split_k: bool,
 ) !CompareResult {
     const meta = try readRefFieldMeta(gpa, io, cache_dir, field_name);
+    if (meta.element_type != et) return error.InvalidRefMeta;
     if (meta.nbytes != got_bytes.len) return error.BufferSizeMismatch;
 
     const effective_tol = if (is_split_k) (output_tol.on_split_k orelse output_tol.default) else output_tol.default;

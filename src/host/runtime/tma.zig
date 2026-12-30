@@ -1,5 +1,6 @@
 //! Stack CUtensorMap encoders for 2D/3D operator tensors and 4D/5D FlashAttention tensors.
 
+const std = @import("std");
 const driver = @import("driver.zig");
 
 pub const CUtensorMap = driver.CUtensorMap;
@@ -27,12 +28,13 @@ pub const Constants = struct {
     pub const OOB_FILL_NONE: i32 = 0;
 
     pub fn swizzleFromBytes(bytes: u32) i32 {
+        std.debug.assert(bytes == 0 or bytes == 32 or bytes == 64 or bytes == 128);
         return switch (bytes) {
             0 => SWIZZLE_NONE,
             32 => SWIZZLE_32B,
             64 => SWIZZLE_64B,
             128 => SWIZZLE_128B,
-            else => SWIZZLE_128B,
+            else => unreachable,
         };
     }
 };
@@ -46,6 +48,10 @@ fn encodeTiled(
     box_dim: [*]const u32,
     swizzle: i32,
 ) !CUtensorMap {
+    std.debug.assert(rank >= 1);
+    std.debug.assert(rank <= 5);
+    std.debug.assert(global_addr != 0);
+    std.debug.assert(global_addr % 16 == 0);
     const drv = try driver.get();
     const enc = drv.cuTensorMapEncodeTiled orelse return error.TmaUnavailable;
     var map: CUtensorMap = .{};
@@ -155,6 +161,8 @@ pub fn encodeDqAccum5D(
     block_m: u32,
     box_cols: u32,
 ) !CUtensorMap {
+    std.debug.assert(block_m >= 8);
+    std.debug.assert(block_m % 8 == 0);
     const groups: u32 = block_m / 8;
     const gdim = [5]u64{ d, 2, accum_rows, groups, h };
     const gstr = [4]u64{ 4 * d * 4, d * 4, 8 * d * 4, accum_rows * d * 4 };

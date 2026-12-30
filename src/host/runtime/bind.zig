@@ -76,6 +76,14 @@ pub const TVMFFIAny = extern struct {
     },
 };
 
+comptime {
+    std.debug.assert(@sizeOf(TVMFFIAny) == 16);
+    std.debug.assert(@alignOf(TVMFFIAny) == 8);
+    std.debug.assert(@offsetOf(TVMFFIAny, "type_index") == 0);
+    std.debug.assert(@offsetOf(TVMFFIAny, "zero_padding") == 4);
+    std.debug.assert(@offsetOf(TVMFFIAny, "payload") == 8);
+}
+
 pub const CUstream = ?*anyopaque;
 
 threadlocal var last_err_msg: [*:0]const u8 = "unknown error";
@@ -320,17 +328,18 @@ pub const Abi = struct {
     pub var del_siv: FnDelSiv = undefined;
     pub var check: FnCheck = undefined;
 
-    var dev_cuda: i32 = 0;
-    var dtype_f32: i32 = 0;
-    var dtype_bf16: i32 = 0;
-    var dtype_f16: i32 = 0;
-    var dtype_fp8_e4m3fn: i32 = 0;
-    var dtype_fp8_e5m2: i32 = 0;
-    var dtype_fp8_e8m0fnu: i32 = 0;
-    var dtype_i32: i32 = 0;
-    var dtype_i64: i32 = 0;
-    var dtype_u8: i32 = 0;
-    var dtype_bool: i32 = 0;
+    pub var dev_cpu: i32 = 0;
+    pub var dev_cuda: i32 = 1;
+    pub var dtype_f32: i32 = 0;
+    pub var dtype_bf16: i32 = 0;
+    pub var dtype_f16: i32 = 0;
+    pub var dtype_fp8_e4m3fn: i32 = 0;
+    pub var dtype_fp8_e5m2: i32 = 0;
+    pub var dtype_fp8_e8m0fnu: i32 = 0;
+    pub var dtype_i32: i32 = 0;
+    pub var dtype_i64: i32 = 0;
+    pub var dtype_u8: i32 = 0;
+    pub var dtype_bool: i32 = 0;
     pub var lib_impl: TorchLibraryHandle = null;
 
     fn sym(comptime T: type, lib: ?*anyopaque, name: [*:0]const u8) ?T {
@@ -355,6 +364,7 @@ pub const Abi = struct {
         del_siv = sym(FnDelSiv, lt, "torch_delete_stable_ivalue") orelse return false;
         check = sym(FnCheck, lt, "aoti_torch_check") orelse return false;
 
+        dev_cpu = if (sym(FnConstI32, lt, "aoti_torch_device_type_cpu")) |f| f() else 0;
         dev_cuda = (sym(FnConstI32, lt, "aoti_torch_device_type_cuda") orelse return false)();
         dtype_f32 = (sym(FnConstI32, lt, "aoti_torch_dtype_float32") orelse return false)();
         dtype_bf16 = (sym(FnConstI32, lt, "aoti_torch_dtype_bfloat16") orelse return false)();
@@ -383,7 +393,7 @@ pub const Abi = struct {
         return .{ .code = 255, .bits = 0, .lanes = 0 };
     }
 
-    pub inline fn fillDL(ath: AtenTensorHandle, dl: *DLTensor) void {
+    pub inline fn fillDL(ath: AtenTensorHandle, dl: *DLTensor) !void {
         var data: ?*anyopaque = null;
         var dim: i64 = 0;
         var sizes: ?[*]i64 = null;
@@ -391,17 +401,24 @@ pub const Abi = struct {
         var dtype: i32 = 0;
         var dev_type: i32 = 0;
         var dev_idx: i32 = 0;
-        _ = get_data_ptr(ath, &data);
-        _ = get_dim(ath, &dim);
-        _ = get_sizes(ath, &sizes);
-        _ = get_strides(ath, &strides);
-        _ = get_dtype(ath, &dtype);
-        _ = get_dev_type(ath, &dev_type);
-        _ = get_dev_idx(ath, &dev_idx);
+        if (get_data_ptr(ath, &data) != 0) return error.AotiGetterFailed;
+        if (get_dim(ath, &dim) != 0) return error.AotiGetterFailed;
+        if (get_sizes(ath, &sizes) != 0) return error.AotiGetterFailed;
+        if (get_strides(ath, &strides) != 0) return error.AotiGetterFailed;
+        if (get_dtype(ath, &dtype) != 0) return error.AotiGetterFailed;
+        if (get_dev_type(ath, &dev_type) != 0) return error.AotiGetterFailed;
+        if (get_dev_idx(ath, &dev_idx) != 0) return error.AotiGetterFailed;
+        if (dim < 0 or dim > std.math.maxInt(i32)) return error.InvalidRank;
+        const dl_dev_type: i32 = if (dev_type == dev_cuda)
+            kDLCUDA
+        else if (dev_type == dev_cpu)
+            kDLCPU
+        else
+            -1;
         dl.* = .{
             .data = data,
             .device = .{
-                .device_type = if (dev_type == dev_cuda) kDLCUDA else kDLCPU,
+                .device_type = dl_dev_type,
                 .device_id = dev_idx,
             },
             .ndim = @intCast(dim),
@@ -463,7 +480,10 @@ const FlatArgCursor = struct {
     fn nextOptTensorDescriptor(self: *FlatArgCursor, cuda_dev: DLDevice) !?HostLayoutEvaluator.TensorDescriptor {
         const et_raw = try self.next();
         const nd_raw = try self.nextU64();
-        if (et_raw == 0) return null;
+        if (et_raw == 0) {
+            if (nd_raw != 0) return error.InvalidRank;
+            return null;
+        }
         if (nd_raw > max_ndim) return error.InvalidRank;
         const nd: u8 = @intCast(nd_raw);
         var desc: HostLayoutEvaluator.TensorDescriptor = .{
@@ -616,6 +636,11 @@ pub fn BindOp(comptime ns: [:0]const u8, comptime name: [:0]const u8, comptime O
                 }
             }
 
+            if (cur.pos != cur.len) {
+                setTvmError("InvalidArgCount");
+                return std.math.maxInt(u64);
+            }
+
             const eval: HostLayoutEvaluator = .{ .device = dev };
             const layouts = Op.layouts(&eval, args) catch |err| {
                 setTvmError(@errorName(err).ptr);
@@ -742,9 +767,16 @@ pub fn BindOp(comptime ns: [:0]const u8, comptime name: [:0]const u8, comptime O
             var have_dev = false;
             const params = unpackTvmParams(args, num_args, &first_dev, &have_dev) orelse return -1;
 
-            const stream: CUstream = if (num_args == N + 1 and args[N].type_index == kTVMFFIOpaquePtr)
-                args[N].payload.v_ptr
-            else if (!have_dev)
+            const stream: CUstream = if (num_args == N + 1) blk_s: {
+                if (args[N].type_index == kTVMFFIOpaquePtr) break :blk_s args[N].payload.v_ptr;
+                if (args[N].type_index == kTVMFFINone) {
+                    if (!have_dev) break :blk_s null;
+                    resolveTvmSyms();
+                    break :blk_s if (p_tvm_get_stream) |f| f(kDLCUDA, first_dev) else null;
+                }
+                setTvmError("ExpectedStream");
+                return -1;
+            } else if (!have_dev)
                 null
             else blk: {
                 resolveTvmSyms();
@@ -768,7 +800,10 @@ pub fn BindOp(comptime ns: [:0]const u8, comptime name: [:0]const u8, comptime O
                 const v = c_vals[i];
                 switch (kinds[i]) {
                     .tensor, .mut_tensor => {
-                        Abi.fillDL(v, &dls[i]);
+                        Abi.fillDL(v, &dls[i]) catch |err| {
+                            setTvmError(@errorName(err).ptr);
+                            return -1;
+                        };
                         if (!have_dev and dls[i].isCuda()) {
                             dev_id = dls[i].device.device_id;
                             have_dev = true;
@@ -777,7 +812,10 @@ pub fn BindOp(comptime ns: [:0]const u8, comptime name: [:0]const u8, comptime O
                     },
                     .opt_tensor, .opt_mut_tensor => {
                         if (v) |ptr| {
-                            Abi.fillDL(ptr.*, &dls[i]);
+                            Abi.fillDL(ptr.*, &dls[i]) catch |err| {
+                                setTvmError(@errorName(err).ptr);
+                                return -1;
+                            };
                             if (!have_dev and dls[i].isCuda()) {
                                 dev_id = dls[i].device.device_id;
                                 have_dev = true;
@@ -793,7 +831,10 @@ pub fn BindOp(comptime ns: [:0]const u8, comptime name: [:0]const u8, comptime O
                 }
             }
             var stream: ?*anyopaque = null;
-            if (have_dev) _ = Abi.get_stream(dev_id, &stream);
+            if (have_dev and Abi.get_stream(dev_id, &stream) != 0) {
+                setTvmError("AotiGetStreamFailed");
+                return -1;
+            }
             ffi_args[N] = .{ .type_index = kTVMFFIOpaquePtr, .zero_padding = 0, .payload = .{ .v_ptr = stream } };
 
             var res = TVMFFIAny{ .type_index = kTVMFFINone, .zero_padding = 0, .payload = .{ .v_uint64 = 0 } };

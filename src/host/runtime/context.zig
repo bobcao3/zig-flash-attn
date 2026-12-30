@@ -1,3 +1,4 @@
+const std = @import("std");
 const cfg = @import("configs");
 const driver = @import("driver.zig");
 const registry = @import("registry.zig");
@@ -23,7 +24,10 @@ pub const Context = *const opaque {
         return profiling.get(ctx.device().device_id);
     }
     pub fn launch(ctx: Context, k: anytype, config: dt.LaunchConfig, args: cfg.device_module.HostArgsOf(@TypeOf(k))) !void {
-        const dev_id = ctx.device().device_id;
+        const dev = ctx.device();
+        std.debug.assert(config.shared_bytes <= dev.max_shared_mem_optin);
+        if (config.pdl) std.debug.assert(dev.sm_arch >= 90);
+        const dev_id = dev.device_id;
         const func: driver.Function(@TypeOf(args)) = .{ .raw = try registry.getFunction(dev_id, @backingInt(k), config.shared_bytes) };
         func.launch(config, ctx.state().stream, args) catch |err| switch (err) {
             error.CudaInvalidContext => {

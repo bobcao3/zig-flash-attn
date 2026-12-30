@@ -46,6 +46,17 @@ pub const kDLFloat8_e8m0fnu: u8 = 14;
 
 pub const DLDevice = extern struct { device_type: i32, device_id: i32 };
 pub const DLDataType = extern struct { code: u8, bits: u8, lanes: u16 };
+comptime {
+    std.debug.assert(@sizeOf(DLDevice) == 8);
+    std.debug.assert(@sizeOf(DLDataType) == 4);
+    std.debug.assert(@sizeOf(DLTensor) == 48);
+    std.debug.assert(@offsetOf(DLTensor, "device") == 8);
+    std.debug.assert(@offsetOf(DLTensor, "ndim") == 16);
+    std.debug.assert(@offsetOf(DLTensor, "dtype") == 20);
+    std.debug.assert(@offsetOf(DLTensor, "shape") == 24);
+    std.debug.assert(@offsetOf(DLTensor, "strides") == 32);
+    std.debug.assert(@offsetOf(DLTensor, "byte_offset") == 40);
+}
 pub const DLTensor = extern struct {
     data: ?*anyopaque,
     device: DLDevice,
@@ -56,28 +67,62 @@ pub const DLTensor = extern struct {
     byte_offset: u64,
 
     pub fn addr(self: *const DLTensor) u64 {
+        std.debug.assert(@intFromPtr(self.data) <= std.math.maxInt(u64) - self.byte_offset);
         return @intFromPtr(self.data) + self.byte_offset;
     }
 
+    pub fn checkedAddr(self: *const DLTensor) !u64 {
+        return std.math.add(u64, @intFromPtr(self.data), self.byte_offset) catch return error.AddressOverflow;
+    }
+
     pub fn dim(self: *const DLTensor, idx: usize) u64 {
+        std.debug.assert(self.ndim >= 0);
+        std.debug.assert(idx < @as(usize, @intCast(self.ndim)));
+        std.debug.assert(self.shape != null);
+        std.debug.assert(self.shape.?[idx] >= 0);
         return @intCast(self.shape.?[idx]);
     }
 
     pub fn stride(self: *const DLTensor, idx: usize) u64 {
-        if (self.strides) |s| return @intCast(s[idx]);
+        std.debug.assert(self.ndim >= 0);
+        std.debug.assert(idx < @as(usize, @intCast(self.ndim)));
+        if (self.strides) |s| {
+            std.debug.assert(s[idx] >= 0);
+            return @intCast(s[idx]);
+        }
+        std.debug.assert(self.shape != null);
         var st: u64 = 1;
         var i: usize = @intCast(self.ndim);
         while (i > idx + 1) {
             i -= 1;
+            std.debug.assert(self.shape.?[i] >= 0);
             st *= @intCast(self.shape.?[i]);
         }
         return st;
     }
 
+    pub fn checkedNumel(self: *const DLTensor) !u64 {
+        if (self.ndim < 0 or self.ndim > @as(i32, @intCast(max_ndim))) return error.InvalidRank;
+        const nd: usize = @intCast(self.ndim);
+        if (nd > 0 and self.shape == null) return error.InvalidShape;
+        var n: u64 = 1;
+        for (0..nd) |i| {
+            const d = self.shape.?[i];
+            if (d < 0) return error.InvalidShape;
+            n = std.math.mul(u64, n, @intCast(d)) catch return error.ShapeOverflow;
+        }
+        return n;
+    }
+
     pub fn numel(self: *const DLTensor) u64 {
+        std.debug.assert(self.ndim >= 0);
         var n: u64 = 1;
         const nd: usize = @intCast(self.ndim);
-        for (0..nd) |i| n *= @intCast(self.shape.?[i]);
+        if (nd > 0) std.debug.assert(self.shape != null);
+        for (0..nd) |i| {
+            std.debug.assert(self.shape.?[i] >= 0);
+            n *= @intCast(self.shape.?[i]);
+        }
         return n;
     }
 
@@ -85,22 +130,34 @@ pub const DLTensor = extern struct {
         return (@as(u64, self.dtype.bits) * @as(u64, self.dtype.lanes) + 7) / 8;
     }
 
+    pub fn checkedNbytes(self: *const DLTensor) !u64 {
+        const n = try self.checkedNumel();
+        return std.math.mul(u64, n, self.elemBytes()) catch return error.ShapeOverflow;
+    }
+
     pub fn nbytes(self: *const DLTensor) u64 {
         return self.numel() * self.elemBytes();
     }
 
     pub fn isContiguous(self: *const DLTensor) bool {
-        if (self.strides == null) return true;
+        if (self.ndim < 0) return false;
         const nd: usize = @intCast(self.ndim);
         if (nd == 0) return true;
+        if (self.shape == null) return false;
+        for (0..nd) |j| {
+            if (self.shape.?[j] < 0) return false;
+        }
+        if (self.strides == null) return true;
         var expected: i64 = 1;
         var i: usize = nd;
         while (i > 0) {
             i -= 1;
             const sz = self.shape.?[i];
             if (sz == 0) return true;
-            if (sz > 1 and self.strides.?[i] != expected) return false;
-            expected *= sz;
+            const st = self.strides.?[i];
+            if (st < 0) return false;
+            if (sz > 1 and st != expected) return false;
+            expected = std.math.mul(i64, expected, sz) catch return false;
         }
         return true;
     }
@@ -465,6 +522,7 @@ const Descriptors = struct {
         }
 
         pub fn initCuda(dims: []const u64, element_type: ElementType, device_id: i32) TensorDescriptor {
+            std.debug.assert(dims.len <= max_ndim);
             var d: TensorDescriptor = .{
                 .element_type = element_type,
                 .ndim = @intCast(dims.len),
@@ -610,13 +668,16 @@ const Descriptors = struct {
             var max_off: u64 = 0;
             for (0..self.ndim) |i| {
                 if (self.shape[i] > 1) {
-                    max_off += (self.shape[i] - 1) * self.strides[i];
+                    const span = std.math.mul(u64, self.shape[i] - 1, self.strides[i]) catch return error.ShapeOverflow;
+                    max_off = std.math.add(u64, max_off, span) catch return error.ShapeOverflow;
                 }
             }
-            return (max_off + 1) * self.element_type.byteSize();
+            const span_elems = std.math.add(u64, max_off, 1) catch return error.ShapeOverflow;
+            return std.math.mul(u64, span_elems, self.element_type.byteSize()) catch return error.ShapeOverflow;
         }
 
         pub fn validateDL(self: OutputBuffer, dl: *const DLTensor) !void {
+            std.debug.assert(self.ndim <= max_ndim);
             if (dl.device.device_type != self.device.device_type) {
                 return if (self.device.device_type == kDLCUDA) error.ExpectedCudaTensor else error.DeviceMismatch;
             }
@@ -626,8 +687,12 @@ const Descriptors = struct {
 
             if (self.role == .workspace or self.stride_rule == .byte_capacity_at_least) {
                 const req_bytes = try self.nbytes();
-                if (dl.nbytes() < req_bytes) return error.WorkspaceTooSmall;
-                if (req_bytes > 0 and dl.data == null) return error.NullPointer;
+                const dl_bytes = try dl.checkedNbytes();
+                if (dl_bytes < req_bytes) return error.WorkspaceTooSmall;
+                if (req_bytes > 0) {
+                    if (dl.data == null) return error.NullPointer;
+                    _ = try dl.checkedAddr();
+                }
                 return;
             }
 
@@ -638,19 +703,26 @@ const Descriptors = struct {
             if (self.stride_rule == .trailing_singleton_or_1d) {
                 const expected_rows = try self.numel();
                 const nd: usize = @intCast(dl.ndim);
-                if (nd == 0) return error.InvalidRank;
+                if (nd == 0 or nd > max_ndim) return error.InvalidRank;
                 if (dl.shape == null) return error.InvalidShape;
+                for (0..nd) |i| {
+                    if (dl.shape.?[i] < 0) return error.InvalidShape;
+                }
                 if (nd == 1) {
                     if (dl.dim(0) != expected_rows) return error.ShapeMismatch;
                 } else if (nd == 2) {
                     if (dl.dim(0) != expected_rows or dl.dim(1) != 1) return error.ShapeMismatch;
                 } else {
                     if (nd != self.ndim) return error.ShapeMismatch;
-                    if (dl.dim(nd - 1) != 1 or dl.numel() != expected_rows or !dl.isContiguous()) {
+                    if (dl.dim(nd - 1) != 1 or (try dl.checkedNumel()) != expected_rows) {
                         return error.ShapeMismatch;
                     }
                 }
-                if (expected_rows > 0 and dl.data == null) return error.NullPointer;
+                if (!dl.isContiguous()) return error.ExpectedContiguous;
+                if (expected_rows > 0) {
+                    if (dl.data == null) return error.NullPointer;
+                    _ = try dl.checkedAddr();
+                }
                 return;
             }
 
@@ -660,8 +732,16 @@ const Descriptors = struct {
             for (0..nd) |i| {
                 if (dl.shape.?[i] < 0 or @as(u64, @intCast(dl.shape.?[i])) != self.shape[i]) return error.ShapeMismatch;
             }
+            if (dl.strides) |s| {
+                for (0..nd) |i| {
+                    if (s[i] < 0) return error.InvalidStride;
+                }
+            }
             const total = try self.numel();
-            if (total > 0 and dl.data == null) return error.NullPointer;
+            if (total > 0) {
+                if (dl.data == null) return error.NullPointer;
+                _ = try dl.checkedAddr();
+            }
 
             switch (self.stride_rule) {
                 .contiguous => {
@@ -686,7 +766,8 @@ const Descriptors = struct {
                                 i -= 1;
                                 const d_i = self.shape[i];
                                 const d_next = self.shape[i + 1];
-                                if (d_i > 1 and dl.stride(i) != dl.stride(i + 1) * d_next) {
+                                const expected_stride = std.math.mul(u64, dl.stride(i + 1), d_next) catch return error.InvalidStride;
+                                if (d_i > 1 and dl.stride(i) != expected_stride) {
                                     return error.ExpectedContiguous;
                                 }
                             }
@@ -907,6 +988,7 @@ pub fn HostEvaluator(comptime mode: enum { full, validate_outputs_only }) type {
             dev: DLDevice,
             stride_rule: StrideRule,
         ) OutputBuffer {
+            std.debug.assert(dims.len <= max_ndim);
             var b: OutputBuffer = .{
                 .role = .output,
                 .stride_rule = stride_rule,
@@ -923,6 +1005,7 @@ pub fn HostEvaluator(comptime mode: enum { full, validate_outputs_only }) type {
                     i -= 1;
                     b.strides[i] = b.strides[i + 1] * b.shape[i + 1];
                 }
+                std.debug.assert(b.strides[dims.len - 1] == 1);
             }
             return b;
         }

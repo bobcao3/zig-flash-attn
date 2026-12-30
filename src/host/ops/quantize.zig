@@ -216,7 +216,11 @@ pub const selection = struct {
                     const amax = linearKernel(.amax, elem, false);
                     plan.amax_kernel = amax;
                     const amax_wave_ctas = @as(u64, res.maxCtasForThreads(linear_quantize_threads)) * @as(u64, @max(1, dev.sm_count));
-                    plan.amax_launch = launch(dt.metadata(amax).launch, @intCast(@max(1, @min(gx, amax_wave_ctas))), 1, res.has_pdl);
+                    const amax_gx: u32 = @intCast(@max(1, @min(gx, amax_wave_ctas)));
+                    std.debug.assert(amax_gx >= 1);
+                    std.debug.assert(amax_gx <= gx);
+                    std.debug.assert(amax_gx <= amax_wave_ctas);
+                    plan.amax_launch = launch(dt.metadata(amax).launch, amax_gx, 1, res.has_pdl);
                 }
                 return plan;
             },

@@ -218,6 +218,12 @@ pub const attn_fwd = struct {
         const ws_pad = if (raw_ws.bytes > 0) ws_aligned - raw_ws.ptr else 0;
         const ws_budget = if (raw_ws.bytes > ws_pad) raw_ws.bytes - ws_pad else 0;
         const ws_base = if (ws_budget > 0) ws_aligned else 0;
+        std.debug.assert(ws_budget <= raw_ws.bytes);
+        if (ws_budget > 0) {
+            std.debug.assert(ws_base >= raw_ws.ptr);
+            std.debug.assert(ws_base % selection.workspace_align == 0);
+            std.debug.assert(ws_base - raw_ws.ptr <= raw_ws.bytes - ws_budget);
+        }
 
         const selected = try select(dev, .{ .facts = facts, .window = window, .budget = ws_budget });
         return .{

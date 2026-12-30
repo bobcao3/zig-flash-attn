@@ -42,6 +42,26 @@ const DeviceWorkspace = struct {
     fn release(self: *DeviceWorkspace) void {
         self.lock.store(0, .release);
     }
+
+    fn assertInvariants(self: *const DeviceWorkspace) void {
+        std.debug.assert(self.stream_count <= max_stream_slots);
+        if (self.default.bytes > 0) {
+            std.debug.assert(self.default.ptr != 0);
+            std.debug.assert(self.default.ptr % required_alignment == 0);
+        }
+        var active: u32 = 0;
+        for (self.streams) |entry| {
+            if (entry.active) {
+                std.debug.assert(entry.stream != null);
+                if (entry.slice.bytes > 0) {
+                    std.debug.assert(entry.slice.ptr != 0);
+                    std.debug.assert(entry.slice.ptr % required_alignment == 0);
+                }
+                active += 1;
+            }
+        }
+        std.debug.assert(active == self.stream_count);
+    }
 };
 
 var device_slots: [device.max_devices]DeviceWorkspace = @splat(.{});
@@ -100,12 +120,14 @@ pub fn setForStream(device_id: i32, stream: driver.CUstream, ptr: u64, bytes: u6
         if (!entry.active and free_idx == null) free_idx = i;
     }
     const idx = free_idx orelse return error.WorkspaceStreamTableFull;
+    std.debug.assert(slot.stream_count < slot.streams.len);
     slot.streams[idx] = .{
         .active = true,
         .stream = stream,
         .slice = slice,
     };
     slot.stream_count += 1;
+    slot.assertInvariants();
 }
 
 /// Removes a per-stream workspace override so `stream` falls back to the device default.
@@ -118,11 +140,14 @@ pub fn clearForStream(device_id: i32, stream: driver.CUstream) !void {
 
     for (&slot.streams) |*entry| {
         if (entry.active and entry.stream == stream) {
+            std.debug.assert(slot.stream_count > 0);
             entry.* = .{};
             slot.stream_count -= 1;
+            slot.assertInvariants();
             return;
         }
     }
+    slot.assertInvariants();
 }
 
 /// Resets all device and stream workspace bindings on `device_id` to 0 bytes (test helper).
@@ -142,10 +167,11 @@ pub fn validateExplicit(device_id: i32, w: tl.MutTensor) !Slice {
     if (!w.dl.isCuda()) return error.ExpectedCudaTensor;
     if (w.dl.device.device_id != device_id) return error.DeviceMismatch;
     if (!w.dl.isContiguous()) return error.ExpectedContiguous;
-    const nbytes = w.dl.nbytes();
+    const nbytes = try w.dl.checkedNbytes();
     if (nbytes == 0) return .{};
     if (w.dl.data == null) return error.NullPointer;
-    return try validateSlice(w.dl.addr(), nbytes);
+    const addr = try w.dl.checkedAddr();
+    return try validateSlice(addr, nbytes);
 }
 
 /// Resolves the workspace available to a kernel launch: an explicitly passed `MutTensor`

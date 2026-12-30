@@ -378,12 +378,20 @@ pub fn twoCtaHeadSplits(dev: DeviceInfo, info: AttnLaunch, facts: ShapeFacts, wi
     var s: u32 = 2;
     while (facts.qhead_per_kvhead % s == 0) : (s *= 2) {
         const eff = fillRatio(clusters * s, slots);
-        if (eff >= wave_split_target_efficiency) return s;
+        if (eff >= wave_split_target_efficiency) {
+            std.debug.assert(s >= 1);
+            std.debug.assert(s <= facts.qhead_per_kvhead);
+            std.debug.assert(facts.qhead_per_kvhead % s == 0);
+            return s;
+        }
         if (eff > best_eff) {
             best_eff = eff;
             best_s = s;
         }
     }
+    std.debug.assert(best_s >= 1);
+    std.debug.assert(best_s <= facts.qhead_per_kvhead);
+    std.debug.assert(facts.qhead_per_kvhead % best_s == 0);
     return best_s;
 }
 
@@ -452,7 +460,10 @@ pub fn scheduleEfficiency(
         }
     }
     if (max_finish == 0) return 1.0;
-    return @as(f64, @floatFromInt(total_work)) / @as(f64, @floatFromInt(slots)) / @as(f64, @floatFromInt(max_finish));
+    const eff = @as(f64, @floatFromInt(total_work)) / @as(f64, @floatFromInt(slots)) / @as(f64, @floatFromInt(max_finish));
+    std.debug.assert(eff > 0.0);
+    std.debug.assert(eff <= 1.0 + 1e-12);
+    return eff;
 }
 
 pub fn headSplitPays(dev: DeviceInfo, info: AttnLaunch, facts: ShapeFacts, window: Window) bool {
@@ -739,9 +750,11 @@ pub fn computeFwdWorkspace(
     const has_split = info.split_kv != 0 and plan.splits > 1;
     var split_off: u64 = 0;
     if (has_split) {
+        std.debug.assert(plan.splits > 1);
         split_off = cursor;
         cursor = alignUp(cursor + plan.words * 4, workspace_align);
     }
+    std.debug.assert(cursor % workspace_align == 0);
 
     return .{
         .has_semaphore = has_sem,

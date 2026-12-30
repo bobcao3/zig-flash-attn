@@ -26,6 +26,11 @@ pub const selection = struct {
         block128_e8m0 = 4,
     };
 
+    comptime {
+        std.debug.assert(!@hasField(ResidualFp8Scaling, "mxfp8"));
+        std.debug.assert(!@hasField(ResidualFp8Scaling, "rowwise_e8m0"));
+    }
+
     pub const RmsNormPlan = struct {
         kernel: dt.Slots(configs.norm.RmsNormHost),
         instance_idx: u16,
