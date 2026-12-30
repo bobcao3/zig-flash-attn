@@ -2843,8 +2843,13 @@ pub fn main(init: std.process.Init) !void {
         try runReportTests(init, rest)
     else if (std.mem.eql(u8, sub, "bench"))
         try runBench(init, rest)
-    else
-        return error.UnknownSubcommand;
+    else if (std.mem.eql(u8, sub, "timestamp")) blk: {
+        var out_buf: [64]u8 = undefined;
+        var out_w = std.Io.File.stdout().writer(init.io, &out_buf);
+        try out_w.interface.print("{d}\n", .{std.Io.Clock.real.now(init.io).nanoseconds});
+        try out_w.interface.flush();
+        break :blk 0;
+    } else return error.UnknownSubcommand;
 
     if (rc != 0) std.process.exit(rc);
 }
