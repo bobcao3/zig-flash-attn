@@ -1327,10 +1327,16 @@ test "report_gen flags stale cubin hash only for affected arch and op" {
     var cur_h: std.StringHashMapUnmanaged([]const u8) = .empty;
     try run_h.put(a, "gemm_bf16_sm80", "old_sha");
     try cur_h.put(a, "gemm_bf16_sm80", "new_sha");
-    try run_h.put(a, "gemm_fp8_sm89", "same_89");
-    try cur_h.put(a, "gemm_fp8_sm89", "same_89");
+    try run_h.put(a, "gemm_fp8_rowwise_sm89", "same_89_fp8");
+    try cur_h.put(a, "gemm_fp8_rowwise_sm89", "same_89_fp8");
+    try run_h.put(a, "gemm_mxfp8_sm89", "same_89_mx");
+    try cur_h.put(a, "gemm_mxfp8_sm89", "same_89_mx");
     try run_h.put(a, "gemm_fp8_sm100", "old_100");
     try cur_h.put(a, "gemm_fp8_sm100", "new_100");
+    try run_h.put(a, "gemm_fp8_rowwise_sm120", "same_120_fp8");
+    try cur_h.put(a, "gemm_fp8_rowwise_sm120", "same_120_fp8");
+    try run_h.put(a, "gemm_mxfp8_sm120", "same_120_mx");
+    try cur_h.put(a, "gemm_mxfp8_sm120", "same_120_mx");
     try run_h.put(a, "flash_fwd_sm80_hd128", "old_fwd");
     try cur_h.put(a, "flash_fwd_sm80_hd128", "new_fwd");
     try run_h.put(a, "conv2d_varlen_k3_rows_sm80", "old_conv");
@@ -1344,14 +1350,48 @@ test "report_gen flags stale cubin hash only for affected arch and op" {
 
     try std.testing.expectEqual(Freshness.stale, classifyFreshness("gemm_bf16", 100, &run_h, &cur_h, 0));
     try std.testing.expectEqual(Freshness.stale, classifyFreshness("gemm_bf16", 89, &run_h, &cur_h, 1));
-    // Changing gemm_fp8_sm100 invalidates sm_100 but keeps sm_89 unchanged_sass.
+    // Changing gemm_fp8_sm100 invalidates sm_100 but keeps sm_89 and sm_120 unchanged_sass.
     try std.testing.expectEqual(Freshness.stale, classifyFreshness("gemm_fp8", 100, &run_h, &cur_h, 1));
     try std.testing.expectEqual(Freshness.unchanged_sass, classifyFreshness("gemm_fp8", 89, &run_h, &cur_h, 1));
-    // SM100 FP8 fallback tracks gemm_fp8_sm89 changes, while SM100 gemm_mxfp8 stays unaffected by sm89.
+    try std.testing.expectEqual(Freshness.unchanged_sass, classifyFreshness("gemm_fp8", 120, &run_h, &cur_h, 1));
+    // Restore sm_100, mutate gemm_fp8_rowwise_sm89: affects gemm_fp8 on SM89/SM100/SM120, never gemm_mxfp8.
     try cur_h.put(a, "gemm_fp8_sm100", "old_100");
-    try cur_h.put(a, "gemm_fp8_sm89", "changed_89");
+    try cur_h.put(a, "gemm_fp8_rowwise_sm89", "changed_89_fp8");
+    try std.testing.expectEqual(Freshness.stale, classifyFreshness("gemm_fp8", 89, &run_h, &cur_h, 1));
     try std.testing.expectEqual(Freshness.stale, classifyFreshness("gemm_fp8", 100, &run_h, &cur_h, 1));
+    try std.testing.expectEqual(Freshness.stale, classifyFreshness("gemm_fp8", 120, &run_h, &cur_h, 1));
+    try std.testing.expectEqual(Freshness.unchanged_sass, classifyFreshness("gemm_mxfp8", 89, &run_h, &cur_h, 1));
     try std.testing.expectEqual(Freshness.unchanged_sass, classifyFreshness("gemm_mxfp8", 100, &run_h, &cur_h, 1));
+    try std.testing.expectEqual(Freshness.unchanged_sass, classifyFreshness("gemm_mxfp8", 120, &run_h, &cur_h, 1));
+    // Restore gemm_fp8_rowwise_sm89, mutate gemm_mxfp8_sm89: gemm_fp8 dispatches inferred MXFP8 to SM89 store on SM89/100/120,
+    // while gemm_mxfp8 on SM100/SM120 uses native kernels and stays unchanged_sass.
+    try cur_h.put(a, "gemm_fp8_rowwise_sm89", "same_89_fp8");
+    try cur_h.put(a, "gemm_mxfp8_sm89", "changed_89_mx");
+    try std.testing.expectEqual(Freshness.stale, classifyFreshness("gemm_fp8", 89, &run_h, &cur_h, 1));
+    try std.testing.expectEqual(Freshness.stale, classifyFreshness("gemm_fp8", 100, &run_h, &cur_h, 1));
+    try std.testing.expectEqual(Freshness.stale, classifyFreshness("gemm_fp8", 120, &run_h, &cur_h, 1));
+    try std.testing.expectEqual(Freshness.stale, classifyFreshness("gemm_mxfp8", 89, &run_h, &cur_h, 1));
+    try std.testing.expectEqual(Freshness.unchanged_sass, classifyFreshness("gemm_mxfp8", 100, &run_h, &cur_h, 1));
+    try std.testing.expectEqual(Freshness.unchanged_sass, classifyFreshness("gemm_mxfp8", 120, &run_h, &cur_h, 1));
+    // Restore gemm_mxfp8_sm89, mutate gemm_fp8_rowwise_sm120: SM120 gemm_fp8 becomes stale, SM120 gemm_mxfp8 stays unchanged_sass.
+    try cur_h.put(a, "gemm_mxfp8_sm89", "same_89_mx");
+    try cur_h.put(a, "gemm_fp8_rowwise_sm120", "changed_120_fp8");
+    try std.testing.expectEqual(Freshness.stale, classifyFreshness("gemm_fp8", 120, &run_h, &cur_h, 1));
+    try std.testing.expectEqual(Freshness.unchanged_sass, classifyFreshness("gemm_mxfp8", 120, &run_h, &cur_h, 1));
+    // Direct positive and negative dependency isolation across real module stems on SM89, SM100, and SM120.
+    try std.testing.expect(cubinMatchesOpForArch("gemm_mxfp8", 89, "gemm_mxfp8_low_rank_sm89"));
+    try std.testing.expect(!cubinMatchesOpForArch("gemm_mxfp8", 89, "gemm_fp8_rowwise_sm89"));
+    try std.testing.expect(!cubinMatchesOpForArch("gemm_mxfp8", 89, "gemm_mxfp8_glu_quantize_sm89"));
+    try std.testing.expect(!cubinMatchesOpForArch("gemm_mxfp8", 120, "gemm_fp8_block128_f32_sm120"));
+    try std.testing.expect(!cubinMatchesOpForArch("gemm_mxfp8", 120, "gemm_fp8_block128_e8m0_sm120"));
+    try std.testing.expect(cubinMatchesOpForArch("gemm_mxfp8", 120, "gemm_mxfp8_sm120"));
+    try std.testing.expect(cubinMatchesOpForArch("gemm_fp8", 100, "gemm_mxfp8_silu_sm89"));
+    try std.testing.expect(!cubinMatchesOpForArch("gemm_fp8", 120, "gemm_mxfp8_sm120"));
+    try std.testing.expect(!cubinMatchesOpForArch("gemm_fp8", 100, "gemm_mxfp8_low_rank_sm89"));
+    try std.testing.expect(!cubinMatchesOpForArch("gemm_fp8", 100, "gemm_fp8_rowwise_glu_quantize_sm89"));
+    try std.testing.expect(cubinMatchesOpForArch("gemm_mxfp8_qk_rms_norm_rope", 89, "gemm_mxfp8_qk_rms_norm_rope_sm89"));
+    try std.testing.expect(!cubinMatchesOpForArch("gemm_mxfp8_qk_rms_norm_rope", 89, "gemm_fp8_rowwise_sm89"));
+    try std.testing.expect(!cubinMatchesOpForArch("gemm_mxfp8_qk_rms_norm_rope", 120, "gemm_fp8_rowwise_sm120"));
     // prepare_inter_seq_meta tracks inter-sequence metadata cubin changes and ignores unrelated ops.
     try std.testing.expectEqual(Freshness.unchanged_sass, classifyFreshness("prepare_inter_seq_meta", 89, &run_h, &cur_h, 1));
     try cur_h.put(a, "flash_fwd_persistent_sm89_hd64", "new_meta");

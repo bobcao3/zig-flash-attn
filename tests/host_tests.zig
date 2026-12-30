@@ -919,12 +919,30 @@ test "host boundary regressions: head-split bwd budget, swizzled scale alignment
             const fallback_ws = try attn_sel.computeBwdWorkspace(dev80, fallback_info, facts, attn_sel.Window.unbounded, tight_budget);
             try std.testing.expect(fallback_ws.total_bytes <= tight_budget);
             try std.testing.expect(fallback_ws.total_bytes < full_ws.total_bytes);
+            // Budgets below the fallback minimum must reject explicitly instead of returning an over-budget plan.
+            try std.testing.expectError(error.WorkspaceRequired, attn_sel.selectAttnBwd(dev80, facts, attn_sel.Window.unbounded, 0));
+            try std.testing.expectError(error.WorkspaceTooSmall, attn_sel.selectAttnBwd(dev80, facts, attn_sel.Window.unbounded, 256));
             verified_bwd_fallback = true;
             break;
         }
         if (verified_bwd_fallback) break;
     }
     try std.testing.expect(verified_bwd_fallback);
+
+    // Constrained-budget SM100 backward: 2-CTA head-split override downgrades or rejects cleanly under tight budgets.
+    const dev100 = DeviceInfo.synthetic(100, 148);
+    const sm100_bwd_facts = attn_sel.ShapeFacts.init(false, 1, 4096, 4096, 16, 2, 128, 4096, 4096);
+    const sm100_full_idx = try attn_sel.selectAttnBwd(dev100, sm100_bwd_facts, attn_sel.Window.unbounded, std.math.maxInt(u64));
+    const sm100_full_ws = try attn_sel.computeBwdWorkspace(dev100, host.runtime.device_table.attn_modules[sm100_full_idx].launch, sm100_bwd_facts, attn_sel.Window.unbounded, std.math.maxInt(u64));
+    const sm100_tight_budget = sm100_full_ws.total_bytes - 1;
+    if (attn_sel.selectAttnBwd(dev100, sm100_bwd_facts, attn_sel.Window.unbounded, sm100_tight_budget)) |sm100_fb_idx| {
+        const sm100_fb_ws = try attn_sel.computeBwdWorkspace(dev100, host.runtime.device_table.attn_modules[sm100_fb_idx].launch, sm100_bwd_facts, attn_sel.Window.unbounded, sm100_tight_budget);
+        try std.testing.expect(sm100_fb_ws.total_bytes <= sm100_tight_budget);
+    } else |err| {
+        try std.testing.expectEqual(error.WorkspaceTooSmall, err);
+    }
+    try std.testing.expectError(error.WorkspaceRequired, attn_sel.selectAttnBwd(dev100, sm100_bwd_facts, attn_sel.Window.unbounded, 0));
+    try std.testing.expectError(error.WorkspaceTooSmall, attn_sel.selectAttnBwd(dev100, sm100_bwd_facts, attn_sel.Window.unbounded, 256));
 
     var shape2 = [_]i64{ 128, 512 };
     var strides2 = [_]i64{ 512, 1 };
@@ -1175,7 +1193,6 @@ test "host boundary regressions: head-split bwd budget, swizzled scale alignment
         .out = .{ .dl = &bf_4d_out },
         .workspace = null,
     }));
-    const dev100 = DeviceInfo.synthetic(100, 148);
     // Null input pointers are rejected even though @intFromPtr(null) == 0 is aligned.
     const null_glu_z: tl.DLTensor = .{ .data = null, .device = .{ .device_type = tl.kDLCUDA, .device_id = 0 }, .ndim = 2, .dtype = .{ .code = tl.kDLBfloat, .bits = 16, .lanes = 1 }, .shape = &glu_z_shape, .strides = &glu_z_strides, .byte_offset = 0 };
     try std.testing.expectError(error.NullPointer, host.ops.activations.glu_quantize.plan(env89, .{
@@ -1263,9 +1280,16 @@ test "GEMM SM80 and SM100 selectors reject grid overflow and insufficient SMEM i
     const dev80 = DeviceInfo.synthetic(80, 108);
     // Tile product exceeds CUDA gridDim.x limit (> maxInt(i32)) -> explicit GridDimOverflow.
     try std.testing.expectError(error.GridDimOverflow, gemm.selectGemmSm80(dev80, .store_bf16, .none, 1 << 24, 1 << 24, 1024, 0));
-    // Near-maxInt(u32) K does not overflow intermediate rounded-K arithmetic.
-    const max_k_plan = try gemm.selectGemmSm80(dev80, .store_bf16, .none, 128, 128, std.math.maxInt(u32) - 1, 0);
-    try std.testing.expect(max_k_plan.launch.grid[0] > 0);
+    // Near-maxInt(u32) K does not overflow intermediate rounded-K arithmetic and covers the full output matrix against kernel metadata.
+    const dt = host.runtime.device_table;
+    const max_k_plan = try gemm.selectGemmSm80(dev80, .store_bf16, .none, 256, 384, std.math.maxInt(u32) - 1, 0);
+    const meta = dt.metadata(max_k_plan.kernel.bf16).launch;
+    try std.testing.expect(@as(u64, max_k_plan.tiles_m) * meta.tile_m >= 256);
+    try std.testing.expect(@as(u64, max_k_plan.tiles_m) * meta.tile_m < 256 + meta.tile_m);
+    try std.testing.expect(@as(u64, max_k_plan.tiles_n) * meta.tile_n >= 384);
+    try std.testing.expect(@as(u64, max_k_plan.tiles_n) * meta.tile_n < 384 + meta.tile_n);
+    const total_ctas = @as(u64, max_k_plan.launch.grid[0]) * max_k_plan.launch.grid[1];
+    try std.testing.expect(total_ctas >= @as(u64, max_k_plan.tiles_m) * max_k_plan.tiles_n);
     // Zero SMEM device rejects all SM80 candidates instead of falling through with defaults.
     var no_smem = dev80;
     no_smem.max_shared_mem_per_sm = 0;
@@ -1277,26 +1301,4 @@ test "GEMM SM80 and SM100 selectors reject grid overflow and insufficient SMEM i
         error.GridDimOverflow,
         gemm.selectGemmFp8(dev100, .fp8_block128_e8m0, 1 << 23, 1 << 23, 1 << 23, 1024, false, false, false, false, false, 0),
     );
-}
-
-test "report_gen freshness cubin matcher covers every registered catalog operator" {
-    const rgc = @import("report_gen_core.zig");
-    const module_names = comptime blk: {
-        @setEvalBranchQuota(500_000);
-        var names: [configs.catalog.catalog_modules.len][]const u8 = undefined;
-        for (configs.catalog.catalog_modules, 0..) |cm, i| names[i] = cm.device.name;
-        break :blk names;
-    };
-    inline for (configs.catalog.operators) |op| {
-        var matched: usize = 0;
-        for (module_names) |stem| {
-            // Check each operator on SM89 (all ops) and SM100 (Blackwell native + fallbacks).
-            if (rgc.cubinMatchesOpForArch(op.name, 89, stem) or
-                rgc.cubinMatchesOpForArch(op.name, 100, stem))
-            {
-                matched += 1;
-            }
-        }
-        try std.testing.expect(matched > 0);
-    }
 }

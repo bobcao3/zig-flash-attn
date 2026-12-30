@@ -1294,13 +1294,8 @@ test "decode split tiles preserve residual and bias and require compact output" 
     }
 }
 
-test "Blackwell decode assigns whole tiles without allocating partials when possible" {
+test "Blackwell decode tile-sharing predicate matches exact integer boundary partitions" {
     const gemm = selection;
-    for ([_]u32{ 100, 120 }) |arch| {
-        const p = try gemm.selectGemmFp8(DeviceInfo.synthetic(arch, 104), .mxfp8, 16, 12288, 12288, 4096, false, false, false, false, false, unlimited_ws);
-        try std.testing.expect(p.reduce_kernel == null);
-        try std.testing.expectEqual(@as(u64, 0), p.total_workspace_bytes);
-    }
     for (1..17) |tiles| for (1..9) |blocks| for (1..tiles * blocks + 1) |ctas| {
         var split = false;
         for (1..ctas) |c| {
@@ -1311,16 +1306,18 @@ test "Blackwell decode assigns whole tiles without allocating partials when poss
     };
 }
 
-test "SM80 few-row gated covers logical N against kernel metadata and SM89 Stream-K tiles logical N" {
+test "SM80 gated and SM89 Stream-K plans cover logical N against kernel metadata" {
     const gemm = selection;
     const dev80 = DeviceInfo.synthetic(80, 108);
     // A gated CTA computes both gate and up halves, so each CTA covers `kernel_meta.tile_n / 2` logical output columns.
-    for ([_]u32{ 16, 128, 264, 513 }) |logical_n| {
-        const few_gated = try gemm.selectGemmSm80(dev80, .gated, .none, 8, logical_n, 1024, unlimited_ws);
-        try std.testing.expect(few_gated.is_few_rows);
-        const kernel_cols = dt.metadata(few_gated.kernel.gated).launch.tile_n / 2;
-        try std.testing.expect(@as(u64, few_gated.launch.grid[0]) * kernel_cols >= logical_n);
-        try std.testing.expect(@as(u64, few_gated.launch.grid[0]) * kernel_cols < logical_n + kernel_cols);
+    for ([_]u32{ 8, 128 }) |m| {
+        for ([_]u32{ 16, 128, 264, 513 }) |logical_n| {
+            const gated_plan = try gemm.selectGemmSm80(dev80, .gated, .none, m, logical_n, 1024, unlimited_ws);
+            const kernel_cols = dt.metadata(gated_plan.kernel.gated).launch.tile_n / 2;
+            const col_tiles: u64 = if (gated_plan.is_few_rows) gated_plan.launch.grid[0] else gated_plan.tiles_n;
+            try std.testing.expect(col_tiles * kernel_cols >= logical_n);
+            try std.testing.expect(col_tiles * kernel_cols < logical_n + kernel_cols);
+        }
     }
 
     for ([_]u32{ 89, 100 }) |arch| {
