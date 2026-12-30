@@ -115,10 +115,10 @@ pub const selection = struct {
         //   (measured +4.4% to +6.0% speedup on RTX 6000 Ada).
         const shared_bytes: u32 = switch (gen) {
             .sm80, .sm90, .sm100, .sm120 => 0,
-            .sm86, .sm89 => if (active_reads > 0 and dev.l2_cache_bytes > 0 and total_bytes >= dev.l2_cache_bytes / 2)
-                res.smemCapForCtas(if (active_reads == 1) 4 else 2)
-            else
-                0,
+            .sm86, .sm89 => if (active_reads > 0 and dev.l2_cache_bytes > 0 and total_bytes >= dev.l2_cache_bytes / 2) blk: {
+                const cap = res.smemCapForCtas(if (active_reads == 1) 4 else 2);
+                break :blk if (cap <= dev.max_shared_mem_optin) cap else 0;
+            } else 0,
         };
 
         std.debug.assert(gx > 0);
@@ -166,6 +166,7 @@ pub const randn = struct {
         dtype: selection.RandnDtype,
         count: u64,
         dims: []const i64,
+        addr: u64,
     };
 
     fn validateOut(out_dl: *const host.DLTensor) !?Validated {
@@ -182,16 +183,19 @@ pub const randn = struct {
             if (d < 0) return error.InvalidShape;
             count = std.math.mul(u64, count, @intCast(d)) catch return error.ShapeOverflow;
         }
+        const nbytes = try out_dl.checkedNbytes();
         if (count == 0) return null;
         if (out_dl.data == null) return error.NullPointer;
-        return .{ .dtype = dtype, .count = count, .dims = dims };
+        const addr = try out_dl.checkedAddr();
+        _ = std.math.add(u64, addr, nbytes) catch return error.AddressOverflow;
+        return .{ .dtype = dtype, .count = count, .dims = dims, .addr = addr };
     }
 
     pub fn runCpu(p: Params) !void {
         const out_dl = p.out.dl;
         if (!out_dl.isCpu()) return error.UnsupportedDevice;
         const v = try validateOut(out_dl) orelse return;
-        const base: [*]u8 = @ptrFromInt(out_dl.addr());
+        const base: [*]u8 = @ptrFromInt(v.addr);
         fillCpu(v.dtype, base, v.dims, @bitCast(p.key), @floatCast(p.mean), @floatCast(p.std_dev));
     }
 
@@ -312,7 +316,8 @@ pub const axpby = struct {
             return error.ExpectedContiguous;
         }
 
-        const count = out_dl.numel();
+        const count = try out_dl.checkedNumel();
+        const byte_len = try out_dl.checkedNbytes();
         if (count == 0) return null;
 
         const alpha_f32: f32 = @floatCast(p.alpha);
@@ -324,15 +329,23 @@ pub const axpby = struct {
         if (alpha_nonzero and x_dl.data == null) return error.NullPointer;
         if (beta_nonzero and y_dl.data == null) return error.NullPointer;
 
-        const x_ptr = x_dl.addr();
-        const y_ptr = y_dl.addr();
-        const out_ptr = out_dl.addr();
+        const out_ptr = try out_dl.checkedAddr();
+        _ = std.math.add(u64, out_ptr, byte_len) catch return error.AddressOverflow;
+        const x_ptr = if (alpha_nonzero) blk: {
+            const addr = try x_dl.checkedAddr();
+            _ = std.math.add(u64, addr, byte_len) catch return error.AddressOverflow;
+            break :blk addr;
+        } else 0;
+        const y_ptr = if (beta_nonzero) blk: {
+            const addr = try y_dl.checkedAddr();
+            _ = std.math.add(u64, addr, byte_len) catch return error.AddressOverflow;
+            break :blk addr;
+        } else 0;
 
         if ((out_ptr & 15) != 0) return error.AlignmentRequired;
         if (alpha_nonzero and (x_ptr & 15) != 0) return error.AlignmentRequired;
         if (beta_nonzero and (y_ptr & 15) != 0) return error.AlignmentRequired;
 
-        const byte_len = count * out_dl.elemBytes();
         if (alpha_nonzero) try checkNoPartialOverlap(out_ptr, x_ptr, byte_len);
         if (beta_nonzero) try checkNoPartialOverlap(out_ptr, y_ptr, byte_len);
 
@@ -475,7 +488,14 @@ pub fn fillCpuCAbi(
         count = std.math.mul(u64, count, @intCast(d)) catch return -2;
     }
     if (count == 0) return 0;
+    const elem_bytes: u64 = switch (dtype) {
+        .f32 => 4,
+        .bf16, .f16 => 2,
+        .fp8_e4m3, .fp8_e5m2 => 1,
+    };
+    const nbytes = std.math.mul(u64, count, elem_bytes) catch return -2;
     const ptr = out_data orelse return -3;
+    _ = std.math.add(u64, @intFromPtr(ptr), nbytes) catch return -2;
     fillCpu(dtype, @ptrCast(ptr), dims, key, mean, std_dev);
     return 0;
 }

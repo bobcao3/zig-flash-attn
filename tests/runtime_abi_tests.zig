@@ -624,7 +624,7 @@ test "workspace stream table saturation, slot reuse, clear idempotency, and vali
     const dl_ovf = makeDL(0x40000, .u8, &sh1, null, tl.kDLCUDA, 0, std.math.maxInt(u64) - 8);
     try std.testing.expectError(error.AddressOverflow, ws.validateExplicit(0, .{ .dl = &dl_ovf }));
     const dl_neg = makeDL(0x40000, .u8, &sh_neg, null, tl.kDLCUDA, 0, 0);
-    try std.testing.expectError(error.ExpectedContiguous, ws.validateExplicit(0, .{ .dl = &dl_neg }));
+    try std.testing.expectError(error.InvalidShape, ws.validateExplicit(0, .{ .dl = &dl_neg }));
 }
 
 test "registry manifest parsers handle empty files, CRLF, whitespace, and exact module boundaries" {

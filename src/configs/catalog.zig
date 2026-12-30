@@ -92,6 +92,10 @@ comptime {
             @compileError("registered_ops index drift for " ++ name);
         }
     }
+    if (operators.len != registered_ops.len + 1) @compileError("operators suffix length changed");
+    if (!std.mem.eql(u8, operators[registered_ops.len].name, "gemm_glu_quantize_views")) {
+        @compileError("operators suffix binding drifted");
+    }
 }
 
 pub const Family = struct {

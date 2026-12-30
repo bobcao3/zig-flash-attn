@@ -147,7 +147,11 @@ pub const DLTensor = extern struct {
         for (0..nd) |j| {
             if (self.shape.?[j] < 0) return false;
         }
-        if (self.strides == null) return true;
+        if (self.strides) |s| {
+            for (0..nd) |j| {
+                if (s[j] < 0) return false;
+            }
+        } else return true;
         var expected: i64 = 1;
         var i: usize = nd;
         while (i > 0) {
@@ -155,7 +159,6 @@ pub const DLTensor = extern struct {
             const sz = self.shape.?[i];
             if (sz == 0) return true;
             const st = self.strides.?[i];
-            if (st < 0) return false;
             if (sz > 1 and st != expected) return false;
             expected = std.math.mul(i64, expected, sz) catch return false;
         }
@@ -686,13 +689,15 @@ const Descriptors = struct {
             }
 
             if (self.role == .workspace or self.stride_rule == .byte_capacity_at_least) {
-                if (!dl.isContiguous()) return error.ExpectedContiguous;
+                if (dl.dtype.lanes != 1 or dl.dtype.bits == 0) return error.UnsupportedDtype;
                 const req_bytes = try self.nbytes();
                 const dl_bytes = try dl.checkedNbytes();
+                if (!dl.isContiguous()) return error.ExpectedContiguous;
                 if (dl_bytes < req_bytes) return error.WorkspaceTooSmall;
                 if (req_bytes > 0) {
                     if (dl.data == null) return error.NullPointer;
-                    _ = try dl.checkedAddr();
+                    const base = try dl.checkedAddr();
+                    _ = std.math.add(u64, base, req_bytes) catch return error.AddressOverflow;
                 }
                 return;
             }
@@ -760,16 +765,27 @@ const Descriptors = struct {
                         const last = self.shape[nd - 1];
                         if (last > 1 and dl.stride(nd - 1) != 1) return error.InvalidStride;
                         if (nd >= 2) {
+                            var min_span: u64 = last;
                             const prev_dim = self.shape[nd - 2];
-                            if (prev_dim > 1 and dl.stride(nd - 2) < last) return error.InvalidStride;
+                            if (prev_dim > 1) {
+                                if (dl.stride(nd - 2) < min_span) return error.InvalidStride;
+                                min_span = std.math.mul(u64, dl.stride(nd - 2), prev_dim) catch return error.InvalidStride;
+                            }
                             var i: usize = nd - 2;
                             while (i > 0) {
                                 i -= 1;
                                 const d_i = self.shape[i];
                                 const d_next = self.shape[i + 1];
-                                const expected_stride = std.math.mul(u64, dl.stride(i + 1), d_next) catch return error.InvalidStride;
-                                if (d_i > 1 and dl.stride(i) != expected_stride) {
-                                    return error.ExpectedContiguous;
+                                if (d_i > 1) {
+                                    if (d_next > 1) {
+                                        const expected_stride = std.math.mul(u64, dl.stride(i + 1), d_next) catch return error.InvalidStride;
+                                        if (dl.stride(i) != expected_stride) {
+                                            return error.ExpectedContiguous;
+                                        }
+                                    } else if (dl.stride(i) < min_span) {
+                                        return error.InvalidStride;
+                                    }
+                                    min_span = std.math.mul(u64, dl.stride(i), d_i) catch return error.InvalidStride;
                                 }
                             }
                         }
@@ -1004,9 +1020,8 @@ pub fn HostEvaluator(comptime mode: enum { full, validate_outputs_only }) type {
                 var i: usize = dims.len - 1;
                 while (i > 0) {
                     i -= 1;
-                    b.strides[i] = b.strides[i + 1] * b.shape[i + 1];
+                    b.strides[i] = b.strides[i + 1] *| b.shape[i + 1];
                 }
-                std.debug.assert(b.strides[dims.len - 1] == 1);
             }
             return b;
         }

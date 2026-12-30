@@ -177,7 +177,7 @@ comptime {
         for (src.headDims()) |hd| {
             for (configs.variants(src, hd)) |v| {
                 for (v.tiling.l2_swizzle) |rule| {
-                    std.debug.assert(!rule.varlen or rule.block_order == null);
+                    if (rule.varlen) std.debug.assert(rule.block_order == null);
                 }
                 const skip = v.specialization.split_kv or
                     (v.specialization.inter_sequence and (src == .flash_fwd_sm80)) or

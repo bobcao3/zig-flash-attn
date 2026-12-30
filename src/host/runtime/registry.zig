@@ -65,12 +65,14 @@ pub fn setCubinDir(path: [*:0]const u8) c_int {
     return 0;
 }
 
-fn getCubinDir() ![]const u8 {
-    if (dir_ready.load(.acquire) == 1) return cubin_dir_buf[0..cubin_dir_len];
-
+fn copyCubinDir(out: *[max_path_len]u8) ![]const u8 {
     lockSpin(&dir_lock);
     defer unlockSpin(&dir_lock);
-    if (dir_ready.load(.acquire) == 1) return cubin_dir_buf[0..cubin_dir_len];
+
+    if (dir_ready.load(.monotonic) == 1) {
+        @memcpy(out[0..cubin_dir_len], cubin_dir_buf[0..cubin_dir_len]);
+        return out[0..cubin_dir_len];
+    }
 
     var info: DlInfo = .{ .dli_fname = null, .dli_fbase = null, .dli_sname = null, .dli_saddr = null };
     if (dladdr(@ptrCast(&anchorSymbol), &info) != 0 and info.dli_fname != null) {
@@ -80,13 +82,15 @@ fn getCubinDir() ![]const u8 {
             // Check `<so_dir>/cubin`, `<so_dir>/../cubin`, `<so_dir>/../zig-out/cubin`
             if (trySetCandidateDir(lib_dir, "/cubin")) {
                 dir_ready.store(1, .release);
-                return cubin_dir_buf[0..cubin_dir_len];
+                @memcpy(out[0..cubin_dir_len], cubin_dir_buf[0..cubin_dir_len]);
+                return out[0..cubin_dir_len];
             }
             if (std.mem.lastIndexOfScalar(u8, lib_dir, '/')) |parent_slash| {
                 const parent_dir = lib_dir[0..parent_slash];
                 if (trySetCandidateDir(parent_dir, "/cubin") or trySetCandidateDir(parent_dir, "/zig-out/cubin")) {
                     dir_ready.store(1, .release);
-                    return cubin_dir_buf[0..cubin_dir_len];
+                    @memcpy(out[0..cubin_dir_len], cubin_dir_buf[0..cubin_dir_len]);
+                    return out[0..cubin_dir_len];
                 }
             }
         }
@@ -157,7 +161,12 @@ pub fn opsManifestAllows(content: []const u8, module_name: []const u8) bool {
 extern "c" fn ferror(stream: *std.c.FILE) c_int;
 
 fn readOptionalFileC(path_z: [*:0]const u8) !?[]u8 {
-    const fp = std.c.fopen(path_z, "rb") orelse return null;
+    std.c._errno().* = 0;
+    const fp = std.c.fopen(path_z, "rb") orelse {
+        const err_no: std.c.E = @fromBackingInt(@intCast(std.c._errno().*));
+        if (err_no == .NOENT or err_no == .NOTDIR) return null;
+        return error.CubinLoadFailed;
+    };
     defer _ = std.c.fclose(fp);
     var buf: std.ArrayList(u8) = .empty;
     errdefer buf.deinit(std.heap.c_allocator);
@@ -207,7 +216,8 @@ pub fn checkManifestAllowsPath(dir: []const u8, module_name: []const u8, is_attn
 }
 
 fn loadModuleFile(drv: *const driver.Driver, module_entry: dt.DeviceModuleEntry) !driver.CUmodule {
-    const dir = try getCubinDir();
+    var dir_buf: [max_path_len]u8 = undefined;
+    const dir = try copyCubinDir(&dir_buf);
     try checkManifestAllowsPath(dir, module_entry.name, module_entry.is_attn);
     var path_buf: [max_path_len]u8 = undefined;
     const path = std.fmt.bufPrint(path_buf[0 .. max_path_len - 1], "{s}/{s}.cubin", .{ dir, module_entry.name }) catch return error.PathTooLong;

@@ -311,3 +311,13 @@ pub const quantize_fp8_swizzled = struct {
     };
 };
 pub const modules: []const ops.DeviceModule = quantize_fp8_linear.modules ++ quantize_fp8_swizzled.modules;
+
+comptime {
+    const col_only = @typeInfo(@FieldType(kernel_abi.DeviceParams(QuantizeColumn(u32, false)), "row_codes")).pointer;
+    const dual = @typeInfo(@FieldType(kernel_abi.DeviceParams(QuantizeColumn(u32, true)), "row_codes")).pointer;
+    std.debug.assert(col_only.attrs.@"allowzero");
+    std.debug.assert(!dual.attrs.@"allowzero");
+    std.debug.assert(kernel_abi.HostArgs(QuantizeColumn(u32, false)) == kernel_abi.HostArgs(QuantizeColumn(u32, true)));
+    std.debug.assert(kernel_abi.pointerAlign(QuantizeBlock(u8), "scales") == 4);
+    std.debug.assert(kernel_abi.pointerAlign(QuantizeBlock(f32), "scales") == 16);
+}

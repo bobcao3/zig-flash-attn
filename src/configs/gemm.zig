@@ -566,3 +566,10 @@ pub const wgmma = ops.DeviceImport{ .name = "gemm_wgmma", .path = "src/kernels/g
 pub const tcgen05 = ops.DeviceImport{ .name = "gemm_tcgen05", .path = "src/kernels/gemm/tcgen05/root.zig", .imports = &.{ ops.hw, ops.async_hw, ops.tcgen05, common, act, norm } };
 pub const sm120 = ops.DeviceImport{ .name = "gemm_sm120", .path = "src/kernels/gemm/sm120/root.zig", .imports = &.{ ops.hw, ops.async_hw, ops.mma120, common, act, norm } };
 pub const decode_reduce = ops.DeviceImport{ .name = "gemm_decode_reduce", .path = "src/kernels/gemm/gemm_decode_reduce.zig", .imports = &.{ ops.hw, common } };
+
+comptime {
+    const assert = @import("std").debug.assert;
+    assert(kernel_abi.pointerAlign(Reduce, "bias") == 8);
+    assert(kernel_abi.pointerAlign(Sm120Split(.mxfp8), "partials") == 8);
+    assert(kernel_abi.pointerAlign(Sm90Glu(f32, false), "codes") == 16);
+}

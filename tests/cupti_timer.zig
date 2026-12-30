@@ -78,9 +78,11 @@ pub fn isSupportedCuptiVersion(version: u32) bool {
     return (version >= 15 and version <= 35) or (version >= 130000 and version < 140000);
 }
 
-pub fn parseActivityRecord(raw: [*]const u8) ?ActivitySample {
+pub fn parseActivityRecord(raw: []const u8) ?ActivitySample {
+    if (raw.len < 4) return null;
     const kind: u32 = std.mem.readInt(u32, raw[kernel_off_kind..][0..4], .little);
     if (kind == CUPTI_ACTIVITY_KIND_KERNEL or kind == CUPTI_ACTIVITY_KIND_CONCURRENT_KERNEL) {
+        if (raw.len < kernel_min_bytes) return null;
         const start_ns = std.mem.readInt(u64, raw[kernel_off_start..][0..8], .little);
         const end_ns = std.mem.readInt(u64, raw[kernel_off_end..][0..8], .little);
         if (end_ns < start_ns or (start_ns == 0 and end_ns == 0)) return null;
@@ -101,6 +103,7 @@ pub fn parseActivityRecord(raw: [*]const u8) ?ActivitySample {
         };
     }
     if (kind == CUPTI_ACTIVITY_KIND_MEMSET) {
+        if (raw.len < memset_min_bytes) return null;
         const start_ns = std.mem.readInt(u64, raw[memset_off_start..][0..8], .little);
         const end_ns = std.mem.readInt(u64, raw[memset_off_end..][0..8], .little);
         if (end_ns < start_ns or (start_ns == 0 and end_ns == 0)) return null;
@@ -216,20 +219,24 @@ fn bufferCompleted(
 ) callconv(.c) void {
     const buf = buffer_opt orelse return;
     defer std.heap.c_allocator.free(buf[0..size]);
-    if (valid_size == 0) return;
+    if (valid_size == 0 or valid_size > size) return;
 
     const get_next = g_get_next_record orelse return;
     lockSpin();
     defer unlockSpin();
     if (!g_collect_enabled) return;
 
+    const buf_start = @intFromPtr(buf);
+    const buf_end = buf_start + valid_size;
     var rec_ptr: ?*anyopaque = null;
     while (true) {
         const rc = get_next(buf, valid_size, &rec_ptr);
         if (rc != CUPTI_SUCCESS) break;
         const ptr = rec_ptr orelse break;
+        const rec_addr = @intFromPtr(ptr);
+        if (rec_addr < buf_start or rec_addr >= buf_end) break;
         const raw: [*]const u8 = @ptrCast(ptr);
-        if (parseActivityRecord(raw)) |sample| {
+        if (parseActivityRecord(raw[0 .. buf_end - rec_addr])) |sample| {
             g_samples.append(std.heap.c_allocator, sample) catch {};
         }
     }

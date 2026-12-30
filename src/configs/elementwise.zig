@@ -113,3 +113,10 @@ pub const randn = struct {
 };
 
 pub const modules: []const ops.DeviceModule = axpby.modules ++ randn.modules;
+
+comptime {
+    const assert = @import("std").debug.assert;
+    assert(kernel_abi.HostArgs(Randn(f32)) == kernel_abi.HostArgs(Randn(u16)));
+    assert(kernel_abi.HostArgs(Randn(u8)) == RandnHost);
+    assert(kernel_abi.HostArgs(Randn(f32)) != kernel_abi.HostArgs(Axpby));
+}

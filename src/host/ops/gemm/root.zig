@@ -73,10 +73,10 @@ pub fn validateScaleShapes(
             if (up_scale) |us| if (us.numel() != 1) return error.InvalidScaleShape;
         },
         .rowwise => {
-            if (sa.numel() < m or (sa.ndim != 1 and sa.shape[sa.ndim - 1] != 1)) return error.InvalidScaleShape;
-            if (sb.numel() < padded_n or (sb.ndim != 1 and sb.shape[sb.ndim - 1] != 1)) return error.InvalidScaleShape;
+            if (sa.ndim == 0 or sa.numel() < m or (sa.ndim != 1 and sa.shape[sa.ndim - 1] != 1)) return error.InvalidScaleShape;
+            if (sb.ndim == 0 or sb.numel() < padded_n or (sb.ndim != 1 and sb.shape[sb.ndim - 1] != 1)) return error.InvalidScaleShape;
             if (up_scale) |us| {
-                if (us.numel() < padded_n or (us.ndim != 1 and us.shape[us.ndim - 1] != 1)) return error.InvalidScaleShape;
+                if (us.ndim == 0 or us.numel() < padded_n or (us.ndim != 1 and us.shape[us.ndim - 1] != 1)) return error.InvalidScaleShape;
             }
         },
         .block128_f32, .block128_e8m0 => {
@@ -116,12 +116,13 @@ pub fn validateRuntimeScale(dev_id: i32, dl: *const host.DLTensor) !void {
     if (!dl.isCuda()) return error.ExpectedCudaTensor;
     if (dl.device.device_id != dev_id) return error.DeviceMismatch;
     if (dl.data == null) return error.NullPointer;
+    const addr = try dl.checkedAddr();
     const is_atom = dl.ndim == 4 and dl.dim(2) == 32 and dl.dim(3) == 16;
     if (dl.isF32()) {
         const align_bytes: u64 = if (is_atom) 16 else 4;
-        if (!dt.isAligned(dl.addr(), align_bytes)) return error.AlignmentRequired;
+        if (!dt.isAligned(addr, align_bytes)) return error.AlignmentRequired;
     } else if (dl.isE8m0()) {
-        if (is_atom and !dt.isAligned(dl.addr(), kernel_abi.pointerAlign(configs.gemm.Sm90Store(u8, true), "s_a"))) return error.AlignmentRequired;
+        if (is_atom and !dt.isAligned(addr, kernel_abi.pointerAlign(configs.gemm.Sm90Store(u8, true), "s_a"))) return error.AlignmentRequired;
     }
 }
 
@@ -197,8 +198,8 @@ pub fn validateOptionalBiasResidual(
             if (b.dl.data == null) return error.NullPointer;
             if (!b.dl.isBf16()) return error.InvalidDtype;
             if (!b.dl.isContiguous()) return error.ExpectedContiguous;
-            if (b.dl.numel() < n) return error.ShapeMismatch;
-            if (!dt.isAligned(b.dl.addr(), bias_align)) return error.AlignmentRequired;
+            if ((try b.dl.checkedNumel()) < n) return error.ShapeMismatch;
+            if (!dt.isAligned(try b.dl.checkedAddr(), bias_align)) return error.AlignmentRequired;
         }
     }
     if (residual) |r| {
@@ -206,9 +207,10 @@ pub fn validateOptionalBiasResidual(
         if (r.dl.device.device_id != dev_id) return error.DeviceMismatch;
         if (r.dl.data == null) return error.NullPointer;
         if (!r.dl.isBf16() and !(allow_f32_residual and r.dl.isF32())) return error.InvalidDtype;
-        if (prodLeadingDims(r.dl) != m or lastDim(r.dl) < n) return error.ShapeMismatch;
-        if (r.dl.ndim > 0 and r.dl.stride(@intCast(r.dl.ndim - 1)) != 1) return error.InvalidStride;
-        if (!dt.isAligned(r.dl.addr(), 16)) return error.AlignmentRequired;
+        if ((try checkedProdLeadingDims(r.dl)) != m or (try checkedLastDim(r.dl)) < n) return error.ShapeMismatch;
+        try requireLastAxisUnitStride(r.dl);
+        _ = try checkedRowStrideElems(r.dl);
+        if (!dt.isAligned(try r.dl.checkedAddr(), 16)) return error.AlignmentRequired;
     }
 }
 
@@ -226,6 +228,41 @@ pub fn requireWorkspaceSlice(ws: host.WorkspaceSlice, required: u64) !u64 {
         return if (ws.bytes == 0) error.WorkspaceRequired else error.WorkspaceTooSmall;
     }
     return ws.ptr;
+}
+
+pub fn checkedProdLeadingDims(dl: *const host.DLTensor) !u32 {
+    if (dl.ndim < 0) return error.InvalidRank;
+    if (dl.ndim < 2) return 1;
+    if (dl.shape == null) return error.InvalidShape;
+    var rows: u64 = 1;
+    const lead: usize = @intCast(dl.ndim - 1);
+    for (0..lead) |i| {
+        const d = dl.shape.?[i];
+        if (d < 0) return error.InvalidShape;
+        rows = std.math.mul(u64, rows, @intCast(d)) catch return error.ShapeOverflow;
+    }
+    return dt.toU32(rows);
+}
+
+pub fn checkedLastDim(dl: *const host.DLTensor) !u32 {
+    if (dl.ndim < 0) return error.InvalidRank;
+    if (dl.ndim == 0) return 0;
+    if (dl.shape == null) return error.InvalidShape;
+    const d = dl.shape.?[@intCast(dl.ndim - 1)];
+    if (d < 0) return error.InvalidShape;
+    return dt.toU32(@intCast(d));
+}
+
+pub fn checkedRowStrideElems(dl: *const host.DLTensor) !u32 {
+    if (dl.ndim < 0) return error.InvalidRank;
+    if (dl.ndim < 2) return 0;
+    return dt.toU32(dl.stride(@intCast(dl.ndim - 2)));
+}
+
+pub fn requireLastAxisUnitStride(dl: *const host.DLTensor) !void {
+    if (dl.ndim < 1) return error.InvalidRank;
+    const nd: usize = @intCast(dl.ndim);
+    if (dl.dim(nd - 1) > 1 and dl.stride(nd - 1) != 1) return error.InvalidStride;
 }
 
 pub fn prodLeadingDims(dl: *const host.DLTensor) u32 {

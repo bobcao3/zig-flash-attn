@@ -297,3 +297,7 @@ pub const moe = struct {
     };
 };
 pub const modules: []const ops.DeviceModule = &router.modules ++ moe.modules;
+
+comptime {
+    std.debug.assert(kernel_abi.pointerAlign(GroupedMxfp8(true), "out") == 16);
+}

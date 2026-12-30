@@ -322,7 +322,10 @@ pub fn parseJsonlContent(arena: Allocator, content: []const u8) !ParsedRun {
     while (lines.next()) |raw_line| {
         const line = std.mem.trim(u8, raw_line, " \t\r");
         if (line.len == 0) continue;
-        const parsed = std.json.parseFromSlice(std.json.Value, arena, line, .{}) catch continue;
+        const parsed = std.json.parseFromSlice(std.json.Value, arena, line, .{}) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => continue,
+        };
         if (parsed.value != .object) continue;
         const obj = parsed.value.object;
         const kind = jsonStr(obj, "kind") orelse continue;
@@ -351,10 +354,10 @@ pub fn parseJsonlContent(arena: Allocator, content: []const u8) !ParsedRun {
         } else if (std.mem.eql(u8, kind, "sol_calibration")) {
             run.has_sol = true;
             if (jsonStr(obj, "device_name")) |s| run.device_name = try arena.dupe(u8, s);
-            if (obj.get("sm_arch")) |v| run.sm_arch = @intCast(jsonU64(v) orelse 0);
-            if (obj.get("sm_count")) |v| run.sm_count = @intCast(jsonU64(v) orelse 0);
-            if (obj.get("l2_cache_bytes")) |v| run.l2_cache_bytes = @intCast(jsonU64(v) orelse 0);
-            if (obj.get("driver_version")) |v| run.driver_version = @intCast(jsonI64(v) orelse 0);
+            if (obj.get("sm_arch")) |v| run.sm_arch = std.math.cast(u32, jsonU64(v) orelse 0) orelse 0;
+            if (obj.get("sm_count")) |v| run.sm_count = std.math.cast(u32, jsonU64(v) orelse 0) orelse 0;
+            if (obj.get("l2_cache_bytes")) |v| run.l2_cache_bytes = std.math.cast(u32, jsonU64(v) orelse 0) orelse 0;
+            if (obj.get("driver_version")) |v| run.driver_version = std.math.cast(i32, jsonI64(v) orelse 0) orelse 0;
             if (obj.get("spec_bw_gbps")) |v| run.spec_bw_gbps = jsonFloat(v) orelse 0.0;
             if (obj.get("spec_bf16_tflops")) |v| run.spec_bf16_tflops = jsonFloat(v) orelse 0.0;
             if (obj.get("spec_fp8_tflops")) |v| run.spec_fp8_tflops = jsonFloat(v) orelse 0.0;
@@ -470,6 +473,15 @@ fn cubinMatchesOpForArch(op_name: []const u8, sm_arch: u32, cubin_stem: []const 
     if (std.mem.eql(u8, op_name, "glu_bwd") or std.mem.eql(u8, op_name, "glu_quantize_mxfp8_bwd")) {
         return std.mem.startsWith(u8, cubin_stem, "glu_bwd");
     }
+    if (std.mem.eql(u8, op_name, "conv2d_varlen")) return std.mem.startsWith(u8, cubin_stem, "conv2d_varlen_k");
+    if (std.mem.eql(u8, op_name, "conv2d_varlen_bwd")) {
+        return std.mem.startsWith(u8, cubin_stem, "conv2d_varlen_bwd_prep_") or
+            std.mem.startsWith(u8, cubin_stem, "conv2d_varlen_grad_weight_") or
+            std.mem.startsWith(u8, cubin_stem, "conv2d_varlen_k");
+    }
+    if (std.mem.eql(u8, op_name, "pixel_shuffle_varlen") or std.mem.eql(u8, op_name, "pixel_unshuffle_varlen")) {
+        return std.mem.startsWith(u8, cubin_stem, "pixel_shuffle_varlen_");
+    }
     if (std.mem.eql(u8, op_name, "gemm_bf16")) return std.mem.startsWith(u8, cubin_stem, "gemm_bf16_");
     if (std.mem.startsWith(u8, op_name, "gemm_")) {
         if (std.mem.startsWith(u8, cubin_stem, "gemm_decode_reduce")) {
@@ -479,7 +491,14 @@ fn cubinMatchesOpForArch(op_name: []const u8, sm_arch: u32, cubin_stem: []const 
             std.mem.startsWith(u8, cubin_stem, "gemm_mxfp8_") or
             std.mem.startsWith(u8, cubin_stem, "gemm_decode_"))
         {
-            return cubinMatchesArchSuffix(cubin_stem, sm_arch);
+            if (cubinMatchesArchSuffix(cubin_stem, sm_arch)) return true;
+            if ((sm_arch == 100 or sm_arch == 103) and
+                std.mem.startsWith(u8, cubin_stem, "gemm_fp8_") and
+                cubinMatchesArchSuffix(cubin_stem, 89))
+            {
+                return true;
+            }
+            return false;
         }
         return false;
     }

@@ -221,10 +221,10 @@ pub const selection = struct {
         //   on RTX 6000 Ada vs unthrottled).
         const dyn_smem: u32 = switch (gen) {
             .sm80, .sm90, .sm100, .sm120 => 0,
-            .sm86, .sm89 => if (dev.l2_cache_bytes > 0 and total_io > dev.l2_cache_bytes)
-                gen.resources().smemCapForCtas(if (opts.residual != .none) 1 else 2)
-            else
-                0,
+            .sm86, .sm89 => if (dev.l2_cache_bytes > 0 and total_io > dev.l2_cache_bytes) blk: {
+                const cap = gen.resources().smemCapForCtas(if (opts.residual != .none) 1 else 2);
+                break :blk if (cap <= dev.max_shared_mem_optin) cap else 0;
+            } else 0,
         };
         return .{
             .kernel = lookupKernel(instance_idx, chosen.size_idx),
@@ -526,7 +526,10 @@ pub const rms_norm_varlen = struct {
     pub const Exec = NormExec;
     pub fn plan(env: host.PlanEnv, p: Params) !?Exec {
         if (!p.x.dl.isCuda()) return error.ExpectedCudaTensor;
-        if (!p.cu_seqlens.dl.isContiguous() or p.cu_seqlens.dl.addr() % 4 != 0) return error.InvalidStride;
+        if (!p.cu_seqlens.dl.isContiguous()) return error.InvalidStride;
+        if (p.cu_seqlens.dl.data == null) return error.NullPointer;
+        const cu_addr = try p.cu_seqlens.dl.checkedAddr();
+        if (cu_addr % 4 != 0) return error.InvalidStride;
         return planRms(env, .{
             .x = p.x,
             .weight = p.weight,

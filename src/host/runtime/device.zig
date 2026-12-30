@@ -46,7 +46,7 @@ pub fn getInfo(device_id: i32) !dt.DeviceInfo {
         return error.CudaDeviceQueryFailed;
     }
 
-    if (major <= 0 or minor < 0 or sm_count <= 0 or max_smem_optin < 0 or max_smem_sm < max_smem_optin or l2_bytes < 0) {
+    if (major <= 0 or major > 1000 or minor < 0 or minor > 99 or sm_count <= 0 or max_smem_optin <= 0 or max_smem_sm < max_smem_optin or l2_bytes < 0) {
         slot.state.store(0, .release);
         return error.CudaDeviceQueryFailed;
     }

@@ -750,7 +750,7 @@ pub fn computeFwdWorkspace(
     const has_split = info.split_kv != 0 and plan.splits > 1;
     var split_off: u64 = 0;
     if (has_split) {
-        std.debug.assert(plan.splits > 1);
+        std.debug.assert(plan.words * 4 <= split_budget);
         split_off = cursor;
         cursor = alignUp(cursor + plan.words * 4, workspace_align);
     }

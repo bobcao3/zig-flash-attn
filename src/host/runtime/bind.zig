@@ -197,17 +197,24 @@ pub fn resolveHostOutputLayouts(
     return layouts;
 }
 
-fn validateInputDL(dl: *const DLTensor) !void {
-    const n = try dl.checkedNumel();
+fn validateTensorMeta(dl: *const DLTensor) !u64 {
+    _ = try ElementType.fromDL(dl.dtype);
+    const nbytes = try dl.checkedNbytes();
     if (dl.strides) |s| {
         const nd: usize = @intCast(dl.ndim);
         for (0..nd) |i| {
             if (s[i] < 0) return error.InvalidStride;
         }
     }
-    if (n > 0) {
+    return nbytes;
+}
+
+fn validateInputDL(dl: *const DLTensor) !void {
+    const nbytes = try validateTensorMeta(dl);
+    if (nbytes > 0) {
         if (dl.data == null) return error.NullPointer;
-        _ = try dl.checkedAddr();
+        const addr = try dl.checkedAddr();
+        _ = std.math.add(u64, addr, nbytes) catch return error.AddressOverflow;
     }
 }
 
@@ -218,14 +225,20 @@ pub fn validateOutputBuffers(
 ) !void {
     const Params = Op.Params;
     const s_info = @typeInfo(Params).@"struct";
+    // Preflight all input tensor descriptors before Op.layouts performs shape arithmetic.
+    inline for (s_info.field_names, s_info.field_types) |name, T| {
+        switch (comptime ParamKind.fromZigType(T)) {
+            .tensor => try validateInputDL(@field(params, name).dl),
+            .opt_tensor => if (@field(params, name)) |t| try validateInputDL(t.dl),
+            else => {},
+        }
+    }
     const args = try layoutArgsFromParams(Op, params);
     const eval: layout.HostEvaluator(.validate_outputs_only) = .{ .device = dev };
     const layouts = try Op.layouts(&eval, args);
     inline for (s_info.field_names, s_info.field_types) |name, T| {
         if (comptime std.mem.eql(u8, name, "workspace")) continue;
         switch (comptime ParamKind.fromZigType(T)) {
-            .tensor => try validateInputDL(@field(params, name).dl),
-            .opt_tensor => if (@field(params, name)) |t| try validateInputDL(t.dl),
             .mut_tensor => try @field(layouts, name).validateDL(@field(params, name).dl),
             .opt_mut_tensor => {
                 const out = @field(params, name);
@@ -329,20 +342,153 @@ pub const Abi = struct {
     const FnCheck = *const fn (bool, [*:0]const u8, [*:0]const u8, u32, [*:0]const u8) callconv(.c) void;
     const FnConstI32 = *const fn () callconv(.c) i32;
 
-    pub var init_impl: FnInitImpl = undefined;
-    pub var register_impl: FnImpl = undefined;
-    pub var abi_version: FnAbiVersion = undefined;
-    pub var get_data_ptr: FnGetDataPtr = undefined;
-    pub var get_dim: FnGetDim = undefined;
-    pub var get_sizes: FnGetSizes = undefined;
-    pub var get_strides: FnGetStrides = undefined;
-    pub var get_dtype: FnGetDtype = undefined;
-    pub var get_dev_type: FnGetDevType = undefined;
-    pub var get_dev_idx: FnGetDevIdx = undefined;
-    pub var get_stream: FnGetStream = undefined;
-    pub var del_tensor: FnDelTensor = undefined;
-    pub var del_siv: FnDelSiv = undefined;
-    pub var check: FnCheck = undefined;
+    fn uninitInitImpl(_: [*:0]const u8, _: [*:0]const u8, _: [*:0]const u8, _: u32, _: *TorchLibraryHandle) callconv(.c) AOTITorchError {
+        return 1;
+    }
+    fn uninitImpl(_: TorchLibraryHandle, _: [*:0]const u8, _: BoxedFn, _: u64) callconv(.c) AOTITorchError {
+        return 1;
+    }
+    fn uninitAbiVersion() callconv(.c) u64 {
+        return 0;
+    }
+    fn uninitGetDataPtr(_: AtenTensorHandle, _: *?*anyopaque) callconv(.c) AOTITorchError {
+        return 1;
+    }
+    fn uninitGetDim(_: AtenTensorHandle, _: *i64) callconv(.c) AOTITorchError {
+        return 1;
+    }
+    fn uninitGetSizes(_: AtenTensorHandle, _: *?[*]i64) callconv(.c) AOTITorchError {
+        return 1;
+    }
+    fn uninitGetStrides(_: AtenTensorHandle, _: *?[*]i64) callconv(.c) AOTITorchError {
+        return 1;
+    }
+    fn uninitGetDtype(_: AtenTensorHandle, _: *i32) callconv(.c) AOTITorchError {
+        return 1;
+    }
+    fn uninitGetDevType(_: AtenTensorHandle, _: *i32) callconv(.c) AOTITorchError {
+        return 1;
+    }
+    fn uninitGetDevIdx(_: AtenTensorHandle, _: *i32) callconv(.c) AOTITorchError {
+        return 1;
+    }
+    fn uninitGetStream(_: i32, _: *?*anyopaque) callconv(.c) AOTITorchError {
+        return 1;
+    }
+    fn uninitDelTensor(_: AtenTensorHandle) callconv(.c) AOTITorchError {
+        return 1;
+    }
+    fn uninitDelSiv(_: *StableIValue) callconv(.c) AOTITorchError {
+        return 1;
+    }
+    fn uninitCheck(_: bool, _: [*:0]const u8, _: [*:0]const u8, _: u32, _: [*:0]const u8) callconv(.c) void {}
+
+    pub var init_impl: FnInitImpl = &uninitInitImpl;
+    pub var register_impl: FnImpl = &uninitImpl;
+    pub var abi_version: FnAbiVersion = &uninitAbiVersion;
+    pub var get_data_ptr: FnGetDataPtr = &uninitGetDataPtr;
+    pub var get_dim: FnGetDim = &uninitGetDim;
+    pub var get_sizes: FnGetSizes = &uninitGetSizes;
+    pub var get_strides: FnGetStrides = &uninitGetStrides;
+    pub var get_dtype: FnGetDtype = &uninitGetDtype;
+    pub var get_dev_type: FnGetDevType = &uninitGetDevType;
+    pub var get_dev_idx: FnGetDevIdx = &uninitGetDevIdx;
+    pub var get_stream: FnGetStream = &uninitGetStream;
+    pub var del_tensor: FnDelTensor = &uninitDelTensor;
+    pub var del_siv: FnDelSiv = &uninitDelSiv;
+    pub var check: FnCheck = &uninitCheck;
+
+    pub const Snapshot = struct {
+        init_impl: FnInitImpl,
+        register_impl: FnImpl,
+        abi_version: FnAbiVersion,
+        get_data_ptr: FnGetDataPtr,
+        get_dim: FnGetDim,
+        get_sizes: FnGetSizes,
+        get_strides: FnGetStrides,
+        get_dtype: FnGetDtype,
+        get_dev_type: FnGetDevType,
+        get_dev_idx: FnGetDevIdx,
+        get_stream: FnGetStream,
+        del_tensor: FnDelTensor,
+        del_siv: FnDelSiv,
+        check: FnCheck,
+        dev_cpu: i32,
+        dev_cuda: i32,
+        dtype_f32: i32,
+        dtype_bf16: i32,
+        dtype_f16: i32,
+        dtype_fp8_e4m3fn: i32,
+        dtype_fp8_e5m2: i32,
+        dtype_fp8_e8m0fnu: i32,
+        dtype_i32: i32,
+        dtype_i64: i32,
+        dtype_u8: i32,
+        dtype_bool: i32,
+        lib_impl: TorchLibraryHandle,
+    };
+
+    pub fn snapshot() Snapshot {
+        return .{
+            .init_impl = init_impl,
+            .register_impl = register_impl,
+            .abi_version = abi_version,
+            .get_data_ptr = get_data_ptr,
+            .get_dim = get_dim,
+            .get_sizes = get_sizes,
+            .get_strides = get_strides,
+            .get_dtype = get_dtype,
+            .get_dev_type = get_dev_type,
+            .get_dev_idx = get_dev_idx,
+            .get_stream = get_stream,
+            .del_tensor = del_tensor,
+            .del_siv = del_siv,
+            .check = check,
+            .dev_cpu = dev_cpu,
+            .dev_cuda = dev_cuda,
+            .dtype_f32 = dtype_f32,
+            .dtype_bf16 = dtype_bf16,
+            .dtype_f16 = dtype_f16,
+            .dtype_fp8_e4m3fn = dtype_fp8_e4m3fn,
+            .dtype_fp8_e5m2 = dtype_fp8_e5m2,
+            .dtype_fp8_e8m0fnu = dtype_fp8_e8m0fnu,
+            .dtype_i32 = dtype_i32,
+            .dtype_i64 = dtype_i64,
+            .dtype_u8 = dtype_u8,
+            .dtype_bool = dtype_bool,
+            .lib_impl = lib_impl,
+        };
+    }
+
+    pub fn restore(s: Snapshot) void {
+        init_impl = s.init_impl;
+        register_impl = s.register_impl;
+        abi_version = s.abi_version;
+        get_data_ptr = s.get_data_ptr;
+        get_dim = s.get_dim;
+        get_sizes = s.get_sizes;
+        get_strides = s.get_strides;
+        get_dtype = s.get_dtype;
+        get_dev_type = s.get_dev_type;
+        get_dev_idx = s.get_dev_idx;
+        get_stream = s.get_stream;
+        del_tensor = s.del_tensor;
+        del_siv = s.del_siv;
+        check = s.check;
+        dev_cpu = s.dev_cpu;
+        dev_cuda = s.dev_cuda;
+        dtype_f32 = s.dtype_f32;
+        dtype_bf16 = s.dtype_bf16;
+        dtype_f16 = s.dtype_f16;
+        dtype_fp8_e4m3fn = s.dtype_fp8_e4m3fn;
+        dtype_fp8_e5m2 = s.dtype_fp8_e5m2;
+        dtype_fp8_e8m0fnu = s.dtype_fp8_e8m0fnu;
+        dtype_i32 = s.dtype_i32;
+        dtype_i64 = s.dtype_i64;
+        dtype_u8 = s.dtype_u8;
+        dtype_bool = s.dtype_bool;
+        lib_impl = s.lib_impl;
+    }
 
     pub var dev_cpu: i32 = 0;
     pub var dev_cuda: i32 = 1;
@@ -380,7 +526,7 @@ pub const Abi = struct {
         del_siv = sym(FnDelSiv, lt, "torch_delete_stable_ivalue") orelse return false;
         check = sym(FnCheck, lt, "aoti_torch_check") orelse return false;
 
-        dev_cpu = if (sym(FnConstI32, lt, "aoti_torch_device_type_cpu")) |f| f() else 0;
+        dev_cpu = (sym(FnConstI32, lt, "aoti_torch_device_type_cpu") orelse return false)();
         dev_cuda = (sym(FnConstI32, lt, "aoti_torch_device_type_cuda") orelse return false)();
         dtype_f32 = (sym(FnConstI32, lt, "aoti_torch_dtype_float32") orelse return false)();
         dtype_bf16 = (sym(FnConstI32, lt, "aoti_torch_dtype_bfloat16") orelse return false)();
@@ -691,6 +837,10 @@ pub fn BindOp(comptime ns: [:0]const u8, comptime name: [:0]const u8, comptime O
                 setTvmError("InvalidArgCount");
                 return null;
             }
+            if (num_args == N + 1 and args[N].type_index != kTVMFFIOpaquePtr and args[N].type_index != kTVMFFINone) {
+                setTvmError("ExpectedStream");
+                return null;
+            }
             var params: Params = undefined;
             var first_dev: i32 = 0;
             var have_dev = false;
@@ -700,6 +850,10 @@ pub fn BindOp(comptime ns: [:0]const u8, comptime name: [:0]const u8, comptime O
                     .tensor, .mut_tensor => {
                         if (a.type_index != kTVMFFIDLTensorPtr or a.payload.v_ptr == null) {
                             setTvmError("ExpectedTensor");
+                            return null;
+                        }
+                        if (@intFromPtr(a.payload.v_ptr.?) % @alignOf(DLTensor) != 0) {
+                            setTvmError("AlignmentRequired");
                             return null;
                         }
                         const dl: *const DLTensor = @ptrCast(@alignCast(a.payload.v_ptr.?));
@@ -713,6 +867,10 @@ pub fn BindOp(comptime ns: [:0]const u8, comptime name: [:0]const u8, comptime O
                         if (a.type_index == kTVMFFINone) {
                             @field(params, fname) = null;
                         } else if (a.type_index == kTVMFFIDLTensorPtr and a.payload.v_ptr != null) {
+                            if (@intFromPtr(a.payload.v_ptr.?) % @alignOf(DLTensor) != 0) {
+                                setTvmError("AlignmentRequired");
+                                return null;
+                            }
                             const dl: *const DLTensor = @ptrCast(@alignCast(a.payload.v_ptr.?));
                             if (!have_dev and dl.isCuda()) {
                                 first_dev = dl.device.device_id;
@@ -769,7 +927,23 @@ pub fn BindOp(comptime ns: [:0]const u8, comptime name: [:0]const u8, comptime O
             var first_dev: i32 = 0;
             var have_dev = false;
             const params = unpackTvmParams(args, num_args, &first_dev, &have_dev) orelse return -1;
-            out_work.* = work_fn(params);
+            inline for (field_names, 0..) |fname, i| {
+                switch (kinds[i]) {
+                    .tensor, .mut_tensor => _ = validateTensorMeta(@field(params, fname).dl) catch |err| {
+                        setTvmError(@errorName(err).ptr);
+                        return -1;
+                    },
+                    .opt_tensor, .opt_mut_tensor => if (@field(params, fname)) |t| {
+                        _ = validateTensorMeta(t.dl) catch |err| {
+                            setTvmError(@errorName(err).ptr);
+                            return -1;
+                        };
+                    },
+                    else => {},
+                }
+            }
+            const counts = work_fn(params);
+            out_work.* = counts;
             return 0;
         }
 

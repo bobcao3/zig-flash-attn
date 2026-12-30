@@ -356,3 +356,19 @@ pub const qk_rms_norm_rope = struct {
     }
 };
 pub const modules: []const ops.DeviceModule = rms_norm.modules ++ rms_norm_varlen.modules ++ qk_rms_norm_rope.modules;
+
+comptime {
+    const bf16_sc = @typeInfo(@FieldType(kernel_abi.DeviceParams(RmsNorm(.{ .output = .bf16 })), "y_scales")).pointer;
+    std.debug.assert(bf16_sc.attrs.@"allowzero");
+    std.debug.assert(bf16_sc.child == u8);
+    const tw_sc = @typeInfo(@FieldType(kernel_abi.DeviceParams(RmsNorm(.{ .output = .fp8_tensorwise })), "y_scales")).pointer;
+    std.debug.assert(!tw_sc.attrs.@"allowzero");
+    std.debug.assert(tw_sc.attrs.@"const");
+    std.debug.assert(tw_sc.child == f32);
+    const mx_sc = @typeInfo(@FieldType(kernel_abi.DeviceParams(RmsNorm(.{ .output = .mxfp8 })), "y_scales")).pointer;
+    std.debug.assert(!mx_sc.attrs.@"allowzero");
+    std.debug.assert(!mx_sc.attrs.@"const");
+    std.debug.assert(mx_sc.child == u8);
+    std.debug.assert(kernel_abi.pointerAlign(RmsNorm(.{ .output = .fp8_rowwise }), "y") == 8);
+    std.debug.assert(kernel_abi.pointerAlign(RmsNorm(.{ .output = .bf16 }), "y") == 16);
+}

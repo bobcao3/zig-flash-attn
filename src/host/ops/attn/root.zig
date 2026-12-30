@@ -19,6 +19,19 @@ pub const InterSeqAttnBwdParams = @import("inter_seq.zig").InterSeqAttnBwdParams
 pub const Strides3 = struct { b: u64, r: u64, h: u64 };
 pub const LseStrides = struct { b: u64, h: u64 };
 
+pub fn requireLastAxisUnitStride(dl: *const host.DLTensor) !void {
+    if (dl.ndim < 1) return error.InvalidRank;
+    const nd: usize = @intCast(dl.ndim);
+    if (dl.dim(nd - 1) > 1 and dl.stride(nd - 1) != 1) return error.InvalidStride;
+}
+
+pub fn requireTmaAligned(dl: *const host.DLTensor, non_empty: bool) !void {
+    if (!non_empty) return;
+    if (dl.data == null) return error.NullPointer;
+    const a = try dl.checkedAddr();
+    if (!dt.isAligned(a, 16)) return error.AlignmentRequired;
+}
+
 pub fn tensorStrides3(dl: *const host.DLTensor, varlen: bool) Strides3 {
     if (varlen) {
         return .{ .b = 0, .r = dl.stride(0), .h = dl.stride(1) };

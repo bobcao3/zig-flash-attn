@@ -75,6 +75,7 @@ fn validateSlice(ptr: u64, bytes: u64) !Slice {
     if (bytes == 0) return .{ .ptr = 0, .bytes = 0 };
     if (ptr == 0) return error.NullPointer;
     if ((ptr % required_alignment) != 0) return error.AlignmentRequired;
+    _ = std.math.add(u64, ptr, bytes) catch return error.AddressOverflow;
     return .{ .ptr = ptr, .bytes = bytes };
 }
 
@@ -166,8 +167,8 @@ pub fn resetDevice(device_id: i32) void {
 pub fn validateExplicit(device_id: i32, w: tl.MutTensor) !Slice {
     if (!w.dl.isCuda()) return error.ExpectedCudaTensor;
     if (w.dl.device.device_id != device_id) return error.DeviceMismatch;
-    if (!w.dl.isContiguous()) return error.ExpectedContiguous;
     const nbytes = try w.dl.checkedNbytes();
+    if (!w.dl.isContiguous()) return error.ExpectedContiguous;
     if (nbytes == 0) return .{};
     if (w.dl.data == null) return error.NullPointer;
     const addr = try w.dl.checkedAddr();

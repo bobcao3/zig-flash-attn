@@ -2066,7 +2066,10 @@ pub fn loadCompareJsonl(
     while (lines.next()) |raw_line| {
         const line = std.mem.trim(u8, raw_line, " \t\r");
         if (line.len == 0) continue;
-        const parsed = std.json.parseFromSlice(std.json.Value, gpa, line, .{}) catch continue;
+        const parsed = std.json.parseFromSlice(std.json.Value, gpa, line, .{}) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => continue,
+        };
         defer parsed.deinit();
         if (parsed.value != .object) continue;
         const obj = parsed.value.object;
@@ -2080,8 +2083,10 @@ pub fn loadCompareJsonl(
         const tflops = if (obj.get("achieved_tflops")) |v| jsonFloat(v) orelse 0.0 else 0.0;
         const gbps = if (obj.get("achieved_gbps")) |v| jsonFloat(v) orelse 0.0 else 0.0;
 
+        const duped_id = try gpa.dupe(u8, id_val.string);
+        errdefer gpa.free(duped_id);
         try entries.append(gpa, .{
-            .case_id = try gpa.dupe(u8, id_val.string),
+            .case_id = duped_id,
             .median_us = median_us,
             .achieved_tflops = tflops,
             .achieved_gbps = gbps,

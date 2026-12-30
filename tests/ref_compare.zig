@@ -199,6 +199,7 @@ pub fn buildHeatmap(
     ref_bytes: []const u8,
     shape: []const u64,
 ) !?Heatmap2D {
+    if (shape.len > tl.max_ndim) return error.InvalidRank;
     if (shape.len < 2) return null;
     const elem_size: usize = @intCast(et.byteSize());
     if (got_bytes.len != ref_bytes.len or got_bytes.len % elem_size != 0) return error.BufferSizeMismatch;
@@ -207,10 +208,10 @@ pub fn buildHeatmap(
     for (shape[0 .. shape.len - 1]) |d| {
         rows = std.math.mul(u64, rows, d) catch return error.BufferSizeMismatch;
     }
-    if (rows == 0 or cols == 0) return null;
     const total_u64 = std.math.mul(u64, rows, cols) catch return error.BufferSizeMismatch;
     const n_elems: usize = got_bytes.len / elem_size;
     if (total_u64 != n_elems) return error.BufferSizeMismatch;
+    if (rows == 0 or cols == 0) return null;
 
     const hm_w: u32 = @intCast(@min(cols, 64));
     const hm_h: u32 = @intCast(@min(rows, 32));
@@ -229,7 +230,7 @@ pub fn buildHeatmap(
         const diff: f32 = if (!std.math.isFinite(gf) or !std.math.isFinite(rf))
             std.math.floatMax(f32)
         else
-            @floatCast(@abs(gf - rf));
+            @floatCast(@min(@abs(gf - rf), @as(f64, std.math.floatMax(f32))));
         const r: u64 = @as(u64, idx) / cols;
         const c: u64 = @as(u64, idx) % cols;
         const hy: usize = @intCast((r * hm_h) / rows);
@@ -273,6 +274,7 @@ pub fn compareBuffers(
     output_tol: OutputTolerance,
     is_split_k: bool,
 ) !CompareResult {
+    if (shape.len > tl.max_ndim) return error.InvalidRank;
     const tol = if (is_split_k) (output_tol.on_split_k orelse output_tol.default) else output_tol.default;
     const elem_size: usize = @intCast(et.byteSize());
     if (got_bytes.len != ref_bytes.len or got_bytes.len % elem_size != 0) {
@@ -296,26 +298,11 @@ pub fn compareBuffers(
         .max_rel_diff = 0.0,
         .max_ulp_diff = 0,
         .first_bad_index = null,
-        .ndim = @intCast(@min(shape.len, tl.max_ndim)),
+        .ndim = @intCast(shape.len),
     };
 
     if (tol == .bitwise and std.mem.eql(u8, got_bytes, ref_bytes)) {
-        if (output_tol.require_finite and isFloatElement(et)) {
-            for (0..n_elems) |i| {
-                const gb = readElementBits(et, got_bytes, i);
-                if (!std.math.isFinite(decodeElementF64(et, gb))) {
-                    res.non_finite_count += 1;
-                    if (res.first_bad_index == null) {
-                        recordFirstBad(&res, et, shape, i, gb, gb);
-                    }
-                }
-            }
-            if (res.non_finite_count > 0) {
-                res.passed = false;
-                res.mismatch_count = res.non_finite_count;
-            }
-        }
-        return res;
+        return scanEqualBufferNonFinite(et, shape, got_bytes, n_elems, output_tol.require_finite);
     }
 
     for (0..n_elems) |i| {
@@ -409,19 +396,49 @@ fn recordFirstBad(
     res.first_ref_f64 = decodeElementF64(et, rb);
 }
 
-/// Parses `<cache_dir>/meta.json` and returns metadata for `field_name`.
-pub fn readRefFieldMeta(
+fn scanEqualBufferNonFinite(
+    et: ElementType,
+    shape: []const u64,
+    got_bytes: []const u8,
+    n_elems: usize,
+    require_finite: bool,
+) CompareResult {
+    var res: CompareResult = .{
+        .passed = true,
+        .tolerance_label = "bitwise",
+        .total_elements = n_elems,
+        .mismatch_count = 0,
+        .non_finite_count = 0,
+        .max_abs_diff = 0.0,
+        .max_rel_diff = 0.0,
+        .max_ulp_diff = 0,
+        .first_bad_index = null,
+        .ndim = @intCast(shape.len),
+    };
+    if (require_finite and isFloatElement(et)) {
+        for (0..n_elems) |i| {
+            const gb = readElementBits(et, got_bytes, i);
+            if (!std.math.isFinite(decodeElementF64(et, gb))) {
+                res.non_finite_count += 1;
+                if (res.first_bad_index == null) {
+                    recordFirstBad(&res, et, shape, i, gb, gb);
+                }
+            }
+        }
+        if (res.non_finite_count > 0) {
+            res.passed = false;
+            res.mismatch_count = res.non_finite_count;
+        }
+    }
+    return res;
+}
+
+/// Parses `meta.json` payload bytes and returns validated metadata for `field_name`.
+pub fn parseRefFieldMetaJson(
     gpa: std.mem.Allocator,
-    io: std.Io,
-    cache_dir: []const u8,
+    meta_bytes: []const u8,
     field_name: []const u8,
 ) !RefFieldMeta {
-    const meta_path = try std.fs.path.join(gpa, &.{ cache_dir, "meta.json" });
-    defer gpa.free(meta_path);
-
-    const meta_bytes = try std.Io.Dir.cwd().readFileAlloc(io, meta_path, gpa, .limited(4 * 1024 * 1024));
-    defer gpa.free(meta_bytes);
-
     const parsed = try std.json.parseFromSlice(std.json.Value, gpa, meta_bytes, .{});
     defer parsed.deinit();
 
@@ -443,6 +460,9 @@ pub fn readRefFieldMeta(
         else => return error.InvalidRefMeta,
     };
     if (sha_str.len != 64) return error.InvalidRefMeta;
+    for (sha_str) |c| {
+        if (!std.ascii.isHex(c)) return error.InvalidRefMeta;
+    }
     var sha_hex: [64]u8 = undefined;
     @memcpy(&sha_hex, sha_str);
 
@@ -469,6 +489,22 @@ pub fn readRefFieldMeta(
     };
 }
 
+/// Parses `<cache_dir>/meta.json` and returns metadata for `field_name`.
+pub fn readRefFieldMeta(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    cache_dir: []const u8,
+    field_name: []const u8,
+) !RefFieldMeta {
+    const meta_path = try std.fs.path.join(gpa, &.{ cache_dir, "meta.json" });
+    defer gpa.free(meta_path);
+
+    const meta_bytes = try std.Io.Dir.cwd().readFileAlloc(io, meta_path, gpa, .limited(4 * 1024 * 1024));
+    defer gpa.free(meta_bytes);
+
+    return parseRefFieldMetaJson(gpa, meta_bytes, field_name);
+}
+
 /// Verifies `got_bytes` against `<cache_dir>/meta.json` and `<cache_dir>/<field_name>.bin`.
 /// Uses the SHA-256 fast path when effective tolerance is `.bitwise` and `got_bytes` matches.
 pub fn compareAgainstCache(
@@ -482,6 +518,7 @@ pub fn compareAgainstCache(
     output_tol: OutputTolerance,
     is_split_k: bool,
 ) !CompareResult {
+    if (shape.len > tl.max_ndim) return error.InvalidRank;
     const meta = try readRefFieldMeta(gpa, io, cache_dir, field_name);
     if (meta.element_type != et) return error.InvalidRefMeta;
     const elem_size: usize = @intCast(et.byteSize());
@@ -497,39 +534,7 @@ pub fn compareAgainstCache(
 
     const effective_tol = if (is_split_k) (output_tol.on_split_k orelse output_tol.default) else output_tol.default;
     if (effective_tol == .bitwise and checkBitwiseHash(got_bytes, meta.sha256)) {
-        if (output_tol.require_finite and isFloatElement(et)) {
-            for (0..n_elems) |i| {
-                const gb = readElementBits(et, got_bytes, i);
-                if (!std.math.isFinite(decodeElementF64(et, gb))) {
-                    var fail_res: CompareResult = .{
-                        .passed = false,
-                        .tolerance_label = "bitwise",
-                        .total_elements = n_elems,
-                        .mismatch_count = 1,
-                        .non_finite_count = 1,
-                        .max_abs_diff = 0.0,
-                        .max_rel_diff = 0.0,
-                        .max_ulp_diff = 0,
-                        .first_bad_index = null,
-                        .ndim = @intCast(@min(shape.len, tl.max_ndim)),
-                    };
-                    recordFirstBad(&fail_res, et, shape, i, gb, gb);
-                    return fail_res;
-                }
-            }
-        }
-        return .{
-            .passed = true,
-            .tolerance_label = "bitwise",
-            .total_elements = n_elems,
-            .mismatch_count = 0,
-            .non_finite_count = 0,
-            .max_abs_diff = 0.0,
-            .max_rel_diff = 0.0,
-            .max_ulp_diff = 0,
-            .first_bad_index = null,
-            .ndim = @intCast(@min(shape.len, tl.max_ndim)),
-        };
+        return scanEqualBufferNonFinite(et, shape, got_bytes, n_elems, output_tol.require_finite);
     }
 
     if (!meta.has_bin) {
@@ -542,8 +547,8 @@ pub fn compareAgainstCache(
             .max_abs_diff = 0.0,
             .max_rel_diff = 0.0,
             .max_ulp_diff = 0,
-            .first_bad_index = 0,
-            .ndim = @intCast(@min(shape.len, tl.max_ndim)),
+            .first_bad_index = null,
+            .ndim = @intCast(shape.len),
             .hash_only_mismatch = true,
         };
     }
@@ -555,6 +560,10 @@ pub fn compareAgainstCache(
 
     const ref_bytes = try std.Io.Dir.cwd().readFileAlloc(io, bin_path, gpa, .limited(2 * 1024 * 1024 * 1024));
     defer gpa.free(ref_bytes);
+
+    if (ref_bytes.len != meta.nbytes or !checkBitwiseHash(ref_bytes, meta.sha256)) {
+        return error.CorruptRefCache;
+    }
 
     return compareBuffers(gpa, et, shape, got_bytes, ref_bytes, output_tol, is_split_k);
 }

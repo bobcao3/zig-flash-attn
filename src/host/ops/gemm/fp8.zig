@@ -13,7 +13,10 @@ const validateOptionalBiasResidual = @import("root.zig").validateOptionalBiasRes
 const requireWorkspaceSlice = @import("root.zig").requireWorkspaceSlice;
 const prodLeadingDims = @import("root.zig").prodLeadingDims;
 const lastDim = @import("root.zig").lastDim;
-const rowStrideElems = @import("root.zig").rowStrideElems;
+const checkedProdLeadingDims = @import("root.zig").checkedProdLeadingDims;
+const checkedLastDim = @import("root.zig").checkedLastDim;
+const checkedRowStrideElems = @import("root.zig").checkedRowStrideElems;
+const requireLastAxisUnitStride = @import("root.zig").requireLastAxisUnitStride;
 const residualStride = @import("root.zig").residualStride;
 const Product = @import("root.zig").Product;
 const launchSm89 = @import("root.zig").launchSm89;
@@ -213,20 +216,34 @@ pub const gemm_fp8 = struct {
         if (!p.a.dl.isCuda() or !p.b.dl.isCuda() or !p.out.dl.isCuda()) return error.ExpectedCudaTensor;
         const dev_id = p.a.dl.device.device_id;
         if (p.b.dl.device.device_id != dev_id or p.out.dl.device.device_id != dev_id) return error.DeviceMismatch;
+        if (p.a.dl.ndim < 2 or p.b.dl.ndim != 2 or p.out.dl.ndim < 2) return error.InvalidRank;
         const dev = env.dev;
-        const m = prodLeadingDims(p.a.dl);
-        const k = lastDim(p.a.dl);
-        const n = lastDim(p.out.dl);
+        const m = try checkedProdLeadingDims(p.a.dl);
+        const k = try checkedLastDim(p.a.dl);
+        const n = try checkedLastDim(p.out.dl);
+        const padded_n = try checkedProdLeadingDims(p.b.dl);
         if (m == 0 or n == 0 or k == 0) return null;
         if (p.a.dl.data == null or p.b.dl.data == null or p.out.dl.data == null) return error.NullPointer;
-        if (!dt.isAligned(p.a.dl.addr(), 16) or !dt.isAligned(p.b.dl.addr(), 16) or !dt.isAligned(p.out.dl.addr(), 16)) {
+        try requireLastAxisUnitStride(p.a.dl);
+        try requireLastAxisUnitStride(p.b.dl);
+        try requireLastAxisUnitStride(p.out.dl);
+        _ = try checkedRowStrideElems(p.a.dl);
+        _ = try checkedRowStrideElems(p.b.dl);
+        const out_row_stride = try checkedRowStrideElems(p.out.dl);
+        if (!dt.isAligned(try p.a.dl.checkedAddr(), 16) or
+            !dt.isAligned(try p.b.dl.checkedAddr(), 16) or
+            !dt.isAligned(try p.out.dl.checkedAddr(), 16))
+        {
             return error.AlignmentRequired;
         }
         if (p.b_up) |bu| {
             if (!bu.dl.isCuda()) return error.ExpectedCudaTensor;
             if (bu.dl.device.device_id != dev_id) return error.DeviceMismatch;
+            if (bu.dl.ndim != 2) return error.InvalidRank;
             if (bu.dl.data == null) return error.NullPointer;
-            if (!dt.isAligned(bu.dl.addr(), 16)) return error.AlignmentRequired;
+            try requireLastAxisUnitStride(bu.dl);
+            _ = try checkedRowStrideElems(bu.dl);
+            if (!dt.isAligned(try bu.dl.checkedAddr(), 16)) return error.AlignmentRequired;
         }
         try validateRuntimeScale(dev_id, p.a_scale.dl);
         try validateRuntimeScale(dev_id, p.b_scale.dl);
@@ -245,14 +262,14 @@ pub const gemm_fp8 = struct {
             .args = p,
             .m = m,
             .n = n,
-            .padded_n = prodLeadingDims(p.b.dl),
+            .padded_n = padded_n,
             .k = k,
             .budget = ws_slice.bytes,
         });
         try validateOptionalBiasResidual(dev_id, p.bias, p.bias_up, p.residual, m, n, choice.recipe == .mxfp8 and choice.sm89_plan != null, requiredBiasAlign(choice));
-        if (!dt.isAligned(p.b_scale.dl.addr(), requiredBScaleAlign(choice))) return error.AlignmentRequired;
+        if (!dt.isAligned(try p.b_scale.dl.checkedAddr(), requiredBScaleAlign(choice))) return error.AlignmentRequired;
         const ws = try requireWorkspaceSlice(ws_slice, choice.total_workspace_bytes);
-        if (choice.sm89_plan == null) try selection.validateStrides(choice, n, rowStrideElems(p.out.dl), residualStride(p.residual));
+        if (choice.sm89_plan == null) try selection.validateStrides(choice, n, out_row_stride, residualStride(p.residual));
         return .{
             .choice = choice,
             .ws = ws,

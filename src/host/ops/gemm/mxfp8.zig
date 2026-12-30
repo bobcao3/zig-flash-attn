@@ -1,5 +1,6 @@
 const std = @import("std");
 const host = @import("host");
+const configs = @import("configs");
 const dt = host.device_table;
 const selection = @import("root.zig").selection;
 const gemmFp8PlanIsSplitK = @import("root.zig").gemmFp8PlanIsSplitK;
@@ -11,7 +12,10 @@ const validateOptionalBiasResidual = @import("root.zig").validateOptionalBiasRes
 const requireWorkspaceSlice = @import("root.zig").requireWorkspaceSlice;
 const prodLeadingDims = @import("root.zig").prodLeadingDims;
 const lastDim = @import("root.zig").lastDim;
-const rowStrideElems = @import("root.zig").rowStrideElems;
+const checkedProdLeadingDims = @import("root.zig").checkedProdLeadingDims;
+const checkedLastDim = @import("root.zig").checkedLastDim;
+const checkedRowStrideElems = @import("root.zig").checkedRowStrideElems;
+const requireLastAxisUnitStride = @import("root.zig").requireLastAxisUnitStride;
 const residualStride = @import("root.zig").residualStride;
 const launchProduct = @import("root.zig").launchProduct;
 const workspaceBytes = @import("root.zig").workspaceBytes;
@@ -178,14 +182,28 @@ pub const gemm_mxfp8 = struct {
         if (!p.a.dl.isCuda() or !p.b.dl.isCuda() or !p.out.dl.isCuda()) return error.ExpectedCudaTensor;
         const dev_id = p.a.dl.device.device_id;
         if (p.b.dl.device.device_id != dev_id or p.out.dl.device.device_id != dev_id) return error.DeviceMismatch;
+        if (p.transpose_a) {
+            if (p.a.dl.ndim != 2 or p.b.dl.ndim != 2 or p.out.dl.ndim != 2) return error.InvalidRank;
+        } else {
+            if (p.a.dl.ndim < 2 or p.b.dl.ndim != 2 or p.out.dl.ndim < 2) return error.InvalidRank;
+        }
         const dev = env.dev;
-        const m = if (p.transpose_a) lastDim(p.a.dl) else prodLeadingDims(p.a.dl);
-        const k = if (p.transpose_a) prodLeadingDims(p.a.dl) else lastDim(p.a.dl);
-        const padded_n = if (p.transpose_a) lastDim(p.b.dl) else prodLeadingDims(p.b.dl);
-        const n = lastDim(p.out.dl);
+        const m = if (p.transpose_a) try checkedLastDim(p.a.dl) else try checkedProdLeadingDims(p.a.dl);
+        const k = if (p.transpose_a) try checkedProdLeadingDims(p.a.dl) else try checkedLastDim(p.a.dl);
+        const padded_n = if (p.transpose_a) try checkedLastDim(p.b.dl) else try checkedProdLeadingDims(p.b.dl);
+        const n = try checkedLastDim(p.out.dl);
         if (m == 0 or n == 0 or k == 0) return null;
         if (p.a.dl.data == null or p.b.dl.data == null or p.out.dl.data == null) return error.NullPointer;
-        if (!dt.isAligned(p.a.dl.addr(), 16) or !dt.isAligned(p.b.dl.addr(), 16) or !dt.isAligned(p.out.dl.addr(), 16)) {
+        try requireLastAxisUnitStride(p.a.dl);
+        try requireLastAxisUnitStride(p.b.dl);
+        try requireLastAxisUnitStride(p.out.dl);
+        _ = try checkedRowStrideElems(p.a.dl);
+        _ = try checkedRowStrideElems(p.b.dl);
+        const out_row_stride = try checkedRowStrideElems(p.out.dl);
+        if (!dt.isAligned(try p.a.dl.checkedAddr(), 16) or
+            !dt.isAligned(try p.b.dl.checkedAddr(), 16) or
+            !dt.isAligned(try p.out.dl.checkedAddr(), 16))
+        {
             return error.AlignmentRequired;
         }
         if ((p.low == null) != (p.up == null)) return error.MissingLowRank;
@@ -212,16 +230,25 @@ pub const gemm_mxfp8 = struct {
         try validateOptionalBiasResidual(dev_id, p.bias, null, p.residual, m, n, choice.sm89_plan != null, requiredBiasAlign(choice));
         if (p.low) |low| {
             const up = p.up.?;
-            const lr_align: u64 = if (choice.sm89_plan == null and choice.kernel == .sm100_low_rank) 16 else 4;
+            const is_sm100_lr = choice.sm89_plan == null and choice.kernel == .sm100_low_rank;
+            const lr_align: u64 = if (is_sm100_lr) 16 else 4;
             inline for (.{ low.dl, up.dl }) |dl| {
                 if (!dl.isCuda()) return error.ExpectedCudaTensor;
                 if (dl.device.device_id != dev_id) return error.DeviceMismatch;
                 if (dl.data == null) return error.NullPointer;
-                if (!dt.isAligned(dl.addr(), lr_align)) return error.AlignmentRequired;
+                if (!dl.isBf16()) return error.InvalidDtype;
+                if (!dl.isContiguous()) return error.ExpectedContiguous;
+                if (!dt.isAligned(try dl.checkedAddr(), lr_align)) return error.AlignmentRequired;
             }
+            if (low.dl.ndim < 2 or up.dl.ndim != 2) return error.InvalidRank;
+            if ((try checkedProdLeadingDims(low.dl)) != m) return error.ShapeMismatch;
+            const rank = try checkedLastDim(low.dl);
+            if (rank == 0) return error.InvalidShape;
+            if ((try dt.toU32(up.dl.dim(0))) != n or (try checkedLastDim(up.dl)) != rank) return error.ShapeMismatch;
+            if (is_sm100_lr and rank % configs.gemm.gemm_fp8_sm100.rank_step != 0) return error.InvalidShape;
         }
         const ws = try requireWorkspaceSlice(ws_slice, choice.total_workspace_bytes);
-        if (choice.sm89_plan == null) try selection.validateStrides(choice, n, rowStrideElems(p.out.dl), residualStride(p.residual));
+        if (choice.sm89_plan == null) try selection.validateStrides(choice, n, out_row_stride, residualStride(p.residual));
         return .{
             .choice = choice,
             .ws = ws,

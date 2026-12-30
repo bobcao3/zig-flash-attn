@@ -10,6 +10,8 @@ const attnFlops = @import("root.zig").attnFlops;
 const varlenAttnFlops = @import("root.zig").varlenAttnFlops;
 const fwdSlot = @import("root.zig").fwdSlot;
 const submit = @import("root.zig").submit;
+const requireLastAxisUnitStride = @import("root.zig").requireLastAxisUnitStride;
+const requireTmaAligned = @import("root.zig").requireTmaAligned;
 
 pub const AttnFwdParams = struct {
     q: host.Tensor,
@@ -84,6 +86,11 @@ pub const attn_fwd = struct {
             const hq = eval.axis(args.q, 1);
             const hkv = eval.axis(args.k, 1);
             const d = eval.axis(args.q, 2);
+            try eval.requireExtentEq(tk, eval.axis(args.v, 0));
+            try eval.requireExtentEq(hkv, eval.axis(args.v, 1));
+            try eval.requireExtentEq(d, eval.axis(args.k, 2));
+            try eval.requireExtentEq(d, eval.axis(args.v, 2));
+            try eval.requirePositive(eval.axis(cu_q, 0), error.InvalidBatch);
             const b = eval.sub(eval.axis(cu_q, 0), eval.constant(1));
             const ws = try eval.deviceWorkspace(Workspace, .{
                 .b = b,
@@ -114,6 +121,12 @@ pub const attn_fwd = struct {
         const hq = eval.axis(args.q, 2);
         const hkv = eval.axis(args.k, 2);
         const d = eval.axis(args.q, 3);
+        try eval.requireExtentEq(b, eval.axis(args.k, 0));
+        try eval.requireExtentEq(b, eval.axis(args.v, 0));
+        try eval.requireExtentEq(sk, eval.axis(args.v, 1));
+        try eval.requireExtentEq(hkv, eval.axis(args.v, 2));
+        try eval.requireExtentEq(d, eval.axis(args.k, 3));
+        try eval.requireExtentEq(d, eval.axis(args.v, 3));
         const ws = try eval.deviceWorkspace(Workspace, .{
             .b = b,
             .sq = sq,
@@ -135,14 +148,19 @@ pub const attn_fwd = struct {
     }
 
     pub fn workCounts(p: Params) host.WorkCounts {
-        const varlen = p.q.dl.ndim == 3;
-        const flops = if (varlen) blk: {
-            const b: u64 = if (p.cu_seqlens_q) |c| c.dl.dim(0) - 1 else 1;
-            break :blk varlenAttnFlops(p.q.dl.dim(0), p.k.dl.dim(0), b, p.q.dl.dim(1), p.q.dl.dim(2), p.window_left, p.window_right, 4);
-        } else attnFlops(p.q.dl.dim(0), p.q.dl.dim(1), p.k.dl.dim(1), p.q.dl.dim(2), p.q.dl.dim(3), p.window_left, p.window_right, 4);
         const read_bytes = p.q.dl.nbytes() + p.k.dl.nbytes() + p.v.dl.nbytes() +
             host.layout.optionalBytesDL(p.cu_seqlens_q) + host.layout.optionalBytesDL(p.cu_seqlens_k);
         const write_bytes = p.out.dl.nbytes() + p.lse.dl.nbytes();
+        const flops: u64 = if (p.q.dl.ndim == 3 and p.k.dl.ndim == 3) blk: {
+            const b: u64 = if (p.cu_seqlens_q) |c|
+                (if (c.dl.ndim == 1 and c.dl.dim(0) > 0) c.dl.dim(0) - 1 else 0)
+            else
+                1;
+            break :blk varlenAttnFlops(p.q.dl.dim(0), p.k.dl.dim(0), b, p.q.dl.dim(1), p.q.dl.dim(2), p.window_left, p.window_right, 4);
+        } else if (p.q.dl.ndim == 4 and p.k.dl.ndim == 4)
+            attnFlops(p.q.dl.dim(0), p.q.dl.dim(1), p.k.dl.dim(1), p.q.dl.dim(2), p.q.dl.dim(3), p.window_left, p.window_right, 4)
+        else
+            0;
         return .{
             .flop_count = flops,
             .read_bytes = read_bytes,
@@ -192,24 +210,34 @@ pub const attn_fwd = struct {
         const v_dl = p.v.dl;
         const o_dl = p.out.dl;
         const lse_dl = p.lse.dl;
-        const varlen = q_dl.ndim == 3;
+        const varlen = p.cu_seqlens_q != null;
+        const expected_ndim: i32 = if (varlen) 3 else 4;
+        if (q_dl.ndim != expected_ndim or k_dl.ndim != expected_ndim or v_dl.ndim != expected_ndim or o_dl.ndim != expected_ndim) {
+            return error.InvalidRank;
+        }
+        if (lse_dl.ndim != expected_ndim - 1) return error.InvalidRank;
 
         const dev = env.dev;
 
-        const row_q: u32 = @intCast(if (varlen) q_dl.dim(0) else q_dl.dim(1));
+        const row_q = try dt.toU32(if (varlen) q_dl.dim(0) else q_dl.dim(1));
         if (row_q == 0) return null;
-        const row_k: u32 = @intCast(if (varlen) k_dl.dim(0) else k_dl.dim(1));
-        const num_head_q: u32 = @intCast(if (varlen) q_dl.dim(1) else q_dl.dim(2));
-        const num_head_kv: u32 = @intCast(if (varlen) k_dl.dim(1) else k_dl.dim(2));
-        const head_dim: u32 = @intCast(if (varlen) q_dl.dim(2) else q_dl.dim(3));
-        const batch: u32 = if (varlen)
-            @intCast(p.cu_seqlens_q.?.dl.dim(0) - 1)
-        else
-            @intCast(q_dl.dim(0));
-        if (num_head_kv == 0 or num_head_q % num_head_kv != 0) return error.InvalidShape;
+        const row_k = try dt.toU32(if (varlen) k_dl.dim(0) else k_dl.dim(1));
+        const num_head_q = try dt.toU32(if (varlen) q_dl.dim(1) else q_dl.dim(2));
+        const num_head_kv = try dt.toU32(if (varlen) k_dl.dim(1) else k_dl.dim(2));
+        const head_dim = try dt.toU32(if (varlen) q_dl.dim(2) else q_dl.dim(3));
+        const batch = if (varlen) blk: {
+            const cu_dl = p.cu_seqlens_q.?.dl;
+            if (cu_dl.ndim != 1 or cu_dl.dim(0) == 0) return error.InvalidBatch;
+            break :blk try dt.toU32(cu_dl.dim(0) - 1);
+        } else try dt.toU32(q_dl.dim(0));
+        if (num_head_q == 0 or num_head_kv == 0 or num_head_q % num_head_kv != 0) return error.InvalidShape;
+        try requireLastAxisUnitStride(q_dl);
+        try requireLastAxisUnitStride(k_dl);
+        try requireLastAxisUnitStride(v_dl);
+        try requireLastAxisUnitStride(o_dl);
         const qpk = num_head_q / num_head_kv;
-        const wl: i32 = @intCast(p.window_left);
-        const wr: i32 = @intCast(p.window_right);
+        const wl = std.math.cast(i32, p.window_left) orelse return error.InvalidShape;
+        const wr = std.math.cast(i32, p.window_right) orelse return error.InvalidShape;
         const window: selection.Window = .{ .left = wl, .right = wr };
         const facts = selection.ShapeFacts.init(varlen, batch, row_q, row_k, num_head_q, num_head_kv, head_dim, @backingInt(p.max_seqlen_q), @backingInt(p.max_seqlen_k));
 
@@ -226,6 +254,15 @@ pub const attn_fwd = struct {
         }
 
         const selected = try select(dev, .{ .facts = facts, .window = window, .budget = ws_budget });
+        const entry = dt.attn_modules[selected.mod_idx];
+        if (entry.source != .flash_fwd_sm80) {
+            try requireTmaAligned(q_dl, true);
+            try requireTmaAligned(k_dl, row_k > 0);
+            try requireTmaAligned(v_dl, row_k > 0);
+            if (entry.source == .flash_fwd_sm100) {
+                try requireTmaAligned(o_dl, true);
+            }
+        }
         return .{
             .q_dl = q_dl,
             .k_dl = k_dl,

@@ -19,6 +19,8 @@ const launchBwdFixDk = @import("root.zig").launchBwdFixDk;
 const attnFlops = @import("root.zig").attnFlops;
 const varlenAttnFlops = @import("root.zig").varlenAttnFlops;
 const submit = @import("root.zig").submit;
+const requireLastAxisUnitStride = @import("root.zig").requireLastAxisUnitStride;
+const requireTmaAligned = @import("root.zig").requireTmaAligned;
 
 pub const AttnBwdParams = struct {
     q: host.Tensor,
@@ -114,6 +116,10 @@ pub const attn_bwd = struct {
         try eval.requireSameCudaDevice(args.q, args.dout);
         try eval.requireSameCudaDevice(args.q, args.lse);
         try eval.requireElementIn(args.q, &.{ .bf16, .f16 });
+        try eval.requireElementIn(args.k, &.{ .bf16, .f16 });
+        try eval.requireElementIn(args.v, &.{ .bf16, .f16 });
+        try eval.requireElementIn(args.out, &.{ .bf16, .f16 });
+        try eval.requireElementIn(args.dout, &.{ .bf16, .f16 });
         try eval.requireElement(args.lse, .f32, error.InvalidDtype);
         const dev = eval.deviceOf(args.q);
         const elem = eval.elementOf(args.q);
@@ -122,6 +128,9 @@ pub const attn_bwd = struct {
             try eval.requireRank(args.q, 3);
             try eval.requireRank(args.k, 3);
             try eval.requireRank(args.v, 3);
+            try eval.requireRank(args.out, 3);
+            try eval.requireRank(args.dout, 3);
+            try eval.requireRank(args.lse, 2);
             try eval.requireRank(cu_q, 1);
             try eval.requireElement(cu_q, .i32, error.InvalidDtype);
             try eval.requireSameCudaDevice(args.q, cu_q);
@@ -135,6 +144,19 @@ pub const attn_bwd = struct {
             const hq = eval.axis(args.q, 1);
             const hkv = eval.axis(args.k, 1);
             const d = eval.axis(args.q, 2);
+            try eval.requireExtentEq(tk, eval.axis(args.v, 0));
+            try eval.requireExtentEq(hkv, eval.axis(args.v, 1));
+            try eval.requireExtentEq(d, eval.axis(args.k, 2));
+            try eval.requireExtentEq(d, eval.axis(args.v, 2));
+            try eval.requireExtentEq(tq, eval.axis(args.out, 0));
+            try eval.requireExtentEq(hq, eval.axis(args.out, 1));
+            try eval.requireExtentEq(d, eval.axis(args.out, 2));
+            try eval.requireExtentEq(tq, eval.axis(args.dout, 0));
+            try eval.requireExtentEq(hq, eval.axis(args.dout, 1));
+            try eval.requireExtentEq(d, eval.axis(args.dout, 2));
+            try eval.requireExtentEq(hq, eval.axis(args.lse, 0));
+            try eval.requireExtentEq(tq, eval.axis(args.lse, 1));
+            try eval.requirePositive(eval.axis(cu_q, 0), error.InvalidBatch);
             const b = eval.sub(eval.axis(cu_q, 0), eval.constant(1));
             const ws = try eval.deviceWorkspace(Workspace, .{
                 .b = b,
@@ -160,12 +182,32 @@ pub const attn_bwd = struct {
         try eval.requireRank(args.q, 4);
         try eval.requireRank(args.k, 4);
         try eval.requireRank(args.v, 4);
+        try eval.requireRank(args.out, 4);
+        try eval.requireRank(args.dout, 4);
+        try eval.requireRank(args.lse, 3);
         const b = eval.axis(args.q, 0);
         const sq = eval.axis(args.q, 1);
         const sk = eval.axis(args.k, 1);
         const hq = eval.axis(args.q, 2);
         const hkv = eval.axis(args.k, 2);
         const d = eval.axis(args.q, 3);
+        try eval.requireExtentEq(b, eval.axis(args.k, 0));
+        try eval.requireExtentEq(b, eval.axis(args.v, 0));
+        try eval.requireExtentEq(sk, eval.axis(args.v, 1));
+        try eval.requireExtentEq(hkv, eval.axis(args.v, 2));
+        try eval.requireExtentEq(d, eval.axis(args.k, 3));
+        try eval.requireExtentEq(d, eval.axis(args.v, 3));
+        try eval.requireExtentEq(b, eval.axis(args.out, 0));
+        try eval.requireExtentEq(sq, eval.axis(args.out, 1));
+        try eval.requireExtentEq(hq, eval.axis(args.out, 2));
+        try eval.requireExtentEq(d, eval.axis(args.out, 3));
+        try eval.requireExtentEq(b, eval.axis(args.dout, 0));
+        try eval.requireExtentEq(sq, eval.axis(args.dout, 1));
+        try eval.requireExtentEq(hq, eval.axis(args.dout, 2));
+        try eval.requireExtentEq(d, eval.axis(args.dout, 3));
+        try eval.requireExtentEq(b, eval.axis(args.lse, 0));
+        try eval.requireExtentEq(hq, eval.axis(args.lse, 1));
+        try eval.requireExtentEq(sq, eval.axis(args.lse, 2));
         const ws = try eval.deviceWorkspace(Workspace, .{
             .b = b,
             .sq = sq,
@@ -188,15 +230,20 @@ pub const attn_bwd = struct {
     }
 
     pub fn workCounts(p: Params) host.WorkCounts {
-        const varlen = p.q.dl.ndim == 3;
-        const flops = if (varlen) blk: {
-            const b: u64 = if (p.cu_seqlens_q) |c| c.dl.dim(0) - 1 else 1;
-            break :blk varlenAttnFlops(p.q.dl.dim(0), p.k.dl.dim(0), b, p.q.dl.dim(1), p.q.dl.dim(2), p.window_left, p.window_right, 10);
-        } else attnFlops(p.q.dl.dim(0), p.q.dl.dim(1), p.k.dl.dim(1), p.q.dl.dim(2), p.q.dl.dim(3), p.window_left, p.window_right, 10);
         const read_bytes = p.q.dl.nbytes() + p.k.dl.nbytes() + p.v.dl.nbytes() +
             p.out.dl.nbytes() + p.dout.dl.nbytes() + p.lse.dl.nbytes() +
             host.layout.optionalBytesDL(p.cu_seqlens_q) + host.layout.optionalBytesDL(p.cu_seqlens_k);
         const write_bytes = p.dq.dl.nbytes() + p.dk.dl.nbytes() + p.dv.dl.nbytes();
+        const flops: u64 = if (p.q.dl.ndim == 3 and p.k.dl.ndim == 3) blk: {
+            const b: u64 = if (p.cu_seqlens_q) |c|
+                (if (c.dl.ndim == 1 and c.dl.dim(0) > 0) c.dl.dim(0) - 1 else 0)
+            else
+                1;
+            break :blk varlenAttnFlops(p.q.dl.dim(0), p.k.dl.dim(0), b, p.q.dl.dim(1), p.q.dl.dim(2), p.window_left, p.window_right, 10);
+        } else if (p.q.dl.ndim == 4 and p.k.dl.ndim == 4)
+            attnFlops(p.q.dl.dim(0), p.q.dl.dim(1), p.k.dl.dim(1), p.q.dl.dim(2), p.q.dl.dim(3), p.window_left, p.window_right, 10)
+        else
+            0;
         return .{
             .flop_count = flops,
             .read_bytes = read_bytes,
@@ -242,25 +289,42 @@ pub const attn_bwd = struct {
         const dq_dl = p.dq.dl;
         const dk_dl = p.dk.dl;
         const dv_dl = p.dv.dl;
-        const varlen = q_dl.ndim == 3;
+        const varlen = p.cu_seqlens_q != null;
+        const expected_ndim: i32 = if (varlen) 3 else 4;
+        if (q_dl.ndim != expected_ndim or k_dl.ndim != expected_ndim or v_dl.ndim != expected_ndim or
+            o_dl.ndim != expected_ndim or do_dl.ndim != expected_ndim or
+            dq_dl.ndim != expected_ndim or dk_dl.ndim != expected_ndim or dv_dl.ndim != expected_ndim)
+        {
+            return error.InvalidRank;
+        }
+        if (lse_dl.ndim != expected_ndim - 1) return error.InvalidRank;
 
         const dev = env.dev;
 
-        const row_q: u32 = @intCast(if (varlen) q_dl.dim(0) else q_dl.dim(1));
-        const row_k: u32 = @intCast(if (varlen) k_dl.dim(0) else k_dl.dim(1));
+        const row_q = try dt.toU32(if (varlen) q_dl.dim(0) else q_dl.dim(1));
+        const row_k = try dt.toU32(if (varlen) k_dl.dim(0) else k_dl.dim(1));
         if (row_q == 0 and row_k == 0) return null;
 
-        const num_head_q: u32 = @intCast(if (varlen) q_dl.dim(1) else q_dl.dim(2));
-        const num_head_kv: u32 = @intCast(if (varlen) k_dl.dim(1) else k_dl.dim(2));
-        const head_dim: u32 = @intCast(if (varlen) q_dl.dim(2) else q_dl.dim(3));
-        const batch: u32 = if (varlen)
-            @intCast(p.cu_seqlens_q.?.dl.dim(0) - 1)
-        else
-            @intCast(q_dl.dim(0));
-        if (num_head_kv == 0 or num_head_q % num_head_kv != 0) return error.InvalidShape;
+        const num_head_q = try dt.toU32(if (varlen) q_dl.dim(1) else q_dl.dim(2));
+        const num_head_kv = try dt.toU32(if (varlen) k_dl.dim(1) else k_dl.dim(2));
+        const head_dim = try dt.toU32(if (varlen) q_dl.dim(2) else q_dl.dim(3));
+        const batch = if (varlen) blk: {
+            const cu_dl = p.cu_seqlens_q.?.dl;
+            if (cu_dl.ndim != 1 or cu_dl.dim(0) == 0) return error.InvalidBatch;
+            break :blk try dt.toU32(cu_dl.dim(0) - 1);
+        } else try dt.toU32(q_dl.dim(0));
+        if (num_head_q == 0 or num_head_kv == 0 or num_head_q % num_head_kv != 0) return error.InvalidShape;
+        try requireLastAxisUnitStride(q_dl);
+        try requireLastAxisUnitStride(k_dl);
+        try requireLastAxisUnitStride(v_dl);
+        try requireLastAxisUnitStride(o_dl);
+        try requireLastAxisUnitStride(do_dl);
+        try requireLastAxisUnitStride(dq_dl);
+        try requireLastAxisUnitStride(dk_dl);
+        try requireLastAxisUnitStride(dv_dl);
         const qpk = num_head_q / num_head_kv;
-        const wl: i32 = @intCast(p.window_left);
-        const wr: i32 = @intCast(p.window_right);
+        const wl = std.math.cast(i32, p.window_left) orelse return error.InvalidShape;
+        const wr = std.math.cast(i32, p.window_right) orelse return error.InvalidShape;
         const window: selection.Window = .{ .left = wl, .right = wr };
         const facts = selection.ShapeFacts.init(varlen, batch, row_q, row_k, num_head_q, num_head_kv, head_dim, @backingInt(p.max_seqlen_q), @backingInt(p.max_seqlen_k));
 
@@ -271,6 +335,20 @@ pub const attn_bwd = struct {
         const info = entry.launch;
         const ws = selected.ws;
         if (ws_bytes < ws.total_bytes) return error.WorkspaceTooSmall;
+        if (ws.total_bytes > 0 and env.workspace.ptr == 0) return error.NullPointer;
+        if (entry.source != .flash_bwd_sm80) {
+            if (info.bulk_reduce != 0 and ws.total_bytes > 0 and !dt.isAligned(env.workspace.ptr, 16)) {
+                return error.AlignmentRequired;
+            }
+            try requireTmaAligned(q_dl, row_q > 0);
+            try requireTmaAligned(do_dl, row_q > 0);
+            try requireTmaAligned(k_dl, row_k > 0);
+            try requireTmaAligned(v_dl, row_k > 0);
+            if (info.dkv_box_rows != 0) {
+                try requireTmaAligned(dk_dl, row_k > 0);
+                try requireTmaAligned(dv_dl, row_k > 0);
+            }
+        }
         return .{
             .q_dl = q_dl,
             .k_dl = k_dl,

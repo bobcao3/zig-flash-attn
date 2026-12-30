@@ -485,7 +485,9 @@ fn selectGemmSm80Core(
         const block_cols = if (kind == .gated) t.tile_n / 2 else t.tile_n;
         const tm = dt.ceilDiv(m, t.tile_m);
         const tn = dt.ceilDiv(n, block_cols);
-        const tiles = tm * tn;
+        const tiles64 = @as(u64, tm) * tn;
+        if (tiles64 > std.math.maxInt(u32)) continue;
+        const tiles: u32 = @intCast(tiles64);
         if (t.shared_bytes > dev.max_shared_mem_per_sm) continue;
         // Allow 192x192 whenever it fills >= 1 wave (or can serve as a 1-wave N-split body).
         if (t.tile_m == 192 and t.tile_n == 192) {
@@ -499,7 +501,9 @@ fn selectGemmSm80Core(
 
         for ([_]u32{ 1, 2, 4, 8 }) |sp| {
             if (sp > 1 and k_steps / sp < 8) continue;
-            const total_ctas = tiles * sp;
+            const total_ctas64 = @as(u64, tiles) * sp;
+            if (total_ctas64 > std.math.maxInt(u32)) continue;
+            const total_ctas: u32 = @intCast(total_ctas64);
             const waves = dt.ceilDiv(total_ctas, sms);
             const per_cta_k: f64 = @floatFromInt(dt.ceilDiv(k_steps, sp) * t.tile_k);
             // Split-K adds FP32 partial store + load + atomic sync per split, heavily penalized if exceeding L2.
@@ -595,13 +599,13 @@ fn selectGemmSm80Core(
     const block_cols = if (kind == .gated) best_tile.tile_n / 2 else best_tile.tile_n;
     const tiles_m = dt.ceilDiv(m, best_tile.tile_m);
     const tiles_n = if (best_body_tn > 0) best_body_tn else dt.ceilDiv(n, block_cols);
-    const tiles = tiles_m * tiles_n;
+    const tiles = tiles_m *| tiles_n;
     const raster = chooseRaster(dev.l2_cache_bytes, sms, tiles_m, tiles_n, best_tile.tile_m, best_tile.tile_n, k, 2, 3, 5, 64);
 
     var partials_bytes: u64 = 0;
     var counters_offset: u64 = 0;
     var total_ws: u64 = 0;
-    var grid_x: u32 = @max(1, tiles * best_splits);
+    var grid_x: u32 = @max(1, tiles *| best_splits);
     if (best_splits > 1) {
         partials_bytes = @as(u64, tiles) * best_splits * best_tile.tile_m * best_tile.tile_n * 4;
         counters_offset = dt.alignUp(partials_bytes, 16);
@@ -1007,7 +1011,7 @@ pub fn selectGemmFp8Sm89(
     const has_pdl = gen.resources().has_pdl;
     if (!gen.resources().has_fp8) return error.UnsupportedOnArch;
     if (kind == .gated and scaling == .mxfp8) return error.UnsupportedScaling;
-    std.debug.assert(kind != .glu);
+    if (kind == .glu) return error.UnsupportedScaling;
     const sms = @max(@as(u32, 1), dev.sm_count);
     const effective_scaling: GemmFp8Scaling = if (scaling == .tensorwise) .rowwise else scaling;
     const is_gated = (kind == .gated);
@@ -1187,7 +1191,7 @@ pub fn selectGemmFp8Sm89(
 
     std.debug.assert(total_ws <= max_workspace_bytes);
     std.debug.assert(@as(u64, tm) * best_tile.tile_m >= m);
-    std.debug.assert(@as(u64, tn) * best_tile.tile_n + tail_n >= n);
+    std.debug.assert(@as(u64, tn) * block_n + tail_n >= n);
     return .{
         .kernel = best_tile.kernel,
         .low_rank_kernel = best_tile.low_rank_kernel,
@@ -1569,7 +1573,7 @@ pub fn selectGemmFp8(
             const base_kl = dt.metadata(base_kern).launch;
             const pairs_m = dt.ceilDiv(m, 2 * base_kl.tile_m);
             const tiles_n = dt.ceilDiv(padded_n, base_kl.tile_n);
-            const tiles = pairs_m * tiles_n;
+            const tiles = try dt.toGridDim(@as(u64, pairs_m) * tiles_n);
             const slots = @max(@as(u32, 1), sms / 2);
 
             if (recipe != .fp8_rowwise and !has_bias and !fast_accum and tiles > slots) {
@@ -1659,7 +1663,7 @@ pub fn selectGemmFp8(
             const kl = kern.launchMeta();
             const tiles_m = dt.ceilDiv(m, 256);
             const tiles_n = dt.ceilDiv(n, 256);
-            const total_tiles = tiles_m * tiles_n;
+            const total_tiles = try dt.toGridDim(@as(u64, tiles_m) * tiles_n);
             const slots = @max(@as(u32, 1), sms / 2);
             const clusters = if (recipe == .fp8_block128_e8m0)
                 @max(@as(u32, 1), total_tiles)
@@ -1700,11 +1704,12 @@ pub fn selectGemmFp8(
             const bands = dt.ceilDiv(m, 128);
             const wide_cols = dt.ceilDiv(n, 256);
             const sq_cols = dt.ceilDiv(n, 128);
+            const total_wide_tiles = try dt.toGridDim(@as(u64, bands) * wide_cols);
             const wide_kern = gemmFp8Sm120WideKernel(recipe, has_low_rank);
             const wkl = wide_kern.launchMeta();
 
             var best_tail: u32 = 0;
-            if (bands * wide_cols > sms and !has_low_rank) {
+            if (total_wide_tiles > sms and !has_low_rank) {
                 var best_tail_cost: f64 = sm120TailCost(bands, wide_cols, sq_cols, sms, 0);
                 var t: u32 = 1;
                 while (t < bands) : (t += 1) {
@@ -1735,6 +1740,7 @@ pub fn selectGemmFp8(
                         const split_kern = gemmFp8Sm120SplitKernel(recipe);
                         const skl = dt.metadata(split_kern).launch;
                         const ws: u64 = @as(u64, padded_n / 128) * best_sp * 2 * 128 * 128 * 4;
+                        const split_grid = try dt.toGridDim((@as(u64, bands) - 1 + best_sp) * wide_cols);
                         const split_raster = chooseRaster(dev.l2_cache_bytes, sms, bands - 1, wide_cols, 128, 256, k, 1, 3, 4, 128);
                         return .{
                             .path = .sm120_split,
@@ -1751,7 +1757,7 @@ pub fn selectGemmFp8(
                             .panel = split_raster.panel,
                             .by_columns = split_raster.by_columns,
                             .launch = .{
-                                .grid = .{ (bands - 1 + best_sp) * wide_cols, 1, 1 },
+                                .grid = .{ split_grid, 1, 1 },
                                 .block = .{ skl.threads, 1, 1 },
                                 .shared_bytes = skl.shared_bytes,
                                 .pdl = has_pdl,

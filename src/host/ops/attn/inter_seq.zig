@@ -18,6 +18,8 @@ const launchInterSeqBlockTable = @import("root.zig").launchInterSeqBlockTable;
 const varlenAttnFlops = @import("root.zig").varlenAttnFlops;
 const fwdSlot = @import("root.zig").fwdSlot;
 const submit = @import("root.zig").submit;
+const requireLastAxisUnitStride = @import("root.zig").requireLastAxisUnitStride;
+const requireTmaAligned = @import("root.zig").requireTmaAligned;
 
 pub const InterSeqAttnBwdParams = struct {
     q: host.Tensor,
@@ -85,6 +87,8 @@ pub const prepare_inter_seq_meta = struct {
 
         const dev = eval.deviceOf(args.cu_seqlens_q);
         const nseq_plus_1 = eval.axis(args.cu_seqlens_q, 0);
+        try eval.requirePositive(nseq_plus_1, error.InvalidBatch);
+        try eval.requireExtentEq(nseq_plus_1, eval.axis(args.cu_seqlens_k, 0));
         const nseq = eval.sub(nseq_plus_1, eval.constant(1));
         const nwords = eval.ceilDiv(nseq, eval.constant(32));
         return .{
@@ -110,7 +114,8 @@ pub const prepare_inter_seq_meta = struct {
     };
     pub fn plan(env: host.PlanEnv, p: Params) !?Exec {
         const cu_q_dl = p.cu_seqlens_q.dl;
-        const num_seq: u32 = @intCast(cu_q_dl.dim(0) - 1);
+        if (cu_q_dl.ndim != 1 or cu_q_dl.dim(0) == 0) return error.InvalidBatch;
+        const num_seq = try dt.toU32(cu_q_dl.dim(0) - 1);
         if (num_seq == 0) return null;
 
         const dev = env.dev;
@@ -197,7 +202,16 @@ pub const inter_seq_attn_fwd = struct {
         try eval.requireRank(args.k, 3);
         try eval.requireRank(args.v, 3);
         try eval.requireRank(args.cu_seqlens_q, 1);
+        try eval.requireRank(args.cu_seqlens_k, 1);
+        try eval.requireRank(args.visibility_bits, 2);
+        try eval.requireRank(args.cu_visible_k, 1);
         try eval.requireElementIn(args.q, &.{ .bf16, .f16 });
+        try eval.requireElementIn(args.k, &.{ .bf16, .f16 });
+        try eval.requireElementIn(args.v, &.{ .bf16, .f16 });
+        try eval.requireElement(args.cu_seqlens_q, .i32, error.InvalidDtype);
+        try eval.requireElement(args.cu_seqlens_k, .i32, error.InvalidDtype);
+        try eval.requireElement(args.visibility_bits, .i32, error.InvalidDtype);
+        try eval.requireElement(args.cu_visible_k, .i32, error.InvalidDtype);
         const dev = eval.deviceOf(args.q);
         const elem = eval.elementOf(args.q);
         const tq = eval.axis(args.q, 0);
@@ -205,6 +219,11 @@ pub const inter_seq_attn_fwd = struct {
         const hq = eval.axis(args.q, 1);
         const hkv = eval.axis(args.k, 1);
         const d = eval.axis(args.q, 2);
+        try eval.requireExtentEq(tk, eval.axis(args.v, 0));
+        try eval.requireExtentEq(hkv, eval.axis(args.v, 1));
+        try eval.requireExtentEq(d, eval.axis(args.k, 2));
+        try eval.requireExtentEq(d, eval.axis(args.v, 2));
+        try eval.requirePositive(eval.axis(args.cu_seqlens_q, 0), error.InvalidBatch);
         const num_seq = eval.sub(eval.axis(args.cu_seqlens_q, 0), eval.constant(1));
         const ws = try eval.deviceWorkspace(Workspace, .{
             .num_seq = num_seq,
@@ -222,13 +241,15 @@ pub const inter_seq_attn_fwd = struct {
     }
 
     pub fn workCounts(p: Params) host.WorkCounts {
-        const num_seq = p.cu_seqlens_q.dl.dim(0) - 1;
-        const flops = varlenAttnFlops(p.q.dl.dim(0), p.k.dl.dim(0), num_seq, p.q.dl.dim(1), p.q.dl.dim(2), p.window_left, p.window_right, 4);
         const read_bytes = p.q.dl.nbytes() + p.k.dl.nbytes() + p.v.dl.nbytes() +
             p.cu_seqlens_q.dl.nbytes() + p.cu_seqlens_k.dl.nbytes() +
             p.visibility_bits.dl.nbytes() + p.cu_visible_k.dl.nbytes() +
             host.layout.optionalBytesDL(p.window_sizes);
         const write_bytes = p.out.dl.nbytes() + p.lse.dl.nbytes();
+        const flops: u64 = if (p.q.dl.ndim == 3 and p.k.dl.ndim == 3 and p.cu_seqlens_q.dl.ndim == 1 and p.cu_seqlens_q.dl.dim(0) > 0)
+            varlenAttnFlops(p.q.dl.dim(0), p.k.dl.dim(0), p.cu_seqlens_q.dl.dim(0) - 1, p.q.dl.dim(1), p.q.dl.dim(2), p.window_left, p.window_right, 4)
+        else
+            0;
         return .{
             .flop_count = flops,
             .read_bytes = read_bytes,
@@ -269,21 +290,34 @@ pub const inter_seq_attn_fwd = struct {
         const v_dl = p.v.dl;
         const o_dl = p.out.dl;
         const lse_dl = p.lse.dl;
-        const total_q: u32 = @intCast(q_dl.dim(0));
+        if (q_dl.ndim != 3 or k_dl.ndim != 3 or v_dl.ndim != 3 or o_dl.ndim != 3 or lse_dl.ndim != 2) {
+            return error.InvalidRank;
+        }
+        if (p.cu_seqlens_q.dl.ndim != 1 or p.cu_seqlens_q.dl.dim(0) == 0) return error.InvalidBatch;
+        const total_q = try dt.toU32(q_dl.dim(0));
         if (total_q == 0) return null;
 
-        const total_k: u32 = @intCast(k_dl.dim(0));
-        const num_head_q: u32 = @intCast(q_dl.dim(1));
-        const num_head_kv: u32 = @intCast(k_dl.dim(1));
-        const head_dim: u32 = @intCast(q_dl.dim(2));
-        const num_seq: u32 = @intCast(p.cu_seqlens_q.dl.dim(0) - 1);
-        if (num_head_kv == 0 or num_head_q % num_head_kv != 0) return error.InvalidShape;
+        const total_k = try dt.toU32(k_dl.dim(0));
+        const num_head_q = try dt.toU32(q_dl.dim(1));
+        const num_head_kv = try dt.toU32(k_dl.dim(1));
+        const head_dim = try dt.toU32(q_dl.dim(2));
+        const num_seq = try dt.toU32(p.cu_seqlens_q.dl.dim(0) - 1);
+        if (num_head_q == 0 or num_head_kv == 0 or num_head_q % num_head_kv != 0) return error.InvalidShape;
+        try requireLastAxisUnitStride(q_dl);
+        try requireLastAxisUnitStride(k_dl);
+        try requireLastAxisUnitStride(v_dl);
+        try requireLastAxisUnitStride(o_dl);
         const qpk = num_head_q / num_head_kv;
-        const wl: i32 = @intCast(p.window_left);
-        const wr: i32 = @intCast(p.window_right);
+        const wl = std.math.cast(i32, p.window_left) orelse return error.InvalidShape;
+        const wr = std.math.cast(i32, p.window_right) orelse return error.InvalidShape;
 
         const dev = env.dev;
         const choice = (try select(dev, .{ .num_seq = num_seq, .tq = total_q, .tk = total_k, .hq = num_head_q, .hkv = num_head_kv, .d = head_dim, .budget = env.workspace.bytes })).choice;
+        if (choice.persistent and dt.attn_modules[choice.mod_idx].source != .flash_fwd_persistent_sm80) {
+            try requireTmaAligned(q_dl, true);
+            try requireTmaAligned(k_dl, total_k > 0);
+            try requireTmaAligned(v_dl, total_k > 0);
+        }
         return .{
             .q_dl = q_dl,
             .k_dl = k_dl,
@@ -588,9 +622,23 @@ pub const inter_seq_attn_bwd = struct {
         try eval.requireRank(args.q, 3);
         try eval.requireRank(args.k, 3);
         try eval.requireRank(args.v, 3);
+        try eval.requireRank(args.out, 3);
+        try eval.requireRank(args.dout, 3);
+        try eval.requireRank(args.lse, 2);
         try eval.requireRank(args.cu_seqlens_q, 1);
+        try eval.requireRank(args.cu_seqlens_k, 1);
+        try eval.requireRank(args.visibility_bits_t, 2);
+        try eval.requireRank(args.cu_visible_q, 1);
         try eval.requireElementIn(args.q, &.{ .bf16, .f16 });
+        try eval.requireElementIn(args.k, &.{ .bf16, .f16 });
+        try eval.requireElementIn(args.v, &.{ .bf16, .f16 });
+        try eval.requireElementIn(args.out, &.{ .bf16, .f16 });
+        try eval.requireElementIn(args.dout, &.{ .bf16, .f16 });
         try eval.requireElement(args.lse, .f32, error.InvalidDtype);
+        try eval.requireElement(args.cu_seqlens_q, .i32, error.InvalidDtype);
+        try eval.requireElement(args.cu_seqlens_k, .i32, error.InvalidDtype);
+        try eval.requireElement(args.visibility_bits_t, .i32, error.InvalidDtype);
+        try eval.requireElement(args.cu_visible_q, .i32, error.InvalidDtype);
         const dev = eval.deviceOf(args.q);
         const elem = eval.elementOf(args.q);
         const tq = eval.axis(args.q, 0);
@@ -598,6 +646,19 @@ pub const inter_seq_attn_bwd = struct {
         const hq = eval.axis(args.q, 1);
         const hkv = eval.axis(args.k, 1);
         const d = eval.axis(args.q, 2);
+        try eval.requireExtentEq(tk, eval.axis(args.v, 0));
+        try eval.requireExtentEq(hkv, eval.axis(args.v, 1));
+        try eval.requireExtentEq(d, eval.axis(args.k, 2));
+        try eval.requireExtentEq(d, eval.axis(args.v, 2));
+        try eval.requireExtentEq(tq, eval.axis(args.out, 0));
+        try eval.requireExtentEq(hq, eval.axis(args.out, 1));
+        try eval.requireExtentEq(d, eval.axis(args.out, 2));
+        try eval.requireExtentEq(tq, eval.axis(args.dout, 0));
+        try eval.requireExtentEq(hq, eval.axis(args.dout, 1));
+        try eval.requireExtentEq(d, eval.axis(args.dout, 2));
+        try eval.requireExtentEq(hq, eval.axis(args.lse, 0));
+        try eval.requireExtentEq(tq, eval.axis(args.lse, 1));
+        try eval.requirePositive(eval.axis(args.cu_seqlens_q, 0), error.InvalidBatch);
         const num_seq = eval.sub(eval.axis(args.cu_seqlens_q, 0), eval.constant(1));
         const ws = try eval.deviceWorkspace(Workspace, .{
             .num_seq = num_seq,
@@ -616,14 +677,16 @@ pub const inter_seq_attn_bwd = struct {
     }
 
     pub fn workCounts(p: Params) host.WorkCounts {
-        const num_seq = p.cu_seqlens_q.dl.dim(0) - 1;
-        const flops = varlenAttnFlops(p.q.dl.dim(0), p.k.dl.dim(0), num_seq, p.q.dl.dim(1), p.q.dl.dim(2), p.window_left, p.window_right, 10);
         const read_bytes = p.q.dl.nbytes() + p.k.dl.nbytes() + p.v.dl.nbytes() +
             p.out.dl.nbytes() + p.dout.dl.nbytes() + p.lse.dl.nbytes() +
             p.cu_seqlens_q.dl.nbytes() + p.cu_seqlens_k.dl.nbytes() +
             p.visibility_bits_t.dl.nbytes() + p.cu_visible_q.dl.nbytes() +
             host.layout.optionalBytesDL(p.window_sizes);
         const write_bytes = p.dq.dl.nbytes() + p.dk.dl.nbytes() + p.dv.dl.nbytes();
+        const flops: u64 = if (p.q.dl.ndim == 3 and p.k.dl.ndim == 3 and p.cu_seqlens_q.dl.ndim == 1 and p.cu_seqlens_q.dl.dim(0) > 0)
+            varlenAttnFlops(p.q.dl.dim(0), p.k.dl.dim(0), p.cu_seqlens_q.dl.dim(0) - 1, p.q.dl.dim(1), p.q.dl.dim(2), p.window_left, p.window_right, 10)
+        else
+            0;
         return .{
             .flop_count = flops,
             .read_bytes = read_bytes,
@@ -668,19 +731,34 @@ pub const inter_seq_attn_bwd = struct {
         const dq_dl = p.dq.dl;
         const dk_dl = p.dk.dl;
         const dv_dl = p.dv.dl;
+        if (q_dl.ndim != 3 or k_dl.ndim != 3 or v_dl.ndim != 3 or
+            o_dl.ndim != 3 or do_dl.ndim != 3 or lse_dl.ndim != 2 or
+            dq_dl.ndim != 3 or dk_dl.ndim != 3 or dv_dl.ndim != 3)
+        {
+            return error.InvalidRank;
+        }
+        if (p.cu_seqlens_q.dl.ndim != 1 or p.cu_seqlens_q.dl.dim(0) == 0) return error.InvalidBatch;
 
-        const total_q: u32 = @intCast(q_dl.dim(0));
-        const total_k: u32 = @intCast(k_dl.dim(0));
+        const total_q = try dt.toU32(q_dl.dim(0));
+        const total_k = try dt.toU32(k_dl.dim(0));
         if (total_q == 0 and total_k == 0) return null;
 
-        const num_head_q: u32 = @intCast(q_dl.dim(1));
-        const num_head_kv: u32 = @intCast(k_dl.dim(1));
-        const head_dim: u32 = @intCast(q_dl.dim(2));
-        const num_seq: u32 = @intCast(p.cu_seqlens_q.dl.dim(0) - 1);
-        if (num_head_kv == 0 or num_head_q % num_head_kv != 0) return error.InvalidShape;
+        const num_head_q = try dt.toU32(q_dl.dim(1));
+        const num_head_kv = try dt.toU32(k_dl.dim(1));
+        const head_dim = try dt.toU32(q_dl.dim(2));
+        const num_seq = try dt.toU32(p.cu_seqlens_q.dl.dim(0) - 1);
+        if (num_head_q == 0 or num_head_kv == 0 or num_head_q % num_head_kv != 0) return error.InvalidShape;
+        try requireLastAxisUnitStride(q_dl);
+        try requireLastAxisUnitStride(k_dl);
+        try requireLastAxisUnitStride(v_dl);
+        try requireLastAxisUnitStride(o_dl);
+        try requireLastAxisUnitStride(do_dl);
+        try requireLastAxisUnitStride(dq_dl);
+        try requireLastAxisUnitStride(dk_dl);
+        try requireLastAxisUnitStride(dv_dl);
         const qpk = num_head_q / num_head_kv;
-        const wl: i32 = @intCast(p.window_left);
-        const wr: i32 = @intCast(p.window_right);
+        const wl = std.math.cast(i32, p.window_left) orelse return error.InvalidShape;
+        const wr = std.math.cast(i32, p.window_right) orelse return error.InvalidShape;
         const window: selection.Window = .{ .left = wl, .right = wr };
 
         const dev = env.dev;
@@ -690,6 +768,20 @@ pub const inter_seq_attn_bwd = struct {
         const info = entry.launch;
         const ws = selected.ws;
         if (env.workspace.bytes < ws.total_bytes) return error.WorkspaceTooSmall;
+        if (ws.total_bytes > 0 and env.workspace.ptr == 0) return error.NullPointer;
+        if (entry.source != .flash_bwd_sm80) {
+            if (ws.total_bytes > 0 and !dt.isAligned(env.workspace.ptr, 16)) {
+                return error.AlignmentRequired;
+            }
+            try requireTmaAligned(q_dl, total_q > 0);
+            try requireTmaAligned(do_dl, total_q > 0);
+            try requireTmaAligned(k_dl, total_k > 0);
+            try requireTmaAligned(v_dl, total_k > 0);
+            if (info.dkv_box_rows != 0) {
+                try requireTmaAligned(dk_dl, total_k > 0);
+                try requireTmaAligned(dv_dl, total_k > 0);
+            }
+        }
         return .{
             .q_dl = q_dl,
             .k_dl = k_dl,

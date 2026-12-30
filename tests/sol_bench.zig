@@ -388,6 +388,7 @@ const FnCuDeviceGet = *const fn (*CUdevice, i32) callconv(.c) CUresult;
 const FnCuDeviceGetName = *const fn ([*]u8, i32, CUdevice) callconv(.c) CUresult;
 const FnCuDeviceGetAttribute = *const fn (*i32, i32, CUdevice) callconv(.c) CUresult;
 const FnCuDevicePrimaryCtxRetain = *const fn (*CUcontext, CUdevice) callconv(.c) CUresult;
+const FnCuDevicePrimaryCtxRelease = *const fn (CUdevice) callconv(.c) CUresult;
 const FnCuCtxPushCurrent = *const fn (CUcontext) callconv(.c) CUresult;
 const FnCuCtxPopCurrent = *const fn (*CUcontext) callconv(.c) CUresult;
 const FnCuMemAlloc = *const fn (*CUdeviceptr, usize) callconv(.c) CUresult;
@@ -425,6 +426,7 @@ const CudaApi = struct {
     cuDeviceGetName: FnCuDeviceGetName,
     cuDeviceGetAttribute: FnCuDeviceGetAttribute,
     cuDevicePrimaryCtxRetain: FnCuDevicePrimaryCtxRetain,
+    cuDevicePrimaryCtxRelease: FnCuDevicePrimaryCtxRelease,
     cuCtxPushCurrent: FnCuCtxPushCurrent,
     cuCtxPopCurrent: FnCuCtxPopCurrent,
     cuMemAlloc: FnCuMemAlloc,
@@ -456,6 +458,8 @@ const CudaApi = struct {
             .cuDeviceGetName = loadSym(FnCuDeviceGetName, lib, "cuDeviceGetName") orelse return error.CudaDriverSymbolMissing,
             .cuDeviceGetAttribute = loadSym(FnCuDeviceGetAttribute, lib, "cuDeviceGetAttribute") orelse return error.CudaDriverSymbolMissing,
             .cuDevicePrimaryCtxRetain = loadSym(FnCuDevicePrimaryCtxRetain, lib, "cuDevicePrimaryCtxRetain") orelse return error.CudaDriverSymbolMissing,
+            .cuDevicePrimaryCtxRelease = loadSym(FnCuDevicePrimaryCtxRelease, lib, "cuDevicePrimaryCtxRelease_v2") orelse
+                loadSym(FnCuDevicePrimaryCtxRelease, lib, "cuDevicePrimaryCtxRelease") orelse return error.CudaDriverSymbolMissing,
             .cuCtxPushCurrent = loadSym(FnCuCtxPushCurrent, lib, "cuCtxPushCurrent_v2") orelse
                 loadSym(FnCuCtxPushCurrent, lib, "cuCtxPushCurrent") orelse return error.CudaDriverSymbolMissing,
             .cuCtxPopCurrent = loadSym(FnCuCtxPopCurrent, lib, "cuCtxPopCurrent_v2") orelse
@@ -800,8 +804,8 @@ fn measureCublasLtGemmTflops(
             return 0.0;
         }
         const one: f32 = 1.0;
-        _ = cuda.cuMemcpyHtoD(d_scale_a, &one, @sizeOf(f32));
-        _ = cuda.cuMemcpyHtoD(d_scale_b, &one, @sizeOf(f32));
+        if (cuda.cuMemcpyHtoD(d_scale_a, &one, @sizeOf(f32)) != CUDA_SUCCESS) return 0.0;
+        if (cuda.cuMemcpyHtoD(d_scale_b, &one, @sizeOf(f32)) != CUDA_SUCCESS) return 0.0;
     }
     defer if (d_scale_a != 0) {
         _ = cuda.cuMemFree(d_scale_a);
@@ -968,6 +972,7 @@ pub fn measureSol(
 
     var ctx: CUcontext = null;
     if (cuda.cuDevicePrimaryCtxRetain(&ctx, dev) != CUDA_SUCCESS) return error.CudaContextFailed;
+    defer _ = cuda.cuDevicePrimaryCtxRelease(dev);
     if (cuda.cuCtxPushCurrent(ctx) != CUDA_SUCCESS) return error.CudaContextFailed;
     defer {
         var popped: CUcontext = null;
