@@ -2271,14 +2271,20 @@ test "JSONL round-trip, Chrome trace parsing, and RGB plot rasterization" {
         },
     };
 
-    const jsonl_path = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/bench.jsonl", .{tmp.sub_path});
+    const tmp_root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(tmp_root);
+    const jsonl_path = try std.fs.path.join(gpa, &.{ tmp_root, "bench.jsonl" });
     defer gpa.free(jsonl_path);
     try writeBenchJsonlWithMeta(io, jsonl_path, .{ .timing_backend = "cupti+graph", .l2_mode = "cold" }, sol, &rows);
 
     const jsonl_bytes = try tmp.dir.readFileAlloc(io, "bench.jsonl", gpa, .unlimited);
     defer gpa.free(jsonl_bytes);
-    try std.testing.expect(std.mem.indexOf(u8, jsonl_bytes, "\"timing_backend\":\"cupti+graph\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, jsonl_bytes, "\"l2_mode\":\"cold\"") != null);
+    const first_line = std.mem.sliceTo(jsonl_bytes, '\n');
+    const parsed_meta = try std.json.parseFromSlice(std.json.Value, gpa, first_line, .{});
+    defer parsed_meta.deinit();
+    try std.testing.expectEqualStrings("run_meta", parsed_meta.value.object.get("kind").?.string);
+    try std.testing.expectEqualStrings("cupti+graph", parsed_meta.value.object.get("timing_backend").?.string);
+    try std.testing.expectEqualStrings("cold", parsed_meta.value.object.get("l2_mode").?.string);
 
     const loaded = try loadCompareJsonl(gpa, io, jsonl_path);
     defer freeBaselines(gpa, loaded);
@@ -2286,8 +2292,18 @@ test "JSONL round-trip, Chrome trace parsing, and RGB plot rasterization" {
     try std.testing.expectEqualStrings("qkv_m1024", loaded[0].case_id);
     try std.testing.expectApproxEqAbs(@as(f64, 180.0), loaded[0].median_us, 1e-3);
 
+    // Allocation failure injection on loadCompareJsonl guarantees leak-free cleanup.
+    const LoadCtx = struct { io: std.Io, path: []const u8 };
+    try std.testing.checkAllAllocationFailures(gpa, struct {
+        fn run(a: std.mem.Allocator, ctx: LoadCtx) !void {
+            const entries = try loadCompareJsonl(a, ctx.io, ctx.path);
+            defer freeBaselines(a, entries);
+            try std.testing.expectEqual(@as(usize, 2), entries.len);
+        }
+    }.run, .{LoadCtx{ .io = io, .path = jsonl_path }});
+
     // Chrome trace JSON parses cleanly with Kit.zig's chrome_trace.Parser
-    const trace_path = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/bench.trace.json", .{tmp.sub_path});
+    const trace_path = try std.fs.path.join(gpa, &.{ tmp_root, "bench.trace.json" });
     defer gpa.free(trace_path);
     try writeChromeTrace(gpa, io, trace_path, &rows);
     const trace_bytes = try tmp.dir.readFileAlloc(io, "bench.trace.json", gpa, .unlimited);

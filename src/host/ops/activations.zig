@@ -767,9 +767,13 @@ test "GLU selectors enforce architecture support across SM80-SM121" {
     }
     for ([_]u32{ 89, 90, 100, 103, 120, 121 }) |arch| {
         const dev = host.DeviceInfo.synthetic(arch, 132);
-        _ = try selection.selectGluQuantize(dev, .fp8_rowwise, .swiglu, 128, 2048, 2048, std.math.maxInt(u64));
-        _ = try selection.selectGluQuantize(dev, .fp8_rowwise, .geglu_tanh, 128, 8192, 8192, std.math.maxInt(u64));
-        _ = try selection.selectGluBwd(dev, .mxfp8_operands, .swiglu, 128, 2048);
+        const p1 = try selection.selectGluQuantize(dev, .fp8_rowwise, .swiglu, 128, 2048, 2048, std.math.maxInt(u64));
+        try std.testing.expectEqual(arch >= 90, p1.launch.pdl);
+        const p2 = try selection.selectGluQuantize(dev, .fp8_rowwise, .geglu_tanh, 128, 8192, 8192, std.math.maxInt(u64));
+        try std.testing.expectEqual(arch >= 90, p2.launch.pdl);
+        if (p2.second) |s| try std.testing.expectEqual(arch >= 90, s.launch.pdl);
+        const pb = try selection.selectGluBwd(dev, .mxfp8_operands, .swiglu, 128, 2048);
+        try std.testing.expectEqual(arch >= 90, pb.launch.pdl);
     }
 }
 

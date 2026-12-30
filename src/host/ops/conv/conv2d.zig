@@ -647,10 +647,13 @@ pub const conv2d_varlen = struct {
     }
 };
 
+comptime {
+    std.debug.assert(!conv2d_varlen.allocate_workspace);
+}
+
 test "conv2d_varlen layouts, zero workspace, 1x1 alignment fallback, and arch guard" {
     @setEvalBranchQuota(20_000);
     const tensor = host.HostLayoutEvaluator.TensorDescriptor.init;
-    try std.testing.expectEqual(false, conv2d_varlen.allocate_workspace);
 
     const dev89 = dt.DeviceInfo.synthetic(89, 142);
     const l_rows = try host.resolveHostOutputLayouts(conv2d_varlen, dev89, .{

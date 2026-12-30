@@ -309,11 +309,13 @@ pub const pixel_unshuffle_varlen = struct {
     }
 };
 
+comptime {
+    std.debug.assert(!pixel_shuffle_varlen.allocate_workspace);
+    std.debug.assert(!pixel_unshuffle_varlen.allocate_workspace);
+}
+
 test "pixel_shuffle_varlen and pixel_unshuffle_varlen layouts, validation, and kernel dispatch" {
     const tensor = host.HostLayoutEvaluator.TensorDescriptor.init;
-
-    try std.testing.expect(!pixel_shuffle_varlen.allocate_workspace);
-    try std.testing.expect(!pixel_unshuffle_varlen.allocate_workspace);
 
     const dev89 = dt.DeviceInfo.synthetic(89, 142);
     const shuf_out = try host.resolveHostOutputLayouts(pixel_shuffle_varlen, dev89, .{

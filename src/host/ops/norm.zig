@@ -1139,7 +1139,9 @@ test "packed normalization validation and arch guards" {
     }
     for ([_]u32{ 89, 90, 100, 103, 120, 121 }) |arch| {
         const fp8_dev = DeviceInfo.synthetic(arch, 132);
-        _ = try selection.selectRmsNorm(fp8_dev, opts_fp8_b128, 1024, 4096);
-        _ = try selection.selectQkRmsNormRope(fp8_dev, 128, 1024, 4096);
+        const rn = try selection.selectRmsNorm(fp8_dev, opts_fp8_b128, 1024, 4096);
+        try std.testing.expectEqual(arch >= 90, rn.launch.pdl);
+        const qk = try selection.selectQkRmsNormRope(fp8_dev, 128, 1024, 4096);
+        try std.testing.expectEqual(arch >= 90, qk.launch.pdl);
     }
 }

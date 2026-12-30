@@ -1133,6 +1133,8 @@ pub fn BindOp(comptime ns: [:0]const u8, comptime name: [:0]const u8, comptime O
             else => @compileError("unsupported arity in CShimWrapper"),
         };
 
+        pub const cShim = CShimWrapper.call;
+
         pub fn boxed(stack: [*]StableIValue, _: u64, _: u64) callconv(.c) void {
             var owned_tensors: [N]AtenTensorHandle = @splat(null);
             var c_vals: blk: {

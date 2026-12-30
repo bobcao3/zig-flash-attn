@@ -1219,7 +1219,7 @@ test "evaluateRoofline always evaluates % SoL against spec-sheet ceilings, ignor
         .spec_bf16_tflops = 364.2,
         .spec_fp8_tflops = 728.5,
         .spec_fp8_fast_accum_tflops = 728.5,
-        .spec_mxfp8_tflops = 728.5,
+        .spec_mxfp8_tflops = 1457.0,
         // Intentionally low microbenchmark readings must NOT inflate `% SoL`.
         .measured_read_bw_gbps = 500.0,
         .measured_write_bw_gbps = 450.0,
@@ -1244,6 +1244,16 @@ test "evaluateRoofline always evaluates % SoL against spec-sheet ceilings, ignor
     try std.testing.expectApproxEqRel(@as(f64, 56.59805908), big_gemm.pct_sol, 1e-4);
     try std.testing.expect(!big_gemm.suspect);
 
+    // MXFP8 GEMM uses distinct spec_mxfp8_tflops (1457.0 TF -> half the % SoL of 728.5 TF).
+    const big_mxfp8 = evaluateRoofline(sol, .{
+        .flop_count = 2 * 4096 * 12288 * 4096,
+        .read_bytes = 4096 * 4096 + 12288 * 4096,
+        .write_bytes = 4096 * 12288 * 2,
+        .compute_unit = .mxfp8_tensor_core,
+    }, 1000.0);
+    try std.testing.expectEqual(RooflineRegime.mxfp8_tc, big_mxfp8.regime);
+    try std.testing.expectApproxEqRel(@as(f64, 28.29902954), big_mxfp8.pct_sol, 1e-4);
+
     // Decode FP8 GEMM (m=4): read-bandwidth-bound against spec 960 GB/s
     const decode_gemm = evaluateRoofline(sol, .{
         .flop_count = 2 * 4 * 12288 * 4096,
@@ -1254,7 +1264,7 @@ test "evaluateRoofline always evaluates % SoL against spec-sheet ceilings, ignor
     try std.testing.expectEqual(RooflineRegime.read_bw, decode_gemm.regime);
     try std.testing.expect(decode_gemm.t_mem_us > decode_gemm.t_compute_us);
 
-    // Pure-write randn: write-bandwidth-bound against spec 960 GB/s
+    // Pure-write randn: 64 MiB = 67,108,864 B / 960 GB/s = 69.90506667 us -> 69.90506667% of 100 us.
     const randn_work = evaluateRoofline(sol, .{
         .flop_count = 0,
         .read_bytes = 0,
@@ -1262,8 +1272,7 @@ test "evaluateRoofline always evaluates % SoL against spec-sheet ceilings, ignor
         .compute_unit = .none,
     }, 100.0);
     try std.testing.expectEqual(RooflineRegime.write_bw, randn_work.regime);
-    const expected_write_pct = (64.0 * 1024.0 * 1024.0 / (960.0 * 1e9)) * 1e6 / 100.0 * 100.0;
-    try std.testing.expectApproxEqRel(expected_write_pct, randn_work.pct_sol, 1e-4);
+    try std.testing.expectApproxEqRel(@as(f64, 69.90506667), randn_work.pct_sol, 1e-4);
 
     // Balanced copy: copy-bandwidth-bound + suspect when faster than spec 960 GB/s
     const copy_fast = evaluateRoofline(sol, .{

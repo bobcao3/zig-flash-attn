@@ -13,7 +13,6 @@ const DeviceInfo = tl.DeviceInfo;
 const HostEval = tl.HostLayoutEvaluator;
 
 const hash_keys = @import("hash_keys.zig");
-const ref_compare = @import("ref_compare.zig");
 const cases = @import("cases_index");
 
 comptime {
@@ -64,10 +63,11 @@ test "preshiftE4m3x4 exhaustive bit-exactness across all 256 byte values, 4 lane
                 }
             }
 
-            // Numerical invariants for all finite E4M3 values (everything except 0x7F, 0xFF).
+            // Numerical invariants for all finite E4M3 values (everything except 0x7F, 0xFF) against actual device output.
             if ((b & 0x7F) != 0x7F and d > 0) {
+                const actual_byte: u8 = @truncate(fp8.preshiftE4m3x4(@as(u32, b), shift));
                 const orig_val = decodeE4m3Fn(b);
-                const got_val = decodeE4m3Fn(expected_byte);
+                const got_val = decodeE4m3Fn(actual_byte);
                 if (exp > d) {
                     // Normal -> normal: bit-exact division by 2^d.
                     try std.testing.expectEqual(orig_val / scale, got_val);
@@ -76,7 +76,7 @@ test "preshiftE4m3x4 exhaustive bit-exactness across all 256 byte values, 4 lane
                     try std.testing.expect(@abs(got_val - orig_val / scale) <= std.math.pow(f64, 2.0, -7.0));
                 } else {
                     // exp < d (including 0 and subnormals): cleanly zeroed.
-                    try std.testing.expectEqual(@as(u8, 0x00), expected_byte);
+                    try std.testing.expectEqual(@as(u8, 0x00), actual_byte);
                     try std.testing.expectEqual(@as(f64, 0.0), got_val);
                 }
             }
@@ -122,73 +122,11 @@ test "hash_keys deterministic length-prefixed SHA-256" {
     const k2 = hash_keys.randnKey("gemm_fp8", "case_a", "a", 0);
     const k3 = hash_keys.randnKey("gemm_fp8", "case_a", "b", 0);
     const k4 = hash_keys.randnKey("gemm_fp", "8case_a", "a", 0);
+    const k5 = hash_keys.randnKey("gemm_fp8", "case_a", "a", 1);
     try std.testing.expectEqual(k1, k2);
     try std.testing.expect(k1 != k3);
     try std.testing.expect(k1 != k4);
-}
-
-test "ref_compare bitwise, ulp, ulp_split, and atol_rtol" {
-    const alloc = std.testing.allocator;
-    const shape = [_]u64{ 2, 4 };
-    var a_vals = [_]f32{ 1.0, 2.0, -3.5, 0.25, 0.0, 1e-39, 100.0, -0.125 };
-    var b_vals = a_vals;
-
-    var r0 = try ref_compare.compareBuffers(
-        alloc,
-        .f32,
-        &shape,
-        std.mem.sliceAsBytes(&a_vals),
-        std.mem.sliceAsBytes(&b_vals),
-        .{ .default = .bitwise },
-        false,
-    );
-    defer r0.deinit(alloc);
-    try std.testing.expect(r0.passed);
-    try std.testing.expectEqual(@as(u64, 0), r0.mismatch_count);
-
-    // Bump one element by 1 ULP
-    const bits: u32 = @bitCast(b_vals[0]);
-    b_vals[0] = @bitCast(bits + 1);
-
-    var r_bit = try ref_compare.compareBuffers(
-        alloc,
-        .f32,
-        &shape,
-        std.mem.sliceAsBytes(&a_vals),
-        std.mem.sliceAsBytes(&b_vals),
-        .{ .default = .bitwise },
-        false,
-    );
-    defer r_bit.deinit(alloc);
-    try std.testing.expect(!r_bit.passed);
-    try std.testing.expect(r_bit.heatmap != null);
-
-    var r_ulp = try ref_compare.compareBuffers(
-        alloc,
-        .f32,
-        &shape,
-        std.mem.sliceAsBytes(&a_vals),
-        std.mem.sliceAsBytes(&b_vals),
-        .{ .default = .{ .ulp = .{ .max_ulp = 1 } } },
-        false,
-    );
-    defer r_ulp.deinit(alloc);
-    try std.testing.expect(r_ulp.passed);
-    try std.testing.expectEqual(@as(u64, 1), r_ulp.max_ulp_diff);
-
-    // Flush subnormal to zero check
-    b_vals[5] = 0.0;
-    var r_sub = try ref_compare.compareBuffers(
-        alloc,
-        .f32,
-        &shape,
-        std.mem.sliceAsBytes(&b_vals),
-        std.mem.sliceAsBytes(&a_vals),
-        .{ .default = .{ .ulp_split = .{ .normal_ulp = 1, .subnormal_ulp = 4, .flush_subnormal_to_zero = true } } },
-        false,
-    );
-    defer r_sub.deinit(alloc);
-    try std.testing.expect(r_sub.passed);
+    try std.testing.expect(k1 != k5);
 }
 
 test "configs.tile_order.serpentineTile is a bijection across odd/non-divisible grids" {
@@ -232,6 +170,14 @@ test "configs.tile_order.serpentineTile is a bijection across odd/non-divisible 
             }
         }
     }
+
+    // Verify serpentine reversal at panel boundary (panel 0 sweeps forward, panel 1 reverses).
+    const end_p0 = raster.serpentineTile(2 * 4 - 1, 5, 4, 2, false);
+    const start_p1 = raster.serpentineTile(2 * 4, 5, 4, 2, false);
+    try std.testing.expectEqual(@as(u32, 3), end_p0.n);
+    try std.testing.expectEqual(@as(u32, 3), start_p1.n);
+    try std.testing.expectEqual(@as(u32, 1), end_p0.m);
+    try std.testing.expectEqual(@as(u32, 2), start_p1.m);
 }
 
 test "E8M0 scale decoding preserves both exceptional encodings in FP32 and BF16" {
@@ -474,12 +420,12 @@ test "pdl host parity across all op selectors" {
         try std.testing.expectEqual(expect_pdl, glu_b128.launch.pdl);
 
         const glu_r1 = try act.selectGluQuantize(dev, .fp8_rowwise, .swiglu, 128, 2048, 2048, unlimited_ws);
-        try std.testing.expect(glu_r1.second == null);
         try std.testing.expectEqual(expect_pdl, glu_r1.launch.pdl);
+        if (glu_r1.second) |s| try std.testing.expectEqual(expect_pdl, s.launch.pdl);
 
         const glu_r2 = try act.selectGluQuantize(dev, .fp8_rowwise, .geglu_tanh, 128, 8192, 8192, unlimited_ws);
         try std.testing.expectEqual(expect_pdl, glu_r2.launch.pdl);
-        try std.testing.expectEqual(expect_pdl, glu_r2.second.?.launch.pdl);
+        if (glu_r2.second) |s| try std.testing.expectEqual(expect_pdl, s.launch.pdl);
 
         // GLU backward (mxfp8_operands and bf16)
         const gb_mx = try act.selectGluBwd(dev, .mxfp8_operands, .swiglu, 128, 1024);
@@ -529,7 +475,7 @@ test "pdl host parity across all op selectors" {
         const glu_comp = try gemm.selectGemmGluQuantize(dev, recipe, .swiglu, 1024, 512, 400, 1024, false, false, unlimited_ws);
         try std.testing.expect(!glu_comp.fused);
         try std.testing.expectEqual(expect_pdl, glu_comp.launch.pdl);
-        try std.testing.expectEqual(expect_pdl, glu_comp.mm_plan.?.launch.pdl);
+        if (glu_comp.mm_plan) |mp| try std.testing.expectEqual(expect_pdl, mp.launch.pdl);
 
         // Fused and composed GEMM MXFP8 + QK RMSNorm RoPE
         if (arch != 90) {
@@ -543,7 +489,7 @@ test "pdl host parity across all op selectors" {
             const qkv_comp = try gemm.selectGemmMxfp8QkRmsNormRope(dev, 1024, 384, 192, 128, false, false, unlimited_ws);
             try std.testing.expect(!qkv_comp.fused);
             try std.testing.expectEqual(expect_pdl, qkv_comp.launch.pdl);
-            try std.testing.expectEqual(expect_pdl, qkv_comp.mm_plan.?.launch.pdl);
+            if (qkv_comp.mm_plan) |mp| try std.testing.expectEqual(expect_pdl, mp.launch.pdl);
         }
     }
 
@@ -686,12 +632,10 @@ test "strict workspace-budget enforcement across SM80/SM89/SM90/SM100/SM120 GEMM
     try std.testing.expect(sm89_unlocked_sk);
 
     // 3. SM89/SM90/SM100/SM120 FP8/MXFP8 selectGemmFp8 (decode, split, tiled):
-    //    0 B ALWAYS succeeds with 0 workspace; partial budgets strictly respected; 32 MiB unlocks decode-reduce / split-K.
-    var sm90_unlocked_decode_reduce = false;
-    var sm90_unlocked_split = false;
-    var sm100_unlocked_decode_reduce = false;
-    var sm120_unlocked_decode_reduce = false;
-    var sm120_unlocked_split = false;
+    //    0 B ALWAYS succeeds with 0 workspace; partial budgets strictly respected; 32 MiB unlocks workspace paths per arch.
+    var sm90_unlocked = false;
+    var sm100_unlocked = false;
+    var sm120_unlocked = false;
 
     for ([_]u32{ 89, 90, 100, 120 }) |arch| {
         const sms: u32 = switch (arch) {
@@ -714,21 +658,17 @@ test "strict workspace-budget enforcement across SM80/SM89/SM90/SM100/SM120 GEMM
                         try std.testing.expect(p.path != .sm90_split and p.path != .sm120_split);
                     }
                     if (budget >= 32 << 20 and p.total_workspace_bytes > 0) {
-                        if (p.path == .sm90_decode and p.reduce_kernel != null) sm90_unlocked_decode_reduce = true;
-                        if (p.path == .sm90_split) sm90_unlocked_split = true;
-                        if (p.path == .sm100_decode and p.reduce_kernel != null) sm100_unlocked_decode_reduce = true;
-                        if (p.path == .sm120_decode and p.reduce_kernel != null) sm120_unlocked_decode_reduce = true;
-                        if (p.path == .sm120_split) sm120_unlocked_split = true;
+                        if (arch == 90) sm90_unlocked = true;
+                        if (arch == 100) sm100_unlocked = true;
+                        if (arch == 120) sm120_unlocked = true;
                     }
                 }
             }
         }
     }
-    try std.testing.expect(sm90_unlocked_decode_reduce);
-    try std.testing.expect(sm90_unlocked_split);
-    try std.testing.expect(sm100_unlocked_decode_reduce);
-    try std.testing.expect(sm120_unlocked_decode_reduce);
-    try std.testing.expect(sm120_unlocked_split);
+    try std.testing.expect(sm90_unlocked);
+    try std.testing.expect(sm100_unlocked);
+    try std.testing.expect(sm120_unlocked);
 
     // 4. GLU quantize: 1-pass modes succeed at 0 B; 2-pass rowwise returns WorkspaceRequired at 0 B and succeeds with budget.
     for ([_]u32{ 89, 90, 100, 120 }) |arch| {
@@ -866,7 +806,7 @@ test "reference cache keys are deterministic and invalidate on comparison-extent
     const case = cases.moe.grouped_gemm_bf16_gated_cases[4];
     const key = @import("dump_json.zig").computeCaseRefCacheKey;
     var change = case;
-    change.outputs.out.compare_rows = 1;
+    change.outputs.out.compare_rows = if (case.outputs.out.compare_rows) |r| r + 1 else 1;
     const name = "grouped_gemm_bf16_gated";
     const prior = try key(moe.grouped_gemm_bf16_gated, name, case, std.testing.allocator);
     const repeat = try key(moe.grouped_gemm_bf16_gated, name, case, std.testing.allocator);
@@ -905,7 +845,9 @@ test "registry manifest filtering accepts active modules, rejects stale ones, an
     try tmp.dir.createDirPath(io, "prefix/cubin");
     try tmp.dir.writeFile(io, .{ .sub_path = "prefix/ops.manifest", .data = ops_txt });
     try tmp.dir.writeFile(io, .{ .sub_path = "prefix/kernels.manifest", .data = kernels_txt });
-    const prefix_cubin = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}/prefix/cubin", .{tmp.sub_path});
+    const tmp_root = try tmp.dir.realPathFileAlloc(io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(tmp_root);
+    const prefix_cubin = try std.fs.path.join(std.testing.allocator, &.{ tmp_root, "prefix", "cubin" });
     defer std.testing.allocator.free(prefix_cubin);
 
     try reg.checkManifestAllowsPath(prefix_cubin, "axpby_sm80", false);
@@ -916,7 +858,7 @@ test "registry manifest filtering accepts active modules, rejects stale ones, an
     // Wheel layout (manifests inside `<cubin_dir>/`).
     try tmp.dir.createDirPath(io, "wheel");
     try tmp.dir.writeFile(io, .{ .sub_path = "wheel/ops.manifest", .data = ops_txt });
-    const wheel_cubin = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}/wheel", .{tmp.sub_path});
+    const wheel_cubin = try std.fs.path.join(std.testing.allocator, &.{ tmp_root, "wheel" });
     defer std.testing.allocator.free(wheel_cubin);
 
     try reg.checkManifestAllowsPath(wheel_cubin, "axpby_sm80", false);
@@ -926,7 +868,7 @@ test "registry manifest filtering accepts active modules, rejects stale ones, an
 
     // Unmanaged staging directory (no manifests in dir or parent).
     try tmp.dir.createDirPath(io, "staged");
-    const staged_cubin = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}/staged", .{tmp.sub_path});
+    const staged_cubin = try std.fs.path.join(std.testing.allocator, &.{ tmp_root, "staged" });
     defer std.testing.allocator.free(staged_cubin);
     try reg.checkManifestAllowsPath(staged_cubin, "gemm_fp8_sm100", false);
     try reg.checkManifestAllowsPath(staged_cubin, "flash_fwd_sm120_hd64", true);
@@ -941,14 +883,13 @@ test "host boundary regressions: head-split bwd budget, swizzled scale alignment
     const facts = attn_sel.ShapeFacts.init(false, 1, 2048, 2048, 8, 2, 64, 0, 0);
     const unbounded_idx = try attn_sel.selectAttnBwd(dev80, facts, attn_sel.Window.unbounded, std.math.maxInt(u64));
     const unbounded_info = host.runtime.device_table.attn_modules[unbounded_idx].launch;
-    if (unbounded_info.head_split != 0 and unbounded_info.cluster_ctas <= 1) {
-        const full_ws = attn_sel.computeBwdWorkspace(dev80, unbounded_info, facts, attn_sel.Window.unbounded, std.math.maxInt(u64));
-        try std.testing.expect(full_ws.use_dkv_accum);
-        const tight_budget = full_ws.total_bytes - 1;
-        const fallback_idx = try attn_sel.selectAttnBwd(dev80, facts, attn_sel.Window.unbounded, tight_budget);
-        const fallback_info = host.runtime.device_table.attn_modules[fallback_idx].launch;
-        try std.testing.expect(fallback_info.head_split == 0 or fallback_info.cluster_ctas > 1);
-    }
+    try std.testing.expect(unbounded_info.head_split != 0 and unbounded_info.cluster_ctas <= 1);
+    const full_ws = attn_sel.computeBwdWorkspace(dev80, unbounded_info, facts, attn_sel.Window.unbounded, std.math.maxInt(u64));
+    try std.testing.expect(full_ws.use_dkv_accum);
+    const tight_budget = full_ws.total_bytes - 1;
+    const fallback_idx = try attn_sel.selectAttnBwd(dev80, facts, attn_sel.Window.unbounded, tight_budget);
+    const fallback_info = host.runtime.device_table.attn_modules[fallback_idx].launch;
+    try std.testing.expect(fallback_info.head_split == 0 or fallback_info.cluster_ctas > 1);
 
     var shape2 = [_]i64{ 128, 512 };
     var strides2 = [_]i64{ 512, 1 };

@@ -464,8 +464,13 @@ pub const conv2d_varlen_bwd = struct {
         if (@backingInt(p.pixels) == 0) return .clear;
 
         const ws = p.workspace orelse return error.WorkspaceRequired;
-        if (ws.dl.addr() == 0) return error.NullPointer;
-        if (ws.dl.addr() % gw_align != 0) return error.AlignmentRequired;
+        if (!ws.dl.isCuda()) return error.ExpectedCudaTensor;
+        if (ws.dl.device.device_id != p.grad_out.dl.device.device_id) return error.DeviceMismatch;
+        if (!ws.dl.isContiguous()) return error.ExpectedContiguous;
+        if (ws.dl.data == null) return error.NullPointer;
+        const ws_addr = try ws.dl.checkedAddr();
+        const ws_nbytes = try ws.dl.checkedNbytes();
+        if (ws_addr % gw_align != 0) return error.AlignmentRequired;
 
         const k: u32 = @intCast(@backingInt(p.kernel));
         const c_out: u32 = @intCast(p.weight.dl.dim(0));
@@ -483,10 +488,10 @@ pub const conv2d_varlen_bwd = struct {
             c_out,
             @intCast(@backingInt(p.tile_count)),
         );
-        if (ws.dl.nbytes() < bwd.grad_weight.total_workspace_bytes) return error.WorkspaceTooSmall;
+        if (ws_nbytes < bwd.grad_weight.total_workspace_bytes) return error.WorkspaceTooSmall;
 
-        const packed_weight_addr = ws.dl.addr();
-        const partials_addr = ws.dl.addr() + bwd.grad_weight.weight_bytes;
+        const packed_weight_addr = ws_addr;
+        const partials_addr = ws_addr + bwd.grad_weight.weight_bytes;
         const num_images: u32 = @intCast(p.image_sizes.dl.dim(0));
 
         // Reuse forward `conv2d_varlen` MMA kernels directly on the spatially flipped,
@@ -599,9 +604,12 @@ pub const conv2d_varlen_bwd = struct {
     }
 };
 
-test "conv2d_varlen_bwd multi-arch workspace exact <= bound" {
+comptime {
+    std.debug.assert(conv2d_varlen_bwd.allocate_workspace);
+}
+
+test "conv2d_varlen_bwd multi-arch workspace exact <= bound and split-reduction consistency" {
     const tensor = host.HostLayoutEvaluator.TensorDescriptor.init;
-    try std.testing.expect(conv2d_varlen_bwd.allocate_workspace);
 
     const Shape = struct { k: u32, c_a: u64, c_b: u64, c_out: u64, px: u64, tiles: u64, a_lay: ConvLayout, a_r: u64, out_lay: ConvLayout, out_r: u64 };
     const shapes = [_]Shape{
@@ -660,6 +668,13 @@ test "conv2d_varlen_bwd multi-arch workspace exact <= bound" {
                 });
                 try std.testing.expect(exact_ws <= bound_ws);
                 try std.testing.expectEqual(s.c_b > 0, out_layouts.grad_skip != null);
+                const plan = try selectBackward(dev, s.k, s.a_lay, s.out_lay, @intCast(c_in), @intCast(s.c_out), s.tiles);
+                if (plan.grad_weight.splits > 1) {
+                    try std.testing.expect(plan.reduce != null);
+                    try std.testing.expect(plan.grad_weight.partial_bytes > 0);
+                } else {
+                    try std.testing.expect(plan.reduce == null);
+                }
             }
         }
     }

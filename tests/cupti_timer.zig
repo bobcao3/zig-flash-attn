@@ -432,9 +432,24 @@ test "parseActivityRecord decodes independent CUPTI Kernel7..13 and Memset..5 by
     try std.testing.expect(!m.is_flush);
     try std.testing.expectEqual(@as(u32, 13), m.stream_id);
     try std.testing.expectEqual(@as(u64, 400), m.end_ns - m.start_ns);
+
+    // Non-concurrent CUPTI_ACTIVITY_KIND_KERNEL (kind = 3) also parses cleanly.
+    std.mem.writeInt(u32, kbuf[0..4], 3, .little);
+    std.mem.writeInt(u64, kbuf[16..24], 100, .little);
+    std.mem.writeInt(u64, kbuf[24..32], 350, .little);
+    std.mem.writeInt(usize, kbuf[104..][0..@sizeOf(usize)], @intFromPtr(op_name), .little);
+    const k3 = parseActivityRecord(&kbuf).?;
+    try std.testing.expect(k3.is_kernel and !k3.is_flush);
+    try std.testing.expectEqual(@as(u64, 250), k3.end_ns - k3.start_ns);
+
+    // Truncated record buffers (< 4 bytes, < kernel_min_bytes, < memset_min_bytes) return null cleanly.
+    try std.testing.expectEqual(@as(?ActivitySample, null), parseActivityRecord(kbuf[0..0]));
+    try std.testing.expectEqual(@as(?ActivitySample, null), parseActivityRecord(kbuf[0..3]));
+    try std.testing.expectEqual(@as(?ActivitySample, null), parseActivityRecord(kbuf[0 .. kernel_min_bytes - 1]));
+    try std.testing.expectEqual(@as(?ActivitySample, null), parseActivityRecord(mbuf[0 .. memset_min_bytes - 1]));
 }
 
-test "summarizeTrialRecords excludes flush and separates span from kernel sum" {
+test "summarizeTrialRecords excludes flush, separates span from kernel sum, and chooseWarmReplayCount handles degenerate inputs" {
     const samples = [_]ActivitySample{
         .{ .start_ns = 0, .end_ns = 260_000, .stream_id = 13, .is_kernel = true, .is_flush = true },
         .{ .start_ns = 261_000, .end_ns = 262_000, .stream_id = 13, .is_kernel = false, .is_flush = false },
@@ -452,4 +467,25 @@ test "summarizeTrialRecords excludes flush and separates span from kernel sum" {
     const empty = summarizeTrialRecords(flush_only, 2);
     try std.testing.expectEqual(@as(u32, 0), empty.record_count);
     try std.testing.expectEqual(@as(usize, 2), empty.dropped);
+
+    for ([_]f64{ 0.0, -5.0, std.math.nan(f64), std.math.inf(f64), 0.1, 500.0 }) |probe| {
+        const c = chooseWarmReplayCount(probe);
+        try std.testing.expect(c >= 1 and c <= 64);
+    }
+}
+
+fn fuzzParseActivityRecord(_: void, smith: *std.testing.Smith) !void {
+    var buf: [256]u8 align(8) = undefined;
+    const len = smith.slice(&buf);
+    // Clear the external C string pointer field before fuzzing so arbitrary fuzz bytes are never dereferenced.
+    if (len >= kernel_off_name + @sizeOf(usize)) {
+        @memset(buf[kernel_off_name .. kernel_off_name + @sizeOf(usize)], 0);
+    }
+    if (parseActivityRecord(buf[0..len])) |sample| {
+        try std.testing.expect(sample.end_ns >= sample.start_ns);
+    }
+}
+
+test "fuzz parseActivityRecord bounded binary decoding" {
+    try std.testing.fuzz({}, fuzzParseActivityRecord, .{});
 }

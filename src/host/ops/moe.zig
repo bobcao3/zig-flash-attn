@@ -885,9 +885,8 @@ test "router dynamic expert bounds, workspace and PDL" {
                     try std.testing.expectEqual(m + 128 * e, try maps.padded_order.numel());
                     try std.testing.expectEqual(m, try maps.gather_index.numel());
                     try std.testing.expectEqual(r != 0, maps.row_counts != null);
-                    try std.testing.expectEqual(m > 512, maps.workspace != null);
-                    if (maps.workspace) |w| try std.testing.expect((try w.nbytes()) > 0);
                     const plan = try sel.sortRouting(device, m, e, m + 128 * e, 128);
+                    try std.testing.expectEqual(plan.len > 1, maps.workspace != null);
                     for (plan.steps[0..plan.len]) |step| try std.testing.expectEqual(sm >= 90, step.launch.pdl);
                 }
             }
@@ -922,24 +921,45 @@ test "sort_routing.plan requires explicit workspace on large inputs even with no
     const p2s_dl = mk(0x60000, .i32, &map_shape);
     const cs_dl = mk(0x70000, .f32, &g_shape);
     const cnt_dl = mk(0x80000, .i32, &cnt_shape);
+    const base_params: sort_routing.Params = .{
+        .expert_ids = .{ .dl = &ids_dl },
+        .combine_weights = .{ .dl = &w_dl },
+        .bias_rows = null,
+        .num_experts = @fromBackingInt(8),
+        .pad_align = .align128,
+        .expert_start = -1,
+        .num_bias_rows = @fromBackingInt(0),
+        .padded_order = .{ .dl = &map_dl },
+        .padded_offsets = .{ .dl = &off_dl },
+        .gather_index = .{ .dl = &g_dl },
+        .padded_to_src = .{ .dl = &p2s_dl },
+        .combine_sorted = .{ .dl = &cs_dl },
+        .counts = .{ .dl = &cnt_dl },
+        .row_counts = null,
+        .workspace = null,
+    };
+    const dev89 = DeviceInfo.synthetic(89, 128);
     try std.testing.expectError(error.MissingOutput, sort_routing.plan(
-        .{ .dev = DeviceInfo.synthetic(89, 128), .workspace = .{ .ptr = 0x90000, .bytes = 32 * 1024 * 1024 } },
-        .{
-            .expert_ids = .{ .dl = &ids_dl },
-            .combine_weights = .{ .dl = &w_dl },
-            .bias_rows = null,
-            .num_experts = @fromBackingInt(8),
-            .pad_align = .align128,
-            .expert_start = -1,
-            .num_bias_rows = @fromBackingInt(0),
-            .padded_order = .{ .dl = &map_dl },
-            .padded_offsets = .{ .dl = &off_dl },
-            .gather_index = .{ .dl = &g_dl },
-            .padded_to_src = .{ .dl = &p2s_dl },
-            .combine_sorted = .{ .dl = &cs_dl },
-            .counts = .{ .dl = &cnt_dl },
-            .row_counts = null,
-            .workspace = null,
-        },
+        .{ .dev = dev89, .workspace = .{ .ptr = 0x90000, .bytes = 32 * 1024 * 1024 } },
+        base_params,
     ));
+    const req_ws = try (try host.resolveHostOutputLayouts(sort_routing, dev89, .{
+        .expert_ids = HostEval.TensorDescriptor.init(&.{ 128, 8 }, .i32),
+        .combine_weights = HostEval.TensorDescriptor.init(&.{ 128, 8 }, .f32),
+        .num_experts = 8,
+        .pad_align = .align128,
+        .expert_start = -1,
+        .num_bias_rows = 0,
+    })).workspace.?.nbytes();
+    var short_ws_shape = [_]i64{@intCast(req_ws - 1)};
+    const short_ws_dl = mk(0x90000, .u8, &short_ws_shape);
+    var short_params = base_params;
+    short_params.workspace = .{ .dl = &short_ws_dl };
+    try std.testing.expectError(error.WorkspaceTooSmall, sort_routing.plan(.{ .dev = dev89 }, short_params));
+    var ok_ws_shape = [_]i64{@intCast(req_ws)};
+    const ok_ws_dl = mk(0x90000, .u8, &ok_ws_shape);
+    var ok_params = base_params;
+    ok_params.workspace = .{ .dl = &ok_ws_dl };
+    try host.validateOutputBuffers(sort_routing, dev89, ok_params);
+    try std.testing.expect((try sort_routing.plan(.{ .dev = dev89, .workspace = .{ .ptr = 0x90000, .bytes = req_ws } }, ok_params)) != null);
 }

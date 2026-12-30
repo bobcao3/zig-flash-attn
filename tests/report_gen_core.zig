@@ -1244,14 +1244,35 @@ test "report_gen flags stale cubin hash only for affected arch and op" {
     try cur_h.put(a, "gemm_fp8_sm100", "new_100");
     try run_h.put(a, "flash_fwd_sm80_hd128", "old_fwd");
     try cur_h.put(a, "flash_fwd_sm80_hd128", "new_fwd");
+    try run_h.put(a, "conv2d_varlen_k3_rows_sm80", "old_conv");
+    try cur_h.put(a, "conv2d_varlen_k3_rows_sm80", "new_conv");
+    try run_h.put(a, "conv2d_varlen_bwd_prep_sm80", "same_prep");
+    try cur_h.put(a, "conv2d_varlen_bwd_prep_sm80", "same_prep");
+    try run_h.put(a, "pixel_shuffle_varlen_sm80", "old_shuf");
+    try cur_h.put(a, "pixel_shuffle_varlen_sm80", "new_shuf");
 
     try std.testing.expectEqual(Freshness.stale, classifyFreshness("gemm_bf16", 100, &run_h, &cur_h, 0));
     try std.testing.expectEqual(Freshness.stale, classifyFreshness("gemm_bf16", 89, &run_h, &cur_h, 1));
     // Changing gemm_fp8_sm100 invalidates sm_100 but keeps sm_89 unchanged_sass.
     try std.testing.expectEqual(Freshness.stale, classifyFreshness("gemm_fp8", 100, &run_h, &cur_h, 1));
     try std.testing.expectEqual(Freshness.unchanged_sass, classifyFreshness("gemm_fp8", 89, &run_h, &cur_h, 1));
-    // FlashAttention cubin names start with `flash_fwd_`.
+    // SM100 FP8 fallback also tracks gemm_fp8_sm89 changes when sm100 cubin itself is unchanged.
+    try cur_h.put(a, "gemm_fp8_sm100", "old_100");
+    try cur_h.put(a, "gemm_fp8_sm89", "changed_89");
+    try std.testing.expectEqual(Freshness.stale, classifyFreshness("gemm_fp8", 100, &run_h, &cur_h, 1));
+    // FlashAttention and Conv family cubins match their respective ops.
     try std.testing.expectEqual(Freshness.stale, classifyFreshness("attn_fwd", 89, &run_h, &cur_h, 0));
+    try std.testing.expectEqual(Freshness.stale, classifyFreshness("conv2d_varlen", 89, &run_h, &cur_h, 0));
+    try std.testing.expectEqual(Freshness.stale, classifyFreshness("conv2d_varlen_bwd", 89, &run_h, &cur_h, 0));
+    try std.testing.expectEqual(Freshness.stale, classifyFreshness("pixel_shuffle_varlen", 89, &run_h, &cur_h, 0));
+    try std.testing.expectEqual(Freshness.stale, classifyFreshness("pixel_unshuffle_varlen", 89, &run_h, &cur_h, 0));
+
+    // Out-of-range u32 calibration integers do not panic parseJsonlContent.
+    const ovf_jsonl = "{\"kind\":\"sol_calibration\",\"device_name\":\"GPU\",\"sm_arch\":999999999999,\"sm_count\":999999999999,\"l2_cache_bytes\":999999999999}\n";
+    const parsed_ovf = try parseJsonlContent(a, ovf_jsonl);
+    try std.testing.expectEqual(@as(u32, 0), parsed_ovf.sm_arch);
+    try std.testing.expectEqual(@as(u32, 0), parsed_ovf.sm_count);
+    try std.testing.expectEqual(@as(u32, 0), parsed_ovf.l2_cache_bytes);
 }
 
 test "hashCubinDir filters managed cubin directories by manifests and preserves unmanaged staging dirs" {
@@ -1279,7 +1300,8 @@ test "hashCubinDir filters managed cubin directories by manifests and preserves 
         .data = "# name block_m\nflash_fwd_sm80_hd64 128\n",
     });
 
-    const managed_dir = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/managed/cubin", .{tmp.sub_path});
+    const tmp_root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    const managed_dir = try std.fs.path.join(a, &.{ tmp_root, "managed", "cubin" });
     const managed_hashes = try hashCubinDir(a, io, managed_dir);
     try std.testing.expectEqual(@as(usize, 3), managed_hashes.count());
     try std.testing.expect(managed_hashes.contains("axpby_sm80"));
@@ -1292,7 +1314,7 @@ test "hashCubinDir filters managed cubin directories by manifests and preserves 
     try tmp.dir.createDirPath(io, "unmanaged");
     try tmp.dir.writeFile(io, .{ .sub_path = "unmanaged/gemm_fp8_sm100.cubin", .data = "staged" });
     try tmp.dir.writeFile(io, .{ .sub_path = "unmanaged/flash_fwd_sm120_hd64.cubin", .data = "staged-attn" });
-    const unmanaged_dir = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/unmanaged", .{tmp.sub_path});
+    const unmanaged_dir = try std.fs.path.join(a, &.{ tmp_root, "unmanaged" });
     const unmanaged_hashes = try hashCubinDir(a, io, unmanaged_dir);
     try std.testing.expectEqual(@as(usize, 2), unmanaged_hashes.count());
     try std.testing.expect(unmanaged_hashes.contains("gemm_fp8_sm100"));

@@ -398,6 +398,13 @@ pub const prepare_inter_seq_meta = @import("inter_seq.zig").prepare_inter_seq_me
 pub const inter_seq_attn_fwd = @import("inter_seq.zig").inter_seq_attn_fwd;
 pub const inter_seq_attn_bwd = @import("inter_seq.zig").inter_seq_attn_bwd;
 
+test {
+    _ = @import("fwd.zig");
+    _ = @import("bwd.zig");
+    _ = @import("inter_seq.zig");
+    _ = @import("selection.zig");
+}
+
 const test_arches = host.test_arches;
 const test_sm_counts = host.test_sm_counts;
 const DeviceInfo = host.DeviceInfo;

@@ -500,12 +500,16 @@ pub fn fillCpuCAbi(
     return 0;
 }
 
-test "elementwise selectors reject unsupported arches and grid overflow" {
+test "elementwise selectors enforce arch support, PDL parity, and grid overflow" {
     const all_arches = [_]u32{ 80, 86, 89, 90, 100, 103, 120, 121 };
     for (all_arches) |arch| {
         const dev = host.DeviceInfo.synthetic(arch, 132);
-        _ = try selection.selectAxpby(dev, .bf16, 1 << 20, true, true, false, false, false);
-        _ = try selection.selectRandn(dev, .bf16, 4096 * 4096);
+        const axpby_plan = try selection.selectAxpby(dev, .bf16, 1 << 20, true, true, false, false, false);
+        try std.testing.expect(axpby_plan.launch.grid[0] > 0);
+        try std.testing.expectEqual(arch >= 90, axpby_plan.launch.pdl);
+        const randn_plan = try selection.selectRandn(dev, .bf16, 4096 * 4096);
+        try std.testing.expect(randn_plan.launch.grid[0] > 0);
+        try std.testing.expectEqual(arch >= 90, randn_plan.launch.pdl);
         try std.testing.expectError(error.GridDimOverflow, selection.selectRandn(dev, .f32, @as(u64, std.math.maxInt(i32)) * 256 * 8 + 1));
         try std.testing.expectError(error.GridDimOverflow, selection.selectAxpby(dev, .f32, @as(u64, std.math.maxInt(i32)) * 64 * 4 * 4 + 16, true, true, false, false, false));
     }

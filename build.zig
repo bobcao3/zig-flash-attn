@@ -105,7 +105,12 @@ pub fn build(b: *std.Build) void {
     });
     const host_optimize_opt = b.option(std.lang.Optimize, "host-optimize", "Host library optimization mode");
     const host_optimize = host_optimize_opt orelse .fast;
-    const test_optimize = host_optimize_opt orelse .debug;
+    // Pure-CPU tests must always execute with runtime safety active so `std.debug.assert`
+    // is never silently stripped under `-Dhost-optimize=fast` / `.small`.
+    const test_optimize: std.lang.Optimize = switch (host_optimize_opt orelse .debug) {
+        .fast, .small => .safe,
+        else => |mode| mode,
+    };
 
     const attn_step = b.step("attn", "Build only the FlashAttention kernels");
     const ops_step = b.step("ops", "Build only the GEMM, norm, quantization, GLU, and elementwise kernels");
@@ -642,12 +647,25 @@ const HostArtifacts = struct {
 };
 
 fn hostRoot(b: *std.Build, configs: *std.Build.Module, layouts: LayoutMods) *std.Build.Module {
-    const runtime = b.createModule(.{ .root_source_file = b.path("src/host/runtime/internal.zig"), .link_libc = true });
+    const runtime = b.createModule(.{
+        .root_source_file = b.path("src/host/runtime/internal.zig"),
+        .target = configs.resolved_target,
+        .optimize = configs.optimize,
+        .link_libc = true,
+    });
     runtime.addImport("configs", configs);
     runtime.addImport("device_info", layouts.device_info);
     runtime.addImport("layout", layouts.layout);
-    const philox = b.createModule(.{ .root_source_file = b.path("src/kernels/elementwise/philox.zig") });
-    const host = b.createModule(.{ .root_source_file = b.path("src/host/runtime/framework.zig") });
+    const philox = b.createModule(.{
+        .root_source_file = b.path("src/kernels/elementwise/philox.zig"),
+        .target = configs.resolved_target,
+        .optimize = configs.optimize,
+    });
+    const host = b.createModule(.{
+        .root_source_file = b.path("src/host/runtime/framework.zig"),
+        .target = configs.resolved_target,
+        .optimize = configs.optimize,
+    });
     host.addImport("runtime", runtime);
     host.addImport("configs", configs);
     host.addImport("philox", philox);
@@ -655,13 +673,22 @@ fn hostRoot(b: *std.Build, configs: *std.Build.Module, layouts: LayoutMods) *std
     var index = std.Io.Writer.Allocating.init(b.allocator);
     var modules: std.StringHashMapUnmanaged(*std.Build.Module) = .empty;
     inline for (catalog.families) |f| {
-        const m = b.createModule(.{ .root_source_file = b.path(f.host_source) });
+        const m = b.createModule(.{
+            .root_source_file = b.path(f.host_source),
+            .target = configs.resolved_target,
+            .optimize = configs.optimize,
+            .link_libc = true,
+        });
         m.addImport("configs", configs);
         m.addImport("host", host);
         modules.put(b.allocator, f.name, m) catch @panic("OOM");
         index.writer.print("pub const {s} = @import(\"{s}\");\n", .{ f.name, f.name }) catch @panic("OOM");
     }
-    const ops_index = b.createModule(.{ .root_source_file = files.add("ops_index.zig", index.written()) });
+    const ops_index = b.createModule(.{
+        .root_source_file = files.add("ops_index.zig", index.written()),
+        .target = configs.resolved_target,
+        .optimize = configs.optimize,
+    });
     inline for (catalog.families) |f| {
         const m = modules.get(f.name).?;
         for (f.family_deps) |dep| m.addImport(dep, modules.get(dep).?);
@@ -886,24 +913,18 @@ fn buildTestHost(
         .optimize = test_optimize,
         .imports = &.{.{ .name = "configs", .module = configs_mod }},
     });
-    // Zig only discovers tests in the root module. Stage the same family
-    // sources under a test index while production keeps isolated module roots.
-    const test_files = b.addWriteFiles();
-    _ = test_files.addCopyDirectory(b.path("src/host/ops"), "ops", .{ .include_extensions = &.{".zig"} });
-    var index = std.Io.Writer.Allocating.init(b.allocator);
-    inline for (catalog.families) |family| {
-        index.writer.print("pub const {s} = @import(\"{s}\");\n", .{ family.name, family.host_source["src/host/".len..] }) catch @panic("OOM");
-    }
-    index.writer.writeAll("test { const ops_index=@This(); @import(\"std\").testing.refAllDecls(ops_index); }\n") catch @panic("OOM");
-    const tests = b.createModule(.{ .root_source_file = test_files.add("ops_index.zig", index.written()), .target = host_target, .optimize = test_optimize, .link_libc = true });
-    tests.addImport("host", meta_mod.import_table.get("framework").?);
-    tests.addImport("configs", configs_mod);
+    // Run each operator family's inline tests directly against its production module
+    // (preserving exact `family_deps` isolation and keeping single-family rebuilds incremental).
     const families = meta_mod.import_table.get("ops_index").?;
-    inline for (catalog.families) |family| tests.addImport(family.name, families.import_table.get(family.name).?);
-    const family_tests = b.addTest(.{ .name = "operator_tests", .root_module = tests });
-    const run_family_tests = b.addRunArtifact(family_tests);
-    if (force) run_family_tests.has_side_effects = true;
-    step.dependOn(&run_family_tests.step);
+    inline for (catalog.families) |family| {
+        const fam_test = b.addTest(.{
+            .name = family.name ++ "_tests",
+            .root_module = families.import_table.get(family.name).?,
+        });
+        const run_fam = b.addRunArtifact(fam_test);
+        if (force) run_fam.has_side_effects = true;
+        step.dependOn(&run_fam.step);
+    }
     const host_tests = b.addTest(.{
         .name = "host_tests",
         .root_module = b.createModule(.{
@@ -1471,14 +1492,15 @@ fn negativeTests(b: *std.Build, step: *std.Build.Step, target: std.Build.Resolve
             \\const cfg = @import("configs");
             \\const host = @import("host");
             \\const dm = cfg.device_module;
+            \\const WrongArgs = struct { bad: u64 };
             \\comptime {
             \\    @setEvalBranchQuota(4000000);
             \\    const ctx: host.Context = undefined;
-            \\    _ = ctx.launch(dm.slot(cfg.elementwise.axpby.Key(.bf16)), undefined, @as(cfg.kernel_abi.HostArgs(cfg.elementwise.Randn(f32)), undefined)) catch unreachable;
+            \\    _ = ctx.launch(dm.slot(cfg.elementwise.axpby.Key(.bf16)), undefined, @as(WrongArgs, undefined)) catch unreachable;
             \\}
             \\
             ,
-            .expected = "src/host/runtime/context.zig:/?/: note: parameter type declared here",
+            .expected = ", found 'invalid4.WrongArgs'",
         },
         .{
             .kind = .kernel_abi_only,

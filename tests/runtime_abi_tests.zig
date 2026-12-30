@@ -78,20 +78,26 @@ test "DLTensor arithmetic, contiguity, and OutputBuffer.validateDL cover all six
     const dl_neg_st = makeDL(0x10000, .bf16, &sh2, &neg_st, tl.kDLCUDA, 0, 0);
     try std.testing.expect(!dl_neg_st.isContiguous());
 
-    var huge_st_shape = [_]i64{ 2, std.math.maxInt(i64) / 2 };
-    var huge_st = [_]i64{ 1, 1 };
+    var huge_st_shape = [_]i64{ 3, std.math.maxInt(i64) / 2 };
+    var huge_st = [_]i64{ std.math.maxInt(i64) / 2, 1 };
     const dl_contig_ovf = makeDL(0x10000, .u8, &huge_st_shape, &huge_st, tl.kDLCUDA, 0, 0);
     try std.testing.expect(!dl_contig_ovf.isContiguous());
+
+    // Negative stride with zero dim must still be rejected by isContiguous().
+    var zero_neg_sh = [_]i64{ 0, 4 };
+    var zero_neg_st = [_]i64{ -1, 1 };
+    const dl_zero_neg_st = makeDL(0x10000, .u8, &zero_neg_sh, &zero_neg_st, tl.kDLCUDA, 0, 0);
+    try std.testing.expect(!dl_zero_neg_st.isContiguous());
 
     const dl_addr_ok = makeDL(0x10000, .f32, &sh2, null, tl.kDLCUDA, 0, 64);
     try std.testing.expectEqual(@as(u64, 0x10040), try dl_addr_ok.checkedAddr());
     const dl_addr_ovf = makeDL(0x10000, .f32, &sh2, null, tl.kDLCUDA, 0, std.math.maxInt(u64) - 0x100);
     try std.testing.expectError(error.AddressOverflow, dl_addr_ovf.checkedAddr());
 
-    // OutputBuffer.allocBytes checked overflow on custom strides.
-    var custom_ob = makeOutBuf(&.{ 1 << 34, 1 << 34 }, .f32, .row_major_strided, .output);
+    // OutputBuffer.allocBytes checked overflow specifically on custom strides (numel == 4 is tiny).
+    var custom_ob = makeOutBuf(&.{ 2, 2 }, .f32, .row_major_strided, .output);
     custom_ob.has_custom_strides = true;
-    custom_ob.strides[0] = 1 << 34;
+    custom_ob.strides[0] = std.math.maxInt(u64) / 2;
     custom_ob.strides[1] = 1;
     try std.testing.expectError(error.ShapeOverflow, custom_ob.allocBytes());
 
@@ -140,6 +146,16 @@ test "DLTensor arithmetic, contiguity, and OutputBuffer.validateDL cover all six
     try std.testing.expectError(error.ExpectedContiguous, ob_rms.validateDL(&dl_rms_bad_outer));
     const dl_rms_overlap = makeDL(0x20000, .bf16, &sh3, &st3_overlap, tl.kDLCUDA, 0, 0);
     try std.testing.expectError(error.InvalidStride, ob_rms.validateDL(&dl_rms_overlap));
+
+    // .row_major_strided across singleton middle axis: zero outer stride would alias writable rows.
+    const ob_rms_sing = makeOutBuf(&.{ 2, 1, 8 }, .bf16, .row_major_strided, .output);
+    var sh3_sing = [_]i64{ 2, 1, 8 };
+    var st3_sing_alias = [_]i64{ 0, 0, 1 };
+    var st3_sing_ok = [_]i64{ 16, 0, 1 };
+    const dl_rms_sing_alias = makeDL(0x20000, .bf16, &sh3_sing, &st3_sing_alias, tl.kDLCUDA, 0, 0);
+    try std.testing.expectError(error.InvalidStride, ob_rms_sing.validateDL(&dl_rms_sing_alias));
+    const dl_rms_sing_ok = makeDL(0x20000, .bf16, &sh3_sing, &st3_sing_ok, tl.kDLCUDA, 0, 0);
+    try ob_rms_sing.validateDL(&dl_rms_sing_ok);
 
     // 4. .col_major_2d: stride(0) == 1, stride(1) >= rows.
     const ob_col = makeOutBuf(&.{ 4, 8 }, .f32, .col_major_2d, .output);
@@ -206,6 +222,11 @@ test "DLTensor arithmetic, contiguity, and OutputBuffer.validateDL cover all six
     try std.testing.expectError(error.NullPointer, ob_ws.validateDL(&dl_ws_null));
     const dl_ws_ovf = makeDL(0x30000, .u8, &ws_sh_ok, null, tl.kDLCUDA, 0, std.math.maxInt(u64) - 8);
     try std.testing.expectError(error.AddressOverflow, ob_ws.validateDL(&dl_ws_ovf));
+    const dl_ws_span_ovf = makeDL(std.math.maxInt(u64) - 512, .u8, &ws_sh_ok, null, tl.kDLCUDA, 0, 0);
+    try std.testing.expectError(error.AddressOverflow, ob_ws.validateDL(&dl_ws_span_ovf));
+    var dl_ws_lanes = dl_ws_ok;
+    dl_ws_lanes.dtype.lanes = 2;
+    try std.testing.expectError(error.UnsupportedDtype, ob_ws.validateDL(&dl_ws_lanes));
     const ob_ws_zero = makeOutBuf(&.{0}, .u8, .byte_capacity_at_least, .workspace);
     const dl_ws_zero_null = makeDL(0, .u8, &ws_sh_small, null, tl.kDLCUDA, 0, 0);
     try ob_ws_zero.validateDL(&dl_ws_zero_null);
@@ -240,11 +261,26 @@ test "bind.tvmFfi and abiWorkCounts reject malformed arguments, trailing stream 
     try std.testing.expectEqual(@as(c_int, 0), RandnBind.abiWorkCounts(&valid_none_stream, 4, &work));
     try std.testing.expectEqual(@as(u64, @sizeOf(@TypeOf(cpu_buf))), work.write_bytes);
 
-    // Malformed trailing stream arg (int instead of opaque ptr or None) -> ExpectedStream.
+    // Malformed trailing stream arg (int instead of opaque ptr or None) -> ExpectedStream on both tvmFfi and abiWorkCounts.
     var bad_stream = valid_none_stream;
     bad_stream[4] = .{ .type_index = bind.kTVMFFIInt, .zero_padding = 0, .payload = .{ .v_int64 = 42 } };
     try std.testing.expectEqual(@as(c_int, -1), RandnBind.tvmFfi(null, &bad_stream, 5, &res));
     try std.testing.expectEqualStrings("ExpectedStream", std.mem.span(bind.lastError()));
+    const sentinel_work: tl.WorkCounts = .{ .flop_count = 777, .read_bytes = 888, .write_bytes = 999, .compute_unit = .fp8_tensor_core };
+    work = sentinel_work;
+    try std.testing.expectEqual(@as(c_int, -1), RandnBind.abiWorkCounts(&bad_stream, 5, &work));
+    try std.testing.expectEqualStrings("ExpectedStream", std.mem.span(bind.lastError()));
+    try std.testing.expectEqual(sentinel_work, work);
+
+    // Negative tensor ndim rejected before Op.workCounts and leaves out_work untouched.
+    var bad_ndim_dl = dl_cpu;
+    bad_ndim_dl.ndim = -1;
+    var bad_ndim_args = valid_none_stream;
+    bad_ndim_args[0].payload.v_ptr = &bad_ndim_dl;
+    work = sentinel_work;
+    try std.testing.expectEqual(@as(c_int, -1), RandnBind.abiWorkCounts(&bad_ndim_args, 4, &work));
+    try std.testing.expectEqualStrings("InvalidRank", std.mem.span(bind.lastError()));
+    try std.testing.expectEqual(sentinel_work, work);
 
     // Wrong arg counts (N - 1 and N + 2) -> InvalidArgCount.
     try std.testing.expectEqual(@as(c_int, -1), RandnBind.tvmFfi(null, &valid_none_stream, 3, &res));
@@ -312,7 +348,10 @@ test "bind.tvmFfi and abiWorkCounts reject malformed arguments, trailing stream 
     try std.testing.expectEqualStrings("ExpectedBool", std.mem.span(bind.lastError()));
 }
 
-test "bind.Abi.fillDL checks all seven AOTI getters, device tags, and boxed frees owned handles on failure" {
+test "bind.Abi.fillDL checks all seven AOTI getters, device tags, CShim borrowed semantics, and boxed ownership cleanup" {
+    const saved_abi = bind.Abi.snapshot();
+    defer bind.Abi.restore(saved_abi);
+
     const Mock = struct {
         var data_ptr: ?*anyopaque = null;
         var dim_val: i64 = 1;
@@ -323,13 +362,21 @@ test "bind.Abi.fillDL checks all seven AOTI getters, device tags, and boxed free
         var dev_idx_val: i32 = 0;
 
         var fail_getter: u8 = 0; // 1..7 for each getter, 8 for get_stream
+        var deleted_handles: [8]usize = @splat(0);
         var deleted_count: usize = 0;
+        var deleted_sivs: [4]usize = @splat(0);
+        var deleted_siv_count: usize = 0;
         var check_failures: usize = 0;
+        var deleted_at_check: usize = 0;
 
         fn reset() void {
             fail_getter = 0;
+            deleted_handles = @splat(0);
             deleted_count = 0;
+            deleted_sivs = @splat(0);
+            deleted_siv_count = 0;
             check_failures = 0;
+            deleted_at_check = 0;
         }
 
         fn getDataPtr(_: bind.AtenTensorHandle, out: *?*anyopaque) callconv(.c) bind.AOTITorchError {
@@ -372,17 +419,28 @@ test "bind.Abi.fillDL checks all seven AOTI getters, device tags, and boxed free
             out.* = null;
             return 0;
         }
-        fn delTensor(_: bind.AtenTensorHandle) callconv(.c) bind.AOTITorchError {
+        fn delTensor(h: bind.AtenTensorHandle) callconv(.c) bind.AOTITorchError {
+            if (deleted_count < deleted_handles.len) {
+                deleted_handles[deleted_count] = @intFromPtr(h);
+            }
             deleted_count += 1;
             return 0;
         }
-        fn delSiv(_: *bind.StableIValue) callconv(.c) bind.AOTITorchError {
+        fn delSiv(siv: *bind.StableIValue) callconv(.c) bind.AOTITorchError {
+            if (deleted_siv_count < deleted_sivs.len) {
+                deleted_sivs[deleted_siv_count] = @intFromPtr(siv);
+            }
+            deleted_siv_count += 1;
             return 0;
         }
         fn check(cond: bool, _: [*:0]const u8, _: [*:0]const u8, _: u32, _: [*:0]const u8) callconv(.c) void {
-            if (!cond) check_failures += 1;
+            if (!cond) {
+                deleted_at_check = deleted_count;
+                check_failures += 1;
+            }
         }
     };
+    defer Mock.data_ptr = null;
 
     bind.Abi.get_data_ptr = &Mock.getDataPtr;
     bind.Abi.get_dim = &Mock.getDim;
@@ -462,33 +520,72 @@ test "bind.Abi.fillDL checks all seven AOTI getters, device tags, and boxed free
         @bitCast(@as(f64, 1.0)), // std_dev
     };
 
-    // 1. CPU success: fills output, releases tensor handle once, zero check failures.
+    // 1. CPU success: fills output, releases exact handle 0x1000 once, zero check failures.
     Mock.reset();
     Mock.dev_type_val = bind.Abi.dev_cpu;
     RandnBind.boxed(&stack, 4, 0);
     try std.testing.expectEqual(@as(usize, 1), Mock.deleted_count);
+    try std.testing.expectEqual(@as(usize, 0x1000), Mock.deleted_handles[0]);
     try std.testing.expectEqual(@as(usize, 0), Mock.check_failures);
     for (cpu_buf) |v| {
         try std.testing.expect(std.math.isFinite(v));
         try std.testing.expect(v != canary);
     }
 
-    // 2. Getter failure: still releases owned tensor handle and calls Abi.check(false, ...).
+    // 2. Getter failure: releases owned handle BEFORE Abi.check fires.
     Mock.reset();
     Mock.fail_getter = 3;
     RandnBind.boxed(&stack, 4, 0);
     try std.testing.expectEqual(@as(usize, 1), Mock.deleted_count);
+    try std.testing.expectEqual(@as(usize, 1), Mock.deleted_at_check);
+    try std.testing.expectEqual(@as(usize, 0x1000), Mock.deleted_handles[0]);
     try std.testing.expectEqual(@as(usize, 1), Mock.check_failures);
     try std.testing.expectEqualStrings("AotiGetterFailed", std.mem.span(bind.lastError()));
 
-    // 3. CUDA get_stream failure: still releases owned tensor handle and reports AotiGetStreamFailed.
+    // 3. CUDA get_stream failure: releases owned handle BEFORE Abi.check fires.
     Mock.reset();
     Mock.dev_type_val = bind.Abi.dev_cuda;
     Mock.fail_getter = 8;
     RandnBind.boxed(&stack, 4, 0);
     try std.testing.expectEqual(@as(usize, 1), Mock.deleted_count);
+    try std.testing.expectEqual(@as(usize, 1), Mock.deleted_at_check);
     try std.testing.expectEqual(@as(usize, 1), Mock.check_failures);
     try std.testing.expectEqualStrings("AotiGetStreamFailed", std.mem.span(bind.lastError()));
+
+    // 4. Optional StableIValue tensor cleanup in boxed(): del_siv + del_tensor for all handles before Abi.check.
+    const QuantBind = bind.BindOp("zfa", "quantize_fp8", host.ops.quantize.quantize_fp8);
+    var opt_scale_siv: bind.StableIValue = 0x3000;
+    var q_stack = [_]bind.StableIValue{
+        0x1000, // x
+        0, // granularity
+        0, // scale_layout
+        @intFromPtr(&opt_scale_siv), // static_scale (?Tensor)
+        0x2000, // q_out
+        0, // scale_out (null)
+        0, // amax_scratch (null)
+    };
+    Mock.reset();
+    Mock.dev_type_val = bind.Abi.dev_cuda;
+    Mock.fail_getter = 8;
+    QuantBind.boxed(&q_stack, 7, 0);
+    try std.testing.expectEqual(@as(usize, 1), Mock.deleted_siv_count);
+    try std.testing.expectEqual(@intFromPtr(&opt_scale_siv), Mock.deleted_sivs[0]);
+    try std.testing.expectEqual(@as(usize, 3), Mock.deleted_count);
+    try std.testing.expectEqual(@as(usize, 3), Mock.deleted_at_check);
+    try std.testing.expectEqualSlices(usize, &.{ 0x1000, 0x3000, 0x2000 }, Mock.deleted_handles[0..3]);
+    try std.testing.expectEqual(@as(usize, 1), Mock.check_failures);
+
+    // 5. CShimWrapper uses borrowed handles (must NOT call del_tensor on success or failure).
+    Mock.reset();
+    Mock.dev_type_val = bind.Abi.dev_cpu;
+    cpu_buf = @splat(canary);
+    try std.testing.expectEqual(@as(bind.AOTITorchError, 0), RandnBind.cShim(@ptrFromInt(0x1000), 77, 3.5, 0.0, null));
+    try std.testing.expectEqual(@as(usize, 0), Mock.deleted_count);
+    for (cpu_buf) |v| try std.testing.expectEqual(@as(f32, 3.5), v);
+    Mock.fail_getter = 5;
+    try std.testing.expectEqual(@as(bind.AOTITorchError, 1), RandnBind.cShim(@ptrFromInt(0x1000), 77, 0.0, 1.0, null));
+    try std.testing.expectEqual(@as(usize, 0), Mock.deleted_count);
+    try std.testing.expectEqual(@as(usize, 1), Mock.check_failures);
 }
 
 test "bind.abiWorkspaceBytes matches host layouts and rejects truncated, trailing, and malformed flat args" {
@@ -590,9 +687,24 @@ test "workspace stream table saturation, slot reuse, clear idempotency, and vali
     try ws.setForStream(0, first_stream, 0x900000, 8192);
     try std.testing.expectEqual(@as(u64, 8192), ws.get(0, first_stream).bytes);
 
-    // 33rd distinct stream fails with WorkspaceStreamTableFull.
+    // 33rd distinct stream fails with WorkspaceStreamTableFull and preserves all 32 live slots.
     const extra_stream: ?*anyopaque = @ptrFromInt(0x99900);
     try std.testing.expectError(error.WorkspaceStreamTableFull, ws.setForStream(0, extra_stream, 0x800000, 4096));
+    for (0..ws.max_stream_slots) |i| {
+        const s: ?*anyopaque = @ptrFromInt(0x10000 + i * 0x100);
+        const got = ws.get(0, s);
+        if (i == 0) {
+            try std.testing.expectEqual(@as(u64, 0x900000), got.ptr);
+            try std.testing.expectEqual(@as(u64, 8192), got.bytes);
+        } else {
+            try std.testing.expectEqual(@as(u64, 0x200000 + @as(u64, @intCast(i)) * 0x1000), got.ptr);
+            try std.testing.expectEqual(@as(u64, 4096 + @as(u64, @intCast(i)) * 16), got.bytes);
+        }
+    }
+
+    // Address-wrapping workspace slice [maxInt(u64)-15, 32] rejected with AddressOverflow.
+    try std.testing.expectError(error.AddressOverflow, ws.set(0, std.math.maxInt(u64) - 15, 32));
+    try std.testing.expectEqual(@as(u64, 1024), ws.get(0, null).bytes);
 
     // Clearing one stream frees a slot and double-clear is idempotent.
     const mid_stream: ?*anyopaque = @ptrFromInt(0x10000 + 15 * 0x100);
@@ -659,6 +771,8 @@ test "elementwise.fillCpuCAbi enforces C ABI return codes and fills all five dty
     try std.testing.expectEqual(@as(c_int, -2), ew.fillCpuCAbi(&out_buf, tl.kDLFloat, 32, 2, &neg_sh, 1, 0.0, 1.0));
     var ovf_sh = [_]i64{ std.math.maxInt(i64) / 2, 8 };
     try std.testing.expectEqual(@as(c_int, -2), ew.fillCpuCAbi(&out_buf, tl.kDLFloat, 32, 2, &ovf_sh, 1, 0.0, 1.0));
+    var wrap_sh = [_]i64{8};
+    try std.testing.expectEqual(@as(c_int, -2), ew.fillCpuCAbi(@ptrFromInt(std.math.maxInt(usize) - 8), tl.kDLFloat, 32, 1, &wrap_sh, 1, 0.0, 1.0));
 
     // -3: null output buffer for non-empty shape.
     try std.testing.expectEqual(@as(c_int, -3), ew.fillCpuCAbi(null, tl.kDLFloat, 32, 2, &sh, 1, 0.0, 1.0));
@@ -670,25 +784,37 @@ test "elementwise.fillCpuCAbi enforces C ABI return codes and fills all five dty
     try std.testing.expectEqual(@as(c_int, 0), ew.fillCpuCAbi(&scalar, tl.kDLFloat, 32, 0, null, 7, 0.0, 1.0));
     try std.testing.expect(std.math.isFinite(scalar) and scalar != -999.25);
 
-    // All 5 supported dtypes overwrite canary deterministically and depend on key.
-    const dtypes = [_]struct { code: u8, bits: u8, elem_bytes: usize }{
-        .{ .code = tl.kDLFloat, .bits = 32, .elem_bytes = 4 },
-        .{ .code = tl.kDLBfloat, .bits = 16, .elem_bytes = 2 },
-        .{ .code = tl.kDLFloat, .bits = 16, .elem_bytes = 2 },
-        .{ .code = tl.kDLFloat8_e4m3fn, .bits = 8, .elem_bytes = 1 },
-        .{ .code = tl.kDLFloat8_e5m2, .bits = 8, .elem_bytes = 1 },
+    // CPU randn rejects overflowing byte_offset cleanly.
+    var ovf_cpu_dl = makeDL(@intFromPtr(&out_buf), .f32, &wrap_sh, null, tl.kDLCPU, 0, std.math.maxInt(u64) - 8);
+    try std.testing.expectError(error.AddressOverflow, ew.randn.runCpu(.{ .out = .{ .dl = &ovf_cpu_dl }, .key = 1, .mean = 0.0, .std_dev = 1.0 }));
+
+    // All 5 supported dtypes: exact value with std_dev=0, non-quad tail (5 elems), and determinism/key-sensitivity.
+    const dtypes = [_]struct { code: u8, bits: u8, elem_bytes: usize, expected_3_5: [4]u8 }{
+        .{ .code = tl.kDLFloat, .bits = 32, .elem_bytes = 4, .expected_3_5 = std.mem.toBytes(@as(f32, 3.5)) },
+        .{ .code = tl.kDLBfloat, .bits = 16, .elem_bytes = 2, .expected_3_5 = .{ 0x60, 0x40, 0, 0 } },
+        .{ .code = tl.kDLFloat, .bits = 16, .elem_bytes = 2, .expected_3_5 = .{ 0x00, 0x43, 0, 0 } },
+        .{ .code = tl.kDLFloat8_e4m3fn, .bits = 8, .elem_bytes = 1, .expected_3_5 = .{ 0x46, 0, 0, 0 } },
+        .{ .code = tl.kDLFloat8_e5m2, .bits = 8, .elem_bytes = 1, .expected_3_5 = .{ 0x43, 0, 0, 0 } },
     };
+    var tail_sh = [_]i64{5};
     for (dtypes) |dt_spec| {
-        const nbytes = 8 * dt_spec.elem_bytes;
+        const nbytes = 5 * dt_spec.elem_bytes;
+        var exact_buf: [32]u8 = @splat(0xA5);
+        try std.testing.expectEqual(@as(c_int, 0), ew.fillCpuCAbi(&exact_buf, dt_spec.code, dt_spec.bits, 1, &tail_sh, 42, 3.5, 0.0));
+        for (0..5) |idx| {
+            const off = idx * dt_spec.elem_bytes;
+            try std.testing.expectEqualSlices(u8, dt_spec.expected_3_5[0..dt_spec.elem_bytes], exact_buf[off .. off + dt_spec.elem_bytes]);
+        }
+        for (exact_buf[nbytes..]) |b| try std.testing.expectEqual(@as(u8, 0xA5), b);
+
         var buf1: [32]u8 = @splat(0xA5);
         var buf2: [32]u8 = @splat(0x5A);
         var buf3: [32]u8 = @splat(0xA5);
-        try std.testing.expectEqual(@as(c_int, 0), ew.fillCpuCAbi(&buf1, dt_spec.code, dt_spec.bits, 2, &sh, 42, 0.0, 1.0));
-        try std.testing.expectEqual(@as(c_int, 0), ew.fillCpuCAbi(&buf2, dt_spec.code, dt_spec.bits, 2, &sh, 42, 0.0, 1.0));
-        try std.testing.expectEqual(@as(c_int, 0), ew.fillCpuCAbi(&buf3, dt_spec.code, dt_spec.bits, 2, &sh, 43, 0.0, 1.0));
+        try std.testing.expectEqual(@as(c_int, 0), ew.fillCpuCAbi(&buf1, dt_spec.code, dt_spec.bits, 1, &tail_sh, 42, 0.0, 1.0));
+        try std.testing.expectEqual(@as(c_int, 0), ew.fillCpuCAbi(&buf2, dt_spec.code, dt_spec.bits, 1, &tail_sh, 42, 0.0, 1.0));
+        try std.testing.expectEqual(@as(c_int, 0), ew.fillCpuCAbi(&buf3, dt_spec.code, dt_spec.bits, 1, &tail_sh, 43, 0.0, 1.0));
         try std.testing.expectEqualSlices(u8, buf1[0..nbytes], buf2[0..nbytes]);
         try std.testing.expect(!std.mem.eql(u8, buf1[0..nbytes], buf3[0..nbytes]));
-        // Untouched tail bytes remain canary.
         for (buf1[nbytes..]) |b| try std.testing.expectEqual(@as(u8, 0xA5), b);
     }
 }
@@ -697,22 +823,32 @@ test "ref_compare edge values, cache fast path, malformed metadata, and allocati
     const gpa = std.testing.allocator;
     const io = std.testing.io;
 
-    // 1. atol_rtol exact boundary & max_outlier_fraction.
+    // 1. atol_rtol exact binary float boundary (1.0 + 0.125 = 1.125 vs +1 ULP) & max_outlier_fraction.
     const shape10 = [_]u64{ 2, 5 };
     var ref10 = [_]f32{ 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0 };
     var got10 = ref10;
-    got10[0] = 1.0 + 0.01 + 0.001 * 1.0; // within atol=0.01, rtol=0.001
-    got10[7] = 8.0 + 0.5; // 1 outlier out of 10 (fraction = 0.10)
+    got10[0] = 1.125; // exact binary float: |1.125 - 1.0| == 0.125 == 0.0625 + 0.0625 * 1.0
+    got10[7] = 9.0; // 1 outlier out of 10 (|9.0 - 8.0| = 1.0 > 0.0625 + 0.0625 * 8.0 = 0.5625)
     {
         var r_pass = try ref_compare.compareBuffers(gpa, .f32, &shape10, std.mem.sliceAsBytes(&got10), std.mem.sliceAsBytes(&ref10), .{
-            .default = .{ .atol_rtol = .{ .atol = 0.0101, .rtol = 0.001, .max_outlier_fraction = 0.10 } },
+            .default = .{ .atol_rtol = .{ .atol = 0.0625, .rtol = 0.0625, .max_outlier_fraction = 0.10 } },
         }, false);
         defer r_pass.deinit(gpa);
         try std.testing.expect(r_pass.passed);
         try std.testing.expectEqual(@as(u64, 1), r_pass.mismatch_count);
 
+        var got_plus_1ulp = got10;
+        got_plus_1ulp[0] = @bitCast(@as(u32, @bitCast(got10[0])) + 1);
+        var r_boundary_fail = try ref_compare.compareBuffers(gpa, .f32, &shape10, std.mem.sliceAsBytes(&got_plus_1ulp), std.mem.sliceAsBytes(&ref10), .{
+            .default = .{ .atol_rtol = .{ .atol = 0.0625, .rtol = 0.0625, .max_outlier_fraction = 0.10 } },
+        }, false);
+        defer r_boundary_fail.deinit(gpa);
+        try std.testing.expect(!r_boundary_fail.passed);
+        try std.testing.expectEqual(@as(u64, 2), r_boundary_fail.mismatch_count);
+        try std.testing.expectEqual(@as(?u64, 0), r_boundary_fail.first_bad_index);
+
         var r_fail = try ref_compare.compareBuffers(gpa, .f32, &shape10, std.mem.sliceAsBytes(&got10), std.mem.sliceAsBytes(&ref10), .{
-            .default = .{ .atol_rtol = .{ .atol = 0.0101, .rtol = 0.001, .max_outlier_fraction = 0.05 } },
+            .default = .{ .atol_rtol = .{ .atol = 0.0625, .rtol = 0.0625, .max_outlier_fraction = 0.05 } },
         }, false);
         defer r_fail.deinit(gpa);
         try std.testing.expect(!r_fail.passed);
@@ -721,6 +857,22 @@ test "ref_compare edge values, cache fast path, malformed metadata, and allocati
         try std.testing.expectEqual(@as(u64, 2), r_fail.first_bad_coords[1]);
         try std.testing.expect(r_fail.heatmap != null);
         try std.testing.expect(r_fail.heatmap.?.max_val > 0.4);
+    }
+
+    // 1b. ulp_split normal vs subnormal + flush-subnormal-to-zero.
+    {
+        const sub_ref = [_]f32{ 1.0, 1e-39 };
+        const sub_got = [_]f32{ @bitCast(@as(u32, @bitCast(@as(f32, 1.0))) + 1), 0.0 };
+        var r_sub = try ref_compare.compareBuffers(gpa, .f32, &.{2}, std.mem.sliceAsBytes(&sub_got), std.mem.sliceAsBytes(&sub_ref), .{
+            .default = .{ .ulp_split = .{ .normal_ulp = 1, .subnormal_ulp = 4, .flush_subnormal_to_zero = true } },
+        }, false);
+        defer r_sub.deinit(gpa);
+        try std.testing.expect(r_sub.passed);
+        var r_sub_no_ftz = try ref_compare.compareBuffers(gpa, .f32, &.{2}, std.mem.sliceAsBytes(&sub_got), std.mem.sliceAsBytes(&sub_ref), .{
+            .default = .{ .ulp_split = .{ .normal_ulp = 1, .subnormal_ulp = 4, .flush_subnormal_to_zero = false } },
+        }, false);
+        defer r_sub_no_ftz.deinit(gpa);
+        try std.testing.expect(!r_sub_no_ftz.passed);
     }
 
     // 2. NaN, Inf, and signed zero semantics with require_finite true vs false.
@@ -805,57 +957,73 @@ test "ref_compare edge values, cache fast path, malformed metadata, and allocati
     try std.testing.expect(r_empty.passed);
 
     const wrong_shape = [_]u64{ 3, 4 };
+    const rank9_shape = [_]u64{ 1, 1, 1, 1, 1, 1, 1, 1, 2 };
     try std.testing.expectError(error.BufferSizeMismatch, ref_compare.compareBuffers(gpa, .f32, &wrong_shape, std.mem.sliceAsBytes(&fin_pair), std.mem.sliceAsBytes(&fin_pair), .{ .default = .bitwise }, false));
     try std.testing.expectError(error.BufferSizeMismatch, ref_compare.compareBuffers(gpa, .f32, &shape2, &.{ 1, 2, 3 }, &.{ 1, 2, 3 }, .{ .default = .bitwise }, false));
+    try std.testing.expectError(error.InvalidRank, ref_compare.compareBuffers(gpa, .f32, &rank9_shape, std.mem.sliceAsBytes(&fin_pair), std.mem.sliceAsBytes(&fin_pair), .{ .default = .bitwise }, false));
+    try std.testing.expectError(error.BufferSizeMismatch, ref_compare.buildHeatmap(gpa, .f32, std.mem.sliceAsBytes(&fin_pair), std.mem.sliceAsBytes(&fin_pair), &empty_shape));
 
-    // 4. compareAgainstCache & readRefFieldMeta with tmpDir: bitwise hash-only fast path, .bin fallback, malformed JSON.
+    // 4. compareAgainstCache & readRefFieldMeta with tmpDir: bitwise hash-only fast path, .bin integrity, malformed JSON.
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const cache_dir = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    const cache_dir = try tmp.dir.realPathFileAlloc(io, ".", gpa);
     defer gpa.free(cache_dir);
 
     const ref_bytes = std.mem.sliceAsBytes(&ref10);
     const sha_hex = hash_keys.sha256Hex(ref_bytes);
-    const nan_sha = hash_keys.sha256Hex(std.mem.sliceAsBytes(&nan_pair));
+    const two_nan = [_]f32{ std.math.nan(f32), std.math.inf(f32) };
+    const nan_sha = hash_keys.sha256Hex(std.mem.sliceAsBytes(&two_nan));
+    const non_hex_sha = "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz";
     const meta_json = try std.fmt.allocPrint(gpa,
         \\{{"outputs":{{
         \\  "out_hash_only":{{"sha256":"{s}","nbytes":{d},"element_type":"f32","has_bin":false}},
         \\  "out_with_bin":{{"sha256":"{s}","nbytes":{d},"element_type":"f32","has_bin":true}},
+        \\  "out_corrupt_bin":{{"sha256":"{s}","nbytes":{d},"element_type":"f32","has_bin":true}},
         \\  "out_nan":{{"sha256":"{s}","nbytes":{d},"element_type":"f32","has_bin":false}},
         \\  "bad_nbytes":{{"sha256":"{s}","nbytes":-4,"element_type":"f32"}},
         \\  "bad_sha":{{"sha256":"short","nbytes":4,"element_type":"f32"}},
+        \\  "bad_sha_hex":{{"sha256":"{s}","nbytes":4,"element_type":"f32"}},
         \\  "bad_type":{{"sha256":123,"nbytes":4,"element_type":"f32"}},
         \\  "bad_has_bin":{{"sha256":"{s}","nbytes":4,"element_type":"f32","has_bin":"yes"}}
         \\}}}}
-    , .{ sha_hex, ref_bytes.len, sha_hex, ref_bytes.len, nan_sha, 8, sha_hex, sha_hex });
+    , .{ sha_hex, ref_bytes.len, sha_hex, ref_bytes.len, sha_hex, ref_bytes.len, nan_sha, 8, sha_hex, non_hex_sha, sha_hex });
     defer gpa.free(meta_json);
     try tmp.dir.writeFile(io, .{ .sub_path = "meta.json", .data = meta_json });
     try tmp.dir.writeFile(io, .{ .sub_path = "out_with_bin.bin", .data = ref_bytes });
+    try tmp.dir.writeFile(io, .{ .sub_path = "out_corrupt_bin.bin", .data = std.mem.sliceAsBytes(&got10) });
 
     // Bitwise SHA-256 fast path succeeds without any .bin file on disk.
     var c_fast = try ref_compare.compareAgainstCache(gpa, io, cache_dir, "out_hash_only", .f32, &shape10, ref_bytes, .{ .default = .bitwise }, false);
     defer c_fast.deinit(gpa);
     try std.testing.expect(c_fast.passed);
 
-    // Bitwise SHA-256 fast path still rejects NaN when require_finite = true.
-    var c_nan = try ref_compare.compareAgainstCache(gpa, io, cache_dir, "out_nan", .f32, &shape2, std.mem.sliceAsBytes(&nan_pair), .{ .default = .bitwise, .require_finite = true }, false);
+    // Bitwise SHA-256 fast path counts ALL non-finite elements (parity with compareBuffers).
+    var c_nan = try ref_compare.compareAgainstCache(gpa, io, cache_dir, "out_nan", .f32, &shape2, std.mem.sliceAsBytes(&two_nan), .{ .default = .bitwise, .require_finite = true }, false);
     defer c_nan.deinit(gpa);
     try std.testing.expect(!c_nan.passed);
+    try std.testing.expectEqual(@as(u64, 2), c_nan.non_finite_count);
+    try std.testing.expectEqual(@as(u64, 2), c_nan.mismatch_count);
 
-    // Hash mismatch with has_bin = false reports hash_only_mismatch without failing on missing .bin.
+    // Hash mismatch with has_bin = false reports hash_only_mismatch with first_bad_index == null.
     var c_hash_miss = try ref_compare.compareAgainstCache(gpa, io, cache_dir, "out_hash_only", .f32, &shape10, std.mem.sliceAsBytes(&got10), .{ .default = .bitwise }, false);
     defer c_hash_miss.deinit(gpa);
     try std.testing.expect(!c_hash_miss.passed);
     try std.testing.expect(c_hash_miss.hash_only_mismatch);
+    try std.testing.expectEqual(@as(?u64, null), c_hash_miss.first_bad_index);
 
-    // Mismatched dtype or shape rejected cleanly.
+    // Corrupt .bin whose digest disagrees with meta.json is rejected with CorruptRefCache.
+    try std.testing.expectError(error.CorruptRefCache, ref_compare.compareAgainstCache(gpa, io, cache_dir, "out_corrupt_bin", .f32, &shape10, std.mem.sliceAsBytes(&got10), .{ .default = .bitwise }, false));
+
+    // Mismatched dtype, shape, or >max_ndim rank rejected cleanly.
     try std.testing.expectError(error.InvalidRefMeta, ref_compare.compareAgainstCache(gpa, io, cache_dir, "out_hash_only", .bf16, &shape10, ref_bytes, .{ .default = .bitwise }, false));
     try std.testing.expectError(error.BufferSizeMismatch, ref_compare.compareAgainstCache(gpa, io, cache_dir, "out_hash_only", .f32, &wrong_shape, ref_bytes, .{ .default = .bitwise }, false));
+    try std.testing.expectError(error.InvalidRank, ref_compare.compareAgainstCache(gpa, io, cache_dir, "out_nan", .f32, &rank9_shape, std.mem.sliceAsBytes(&two_nan), .{ .default = .bitwise }, false));
 
     // Malformed metadata fields rejected cleanly without panicking on JSON union tags.
     try std.testing.expectError(error.MissingRefField, ref_compare.readRefFieldMeta(gpa, io, cache_dir, "nonexistent"));
     try std.testing.expectError(error.InvalidRefMeta, ref_compare.readRefFieldMeta(gpa, io, cache_dir, "bad_nbytes"));
     try std.testing.expectError(error.InvalidRefMeta, ref_compare.readRefFieldMeta(gpa, io, cache_dir, "bad_sha"));
+    try std.testing.expectError(error.InvalidRefMeta, ref_compare.readRefFieldMeta(gpa, io, cache_dir, "bad_sha_hex"));
     try std.testing.expectError(error.InvalidRefMeta, ref_compare.readRefFieldMeta(gpa, io, cache_dir, "bad_type"));
     try std.testing.expectError(error.InvalidRefMeta, ref_compare.readRefFieldMeta(gpa, io, cache_dir, "bad_has_bin"));
 
@@ -931,7 +1099,7 @@ test "all registered ops validate and plan cleanly on canonical cases and reject
                 }
                 if (ok) break :blk ci;
             }
-            break :blk 0;
+            return error.NoNonEmptyCudaCase;
         };
         const c = op_cases[case_idx];
         const dev = DeviceInfo.synthetic(c.min_sm_arch, 128);
@@ -943,8 +1111,9 @@ test "all registered ops validate and plan cleanly on canonical cases and reject
         var has_dl: [N]bool = @splat(false);
         var is_nonempty: [N]bool = @splat(false);
         var base_addr: u64 = 0x1000_0000;
-        var ws_bytes: u64 = 128 * 1024 * 1024;
+        var ws_bytes: u64 = 0;
         var ws_ptr: u64 = 0x8000_0000;
+        var ws_field_idx: ?usize = null;
 
         var params: Params = undefined;
         inline for (s_info.field_names, s_info.field_types, 0..) |fname, ft, i| {
@@ -1022,7 +1191,8 @@ test "all registered ops validate and plan cleanly on canonical cases and reject
                     };
                     if (ob.role == .workspace) {
                         ws_ptr = base_addr;
-                        ws_bytes = @max(ws_bytes, try ob.nbytes());
+                        ws_bytes = try ob.nbytes();
+                        ws_field_idx = i;
                     }
                     base_addr += 0x100_0000;
                     has_dl[i] = true;
@@ -1048,7 +1218,8 @@ test "all registered ops validate and plan cleanly on canonical cases and reject
                         };
                         if (ob.role == .workspace) {
                             ws_ptr = base_addr;
-                            ws_bytes = @max(ws_bytes, try ob.nbytes());
+                            ws_bytes = try ob.nbytes();
+                            ws_field_idx = i;
                         }
                         base_addr += 0x100_0000;
                         has_dl[i] = true;
@@ -1063,12 +1234,25 @@ test "all registered ops validate and plan cleanly on canonical cases and reject
             }
         }
 
-        const env: host.runtime.context.PlanEnv = .{ .dev = dev, .workspace = .{ .ptr = ws_ptr, .bytes = ws_bytes } };
+        const env: host.runtime.context.PlanEnv = .{ .dev = dev, .workspace = .{ .ptr = if (ws_bytes > 0) ws_ptr else 0, .bytes = ws_bytes } };
 
         // 1. Canonical case must pass both output validation and Op.plan cleanly.
         try bind.validateOutputBuffers(Op, dev, params);
         const planned = try Op.plan(env, params);
         try std.testing.expect(planned != null);
+        if (ws_field_idx) |wi| {
+            if (ws_bytes > 0 and comptime (@hasDecl(Op, "allocate_workspace") and Op.allocate_workspace)) {
+                const orig_ws_dim = shapes[wi][0];
+                if (orig_ws_dim > 0) {
+                    shapes[wi][0] = orig_ws_dim - 1;
+                    defer shapes[wi][0] = orig_ws_dim;
+                    try std.testing.expectError(error.WorkspaceTooSmall, Op.plan(.{
+                        .dev = dev,
+                        .workspace = .{ .ptr = ws_ptr, .bytes = ws_bytes - 1 },
+                    }, params));
+                }
+            }
+        }
 
         // 2. Mutate every non-empty required MutTensor output: null data, CPU device, wrong device_id, wrong shape/dtype.
         inline for (s_info.field_names, s_info.field_types, 0..) |fname, ft, i| {
@@ -1084,37 +1268,40 @@ test "all registered ops validate and plan cleanly on canonical cases and reject
                     try std.testing.expectError(error.NullPointer, bind.validateOutputBuffers(Op, dev, params));
                     dls[i] = orig;
 
-                    // CPU tensor rejected by validateOutputBuffers (or Op.plan for randn which accepts CPU in layouts).
+                    // CPU tensor rejected with ExpectedCudaTensor (via Op.plan for randn, validateOutputBuffers for all others).
                     dls[i].device.device_type = tl.kDLCPU;
-                    const cpu_res: ?anyerror = blk_cpu: {
-                        bind.validateOutputBuffers(Op, dev, params) catch |err| break :blk_cpu err;
-                        _ = Op.plan(env, params) catch |err| break :blk_cpu err;
-                        break :blk_cpu null;
-                    };
-                    try std.testing.expect(cpu_res != null);
+                    if (comptime std.mem.eql(u8, entry.name, "randn")) {
+                        try std.testing.expectError(error.ExpectedCudaTensor, Op.plan(env, params));
+                    } else {
+                        try std.testing.expectError(error.ExpectedCudaTensor, bind.validateOutputBuffers(Op, dev, params));
+                    }
                     dls[i] = orig;
 
-                    // Wrong device ID rejected by validateOutputBuffers (or Op.plan when single-tensor randn).
+                    // Wrong device ID, dtype, and shape rejected with exact errors.
                     if (!std.mem.eql(u8, entry.name, "randn")) {
                         dls[i].device.device_id = 1;
                         try std.testing.expectError(error.DeviceMismatch, bind.validateOutputBuffers(Op, dev, params));
                         dls[i] = orig;
 
-                        // Wrong output dtype rejected (skip caller-selected dtype outputs).
                         const alt_et: tl.ElementType = if (ob.element_type == .i64) .bf16 else .i64;
                         const spec = @field(c.outputs, fname);
                         if (spec.element_type == null and spec.axes == null) {
                             dls[i].dtype = alt_et.toDL();
-                            const dt_err = bind.validateOutputBuffers(Op, dev, params);
-                            try std.testing.expect(std.meta.isError(dt_err));
+                            try std.testing.expectError(error.InvalidDtype, bind.validateOutputBuffers(Op, dev, params));
                             dls[i] = orig;
+                        }
+                        if (spec.axes == null and ob.ndim > 0) {
+                            const orig_dim0 = shapes[i][0];
+                            shapes[i][0] = orig_dim0 + 1;
+                            defer shapes[i][0] = orig_dim0;
+                            try std.testing.expectError(error.ShapeMismatch, bind.validateOutputBuffers(Op, dev, params));
                         }
                     }
                 }
             }
         }
 
-        // 3. Mutate every non-empty required Tensor input: CPU device and null data pointer must be rejected.
+        // 3. Mutate every non-empty required Tensor input: CPU device, null pointer, address overflow, and negative stride.
         inline for (s_info.field_names, s_info.field_types, 0..) |_, ft, i| {
             const k = comptime tl.ParamKind.fromZigType(ft);
             if (k == .tensor and has_dl[i] and is_nonempty[i]) {
@@ -1122,21 +1309,11 @@ test "all registered ops validate and plan cleanly on canonical cases and reject
                 defer dls[i] = orig;
 
                 dls[i].device.device_type = tl.kDLCPU;
-                const cpu_err: ?anyerror = blk_in_cpu: {
-                    bind.validateOutputBuffers(Op, dev, params) catch |err| break :blk_in_cpu err;
-                    _ = Op.plan(env, params) catch |err| break :blk_in_cpu err;
-                    break :blk_in_cpu null;
-                };
-                try std.testing.expect(cpu_err != null);
+                try std.testing.expectError(error.ExpectedCudaTensor, bind.validateOutputBuffers(Op, dev, params));
                 dls[i] = orig;
 
                 dls[i].data = null;
-                const null_err: ?anyerror = blk_in_null: {
-                    bind.validateOutputBuffers(Op, dev, params) catch |err| break :blk_in_null err;
-                    _ = Op.plan(env, params) catch |err| break :blk_in_null err;
-                    break :blk_in_null null;
-                };
-                try std.testing.expectEqual(@as(?anyerror, error.NullPointer), null_err);
+                try std.testing.expectError(error.NullPointer, bind.validateOutputBuffers(Op, dev, params));
                 dls[i] = orig;
 
                 // Address overflow on non-empty input tensor rejected centrally.
@@ -1157,28 +1334,31 @@ test "all registered ops validate and plan cleanly on canonical cases and reject
     }
 }
 
-test "gemm_fp8.plan enforces 16B alignment on 4D E8M0 atoms and arch-specific 2D E8M0 b_scale alignment" {
+test "gemm_fp8.plan, attn_fwd.plan, and scale validation enforce alignment, TMA, and scalar-scale boundaries" {
     const dev89 = DeviceInfo.synthetic(89, 142);
+    const dev90 = DeviceInfo.synthetic(90, 132);
     const dev100 = DeviceInfo.synthetic(100, 148);
     var a_sh = [_]i64{ 128, 512 };
     var b_sh = [_]i64{ 256, 512 };
     var out_sh = [_]i64{ 128, 256 };
     var atom4_sh = [_]i64{ 1, 1, 32, 16 };
-    var b_atom4_sh = [_]i64{ 2, 1, 32, 16 };
+    var mxfp8_a_sh = [_]i64{ 1, 4, 32, 16 };
+    var mxfp8_b_sh = [_]i64{ 2, 4, 32, 16 };
     var b_2d_sc_sh = [_]i64{ 2, 4 };
 
     const a_dl = makeDL(0x10000, .fp8_e4m3, &a_sh, null, tl.kDLCUDA, 0, 0);
     const b_dl = makeDL(0x20000, .fp8_e4m3, &b_sh, null, tl.kDLCUDA, 0, 0);
     const out_dl = makeDL(0x30000, .bf16, &out_sh, null, tl.kDLCUDA, 0, 0);
 
-    // 4D E8M0 atom (MXFP8) requires 16-byte alignment through gemm_fp8.plan.
-    const bad_a_atom = makeDL(0x40004, .e8m0, &atom4_sh, null, tl.kDLCUDA, 0, 0);
-    const ok_b_atom = makeDL(0x50000, .e8m0, &b_atom4_sh, null, tl.kDLCUDA, 0, 0);
-    try std.testing.expectError(error.AlignmentRequired, host.ops.gemm.gemm_fp8.plan(.{ .dev = dev89 }, .{
+    // 4D E8M0 atom (MXFP8): aligned control [1, 4, 32, 16] / [2, 4, 32, 16] succeeds first, then misaligned fails.
+    const ok_a_atom = makeDL(0x40000, .e8m0, &mxfp8_a_sh, null, tl.kDLCUDA, 0, 0);
+    const bad_a_atom = makeDL(0x40004, .e8m0, &mxfp8_a_sh, null, tl.kDLCUDA, 0, 0);
+    const ok_b_atom = makeDL(0x50000, .e8m0, &mxfp8_b_sh, null, tl.kDLCUDA, 0, 0);
+    const mxfp8_base: host.ops.gemm.GemmFp8Params = .{
         .a = .{ .dl = &a_dl },
         .b = .{ .dl = &b_dl },
         .b_up = null,
-        .a_scale = .{ .dl = &bad_a_atom },
+        .a_scale = .{ .dl = &ok_a_atom },
         .b_scale = .{ .dl = &ok_b_atom },
         .up_scale = null,
         .bias = null,
@@ -1188,7 +1368,16 @@ test "gemm_fp8.plan enforces 16B alignment on 4D E8M0 atoms and arch-specific 2D
         .fast_accum = false,
         .out = .{ .dl = &out_dl },
         .workspace = null,
-    }));
+    };
+    try std.testing.expect((try host.ops.gemm.gemm_fp8.plan(.{ .dev = dev89 }, mxfp8_base)) != null);
+    var mxfp8_bad = mxfp8_base;
+    mxfp8_bad.a_scale = .{ .dl = &bad_a_atom };
+    try std.testing.expectError(error.AlignmentRequired, host.ops.gemm.gemm_fp8.plan(.{ .dev = dev89 }, mxfp8_bad));
+
+    // Scalar 0-D rowwise scale rejected cleanly without underflow on ndim - 1.
+    const scalar_scale = tl.HostLayoutEvaluator.TensorDescriptor.init(&.{}, .f32);
+    const row_scale = tl.HostLayoutEvaluator.TensorDescriptor.init(&.{ 256, 1 }, .f32);
+    try std.testing.expectError(error.InvalidScaleShape, host.ops.gemm.validateScaleShapes(.rowwise, scalar_scale, row_scale, null, 1, 256, 512, false));
 
     // 4D swizzled E8M0 a_scale + 2D E8M0 block128 b_scale: SM89 accepts 1-byte alignment; SM100 requires 4-byte alignment.
     const a_sc_4d = makeDL(0x60000, .e8m0, &atom4_sh, null, tl.kDLCUDA, 0, 0);
@@ -1214,4 +1403,108 @@ test "gemm_fp8.plan enforces 16B alignment on 4D E8M0 atoms and arch-specific 2D
     var ok_100 = base_2d;
     ok_100.b_scale = .{ .dl = &b_sc_4b };
     try std.testing.expect((try host.ops.gemm.gemm_fp8.plan(.{ .dev = dev100 }, ok_100)) != null);
+
+    // SM90 attn_fwd.plan rejects TMA-misaligned Q (byte_offset = 2) and empty varlen cu_seqlens_q ([0]).
+    var q_sh = [_]i64{ 1, 128, 8, 128 };
+    var lse_sh = [_]i64{ 1, 8, 128 };
+    const q_ok = makeDL(0x10000, .bf16, &q_sh, null, tl.kDLCUDA, 0, 0);
+    const q_misaligned = makeDL(0x10000, .bf16, &q_sh, null, tl.kDLCUDA, 0, 2);
+    const lse_ok = makeDL(0x40000, .f32, &lse_sh, null, tl.kDLCUDA, 0, 0);
+    const attn_env: host.runtime.context.PlanEnv = .{ .dev = dev90, .workspace = .{ .ptr = 0x50000, .bytes = 1024 * 1024 } };
+    const attn_ok_p: host.ops.attn.AttnFwdParams = .{
+        .q = .{ .dl = &q_ok },
+        .k = .{ .dl = &q_ok },
+        .v = .{ .dl = &q_ok },
+        .cu_seqlens_q = null,
+        .cu_seqlens_k = null,
+        .max_seqlen_q = @fromBackingInt(128),
+        .max_seqlen_k = @fromBackingInt(128),
+        .softmax_scale = 0.088388,
+        .window_left = -1,
+        .window_right = -1,
+        .out = .{ .dl = &q_ok },
+        .lse = .{ .dl = &lse_ok },
+        .workspace = null,
+    };
+    try std.testing.expect((try host.ops.attn.attn_fwd.plan(attn_env, attn_ok_p)) != null);
+    var attn_bad_tma = attn_ok_p;
+    attn_bad_tma.q = .{ .dl = &q_misaligned };
+    try std.testing.expectError(error.AlignmentRequired, host.ops.attn.attn_fwd.plan(attn_env, attn_bad_tma));
+
+    var q3_sh = [_]i64{ 128, 8, 128 };
+    var lse2_sh = [_]i64{ 8, 128 };
+    var cu0_sh = [_]i64{0};
+    const q3_dl = makeDL(0x10000, .bf16, &q3_sh, null, tl.kDLCUDA, 0, 0);
+    const lse2_dl = makeDL(0x40000, .f32, &lse2_sh, null, tl.kDLCUDA, 0, 0);
+    const cu0_dl = makeDL(0x60000, .i32, &cu0_sh, null, tl.kDLCUDA, 0, 0);
+    const attn_empty_cu: host.ops.attn.AttnFwdParams = .{
+        .q = .{ .dl = &q3_dl },
+        .k = .{ .dl = &q3_dl },
+        .v = .{ .dl = &q3_dl },
+        .cu_seqlens_q = .{ .dl = &cu0_dl },
+        .cu_seqlens_k = .{ .dl = &cu0_dl },
+        .max_seqlen_q = @fromBackingInt(128),
+        .max_seqlen_k = @fromBackingInt(128),
+        .softmax_scale = 0.088388,
+        .window_left = -1,
+        .window_right = -1,
+        .out = .{ .dl = &q3_dl },
+        .lse = .{ .dl = &lse2_dl },
+        .workspace = null,
+    };
+    try std.testing.expectError(error.InvalidBatch, bind.validateOutputBuffers(host.ops.attn.attn_fwd, dev90, attn_empty_cu));
+    try std.testing.expectError(error.InvalidBatch, host.ops.attn.attn_fwd.plan(attn_env, attn_empty_cu));
+}
+
+fn fuzzFlatWorkspaceArgs(_: void, smith: *std.testing.Smith) !void {
+    const GemmBf16Bind = bind.BindOp("zfa", "gemm_bf16", host.ops.gemm.gemm_bf16);
+    const dev = DeviceInfo.synthetic(89, 142);
+    var raw: [256]u8 = undefined;
+    const len = smith.slice(&raw);
+    const count = len / @sizeOf(i64);
+    var words: [32]i64 = undefined;
+    for (0..count) |i| {
+        words[i] = std.mem.readInt(i64, raw[i * 8 ..][0..8], .little);
+    }
+    _ = GemmBf16Bind.abiWorkspaceBytes(dev, 0, if (count > 0) &words else null, @intCast(count));
+}
+
+test "fuzz bind.abiWorkspaceBytes flat-arg decoder" {
+    try std.testing.fuzz({}, fuzzFlatWorkspaceArgs, .{});
+}
+
+fn fuzzRefFieldMetaJson(_: void, smith: *std.testing.Smith) !void {
+    var raw: [512]u8 = undefined;
+    const len = smith.slice(&raw);
+    _ = ref_compare.parseRefFieldMetaJson(std.testing.allocator, raw[0..len], "out") catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => {},
+    };
+}
+
+test "fuzz ref_compare.parseRefFieldMetaJson" {
+    try std.testing.fuzz({}, fuzzRefFieldMetaJson, .{
+        .corpus = &.{
+            "{\"outputs\":{\"out\":{\"sha256\":\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\",\"nbytes\":16,\"element_type\":\"f32\"}}}",
+            "{\"outputs\":{\"out\":{\"sha256\":\"not-hex\",\"nbytes\":-1}}}",
+        },
+    });
+}
+
+fn fuzzRegistryManifestParsers(_: void, smith: *std.testing.Smith) !void {
+    const reg = host.runtime.registry;
+    var raw: [512]u8 = undefined;
+    const len = smith.slice(&raw);
+    const slice = raw[0..len];
+    _ = reg.opsManifestAllows(slice, "axpby_sm80");
+    _ = reg.kernelsManifestAllows(slice, "flash_fwd_sm80_hd64");
+}
+
+test "fuzz registry manifest parsers" {
+    try std.testing.fuzz({}, fuzzRegistryManifestParsers, .{
+        .corpus = &.{
+            "# targets axpby_sm80 sm_89\r\n",
+            "flash_fwd_sm80_hd64 128\n",
+        },
+    });
 }

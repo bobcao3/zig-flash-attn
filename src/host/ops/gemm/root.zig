@@ -1254,15 +1254,24 @@ test "Blackwell decode assigns whole tiles without allocating partials when poss
     };
 }
 
-test "SM89 Stream-K uses logical N for native and SM100 fallback tiling" {
+test "SM80 few-row gated covers logical N and SM89 Stream-K uses logical N invariant to padded_n" {
     const gemm = selection;
+    const dev80 = DeviceInfo.synthetic(80, 108);
+    const few_gated = gemm.selectGemmSm80(dev80, .gated, .none, 8, 264, 1024, unlimited_ws);
+    try std.testing.expect(few_gated.is_few_rows);
+    try std.testing.expect(@as(u64, few_gated.tiles_n) * few_gated.tile_n >= 264);
+
     for ([_]u32{ 89, 100 }) |arch| {
         const dev = DeviceInfo.synthetic(arch, 84);
-        const p = try gemm.selectGemmFp8(dev, .fp8_block128_f32, 128, 960, 4096, 4096, false, false, false, false, false, unlimited_ws);
-        const sp = p.sm89_plan.?;
-        const covered_n = sp.tiles_n * sp.tile_n + sp.tail_n;
-        try std.testing.expect(covered_n >= 960);
-        try std.testing.expect(covered_n < 4096);
+        const ref_plan = (try gemm.selectGemmFp8(dev, .fp8_block128_f32, 128, 960, 1024, 4096, false, false, false, false, false, unlimited_ws)).sm89_plan.?;
+        const ref_covered = ref_plan.tiles_n * ref_plan.tile_n + ref_plan.tail_n;
+        try std.testing.expect(ref_covered >= 960 and ref_covered < 4096);
+        for ([_]u32{ 2048, 4096 }) |padded_n| {
+            const p = (try gemm.selectGemmFp8(dev, .fp8_block128_f32, 128, 960, padded_n, 4096, false, false, false, false, false, unlimited_ws)).sm89_plan.?;
+            try std.testing.expectEqual(ref_plan.tiles_n, p.tiles_n);
+            try std.testing.expectEqual(ref_plan.tail_n, p.tail_n);
+            try std.testing.expectEqual(ref_plan.total_workspace_bytes, p.total_workspace_bytes);
+        }
     }
 }
 
@@ -1362,6 +1371,23 @@ test "GEMM epilogue and SM89 accumulation dispatch preserves distinct typed kern
         } else {
             try std.testing.expect(!p_full_fast.fast_accum);
             try std.testing.expectEqual(p_prom.kernel.id(), p_full_fast.kernel.id());
+        }
+
+        if (scaling == .rowwise or scaling == .block128_f32) {
+            const g_prom = try gemm.selectGemmFp8Sm89(full_rate, scaling, .gated, .silu, false, true, 4096, 4096, 4096, unlimited_ws);
+            const g_full_fast = try gemm.selectGemmFp8Sm89(full_rate, scaling, .gated, .silu, true, true, 4096, 4096, 4096, unlimited_ws);
+            const g_cons_fast = try gemm.selectGemmFp8Sm89(consumer, scaling, .gated, .silu, true, true, 4096, 4096, 4096, unlimited_ws);
+            try std.testing.expect(!g_prom.fast_accum);
+            try std.testing.expect(g_cons_fast.fast_accum);
+            try std.testing.expect(g_cons_fast.kernel.id() != g_prom.kernel.id());
+            if (scaling == .rowwise) {
+                try std.testing.expect(g_full_fast.fast_accum);
+                try std.testing.expect(g_full_fast.kernel.id() != g_prom.kernel.id());
+                try std.testing.expect(g_full_fast.kernel.id() != g_cons_fast.kernel.id());
+            } else {
+                try std.testing.expect(!g_full_fast.fast_accum);
+                try std.testing.expectEqual(g_prom.kernel.id(), g_full_fast.kernel.id());
+            }
         }
     }
 

@@ -927,9 +927,8 @@ pub fn HostEvaluator(comptime mode: enum { full, validate_outputs_only }) type {
         }
 
         pub inline fn requireSameCudaDevice(_: *const @This(), a: TensorDescriptor, b: TensorDescriptor) !void {
-            if (b.device.device_type != kDLCUDA or b.device.device_id != a.device.device_id) {
-                return error.DeviceMismatch;
-            }
+            if (b.device.device_type != kDLCUDA) return error.ExpectedCudaTensor;
+            if (b.device.device_id != a.device.device_id) return error.DeviceMismatch;
         }
 
         pub inline fn requireCpuOrCuda(_: *const @This(), dev: DLDevice) !void {
