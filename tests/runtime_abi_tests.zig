@@ -1743,7 +1743,133 @@ test "gemm_fp8.plan, attn_fwd.plan, and scale validation enforce alignment, TMA,
     sm100_b128.b_scale = .{ .dl = &sb_e8m0_pad };
     try std.testing.expect((try host.ops.gemm.gemm_fp8.plan(env100, sm100_b128)) != null);
 
-    // QKV planning rejects dim > maxInt(u32) / 3 before multiplying 3 * dim, and rejects mismatched b.dim(0) != 3 * dim.
+    // SM89 block128 swizzled 4D A-scale enforces exact k_atoms pitch when m_atoms > 1:
+    // M=K=256 -> m_atoms=2, k_atoms=1 -> [2, 2, 32, 16] rejects while [2, 1, 32, 16] succeeds.
+    var sa_over_sh = [_]i64{ 2, 2, 32, 16 };
+    const sa_f32_over = makeDL(0x40000, .f32, &sa_over_sh, null, tl.kDLCUDA, 0, 0);
+    const env89_b128: host.runtime.context.PlanEnv = .{ .dev = dev89, .workspace = .{ .ptr = 0x50000, .bytes = 16 * 1024 * 1024 } };
+    var sm89_b128 = sm120_b128;
+    sm89_b128.a_scale = .{ .dl = &sa_f32_over };
+    try std.testing.expectError(error.InvalidScaleShape, host.ops.gemm.gemm_fp8.plan(env89_b128, sm89_b128));
+    sm89_b128.a_scale = .{ .dl = &sa_f32_atom };
+    try std.testing.expect((try host.ops.gemm.gemm_fp8.plan(env89_b128, sm89_b128)) != null);
+
+    // SM120 tail A-scale byte offset must use physical atom-row stride regardless of overallocated leading atom rows.
+    var sm120_a384_sh = [_]i64{ 384, 256 };
+    var sm120_b12288_sh = [_]i64{ 12288, 256 };
+    var sm120_out384_sh = [_]i64{ 384, 12288 };
+    var sm120_sa_exact_sh = [_]i64{ 3, 1, 32, 16 };
+    var sm120_sa_over_sh = [_]i64{ 6, 1, 32, 16 };
+    var sm120_sb_sh = [_]i64{ 96, 4 };
+    const sm120_a384 = makeDL(0x10000, .fp8_e4m3, &sm120_a384_sh, null, tl.kDLCUDA, 0, 0);
+    const sm120_b12288 = makeDL(0x20000, .fp8_e4m3, &sm120_b12288_sh, null, tl.kDLCUDA, 0, 0);
+    const sm120_out384 = makeDL(0x30000, .bf16, &sm120_out384_sh, null, tl.kDLCUDA, 0, 0);
+    const sm120_sa_exact = makeDL(0x40000, .f32, &sm120_sa_exact_sh, null, tl.kDLCUDA, 0, 0);
+    const sm120_sa_over = makeDL(0x40000, .f32, &sm120_sa_over_sh, null, tl.kDLCUDA, 0, 0);
+    const sm120_sb = makeDL(0x50000, .f32, &sm120_sb_sh, null, tl.kDLCUDA, 0, 0);
+    try std.testing.expectEqual(@as(u64, 4096), host.ops.gemm.sm120TailScaleAOffset(.fp8_block128_f32, &sm120_sa_exact, 256));
+    try std.testing.expectEqual(@as(u64, 4096), host.ops.gemm.sm120TailScaleAOffset(.fp8_block128_f32, &sm120_sa_over, 256));
+    const sm120_sa_e8_exact = makeDL(0x40000, .e8m0, &sm120_sa_exact_sh, null, tl.kDLCUDA, 0, 0);
+    const sm120_sa_e8_over = makeDL(0x40000, .e8m0, &sm120_sa_over_sh, null, tl.kDLCUDA, 0, 0);
+    try std.testing.expectEqual(@as(u64, 1024), host.ops.gemm.sm120TailScaleAOffset(.fp8_block128_e8m0, &sm120_sa_e8_exact, 256));
+    try std.testing.expectEqual(@as(u64, 1024), host.ops.gemm.sm120TailScaleAOffset(.fp8_block128_e8m0, &sm120_sa_e8_over, 256));
+    var sm120_mx_exact_sh = [_]i64{ 3, 2, 32, 16 };
+    var sm120_mx_over_sh = [_]i64{ 7, 2, 32, 16 };
+    const sm120_mx_exact = makeDL(0x40000, .e8m0, &sm120_mx_exact_sh, null, tl.kDLCUDA, 0, 0);
+    const sm120_mx_over = makeDL(0x40000, .e8m0, &sm120_mx_over_sh, null, tl.kDLCUDA, 0, 0);
+    try std.testing.expectEqual(@as(u64, 2048), host.ops.gemm.sm120TailScaleAOffset(.mxfp8, &sm120_mx_exact, 256));
+    try std.testing.expectEqual(@as(u64, 2048), host.ops.gemm.sm120TailScaleAOffset(.mxfp8, &sm120_mx_over, 256));
+    var sm120_rw_exact_sh = [_]i64{384};
+    var sm120_rw_over_sh = [_]i64{768};
+    const sm120_rw_exact = makeDL(0x40000, .f32, &sm120_rw_exact_sh, null, tl.kDLCUDA, 0, 0);
+    const sm120_rw_over = makeDL(0x40000, .f32, &sm120_rw_over_sh, null, tl.kDLCUDA, 0, 0);
+    try std.testing.expectEqual(@as(u64, 1024), host.ops.gemm.sm120TailScaleAOffset(.fp8_rowwise, &sm120_rw_exact, 256));
+    try std.testing.expectEqual(@as(u64, 1024), host.ops.gemm.sm120TailScaleAOffset(.fp8_rowwise, &sm120_rw_over, 256));
+    const env120_tail: host.runtime.context.PlanEnv = .{ .dev = dev120, .workspace = .{ .ptr = 0x50000, .bytes = 256 * 1024 * 1024 } };
+    const sm120_over_exec = (try host.ops.gemm.gemm_fp8.plan(env120_tail, .{
+        .a = .{ .dl = &sm120_a384 },
+        .b = .{ .dl = &sm120_b12288 },
+        .b_up = null,
+        .a_scale = .{ .dl = &sm120_sa_over },
+        .b_scale = .{ .dl = &sm120_sb },
+        .up_scale = null,
+        .bias = null,
+        .bias_up = null,
+        .residual = null,
+        .activation = .none,
+        .fast_accum = false,
+        .out = .{ .dl = &sm120_out384 },
+        .workspace = null,
+    })).?;
+    if (sm120_over_exec.choice.tail_kernel != null) {
+        const split_row = (sm120_over_exec.choice.bands - sm120_over_exec.choice.tail_bands) * 128;
+        try std.testing.expectEqual(
+            host.ops.gemm.sm120TailScaleAOffset(sm120_over_exec.choice.recipe, &sm120_sa_exact, split_row),
+            host.ops.gemm.sm120TailScaleAOffset(sm120_over_exec.choice.recipe, &sm120_sa_over, split_row),
+        );
+    }
+
+    // Non-SM89 rowwise GLU paths have no scalar-broadcast stride and must reject undersized [1] scales
+    // while SM89 preserves zero-stride broadcast for scalar scales.
+    var glu_a_sh = [_]i64{ 384, 128 };
+    var glu_w1_sh = [_]i64{ 12288, 128 };
+    var glu_h_sh = [_]i64{ 384, 6144 };
+    var glu_hs_sh = [_]i64{ 384, 1 };
+    var glu_z_sh = [_]i64{ 384, 12288 };
+    var glu_sc1_sh = [_]i64{1};
+    var glu_sa_sh = [_]i64{384};
+    var glu_sw_sh = [_]i64{12288};
+    const glu_a = makeDL(0x10000, .fp8_e4m3, &glu_a_sh, null, tl.kDLCUDA, 0, 0);
+    const glu_w1 = makeDL(0x20000, .fp8_e4m3, &glu_w1_sh, null, tl.kDLCUDA, 0, 0);
+    const glu_h = makeDL(0x30000, .fp8_e4m3, &glu_h_sh, null, tl.kDLCUDA, 0, 0);
+    const glu_hs = makeDL(0x40000, .f32, &glu_hs_sh, null, tl.kDLCUDA, 0, 0);
+    const glu_z = makeDL(0x50000, .bf16, &glu_z_sh, null, tl.kDLCUDA, 0, 0);
+    const glu_sc1 = makeDL(0x60000, .f32, &glu_sc1_sh, null, tl.kDLCUDA, 0, 0);
+    const glu_sa = makeDL(0x70000, .f32, &glu_sa_sh, null, tl.kDLCUDA, 0, 0);
+    const glu_sw = makeDL(0x80000, .f32, &glu_sw_sh, null, tl.kDLCUDA, 0, 0);
+    const glu_rw_base: host.ops.gemm.gemm_glu_quantize.Params = .{
+        .a = .{ .dl = &glu_a },
+        .w1 = .{ .dl = &glu_w1 },
+        .a_scale = .{ .dl = &glu_sa },
+        .w1_scale = .{ .dl = &glu_sw },
+        .format = .fp8_rowwise,
+        .activation = .swiglu,
+        .gate_first = true,
+        .clamp_limit = 0.0,
+        .hidden = @fromBackingInt(6144),
+        .fast_accum = false,
+        .h_out = .{ .dl = &glu_h },
+        .h_scale_out = .{ .dl = &glu_hs },
+        .z_out = .{ .dl = &glu_z },
+        .workspace = null,
+    };
+    var glu_rw_scalar_a = glu_rw_base;
+    glu_rw_scalar_a.a_scale = .{ .dl = &glu_sc1 };
+    var glu_rw_scalar_w = glu_rw_base;
+    glu_rw_scalar_w.w1_scale = .{ .dl = &glu_sc1 };
+    try std.testing.expectError(error.InvalidScaleShape, host.ops.gemm.gemm_glu_quantize.plan(env120_tail, glu_rw_scalar_a));
+    try std.testing.expectError(error.InvalidScaleShape, host.ops.gemm.gemm_glu_quantize.plan(env120_tail, glu_rw_scalar_w));
+    try std.testing.expect((try host.ops.gemm.gemm_glu_quantize.plan(env120_tail, glu_rw_base)) != null);
+    var glu_rw_fused_scalar_a = glu_rw_scalar_a;
+    glu_rw_fused_scalar_a.z_out = null;
+    try std.testing.expectError(error.InvalidScaleShape, host.ops.gemm.gemm_glu_quantize.plan(env120_tail, glu_rw_fused_scalar_a));
+    var glu_rw_fused_scalar_w = glu_rw_scalar_w;
+    glu_rw_fused_scalar_w.z_out = null;
+    try std.testing.expectError(error.InvalidScaleShape, host.ops.gemm.gemm_glu_quantize.plan(env120_tail, glu_rw_fused_scalar_w));
+    var glu_rw_fused_ok = glu_rw_base;
+    glu_rw_fused_ok.z_out = null;
+    try std.testing.expect((try host.ops.gemm.gemm_glu_quantize.plan(env120_tail, glu_rw_fused_ok)) != null);
+    const env89_glu_composed: host.runtime.context.PlanEnv = .{ .dev = dev89, .workspace = .{ .ptr = 0x90000, .bytes = 256 * 1024 * 1024 } };
+    const env89_glu_fused: host.runtime.context.PlanEnv = .{ .dev = dev89, .workspace = .{ .ptr = 0x90000, .bytes = 8 * 1024 * 1024 } };
+    var glu_rw_scalar_both = glu_rw_scalar_a;
+    glu_rw_scalar_both.w1_scale = .{ .dl = &glu_sc1 };
+    try std.testing.expect((try host.ops.gemm.gemm_glu_quantize.plan(env89_glu_composed, glu_rw_scalar_both)) != null);
+    glu_rw_scalar_both.z_out = null;
+    const sm89_fused_exec = (try host.ops.gemm.gemm_glu_quantize.plan(env89_glu_fused, glu_rw_scalar_both)).?;
+    try std.testing.expect(sm89_fused_exec.choice.fused);
+
+    // QKV planning rejects dim > maxInt(u32) / 3 before multiplying 3 * dim, mismatched b.dim(0),
+    // and oversized 4D atom K-pitch on b_scale (SM100 K=128, attn_dim=256 -> [6, 2, 32, 16] rejects, [6, 1, 32, 16] accepts).
     var qkv_a_sh = [_]i64{ 16, 128 };
     var qkv_b_sh = [_]i64{ 3 * (@as(i64, 1) << 31), 128 };
     var qkv_q_sh = [_]i64{ 16, @as(i64, 1) << 31 };
@@ -1792,6 +1918,37 @@ test "gemm_fp8.plan, attn_fwd.plan, and scale validation enforce alignment, TMA,
         .z_out = null,
         .workspace = null,
     }));
+    var qkv_b256_sh = [_]i64{ 768, 128 };
+    var qkv_q256_sh = [_]i64{ 16, 256 };
+    var qkv_kv256_sh = [_]i64{ 16, 512 };
+    var qkv_qksc2_sh = [_]i64{2};
+    var qkv_sb_over_sh = [_]i64{ 6, 2, 32, 16 };
+    var qkv_sb_exact_sh = [_]i64{ 6, 1, 32, 16 };
+    const qkv_b256 = makeDL(0x20000, .fp8_e4m3, &qkv_b256_sh, null, tl.kDLCUDA, 0, 0);
+    const qkv_q256 = makeDL(0x30000, .bf16, &qkv_q256_sh, null, tl.kDLCUDA, 0, 0);
+    const qkv_kv256 = makeDL(0x40000, .bf16, &qkv_kv256_sh, null, tl.kDLCUDA, 0, 0);
+    const qkv_qksc2 = makeDL(0x58000, .f32, &qkv_qksc2_sh, null, tl.kDLCUDA, 0, 0);
+    const qkv_sb_over = makeDL(0x70000, .e8m0, &qkv_sb_over_sh, null, tl.kDLCUDA, 0, 0);
+    const qkv_sb_exact = makeDL(0x70000, .e8m0, &qkv_sb_exact_sh, null, tl.kDLCUDA, 0, 0);
+    const qkv_pitch_base: host.ops.gemm.gemm_mxfp8_qk_rms_norm_rope.Params = .{
+        .a = .{ .dl = &qkv_a },
+        .b = .{ .dl = &qkv_b256 },
+        .a_scale = .{ .dl = &qkv_sc },
+        .b_scale = .{ .dl = &qkv_sb_over },
+        .qk_scales = .{ .dl = &qkv_qksc2 },
+        .rope = .{ .dl = &qkv_rope },
+        .head_dim = 128,
+        .eps = 1e-6,
+        .fast_accum = false,
+        .q_out = .{ .dl = &qkv_q256 },
+        .kv_out = .{ .dl = &qkv_kv256 },
+        .z_out = null,
+        .workspace = null,
+    };
+    try std.testing.expectError(error.InvalidScaleShape, host.ops.gemm.gemm_mxfp8_qk_rms_norm_rope.plan(env100, qkv_pitch_base));
+    var qkv_pitch_ok = qkv_pitch_base;
+    qkv_pitch_ok.b_scale = .{ .dl = &qkv_sb_exact };
+    try std.testing.expect((try host.ops.gemm.gemm_mxfp8_qk_rms_norm_rope.plan(env100, qkv_pitch_ok)) != null);
 
     var q3_sh = [_]i64{ 128, 8, 128 };
     var lse2_sh = [_]i64{ 8, 128 };
@@ -2127,7 +2284,122 @@ test "gemm_fp8.plan, attn_fwd.plan, and scale validation enforce alignment, TMA,
         -1, -1, // window_left, window_right
         0, 0, 0, 0, // dq, dk, dv, workspace
     };
+    bind.setLastError("overflow_error_canary");
     try std.testing.expectEqual(std.math.maxInt(u64), InterSeqBwdBind.abiWorkspaceBytes(dev89, 0, &ovf_is_bwd_flat, ovf_is_bwd_flat.len));
+    try std.testing.expectEqualStrings("ShapeOverflow", std.mem.span(bind.lastError()));
+
+    // Final backward grid dimensions validate doubled dQ grid.x (SM100 HD256 varlen) and CUDA Y/Z 16-bit limits.
+    var bwd_dq_q_sh = [_]i64{ 1, 1, 256 };
+    var bwd_dq_lse_sh = [_]i64{ 1, 1 };
+    var bwd_dq_cu_sh = [_]i64{1_080_000_001};
+    const bwd_dq_q = makeDL(0x10000, .bf16, &bwd_dq_q_sh, null, tl.kDLCUDA, 0, 0);
+    const bwd_dq_lse = makeDL(0x20000, .f32, &bwd_dq_lse_sh, null, tl.kDLCUDA, 0, 0);
+    const bwd_dq_cu = makeDL(0x30000, .i32, &bwd_dq_cu_sh, null, tl.kDLCUDA, 0, 0);
+    try std.testing.expectError(error.GridDimOverflow, host.ops.attn.attn_bwd.plan(
+        .{ .dev = dev100, .workspace = .{ .ptr = 0x100000, .bytes = 1 << 40 } },
+        .{
+            .q = .{ .dl = &bwd_dq_q },
+            .k = .{ .dl = &bwd_dq_q },
+            .v = .{ .dl = &bwd_dq_q },
+            .out = .{ .dl = &bwd_dq_q },
+            .dout = .{ .dl = &bwd_dq_q },
+            .lse = .{ .dl = &bwd_dq_lse },
+            .cu_seqlens_q = .{ .dl = &bwd_dq_cu },
+            .cu_seqlens_k = .{ .dl = &bwd_dq_cu },
+            .max_seqlen_q = @fromBackingInt(1),
+            .max_seqlen_k = @fromBackingInt(1),
+            .softmax_scale = 0.0625,
+            .window_left = -1,
+            .window_right = -1,
+            .dq = .{ .dl = &bwd_dq_q },
+            .dk = .{ .dl = &bwd_dq_q },
+            .dv = .{ .dl = &bwd_dq_q },
+            .workspace = .{ .dl = &is_ws_dl },
+        },
+    ));
+    var bwd_bigz_q_sh = [_]i64{ 65536, 1, 1, 64 };
+    var bwd_bigz_lse_sh = [_]i64{ 65536, 1, 1 };
+    const bwd_bigz_q = makeDL(0x10000, .bf16, &bwd_bigz_q_sh, null, tl.kDLCUDA, 0, 0);
+    const bwd_bigz_lse = makeDL(0x20000, .f32, &bwd_bigz_lse_sh, null, tl.kDLCUDA, 0, 0);
+    try std.testing.expectError(error.GridDimOverflow, host.ops.attn.attn_bwd.plan(
+        .{ .dev = dev89, .workspace = .{ .ptr = 0x100000, .bytes = 1 << 40 } },
+        .{
+            .q = .{ .dl = &bwd_bigz_q },
+            .k = .{ .dl = &bwd_bigz_q },
+            .v = .{ .dl = &bwd_bigz_q },
+            .out = .{ .dl = &bwd_bigz_q },
+            .dout = .{ .dl = &bwd_bigz_q },
+            .lse = .{ .dl = &bwd_bigz_lse },
+            .cu_seqlens_q = null,
+            .cu_seqlens_k = null,
+            .max_seqlen_q = @fromBackingInt(1),
+            .max_seqlen_k = @fromBackingInt(1),
+            .softmax_scale = 0.125,
+            .window_left = -1,
+            .window_right = -1,
+            .dq = .{ .dl = &bwd_bigz_q },
+            .dk = .{ .dl = &bwd_bigz_q },
+            .dv = .{ .dl = &bwd_bigz_q },
+            .workspace = .{ .dl = &is_ws_dl },
+        },
+    ));
+    var is_bigy_q_sh = [_]i64{ 1, 65536, 64 };
+    var is_bigy_lse_sh = [_]i64{ 65536, 1 };
+    const is_bigy_q = makeDL(0x10000, .bf16, &is_bigy_q_sh, null, tl.kDLCUDA, 0, 0);
+    const is_bigy_lse = makeDL(0x20000, .f32, &is_bigy_lse_sh, null, tl.kDLCUDA, 0, 0);
+    try std.testing.expectError(error.GridDimOverflow, host.ops.attn.inter_seq_attn_bwd.plan(
+        .{ .dev = dev89, .workspace = .{ .ptr = 0x100000, .bytes = 1 << 40 } },
+        .{
+            .q = .{ .dl = &is_bigy_q },
+            .k = .{ .dl = &is_bigy_q },
+            .v = .{ .dl = &is_bigy_q },
+            .out = .{ .dl = &is_bigy_q },
+            .dout = .{ .dl = &is_bigy_q },
+            .lse = .{ .dl = &is_bigy_lse },
+            .cu_seqlens_q = .{ .dl = &cu2_dl },
+            .cu_seqlens_k = .{ .dl = &cu2_dl },
+            .visibility_bits_t = .{ .dl = &vis1_dl },
+            .cu_visible_q = .{ .dl = &cu2_dl },
+            .window_sizes = null,
+            .softmax_scale = 0.125,
+            .window_left = -1,
+            .window_right = -1,
+            .dq = .{ .dl = &is_bigy_q },
+            .dk = .{ .dl = &is_bigy_q },
+            .dv = .{ .dl = &is_bigy_q },
+            .workspace = .{ .dl = &is_ws_dl },
+        },
+    ));
+    // Dense SM89 backward with B=4096, Hq=4096, Hkv=1, Sq=Sk=1, D=64 (2^24 blocks -> 2^32 threads)
+    // plans cleanly now that clearGridChunks uses widened u64 grid-stride arithmetic.
+    var bwd_2p24_q_sh = [_]i64{ 4096, 1, 4096, 64 };
+    var bwd_2p24_k_sh = [_]i64{ 4096, 1, 1, 64 };
+    var bwd_2p24_lse_sh = [_]i64{ 4096, 4096, 1 };
+    const bwd_2p24_q = makeDL(0x10000, .bf16, &bwd_2p24_q_sh, null, tl.kDLCUDA, 0, 0);
+    const bwd_2p24_k = makeDL(0x20000, .bf16, &bwd_2p24_k_sh, null, tl.kDLCUDA, 0, 0);
+    const bwd_2p24_lse = makeDL(0x30000, .f32, &bwd_2p24_lse_sh, null, tl.kDLCUDA, 0, 0);
+    try std.testing.expect((try host.ops.attn.attn_bwd.plan(
+        .{ .dev = dev89, .workspace = .{ .ptr = 0x100000, .bytes = 1 << 40 } },
+        .{
+            .q = .{ .dl = &bwd_2p24_q },
+            .k = .{ .dl = &bwd_2p24_k },
+            .v = .{ .dl = &bwd_2p24_k },
+            .out = .{ .dl = &bwd_2p24_q },
+            .dout = .{ .dl = &bwd_2p24_q },
+            .lse = .{ .dl = &bwd_2p24_lse },
+            .cu_seqlens_q = null,
+            .cu_seqlens_k = null,
+            .max_seqlen_q = @fromBackingInt(1),
+            .max_seqlen_k = @fromBackingInt(1),
+            .softmax_scale = 0.125,
+            .window_left = -1,
+            .window_right = -1,
+            .dq = .{ .dl = &bwd_2p24_q },
+            .dk = .{ .dl = &bwd_2p24_k },
+            .dv = .{ .dl = &bwd_2p24_k },
+            .workspace = .{ .dl = &is_ws_dl },
+        },
+    )) != null);
 
     // Flat workspace queries reject u32-overflowing attention dims, i32-overflowing windows, exact-workspace u64/u32 overflows, and overflowing leading products.
     const AttnFwdBind = bind.BindOp("zfa", "attn_fwd", host.ops.attn.attn_fwd);
@@ -2162,7 +2434,9 @@ test "gemm_fp8.plan, attn_fwd.plan, and scale validation enforce alignment, TMA,
         -1, -1, // window_left, window_right
         0, 0, 0, 0, // dq, dk, dv, workspace
     };
+    bind.setLastError("overflow_error_canary");
     try std.testing.expectEqual(std.math.maxInt(u64), AttnBwdBind.abiWorkspaceBytes(dev89, 0, &ovf_bwd_flat, ovf_bwd_flat.len));
+    try std.testing.expectEqualStrings("ShapeOverflow", std.mem.span(bind.lastError()));
     // Packed inter_seq_attn_fwd exact workspace u32 overflow (total_q=2^30, packing=4) returns sentinel without panic.
     const ovf_inter_seq_flat = [_]i64{
         et_bf16, 3, 1 << 30, 8, 128, // q
@@ -2176,7 +2450,9 @@ test "gemm_fp8.plan, attn_fwd.plan, and scale validation enforce alignment, TMA,
         -1, -1, // window_left, window_right
         0, 0, 0, // out, lse, workspace
     };
+    bind.setLastError("overflow_error_canary");
     try std.testing.expectEqual(std.math.maxInt(u64), InterSeqFwdBind.abiWorkspaceBytes(dev89, 0, &ovf_inter_seq_flat, ovf_inter_seq_flat.len));
+    try std.testing.expectEqualStrings("ShapeOverflow", std.mem.span(bind.lastError()));
     var big_win_flat = big_attn_flat;
     big_win_flat[3] = 128;
     big_win_flat[24] = std.math.maxInt(i64);
@@ -2205,6 +2481,41 @@ test "gemm_fp8.plan, attn_fwd.plan, and scale validation enforce alignment, TMA,
     try std.testing.expectEqualSlices(u8, &lower_hex, &parsed_upper.sha256);
 }
 
+fn smithValues(comptime vals: []const u64) []const u8 {
+    const out = comptime blk: {
+        var bytes: [vals.len * 8]u8 = undefined;
+        for (vals, 0..) |v, i| {
+            std.mem.writeInt(u64, bytes[i * 8 ..][0..8], v, .little);
+        }
+        break :blk bytes;
+    };
+    return &out;
+}
+
+fn smithModeSlice(comptime mode: u64, comptime payload: []const u8) []const u8 {
+    const out = comptime blk: {
+        var bytes: [8 + 4 + payload.len]u8 = undefined;
+        std.mem.writeInt(u64, bytes[0..8], mode, .little);
+        std.mem.writeInt(u32, bytes[8..12], @intCast(payload.len), .little);
+        @memcpy(bytes[12..], payload);
+        break :blk bytes;
+    };
+    return &out;
+}
+
+fn smithModeWords(comptime mode: u64, comptime words: []const i64) []const u8 {
+    const out = comptime blk: {
+        var bytes: [8 + 4 + words.len * 8]u8 = undefined;
+        std.mem.writeInt(u64, bytes[0..8], mode, .little);
+        std.mem.writeInt(u32, bytes[8..12], @intCast(words.len * 8), .little);
+        for (words, 0..) |w, i| {
+            std.mem.writeInt(i64, bytes[12 + i * 8 ..][0..8], w, .little);
+        }
+        break :blk bytes;
+    };
+    return &out;
+}
+
 fn fuzzFlatWorkspaceArgs(_: void, smith: *std.testing.Smith) !void {
     const GemmBf16Bind = bind.BindOp("zfa", "gemm_bf16", host.ops.gemm.gemm_bf16);
     const AttnFwdBind = bind.BindOp("zfa", "attn_fwd", host.ops.attn.attn_fwd);
@@ -2231,11 +2542,18 @@ fn fuzzFlatWorkspaceArgs(_: void, smith: *std.testing.Smith) !void {
         });
         const expected_ws: u64 = if (expected_layouts.workspace) |w| try w.nbytes() else 0;
         try std.testing.expectEqual(expected_ws, GemmBf16Bind.abiWorkspaceBytes(dev, 0, &flat, flat.len));
-        // Mutating activation out of enum range or truncating args must return failure sentinel.
+        // Mutating activation out of enum range or truncating args must return failure sentinel and replace error canary.
+        const err_canary: [*:0]const u8 = "fuzz_error_canary";
         flat[16] = 99;
+        bind.setLastError(err_canary);
         try std.testing.expectEqual(std.math.maxInt(u64), GemmBf16Bind.abiWorkspaceBytes(dev, 0, &flat, flat.len));
+        try std.testing.expect(!std.mem.eql(u8, std.mem.span(bind.lastError()), std.mem.span(err_canary)));
+        try std.testing.expect(std.mem.span(bind.lastError()).len > 0);
         flat[16] = 0;
+        bind.setLastError(err_canary);
         try std.testing.expectEqual(std.math.maxInt(u64), GemmBf16Bind.abiWorkspaceBytes(dev, 0, &flat, flat.len - 1));
+        try std.testing.expect(!std.mem.eql(u8, std.mem.span(bind.lastError()), std.mem.span(err_canary)));
+        try std.testing.expect(std.mem.span(bind.lastError()).len > 0);
     } else if (mode == 1) {
         // Structured attn_fwd valid + controlled window/rank mutation checked against resolveHostOutputLayouts.
         const b: u64 = 1 + @as(u64, smith.value(u8) % 4);
@@ -2261,9 +2579,13 @@ fn fuzzFlatWorkspaceArgs(_: void, smith: *std.testing.Smith) !void {
         });
         const expected_ws: u64 = if (expected_layouts.workspace) |w| try w.nbytes() else 0;
         try std.testing.expectEqual(expected_ws, AttnFwdBind.abiWorkspaceBytes(dev, 0, &flat, flat.len));
-        // Out-of-i32 window rejected cleanly.
+        // Out-of-i32 window rejected cleanly and replaces error canary.
+        const err_canary: [*:0]const u8 = "fuzz_error_canary";
         flat[24] = std.math.maxInt(i64);
+        bind.setLastError(err_canary);
         try std.testing.expectEqual(std.math.maxInt(u64), AttnFwdBind.abiWorkspaceBytes(dev, 0, &flat, flat.len));
+        try std.testing.expect(!std.mem.eql(u8, std.mem.span(bind.lastError()), std.mem.span(err_canary)));
+        try std.testing.expect(std.mem.span(bind.lastError()).len > 0);
     } else if (mode == 2) {
         // Structured sort_routing valid (both PadAlign enum variants) + bad pad_align mutation checked against resolveHostOutputLayouts.
         const t: u64 = 1 + @as(u64, smith.value(u16) % 256);
@@ -2289,8 +2611,12 @@ fn fuzzFlatWorkspaceArgs(_: void, smith: *std.testing.Smith) !void {
         });
         const expected_ws: u64 = if (expected_layouts.workspace) |w| try w.nbytes() else 0;
         try std.testing.expectEqual(expected_ws, SortBind.abiWorkspaceBytes(dev, 0, &flat, flat.len));
+        const err_canary: [*:0]const u8 = "fuzz_error_canary";
         flat[11] = 77; // invalid PadAlign enum
+        bind.setLastError(err_canary);
         try std.testing.expectEqual(std.math.maxInt(u64), SortBind.abiWorkspaceBytes(dev, 0, &flat, flat.len));
+        try std.testing.expect(!std.mem.eql(u8, std.mem.span(bind.lastError()), std.mem.span(err_canary)));
+        try std.testing.expect(std.mem.span(bind.lastError()).len > 0);
     } else {
         // Raw unstructured words across all 3 decoders: sentinel errors populate lastError; accepted words are deterministic and reject 1-word truncation.
         var raw: [256]u8 = undefined;
@@ -2324,7 +2650,24 @@ fn fuzzFlatWorkspaceArgs(_: void, smith: *std.testing.Smith) !void {
 }
 
 test "fuzz bind.abiWorkspaceBytes flat-arg decoders against layout oracle" {
-    try std.testing.fuzz({}, fuzzFlatWorkspaceArgs, .{});
+    // Encode Smith scalars as 8-byte LE u64s and slices with 4-byte LE lengths so routine non-fuzz runs hit every mode and branch.
+    const et_bf16: i64 = @backingInt(tl.ElementType.bf16);
+    try std.testing.fuzz({}, fuzzFlatWorkspaceArgs, .{
+        .corpus = &.{
+            smithValues(&.{ 0, 15, 2, 3, 1 }),
+            smithValues(&.{ 1, 1, 3, 5 }),
+            smithValues(&.{ 2, 7, 3, 0 }),
+            smithValues(&.{ 2, 7, 3, 1 }),
+            smithModeWords(3, &.{ -1, 99 }),
+            smithModeWords(3, &.{
+                et_bf16, 2, 16, 16,
+                et_bf16, 2, 16, 16,
+                0,       0, 0,  0,
+                0,       0, 0,  0,
+                0,       0, 0,
+            }),
+        },
+    });
 }
 
 fn fuzzRefFieldMetaJson(_: void, smith: *std.testing.Smith) !void {
@@ -2386,8 +2729,11 @@ fn fuzzRefFieldMetaJson(_: void, smith: *std.testing.Smith) !void {
 test "fuzz ref_compare.parseRefFieldMetaJson against structured oracle" {
     try std.testing.fuzz({}, fuzzRefFieldMetaJson, .{
         .corpus = &.{
-            "{\"outputs\":{\"out\":{\"sha256\":\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\",\"nbytes\":16,\"element_type\":\"f32\"}}}",
-            "{\"outputs\":{\"out\":{\"sha256\":\"not-hex\",\"nbytes\":-1}}}",
+            smithValues(&.{0}),
+            smithValues(&.{ 1, 5, 1 }),
+            smithValues(&.{ 1, 0, 0 }),
+            smithModeSlice(2, "{\"outputs\":{\"out\":{\"sha256\":\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\",\"nbytes\":16,\"element_type\":\"f32\"}}}"),
+            smithModeSlice(2, "{\"outputs\":{\"out\":{\"sha256\":\"not-hex\",\"nbytes\":-1}}}"),
         },
     });
 }
@@ -2470,8 +2816,9 @@ fn fuzzRegistryManifestParsers(_: void, smith: *std.testing.Smith) !void {
 test "fuzz registry manifest parsers against differential oracle" {
     try std.testing.fuzz({}, fuzzRegistryManifestParsers, .{
         .corpus = &.{
-            "# targets axpby_sm80 sm_89\r\n",
-            "flash_fwd_sm80_hd64 128\n",
+            smithValues(&.{ 0, 3, 0, 1, 1, 1, 0, 1, 2, 1, 0 }),
+            smithModeSlice(1, "# targets axpby_sm80 sm_89\nflash_fwd_sm80_hd64 128\n"),
+            smithModeSlice(1, "# targets axpby_sm80 sm_89\r\n"),
         },
     });
 }
