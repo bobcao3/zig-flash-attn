@@ -57,34 +57,20 @@ pub fn weightPackBytes(c_out: u64, c_in: u64, k: u32) u64 {
 pub fn selectWeightPack(dev: dt.DeviceInfo, k: u32, c_out: u64, c_in: u64) !WeightPackPlan {
     const gen = dev.smGen() orelse return error.UnsupportedArch;
     if (dev.sm_arch < 80) return error.UnsupportedArch;
+    if (k != 3) return error.InvalidKernel;
     const res = gen.resources();
 
-    return switch (k) {
-        3 => .{
-            .kernel = dt.slot(cfg.WeightPackKey(3)),
-            .launch = .{
-                .grid = .{
-                    try dt.toGridDim(dt.ceilDiv(c_in, 16)),
-                    try dt.toGridDim(dt.ceilDiv(c_out, 16)),
-                    1,
-                },
-                .block = .{ cfg.prep_threads, 1, 1 },
-                .pdl = res.has_pdl,
+    return .{
+        .kernel = dt.slot(cfg.WeightPackKey),
+        .launch = .{
+            .grid = .{
+                try dt.toGridDim(dt.ceilDiv(c_in, 16)),
+                try dt.toGridDim(dt.ceilDiv(c_out, 16)),
+                1,
             },
+            .block = .{ cfg.prep_threads, 1, 1 },
+            .pdl = res.has_pdl,
         },
-        1 => .{
-            .kernel = dt.slot(cfg.WeightPackKey(1)),
-            .launch = .{
-                .grid = .{
-                    try dt.toGridDim(dt.ceilDiv(c_in, 32)),
-                    try dt.toGridDim(dt.ceilDiv(c_out, 32)),
-                    1,
-                },
-                .block = .{ cfg.prep_threads, 1, 1 },
-                .pdl = res.has_pdl,
-            },
-        },
-        else => error.InvalidKernel,
     };
 }
 
@@ -104,7 +90,6 @@ pub fn selectReduce(dev: dt.DeviceInfo, numel: u64) !ReducePlan {
 }
 
 fn lookupGradWeightKernel(
-    k: u32,
     a_layout: ConvLayout,
     out_layout: ConvLayout,
     tiling: Tiling,
@@ -113,13 +98,9 @@ fn lookupGradWeightKernel(
         if (out_layout == ol) {
             inline for (cfg.layouts) |al| {
                 if (a_layout == al) {
-                    inline for (cfg.kernel_sizes) |ks| {
-                        if (k == ks) {
-                            inline for (cfg.tilings) |t| {
-                                if (tiling.tile_n == t.tile_n and tiling.tile_c == t.tile_c and tiling.tile_m == t.tile_m) {
-                                    return dt.slot(cfg.GradWeightKey(ks, al, ol, t));
-                                }
-                            }
+                    inline for (cfg.tilings) |t| {
+                        if (tiling.tile_n == t.tile_n and tiling.tile_c == t.tile_c and tiling.tile_m == t.tile_m) {
+                            return dt.slot(cfg.GradWeightKey(al, ol, t));
                         }
                     }
                 }
@@ -133,9 +114,9 @@ fn lookupGradWeightKernel(
 /// - `128x128x32` (`64 KiB` SMEM): 2 CTAs/SM on `sm80` (3 on `sm90`/`sm100`), 1 CTA/SM on `sm86`/`sm89`/`sm120`.
 ///   Preferred on wide `3x3` shapes (`c_out >= 256` and `c_in >= 256`) with enough CTAs to cover the SMs.
 /// - `64x64x32` (`48 KiB` SMEM): 3 CTAs/SM on `sm80` (4 on `sm90`/`sm100`), 2 CTAs/SM on `sm86`/`sm89`/`sm120`.
-///   Preferred on `1x1`, narrow channels (`c_out < 256` or `c_in < 256`), or low-wave `sm86` GDDR shapes
+///   Preferred on narrow channels (`c_out < 256` or `c_in < 256`) or low-wave `sm86` GDDR shapes
 ///   where dual-CTA residency hides memory latency.
-/// - `splits = 1` whenever `k * k * tiles_n * tiles_c >= 2 * dev.sm_count`; otherwise `2..16` based on
+/// - `splits = 1` whenever `9 * tiles_n * tiles_c >= 2 * dev.sm_count`; otherwise `2..16` based on
 ///   `tile_count` and `dev.sm_count`.
 pub fn selectGradWeight(
     dev: dt.DeviceInfo,
@@ -148,14 +129,14 @@ pub fn selectGradWeight(
 ) !GradWeightPlan {
     const gen = dev.smGen() orelse return error.UnsupportedArch;
     if (dev.sm_arch < 80) return error.UnsupportedArch;
-    if (k != 1 and k != 3) return error.InvalidKernel;
+    if (k != 3) return error.InvalidKernel;
     const res = gen.resources();
 
     const r128 = residentCtasPerSm(dev, cfg.tiling_128x128x32);
     const r64 = residentCtasPerSm(dev, cfg.tiling_64x64x32);
     if (r128 == 0 and r64 == 0) return error.InsufficientSharedMemory;
 
-    const kk: u64 = @as(u64, k) * @as(u64, k);
+    const kk: u64 = 9;
     const tiles_n_128 = dt.ceilDiv(c_out, 128);
     const tiles_c_128 = dt.ceilDiv(c_in, 128);
     const base_ctas_128 = kk * tiles_n_128 * tiles_c_128;
@@ -164,7 +145,7 @@ pub fn selectGradWeight(
     const small_l2_gddr = (res.mem_class == .gddr) and (l2_bytes <= 12 * 1024 * 1024);
 
     // Choose `128x128x32` on wide 3x3 shapes where it fills the SMs cleanly without N/C tail waste;
-    // on narrow C, 1x1, or low-wave small-L2 GDDR (sm86) shapes prefer `64x64x32` for 2x residency.
+    // on narrow C or low-wave small-L2 GDDR (sm86) shapes prefer `64x64x32` for 2x residency.
     const waste_n_128 = tiles_n_128 * 128 - c_out;
     const waste_c_128 = tiles_c_128 * 128 - c_in;
     const low_waste = (waste_n_128 * 4 <= c_out) and (waste_c_128 * 4 <= c_in);
@@ -179,7 +160,6 @@ pub fn selectGradWeight(
         dev.sm_count;
 
     const use_128 = (r128 > 0) and
-        (k == 3) and
         (c_out >= 256) and
         (c_in >= 256) and
         low_waste and
@@ -204,9 +184,9 @@ pub fn selectGradWeight(
     };
 
     const numel = c_out * c_in * kk;
-    const w_bytes = weightPackBytes(c_out, c_in, k);
+    const w_bytes = weightPackBytes(c_out, c_in, 3);
     const p_bytes: u64 = if (splits > 1) @as(u64, splits) * numel * 4 else 0;
-    const kern = try lookupGradWeightKernel(k, a_layout, out_layout, chosen);
+    const kern = try lookupGradWeightKernel(a_layout, out_layout, chosen);
 
     return .{
         .kernel = kern,
@@ -378,7 +358,7 @@ pub const conv2d_varlen_bwd = struct {
         }
 
         if (comptime !@TypeOf(ev.*).is_symbolic) {
-            if (a.kernel != 1 and a.kernel != 3) return error.InvalidKernel;
+            if (a.kernel != 3) return error.InvalidKernel;
             if (a.uniform_h < 0 or a.uniform_w < 0) return error.InvalidShape;
             if ((a.uniform_h == 0) != (a.uniform_w == 0)) return error.InvalidShape;
             if (a.uniform_h > std.math.maxInt(u32) or a.uniform_w > std.math.maxInt(u32)) return error.ShapeOverflow;
@@ -630,9 +610,10 @@ test "conv2d_varlen_bwd multi-arch workspace exact <= bound and split-reduction 
     const shapes = [_]Shape{
         .{ .k = 3, .c_a = 640, .c_b = 512, .c_out = 1024, .px = 8192, .tiles = 64, .a_lay = .space_to_depth, .a_r = 2, .out_lay = .rows, .out_r = 1 },
         .{ .k = 3, .c_a = 256, .c_b = 256, .c_out = 192, .px = 32768, .tiles = 256, .a_lay = .space_to_depth, .a_r = 2, .out_lay = .depth_to_space, .out_r = 8 },
-        .{ .k = 1, .c_a = 512, .c_b = 0, .c_out = 512, .px = 7936, .tiles = 62, .a_lay = .rows, .a_r = 1, .out_lay = .rows, .out_r = 1 },
         .{ .k = 3, .c_a = 64, .c_b = 0, .c_out = 64, .px = 256, .tiles = 2, .a_lay = .depth_to_space, .a_r = 2, .out_lay = .space_to_depth, .out_r = 2 },
     };
+    const dev89 = dt.DeviceInfo.synthetic(89, 142);
+    try std.testing.expectError(error.InvalidKernel, selectBackward(dev89, 1, .rows, .rows, 64, 64, 2));
     for (host.test_arches) |arch| {
         for (host.test_sm_counts) |sms| {
             const dev = dt.DeviceInfo.synthetic(arch, sms);

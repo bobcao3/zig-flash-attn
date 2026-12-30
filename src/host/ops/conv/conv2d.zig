@@ -5,7 +5,6 @@
 const std = @import("std");
 const configs = @import("configs");
 const host = @import("host");
-const gemm = @import("gemm").selection;
 const dt = host.device_table;
 const kernel_abi = configs.kernel_abi;
 const cfg = configs.conv.conv2d_varlen;
@@ -13,16 +12,8 @@ const cfg = configs.conv.conv2d_varlen;
 pub const ConvLayout = configs.conv.ConvLayout;
 pub const ConvActivation = configs.conv.ConvActivation;
 
-pub const Path = enum(u8) {
-    gemm_sm80 = 0,
-    conv_k1 = 1,
-    conv_k3 = 2,
-};
-
 pub const Plan = struct {
-    path: Path,
-    kernel: ?dt.Slots(configs.conv.Conv2dVarlen) = null,
-    gemm_plan: ?gemm.GemmSm80Plan = null,
+    kernel: dt.Slots(configs.conv.Conv2dVarlen),
     tile_m: u32,
     tile_n: u32,
     tile_k: u32,
@@ -33,13 +24,6 @@ pub const Plan = struct {
     launch: dt.LaunchConfig,
     total_workspace_bytes: u64 = 0,
 };
-
-fn toGemmAct(act: ConvActivation) gemm.Activation {
-    return switch (act) {
-        .none => .none,
-        .silu => .silu,
-    };
-}
 
 fn k3KernelSlot(
     a_layout: ConvLayout,
@@ -55,30 +39,9 @@ fn k3KernelSlot(
                         if (activation == act) {
                             inline for (cfg.k3_tilings, 0..) |tiling, ti| {
                                 if (tiling_idx == ti) {
-                                    return dt.slot(cfg.Key(3, al, ol, act, tiling));
+                                    return dt.slot(cfg.Key(al, ol, act, tiling));
                                 }
                             }
-                        }
-                    }
-                }
-            }
-        }
-    }
-    unreachable;
-}
-
-fn k1KernelSlot(
-    a_layout: ConvLayout,
-    out_layout: ConvLayout,
-    activation: ConvActivation,
-) dt.Slots(configs.conv.Conv2dVarlen) {
-    inline for (cfg.all_layouts) |al| {
-        if (a_layout == al) {
-            inline for (cfg.all_layouts) |ol| {
-                if (out_layout == ol) {
-                    inline for (std.enums.values(ConvActivation)) |act| {
-                        if (activation == act) {
-                            return dt.slot(cfg.Key(1, al, ol, act, cfg.tiling_k1_128x128x32));
                         }
                     }
                 }
@@ -94,9 +57,8 @@ const RasterChoice = struct {
 };
 
 /// Chooses serpentine L2 rasterization `(panel, by_columns)` sized to `dev.l2_cache_bytes`.
-/// For `k = 3`, each N-tile of B reads `9x` more weight bytes per column than `k = 1`,
-/// so small-L2 GPUs (`sm86`, `6 MiB`) clamp `panel` tightly while large-L2 GPUs (`sm80/89/90/100/120`)
-/// sweep wider panels without thrashing L2.
+/// Small-L2 GPUs (`sm86`, `6 MiB`) clamp `panel` tightly while large-L2 GPUs
+/// (`sm80/89/90/100/120`) sweep wider panels without thrashing L2.
 fn chooseConvRaster(
     dev: dt.DeviceInfo,
     res: dt.ArchResources,
@@ -105,14 +67,12 @@ fn chooseConvRaster(
     tile_m: u32,
     tile_n: u32,
     c_in: u32,
-    kernel_size: u32,
 ) RasterChoice {
     if (tiles_m <= 1 or tiles_n <= 1) return .{ .panel = 1, .by_columns = 0 };
     const l2_bytes: u64 = if (dev.l2_cache_bytes > 0) dev.l2_cache_bytes else res.default_l2_bytes;
     const budget: u64 = (l2_bytes * 3) / 5;
-    const kk: u64 = @as(u64, kernel_size) * kernel_size;
     const row_bytes_a: u64 = @max(@as(u64, 1), @as(u64, tile_m) * @max(@as(u32, 1), c_in) * 2);
-    const row_bytes_b: u64 = @max(@as(u64, 1), @as(u64, tile_n) * @max(@as(u32, 1), c_in) * kk * 2);
+    const row_bytes_b: u64 = @max(@as(u64, 1), @as(u64, tile_n) * @max(@as(u32, 1), c_in) * 9 * 2);
     const wave: u64 = @max(@as(u64, 1), dev.sm_count);
 
     var best_panel: u32 = 1;
@@ -153,99 +113,23 @@ pub fn selectConv2d(
     a_layout: ConvLayout,
     out_layout: ConvLayout,
     activation: ConvActivation,
-    has_skip: bool,
-    has_pre_act: bool,
-    pixels: u64,
+    _: bool,
+    _: bool,
+    _: u64,
     tile_count: u64,
     c_in: u32,
     c_out: u32,
-) !Plan {
-    return selectConv2dWithGemm(dev, kernel, a_layout, out_layout, activation, has_skip, has_pre_act, pixels, tile_count, c_in, c_out, true);
-}
-
-fn selectConv2dWithGemm(
-    dev: dt.DeviceInfo,
-    kernel: u32,
-    a_layout: ConvLayout,
-    out_layout: ConvLayout,
-    activation: ConvActivation,
-    has_skip: bool,
-    has_pre_act: bool,
-    pixels: u64,
-    tile_count: u64,
-    c_in: u32,
-    c_out: u32,
-    allow_gemm: bool,
 ) !Plan {
     const gen = dev.smGen() orelse return error.UnsupportedArch;
     const res = gen.resources();
-    if (kernel != 1 and kernel != 3) return error.UnsupportedKernelSize;
+    if (kernel != 3) return error.UnsupportedKernelSize;
     if (c_out == 0) return error.InvalidShape;
-
-    // Plain 1x1 (rows, rows) without skip or pre_act routes directly to `gemm_bf16_sm80`
-    // with strict 0-byte workspace budget when alignment preconditions hold.
-    if (allow_gemm and
-        kernel == 1 and
-        a_layout == .rows and
-        out_layout == .rows and
-        !has_skip and
-        !has_pre_act and
-        (c_in & 7) == 0 and
-        (c_out & 7) == 0 and
-        c_in > 0 and
-        pixels > 0 and
-        pixels <= std.math.maxInt(u32))
-    {
-        const gp = try gemm.selectGemmSm80(dev, .store_bf16, toGemmAct(activation), @intCast(pixels), c_out, c_in, 0);
-        return .{
-            .path = .gemm_sm80,
-            .gemm_plan = gp,
-            .tile_m = gp.tile_m,
-            .tile_n = gp.tile_n,
-            .tile_k = gp.tile_k,
-            .tiles_m = gp.tiles_m,
-            .tiles_n = gp.tiles_n,
-            .panel = gp.panel,
-            .by_columns = gp.by_columns,
-            .launch = gp.launch,
-            .total_workspace_bytes = 0,
-        };
-    }
 
     const tiles_m = try dt.toU32(tile_count);
     const max_smem = @min(dev.max_shared_mem_optin, res.smem_optin);
     const sms = @max(@as(u32, 1), dev.sm_count);
 
-    if (kernel == 1) {
-        const tiling = cfg.tiling_k1_128x128x32;
-        if (tiling.sharedBytes() > max_smem) return error.UnsupportedOnArch;
-        const tiles_n = dt.ceilDiv(c_out, tiling.tile_n);
-        const total_ctas = try std.math.mul(u64, tiles_m, tiles_n);
-        const grid_x = try dt.toGridDim(@max(@as(u64, 1), total_ctas));
-        const raster = chooseConvRaster(dev, res, tiles_m, tiles_n, tiling.tile_m, tiling.tile_n, c_in, 1);
-        std.debug.assert(tiling.sharedBytes() <= max_smem);
-        std.debug.assert(@as(u64, tiles_n) * tiling.tile_n >= c_out);
-        return .{
-            .path = .conv_k1,
-            .kernel = k1KernelSlot(a_layout, out_layout, activation),
-            .tile_m = tiling.tile_m,
-            .tile_n = tiling.tile_n,
-            .tile_k = tiling.tile_k,
-            .tiles_m = tiles_m,
-            .tiles_n = tiles_n,
-            .panel = raster.panel,
-            .by_columns = raster.by_columns,
-            .launch = .{
-                .grid = .{ grid_x, 1, 1 },
-                .block = .{ tiling.threads(), 1, 1 },
-                .shared_bytes = tiling.sharedBytes(),
-                .pdl = res.has_pdl,
-            },
-            .total_workspace_bytes = 0,
-        };
-    }
-
-    // `kernel == 3`: filter candidates by SM opt-in SMEM (`160 KiB` unlocked only on
+    // Filter candidates by SM opt-in SMEM (`160 KiB` unlocked only on
     // `sm80/90/100`, excluded on `99 KiB` `sm86/89/120`), then score by wave-quantized
     // per-SM column work, A-gather reuse, and multi-CTA latency hiding.
     var best_idx: ?usize = null;
@@ -292,12 +176,11 @@ fn selectConv2dWithGemm(
     const tiles_n = dt.ceilDiv(c_out, chosen.tile_n);
     const total_ctas = try std.math.mul(u64, tiles_m, tiles_n);
     const grid_x = try dt.toGridDim(@max(@as(u64, 1), total_ctas));
-    const raster = chooseConvRaster(dev, res, tiles_m, tiles_n, chosen.tile_m, chosen.tile_n, c_in, 3);
+    const raster = chooseConvRaster(dev, res, tiles_m, tiles_n, chosen.tile_m, chosen.tile_n, c_in);
     std.debug.assert(chosen.sharedBytes() <= max_smem);
     std.debug.assert(@as(u64, tiles_n) * chosen.tile_n >= c_out);
 
     return .{
-        .path = .conv_k3,
         .kernel = k3KernelSlot(a_layout, out_layout, activation, chosen_idx),
         .tile_m = chosen.tile_m,
         .tile_n = chosen.tile_n,
@@ -367,9 +250,7 @@ pub const RawExec = struct {
 pub fn planConv2dRaw(dev: dt.DeviceInfo, args: RawLaunchArgs) !?RawExec {
     if (args.pixels == 0 or args.tile_count == 0 or args.c_out == 0) return null;
     const c_in = try std.math.add(u32, args.c_a_seen, args.c_b);
-    const gemm_out_align = comptime kernel_abi.pointerAlign(configs.gemm.Sm80Bf16, "out");
-    const allow_gemm = dt.isAligned(args.a, 16) and dt.isAligned(args.weight, 16) and dt.isAligned(args.out, gemm_out_align);
-    const choice = try selectConv2dWithGemm(
+    const choice = try selectConv2d(
         dev,
         args.kernel,
         args.a_layout,
@@ -381,7 +262,6 @@ pub fn planConv2dRaw(dev: dt.DeviceInfo, args: RawLaunchArgs) !?RawExec {
         args.tile_count,
         c_in,
         args.c_out,
-        allow_gemm,
     );
     return .{
         .choice = choice,
@@ -393,80 +273,25 @@ pub fn planConv2dRaw(dev: dt.DeviceInfo, args: RawLaunchArgs) !?RawExec {
 pub fn runConv2dRaw(ctx: host.Context, exec: RawExec) !void {
     const choice = exec.choice;
     const args = exec.args;
-    const c_in = exec.c_in;
-
-    switch (choice.path) {
-        .gemm_sm80 => {
-            const gp = choice.gemm_plan.?;
-            const m: u32 = @intCast(args.pixels);
-            const width = args.c_out - gp.tail_n;
-            try ctx.launch(gp.kernel.bf16, gp.launch, .{
-                .a = args.a,
-                .b = args.weight,
-                .out = args.out,
-                .bias = 0,
-                .residual = 0,
-                .partials = 0,
-                .counters = 0,
-                .a_stride = c_in,
-                .b_stride = c_in,
-                .out_stride = args.c_out,
-                .res_stride = 0,
-                .m = m,
-                .n = width,
-                .k = c_in,
-                .panel = gp.panel,
-                .by_columns = gp.by_columns,
-                .splits = 1,
-                .dp_tiles = gp.dp_tiles,
-            });
-            if (gp.tail_kernel) |tail_kern| {
-                const col_bytes: u64 = @as(u64, width) * 2;
-                try ctx.launch(tail_kern, gp.tail_launch, .{
-                    .a = args.a,
-                    .b = args.weight + col_bytes * c_in,
-                    .out = args.out + col_bytes,
-                    .bias = 0,
-                    .residual = 0,
-                    .partials = 0,
-                    .counters = 0,
-                    .a_stride = c_in,
-                    .b_stride = c_in,
-                    .out_stride = args.c_out,
-                    .res_stride = 0,
-                    .m = m,
-                    .n = gp.tail_n,
-                    .k = c_in,
-                    .panel = gp.tail_panel,
-                    .by_columns = gp.tail_by_columns,
-                    .splits = 1,
-                    .dp_tiles = gp.tail_tiles_m * gp.tail_tiles_n,
-                });
-            }
-        },
-        .conv_k1, .conv_k3 => {
-            const kern = choice.kernel.?;
-            try ctx.launch(kern, choice.launch, .{
-                .a = args.a,
-                .weight = args.weight,
-                .skip = args.skip,
-                .out = args.out,
-                .pre_act = args.pre_act,
-                .image_sizes = args.image_sizes,
-                .num_images = args.num_images,
-                .total_tiles = choice.tiles_m,
-                .c_a_seen = args.c_a_seen,
-                .c_b = args.c_b,
-                .c_out = args.c_out,
-                .a_r = args.a_block_size,
-                .out_r = args.out_block_size,
-                .uniform_h = args.uniform_h,
-                .uniform_w = args.uniform_w,
-                .panel = choice.panel,
-                .by_columns = choice.by_columns,
-            });
-        },
-    }
+    try ctx.launch(choice.kernel, choice.launch, .{
+        .a = args.a,
+        .weight = args.weight,
+        .skip = args.skip,
+        .out = args.out,
+        .pre_act = args.pre_act,
+        .image_sizes = args.image_sizes,
+        .num_images = args.num_images,
+        .total_tiles = choice.tiles_m,
+        .c_a_seen = args.c_a_seen,
+        .c_b = args.c_b,
+        .c_out = args.c_out,
+        .a_r = args.a_block_size,
+        .out_r = args.out_block_size,
+        .uniform_h = args.uniform_h,
+        .uniform_w = args.uniform_w,
+        .panel = choice.panel,
+        .by_columns = choice.by_columns,
+    });
 }
 
 fn requireContiguousAligned(dl: *const host.DLTensor, alignment: u64) !void {
@@ -521,7 +346,7 @@ pub const conv2d_varlen = struct {
         };
 
         if (comptime !@TypeOf(eval.*).is_symbolic) {
-            if (args.kernel != 1 and args.kernel != 3) return error.UnsupportedKernelSize;
+            if (args.kernel != 3) return error.UnsupportedKernelSize;
             if (args.a_layout == .rows and args.a_block_size != 1) return error.InvalidBlockSize;
             if (args.out_layout == .rows and args.out_block_size != 1) return error.InvalidBlockSize;
             if (args.uniform_h < 0 or args.uniform_w < 0) return error.InvalidShape;
@@ -658,7 +483,7 @@ comptime {
     std.debug.assert(!conv2d_varlen.allocate_workspace);
 }
 
-test "conv2d_varlen layouts, zero workspace, 1x1 alignment fallback, and arch guard" {
+test "conv2d_varlen layouts, zero workspace, kernel=3 guard, and arch guard" {
     @setEvalBranchQuota(20_000);
     const tensor = host.HostLayoutEvaluator.TensorDescriptor.init;
 
@@ -730,52 +555,21 @@ test "conv2d_varlen layouts, zero workspace, 1x1 alignment fallback, and arch gu
         try std.testing.expectEqual(@as(u64, 0), p_small.total_workspace_bytes);
     }
 
-    const p1x1_gemm = try selectConv2d(dev89, 1, .rows, .rows, .none, false, false, 7936, 62, 512, 512);
-    try std.testing.expectEqual(Path.gemm_sm80, p1x1_gemm.path);
-    try std.testing.expectEqual(@as(u64, 0), p1x1_gemm.total_workspace_bytes);
-
-    const p1x1_skip = try selectConv2d(dev89, 1, .rows, .rows, .silu, true, false, 512, 5, 96, 128);
-    try std.testing.expectEqual(Path.conv_k1, p1x1_skip.path);
-    const p1x1_pre = try selectConv2d(dev89, 1, .rows, .rows, .silu, false, true, 512, 5, 64, 64);
-    try std.testing.expectEqual(Path.conv_k1, p1x1_pre.path);
-    const p1x1_s2d = try selectConv2d(dev89, 1, .space_to_depth, .rows, .none, false, false, 512, 5, 64, 64);
-    try std.testing.expectEqual(Path.conv_k1, p1x1_s2d.path);
-
-    // Unaligned 2-byte-aligned 1x1 rows->rows tensors fall back from gemm_sm80 to conv_k1 scalar path.
-    const raw_aligned = (try planConv2dRaw(dev89, .{
-        .a = 0x1000,
-        .weight = 0x2000,
-        .out = 0x3000,
-        .image_sizes = 0x4000,
-        .num_images = 1,
-        .pixels = 256,
-        .tile_count = 2,
+    try std.testing.expectError(error.UnsupportedKernelSize, selectConv2d(dev89, 1, .rows, .rows, .none, false, false, 7936, 62, 512, 512));
+    try std.testing.expectError(error.UnsupportedKernelSize, host.resolveHostOutputLayouts(conv2d_varlen, dev89, .{
+        .a = tensor(&.{ 512, 64 }, .bf16),
+        .weight = tensor(&.{ 64, 64, 1, 1 }, .bf16),
+        .image_sizes = tensor(&.{ 2, 2 }, .i32),
         .kernel = 1,
         .a_layout = .rows,
         .a_block_size = 1,
         .out_layout = .rows,
         .out_block_size = 1,
-        .c_a_seen = 64,
-        .c_out = 64,
-    })).?;
-    try std.testing.expectEqual(Path.gemm_sm80, raw_aligned.choice.path);
-    const raw_unaligned = (try planConv2dRaw(dev89, .{
-        .a = 0x1002,
-        .weight = 0x2000,
-        .out = 0x3000,
-        .image_sizes = 0x4000,
-        .num_images = 1,
-        .pixels = 256,
-        .tile_count = 2,
-        .kernel = 1,
-        .a_layout = .rows,
-        .a_block_size = 1,
-        .out_layout = .rows,
-        .out_block_size = 1,
-        .c_a_seen = 64,
-        .c_out = 64,
-    })).?;
-    try std.testing.expectEqual(Path.conv_k1, raw_unaligned.choice.path);
-
+        .activation = .none,
+        .pixels = 512,
+        .tile_count = 4,
+        .uniform_h = 0,
+        .uniform_w = 0,
+    }));
     try std.testing.expectError(error.UnsupportedArch, selectConv2d(dt.DeviceInfo.synthetic(75, 68), 3, .rows, .rows, .none, false, false, 512, 5, 64, 64));
 }

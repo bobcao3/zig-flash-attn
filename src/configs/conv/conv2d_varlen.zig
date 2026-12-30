@@ -1,6 +1,6 @@
-//! Compile-time configurations for variable-size packed 2D convolution (`conv2d_varlen`)
-//! forward kernels across all 9 `(a_layout, out_layout)` pairs, `kernel in {1, 3}`, and
-//! `{none, silu}` epilogues. Every module stays at `<= 12 <= 16` kernels for parallel `ptxas`.
+//! Compile-time configurations for variable-size packed 3x3 2D convolution (`conv2d_varlen`)
+//! forward kernels across all 9 `(a_layout, out_layout)` pairs and `{none, silu}` epilogues.
+//! Every module stays at `12 <= 16` kernels for parallel `ptxas`.
 
 const std = @import("std");
 const ops = @import("../device_spec.zig");
@@ -10,20 +10,17 @@ pub const ConvLayout = conv.ConvLayout;
 pub const ConvActivation = conv.ConvActivation;
 
 pub const ModuleSpec = struct {
-    kernel: u32,
-    out_layout: ?ConvLayout, // non-null for k=3 (split per out_layout), null for k=1 (all 3 out_layouts)
+    out_layout: ConvLayout,
     activation: ConvActivation,
 };
 
 pub const module_specs = [_]ModuleSpec{
-    .{ .kernel = 3, .out_layout = .rows, .activation = .none },
-    .{ .kernel = 3, .out_layout = .rows, .activation = .silu },
-    .{ .kernel = 3, .out_layout = .space_to_depth, .activation = .none },
-    .{ .kernel = 3, .out_layout = .space_to_depth, .activation = .silu },
-    .{ .kernel = 3, .out_layout = .depth_to_space, .activation = .none },
-    .{ .kernel = 3, .out_layout = .depth_to_space, .activation = .silu },
-    .{ .kernel = 1, .out_layout = null, .activation = .none },
-    .{ .kernel = 1, .out_layout = null, .activation = .silu },
+    .{ .out_layout = .rows, .activation = .none },
+    .{ .out_layout = .rows, .activation = .silu },
+    .{ .out_layout = .space_to_depth, .activation = .none },
+    .{ .out_layout = .space_to_depth, .activation = .silu },
+    .{ .out_layout = .depth_to_space, .activation = .none },
+    .{ .out_layout = .depth_to_space, .activation = .silu },
 };
 
 pub const staged_padding: u32 = 8;
@@ -101,27 +98,11 @@ pub const tiling_k3_128x64x16: Tiling = .{
     .warp_n = 32,
 };
 
-/// 64 KiB SMEM (`4` stages of `128x32` A + `128x32` B): covers `1x1` conv with skip/layout/pre_act.
-pub const tiling_k1_128x128x32: Tiling = .{
-    .kernel = 1,
-    .tile_m = 128,
-    .tile_n = 128,
-    .tile_k = 32,
-    .a_stages = 4,
-    .b_stages = 4,
-    .warp_m = 64,
-    .warp_n = 32,
-};
-
 pub const k3_tilings: []const Tiling = &.{
     tiling_k3_128x256x16,
     tiling_k3_128x128x16,
     tiling_k3_128x96x16,
     tiling_k3_128x64x16,
-};
-
-pub const k1_tilings: []const Tiling = &.{
-    tiling_k1_128x128x32,
 };
 
 pub const all_layouts = [_]ConvLayout{ .rows, .space_to_depth, .depth_to_space };
@@ -131,14 +112,12 @@ fn activationSuffix(comptime activation: ConvActivation) []const u8 {
 }
 
 pub fn kernelName(
-    comptime kernel: u32,
     comptime a_layout: ConvLayout,
     comptime out_layout: ConvLayout,
     comptime activation: ConvActivation,
     comptime tiling: Tiling,
 ) []const u8 {
-    return std.fmt.comptimePrint("conv2d_varlen_k{d}_{s}_{s}{s}_{d}x{d}x{d}", .{
-        kernel,
+    return std.fmt.comptimePrint("conv2d_varlen_k3_{s}_{s}{s}_{d}x{d}x{d}", .{
         @tagName(a_layout),
         @tagName(out_layout),
         activationSuffix(activation),
@@ -149,36 +128,24 @@ pub fn kernelName(
 }
 
 pub fn Key(
-    comptime kernel: u32,
     comptime a_layout: ConvLayout,
     comptime out_layout: ConvLayout,
     comptime activation: ConvActivation,
     comptime tiling: Tiling,
 ) type {
     return struct {
-        pub const symbol = kernelName(kernel, a_layout, out_layout, activation, tiling);
+        pub const symbol = kernelName(a_layout, out_layout, activation, tiling);
         pub fn Body(comptime pkg: type) type {
             return struct {
-                pub const run = switch (kernel) {
-                    3 => pkg.conv2d_varlen_sm80.Conv3x3(a_layout, out_layout, activation, tiling).kernel,
-                    1 => pkg.conv2d_varlen_sm80.Conv1x1(a_layout, out_layout, activation, tiling).kernel,
-                    else => @compileError("unsupported conv2d kernel size"),
-                };
+                pub const run = pkg.conv2d_varlen_sm80.Conv3x3(a_layout, out_layout, activation, tiling).kernel;
             };
         }
     };
 }
 
 pub fn moduleName(comptime spec: ModuleSpec) []const u8 {
-    if (spec.out_layout) |ol| {
-        return std.fmt.comptimePrint("conv2d_varlen_k{d}_{s}{s}_sm80", .{
-            spec.kernel,
-            @tagName(ol),
-            activationSuffix(spec.activation),
-        });
-    }
-    return std.fmt.comptimePrint("conv2d_varlen_k{d}{s}_sm80", .{
-        spec.kernel,
+    return std.fmt.comptimePrint("conv2d_varlen_k3_{s}{s}_sm80", .{
+        @tagName(spec.out_layout),
         activationSuffix(spec.activation),
     });
 }
@@ -198,40 +165,21 @@ fn makeLaunch(comptime tiling: Tiling) ops.LaunchMeta {
 }
 
 fn specKernels(comptime spec: ModuleSpec) []const ops.KernelSpec {
-    if (spec.kernel == 3) {
-        const out_layout = spec.out_layout.?;
-        var list: [all_layouts.len * k3_tilings.len]ops.KernelSpec = undefined;
-        var i: usize = 0;
-        for (all_layouts) |a_layout| {
-            for (k3_tilings) |tiling| {
-                list[i] = .{
-                    .Key = Key(3, a_layout, out_layout, spec.activation, tiling),
-                    .KernelAbi = conv.Conv2dVarlen,
-                    .launch = makeLaunch(tiling),
-                    .block = .required,
-                };
-                i += 1;
-            }
+    var list: [all_layouts.len * k3_tilings.len]ops.KernelSpec = undefined;
+    var i: usize = 0;
+    for (all_layouts) |a_layout| {
+        for (k3_tilings) |tiling| {
+            list[i] = .{
+                .Key = Key(a_layout, spec.out_layout, spec.activation, tiling),
+                .KernelAbi = conv.Conv2dVarlen,
+                .launch = makeLaunch(tiling),
+                .block = .required,
+            };
+            i += 1;
         }
-        const final = list;
-        return &final;
-    } else {
-        var list: [all_layouts.len * all_layouts.len]ops.KernelSpec = undefined;
-        var i: usize = 0;
-        for (all_layouts) |a_layout| {
-            for (all_layouts) |out_layout| {
-                list[i] = .{
-                    .Key = Key(1, a_layout, out_layout, spec.activation, tiling_k1_128x128x32),
-                    .KernelAbi = conv.Conv2dVarlen,
-                    .launch = makeLaunch(tiling_k1_128x128x32),
-                    .block = .required,
-                };
-                i += 1;
-            }
-        }
-        const final = list;
-        return &final;
     }
+    const final = list;
+    return &final;
 }
 
 pub const modules: []const ops.DeviceModule = modules: {

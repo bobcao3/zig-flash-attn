@@ -2960,7 +2960,6 @@ def _check_conv2d_autograd_parity(zigfa: Any) -> None:
         ("to16_silu", [(32, 32), (32, 32)], 3, 1, 2, 64, 64, 0, 1, 128, "silu"),
         ("to8_d2s_narrow", [(16, 16), (16, 16)], 3, 1, 2, 64, 64, 2, 8, 192, "none"),
         ("varlen_s2d_skip", [(32, 32), (16, 32), (24, 16), (8, 8)], 3, 1, 2, 64, 64, 0, 1, 128, "silu"),
-        ("varlen_k1_rows", [(32, 32), (16, 32), (24, 16), (8, 8)], 1, 0, 1, 64, 0, 0, 1, 64, "none"),
     )
     for tag, sizes, k, a_lay, a_r, c_a_seen, c_b, out_lay, out_r, c_out, act in configs:
         sizes_dev = torch.tensor(sizes, dtype=torch.int32, device="cuda")

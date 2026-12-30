@@ -39,7 +39,7 @@ pub const tiling_128x128x32: Tiling = .{
     .warp_c = 32,
 };
 
-/// 48 KiB SMEM (3 CTAs/SM on sm80, 2 CTAs/SM on sm86/sm89/sm120) for narrow C or 1x1 backward.
+/// 48 KiB SMEM (3 CTAs/SM on sm80, 2 CTAs/SM on sm86/sm89/sm120) for narrow C backward.
 pub const tiling_64x64x32: Tiling = .{
     .tile_n = 64,
     .tile_c = 64,
@@ -54,7 +54,6 @@ pub const tilings: []const Tiling = &.{
     tiling_64x64x32,
 };
 
-pub const kernel_sizes: []const u32 = &.{ 1, 3 };
 pub const layouts: []const ConvLayout = &.{ .rows, .space_to_depth, .depth_to_space };
 
 pub fn layoutTag(comptime layout: ConvLayout) []const u8 {
@@ -65,12 +64,8 @@ pub fn layoutTag(comptime layout: ConvLayout) []const u8 {
     };
 }
 
-pub fn weightPackKernelName(comptime k: u32) []const u8 {
-    return switch (k) {
-        1 => "conv2d_varlen_weight_prep_1x1_bwd",
-        3 => "conv2d_varlen_weight_prep_3x3_bwd",
-        else => @compileError("unsupported conv2d kernel size"),
-    };
+pub fn weightPackKernelName() []const u8 {
+    return "conv2d_varlen_weight_prep_3x3_bwd";
 }
 
 pub fn gradWeightReduceKernelName() []const u8 {
@@ -78,13 +73,11 @@ pub fn gradWeightReduceKernelName() []const u8 {
 }
 
 pub fn gradWeightKernelName(
-    comptime k: u32,
     comptime a_layout: ConvLayout,
     comptime out_layout: ConvLayout,
     comptime tiling: Tiling,
 ) []const u8 {
-    return std.fmt.comptimePrint("conv2d_varlen_grad_weight_k{d}_{s}_{s}_{d}x{d}x{d}", .{
-        k,
+    return std.fmt.comptimePrint("conv2d_varlen_grad_weight_k3_{s}_{s}_{d}x{d}x{d}", .{
         layoutTag(a_layout),
         layoutTag(out_layout),
         tiling.tile_n,
@@ -93,20 +86,14 @@ pub fn gradWeightKernelName(
     });
 }
 
-pub fn WeightPackKey(comptime k: u32) type {
-    return struct {
-        pub const symbol = weightPackKernelName(k);
-        pub fn Body(comptime pkg: type) type {
-            return struct {
-                pub const run = switch (k) {
-                    3 => pkg.weight_pack_bwd.weightPack3x3,
-                    1 => pkg.weight_pack_bwd.weightPack1x1,
-                    else => @compileError("unsupported conv2d kernel size"),
-                };
-            };
-        }
-    };
-}
+pub const WeightPackKey = struct {
+    pub const symbol = weightPackKernelName();
+    pub fn Body(comptime pkg: type) type {
+        return struct {
+            pub const run = pkg.weight_pack_bwd.weightPack3x3;
+        };
+    }
+};
 
 pub const GradWeightReduceKey = struct {
     pub const symbol = gradWeightReduceKernelName();
@@ -118,16 +105,15 @@ pub const GradWeightReduceKey = struct {
 };
 
 pub fn GradWeightKey(
-    comptime k: u32,
     comptime a_layout: ConvLayout,
     comptime out_layout: ConvLayout,
     comptime tiling: Tiling,
 ) type {
     return struct {
-        pub const symbol = gradWeightKernelName(k, a_layout, out_layout, tiling);
+        pub const symbol = gradWeightKernelName(a_layout, out_layout, tiling);
         pub fn Body(comptime pkg: type) type {
             return struct {
-                pub const run = pkg.conv2d_varlen_grad_weight_sm80.GradWeight(k, a_layout, out_layout, tiling).run;
+                pub const run = pkg.conv2d_varlen_grad_weight_sm80.GradWeight(a_layout, out_layout, tiling).run;
             };
         }
     };
@@ -141,13 +127,7 @@ pub const prep_module_name = "conv2d_varlen_bwd_prep_sm80";
 
 const prep_kernels: []const ops.KernelSpec = &.{
     .{
-        .Key = WeightPackKey(3),
-        .KernelAbi = conv.Conv2dVarlenWeightPackBwd,
-        .launch = .{ .threads = prep_threads },
-        .block = .required,
-    },
-    .{
-        .Key = WeightPackKey(1),
+        .Key = WeightPackKey,
         .KernelAbi = conv.Conv2dVarlenWeightPackBwd,
         .launch = .{ .threads = prep_threads },
         .block = .required,
@@ -161,29 +141,27 @@ const prep_kernels: []const ops.KernelSpec = &.{
 };
 
 fn gradWeightKernels(comptime out_layout: ConvLayout) []const ops.KernelSpec {
-    var list: [layouts.len * kernel_sizes.len * tilings.len]ops.KernelSpec = undefined;
+    var list: [layouts.len * tilings.len]ops.KernelSpec = undefined;
     var i: usize = 0;
     for (layouts) |a_layout| {
-        for (kernel_sizes) |k| {
-            for (tilings) |tiling| {
-                list[i] = .{
-                    .Key = GradWeightKey(k, a_layout, out_layout, tiling),
-                    .KernelAbi = conv.Conv2dVarlenGradWeight,
-                    .launch = .{
-                        .threads = tiling.threads(),
-                        .shared_bytes = tiling.sharedBytes(),
-                        .tile_m = tiling.tile_m,
-                        .tile_n = tiling.tile_n,
-                        .tile_k = tiling.tile_c,
-                        .stages = tiling.stages,
-                        .warp_m = tiling.warp_n,
-                        .warp_n = tiling.warp_c,
-                        .max_splits = max_splits,
-                    },
-                    .block = .required,
-                };
-                i += 1;
-            }
+        for (tilings) |tiling| {
+            list[i] = .{
+                .Key = GradWeightKey(a_layout, out_layout, tiling),
+                .KernelAbi = conv.Conv2dVarlenGradWeight,
+                .launch = .{
+                    .threads = tiling.threads(),
+                    .shared_bytes = tiling.sharedBytes(),
+                    .tile_m = tiling.tile_m,
+                    .tile_n = tiling.tile_n,
+                    .tile_k = tiling.tile_c,
+                    .stages = tiling.stages,
+                    .warp_m = tiling.warp_n,
+                    .warp_n = tiling.warp_c,
+                    .max_splits = max_splits,
+                },
+                .block = .required,
+            };
+            i += 1;
         }
     }
     const final = list;

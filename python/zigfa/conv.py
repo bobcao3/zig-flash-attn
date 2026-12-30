@@ -363,10 +363,10 @@ def conv2d_varlen(
     pre_act: Tensor | None = None,
     return_pre_act: bool = False,
 ) -> Tensor | tuple[Tensor, Tensor]:
-    """Stride-1 `kernel x kernel` convolution over variable-size packed images in `grids`."""
+    """Stride-1 `3x3` convolution over variable-size packed images in `grids`."""
     k = int(kernel)
-    if k not in (1, 3):
-        raise ValueError(f"kernel must be 1 or 3, got {k}")
+    if k != 3:
+        raise ValueError(f"kernel must be 3, got {k}")
     a_lay = int(a_layout)
     out_lay = int(out_layout)
     a_r = int(a_block_size)

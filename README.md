@@ -137,7 +137,7 @@ The activations family implements standalone GLU activations with quantization a
 
 ### Convolution and pixel shuffle
 
-The convolution family implements variable-size packed 2D convolutions (`1x1` and `3x3`) with ONNX DCR sub-pixel-major layouts, optional skip concatenation, fused SiLU, deterministic split-M weight gradients, and standalone DCR pixel shuffle and unshuffle with full autograd support. It exposes `PackedGrids`, `ConvLayout`, and three functions in [`python/zigfa/conv.py`](python/zigfa/conv.py):
+The convolution family implements variable-size packed `3x3` 2D convolutions with ONNX DCR sub-pixel-major layouts, optional skip concatenation, fused SiLU, deterministic split-M weight gradients, and standalone DCR pixel shuffle and unshuffle with full autograd support. It exposes `PackedGrids`, `ConvLayout`, and three functions in [`python/zigfa/conv.py`](python/zigfa/conv.py):
 
 - `conv2d_varlen` (backed by `conv2d_varlen` forward and `conv2d_varlen_bwd` backward)
 - `pixel_shuffle_varlen`

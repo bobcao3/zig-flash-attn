@@ -85,7 +85,6 @@ inline fn cpAsyncChunk(
 }
 
 pub fn GradWeight(
-    comptime k: u32,
     comptime a_layout: ConvLayout,
     comptime out_layout: ConvLayout,
     comptime tiling: Tiling,
@@ -101,8 +100,7 @@ pub fn GradWeight(
     const b_cols = tiling.warp_c / 8;
     const b_pairs = tiling.warp_c / 16;
     const k_steps = tiling.tile_m / 16;
-    const kk = k * k;
-    const need_yx = (k != 1) or (a_layout != .rows) or (out_layout != .rows);
+    const kk: u32 = 9;
     const has_a_s2d = a_layout == .space_to_depth;
     const has_out_s2d = out_layout == .space_to_depth;
     const has_a_d2s = a_layout == .depth_to_space;
@@ -152,7 +150,7 @@ pub fn GradWeight(
         w: u32,
         pixels: u32,
         row0: u32,
-        w_div: if (need_yx) FastDiv else void,
+        w_div: FastDiv,
         w_coarse_a: if (has_a_s2d) u32 else void,
         w_coarse_out: if (has_out_s2d) u32 else void,
     };
@@ -174,7 +172,7 @@ pub fn GradWeight(
             cur_tile_base: u32,
             cur_tile_end: u32,
             cur_row0: u32,
-            w_div: if (need_yx) FastDiv else void,
+            w_div: FastDiv,
             w_coarse_a: if (has_a_s2d) u32 else void,
             w_coarse_out: if (has_out_s2d) u32 else void,
             num_images: u32,
@@ -185,7 +183,7 @@ pub fn GradWeight(
             out_r: if (has_out_s2d) u32 else void,
 
             inline fn setDimDerived(self: *Stepper, w: u32) void {
-                if (comptime need_yx) self.w_div = FastDiv.init(w);
+                self.w_div = FastDiv.init(w);
                 if (comptime has_a_s2d) self.w_coarse_a = w / self.a_r;
                 if (comptime has_out_s2d) self.w_coarse_out = w / self.out_r;
             }
@@ -416,8 +414,8 @@ pub fn GradWeight(
             skip_col: u32,
             slot_g0: u32,
             slot_s0: u32,
-            dy: if (k == 3) i32 else void,
-            dx: if (k == 3) i32 else void,
+            dy: i32,
+            dx: i32,
 
             inline fn fillStageAsync(ctx: *const CopyCtx, comptime stage: u32, geom: StepGeom) void {
                 inline for (0..g_passes) |pass| {
@@ -429,11 +427,9 @@ pub fn GradWeight(
 
                     var y: u32 = 0;
                     var x: u32 = 0;
-                    if (comptime need_yx) {
-                        if (p_valid) {
-                            y = geom.w_div.div(pixel);
-                            x = pixel - y * geom.w;
-                        }
+                    if (p_valid) {
+                        y = geom.w_div.div(pixel);
+                        x = pixel - y * geom.w;
                     }
 
                     // 1. Async copy G (`grad_out`) chunk.
@@ -455,20 +451,15 @@ pub fn GradWeight(
                     cpAsyncChunk(&tiles.g[stage][slot_g], ctx.grad_out, g_off, g_valid);
 
                     // 2. Async copy S (`a` or `skip`) chunk at shifted pixel `(y + dy, x + dx)`.
-                    var in_bounds = p_valid;
-                    var uy: u32 = y;
-                    var ux: u32 = x;
-                    if (comptime k == 3) {
-                        const iy = @as(i32, @intCast(y)) + ctx.dy;
-                        const ix = @as(i32, @intCast(x)) + ctx.dx;
-                        in_bounds = p_valid and iy >= 0 and iy < @as(i32, @intCast(geom.h)) and ix >= 0 and ix < @as(i32, @intCast(geom.w));
-                        uy = if (in_bounds) @intCast(iy) else 0;
-                        ux = if (in_bounds) @intCast(ix) else 0;
-                    }
+                    const iy = @as(i32, @intCast(y)) + ctx.dy;
+                    const ix = @as(i32, @intCast(x)) + ctx.dx;
+                    const in_bounds = p_valid and iy >= 0 and iy < @as(i32, @intCast(geom.h)) and ix >= 0 and ix < @as(i32, @intCast(geom.w));
+                    const uy: u32 = if (in_bounds) @intCast(iy) else 0;
+                    const ux: u32 = if (in_bounds) @intCast(ix) else 0;
 
                     if (ctx.s_in_a) {
                         const s_off: u64 = if (in_bounds) switch (comptime a_layout) {
-                            .rows => (@as(u64, geom.row0) + if (comptime k == 1) @as(u64, pixel) else @as(u64, uy) * geom.w + ux) * ctx.c_a_seen + ctx.s_col,
+                            .rows => (@as(u64, geom.row0) + @as(u64, uy) * geom.w + ux) * ctx.c_a_seen + ctx.s_col,
                             .space_to_depth => blk: {
                                 const cy = ctx.a_r_div.div(uy);
                                 const ry = uy - cy * ctx.a_r;
@@ -483,7 +474,7 @@ pub fn GradWeight(
                         cpAsyncChunk(&tiles.s[stage][slot_s], ctx.a, s_off, in_bounds);
                     } else if (ctx.s_in_b) {
                         const s_off: u64 = if (in_bounds)
-                            (@as(u64, geom.row0) + if (comptime k == 1) @as(u64, pixel) else @as(u64, uy) * geom.w + ux) * ctx.c_b + ctx.skip_col
+                            (@as(u64, geom.row0) + @as(u64, uy) * geom.w + ux) * ctx.c_b + ctx.skip_col
                         else
                             0;
                         cpAsyncChunk(&tiles.s[stage][slot_s], ctx.skip_ptr, s_off, in_bounds);
@@ -532,11 +523,9 @@ pub fn GradWeight(
 
                     var y: u32 = 0;
                     var x: u32 = 0;
-                    if (comptime need_yx) {
-                        if (p_valid) {
-                            y = geom.w_div.div(pixel);
-                            x = pixel - y * geom.w;
-                        }
+                    if (p_valid) {
+                        y = geom.w_div.div(pixel);
+                        x = pixel - y * geom.w;
                     }
 
                     if (p_valid and ctx.g_col_ok) {
@@ -557,16 +546,11 @@ pub fn GradWeight(
                         tiles.g[0][slot_g] = @splat(0);
                     }
 
-                    var in_bounds = p_valid;
-                    var uy: u32 = y;
-                    var ux: u32 = x;
-                    if (comptime k == 3) {
-                        const iy = @as(i32, @intCast(y)) + ctx.dy;
-                        const ix = @as(i32, @intCast(x)) + ctx.dx;
-                        in_bounds = p_valid and iy >= 0 and iy < @as(i32, @intCast(geom.h)) and ix >= 0 and ix < @as(i32, @intCast(geom.w));
-                        uy = if (in_bounds) @intCast(iy) else 0;
-                        ux = if (in_bounds) @intCast(ix) else 0;
-                    }
+                    const iy = @as(i32, @intCast(y)) + ctx.dy;
+                    const ix = @as(i32, @intCast(x)) + ctx.dx;
+                    const in_bounds = p_valid and iy >= 0 and iy < @as(i32, @intCast(geom.h)) and ix >= 0 and ix < @as(i32, @intCast(geom.w));
+                    const uy: u32 = if (in_bounds) @intCast(iy) else 0;
+                    const ux: u32 = if (in_bounds) @intCast(ix) else 0;
 
                     if (in_bounds and ctx.s_in_a) {
                         tiles.s[0][slot_s] = switch (comptime a_layout) {
@@ -670,7 +654,7 @@ pub fn GradWeight(
             const pos = configs.tile_order.serpentineTile(@workGroupId(0), tiles_n, tiles_c, 4, false);
             const n_base: u32 = pos.m * tiling.tile_n;
             const c_base: u32 = pos.n * tiling.tile_c;
-            const tap: u32 = if (comptime k == 1) 0 else @workGroupId(1);
+            const tap: u32 = @workGroupId(1);
             const split_id: u32 = @workGroupId(2);
             const group_id = lane >> 2;
             const tid_in_group = lane & 3;
@@ -694,39 +678,17 @@ pub fn GradWeight(
                 if (comptime hw_base.arch.has_pdl) nvptx.griddepcontrol(.launch_dependents);
 
                 const out_bf16: [*]align(16) addrspace(.global) u16 = @ptrCast(partials_or_out);
-                if (comptime k == 1) {
-                    const out_chunks: [*]addrspace(.global) Chunk = @ptrCast(out_bf16);
-                    const row_chunks_out = tiling.tile_c / 8;
-                    const total_chunks = tiling.tile_n * row_chunks_out;
-                    const passes = total_chunks / threads;
-                    inline for (0..passes) |pass| {
-                        const idx = tid + @as(u32, pass) * threads;
-                        const ln = idx / row_chunks_out;
-                        const lc = (idx % row_chunks_out) * 8;
-                        const n = n_base + ln;
-                        const c = c_base + lc;
-                        if (n < c_out and c < c_in) {
-                            const chunk_ptr: *addrspace(.shared) const Chunk = @ptrCast(@alignCast(&staged[ln][lc]));
-                            nvptx.cache.store(
-                                .{ .operator = .cache_streaming },
-                                &out_chunks[(@as(u64, n) * c_in + c) / 8],
-                                chunk_ptr.*,
-                            );
-                        }
-                    }
-                } else {
-                    const total_elems = tiling.tile_n * tiling.tile_c;
-                    const passes = total_elems / threads;
-                    inline for (0..passes) |pass| {
-                        const idx = tid + @as(u32, pass) * threads;
-                        const ln = idx / tiling.tile_c;
-                        const lc = idx % tiling.tile_c;
-                        const n = n_base + ln;
-                        const c = c_base + lc;
-                        if (n < c_out and c < c_in) {
-                            const out_idx = (@as(u64, n) * c_in + c) * kk + tap;
-                            nvptx.cache.store(.{ .operator = .cache_streaming }, &out_bf16[out_idx], staged[ln][lc]);
-                        }
+                const total_elems = tiling.tile_n * tiling.tile_c;
+                const passes = total_elems / threads;
+                inline for (0..passes) |pass| {
+                    const idx = tid + @as(u32, pass) * threads;
+                    const ln = idx / tiling.tile_c;
+                    const lc = idx % tiling.tile_c;
+                    const n = n_base + ln;
+                    const c = c_base + lc;
+                    if (n < c_out and c < c_in) {
+                        const out_idx = (@as(u64, n) * c_in + c) * kk + tap;
+                        nvptx.cache.store(.{ .operator = .cache_streaming }, &out_bf16[out_idx], staged[ln][lc]);
                     }
                 }
             } else {
@@ -752,38 +714,19 @@ pub fn GradWeight(
                 const pairs_per_row = tiling.tile_c / 2;
                 const total_pairs = tiling.tile_n * pairs_per_row;
                 const passes = total_pairs / threads;
-                if (comptime k == 1) {
-                    const out_v2: [*]addrspace(.global) @Vector(2, f32) = @ptrCast(out_f32);
-                    inline for (0..passes) |pass| {
-                        const idx = tid + @as(u32, pass) * threads;
-                        const ln = idx / pairs_per_row;
-                        const lp = idx % pairs_per_row;
-                        const n = n_base + ln;
-                        const c = c_base + lp * 2;
-                        if (n < c_out and c < c_in) {
-                            const sw = lp ^ ((ln & 3) * 4);
-                            nvptx.cache.store(
-                                .{ .operator = .cache_streaming },
-                                &out_v2[(split_base + @as(u64, n) * c_in + c) / 2],
-                                staged[ln][sw],
-                            );
-                        }
-                    }
-                } else {
-                    inline for (0..passes) |pass| {
-                        const idx = tid + @as(u32, pass) * threads;
-                        const ln = idx / pairs_per_row;
-                        const lp = idx % pairs_per_row;
-                        const n = n_base + ln;
-                        const c0 = c_base + lp * 2;
-                        if (n < c_out and c0 < c_in) {
-                            const sw = lp ^ ((ln & 3) * 4);
-                            const v = staged[ln][sw];
-                            const idx0 = split_base + (@as(u64, n) * c_in + c0) * kk + tap;
-                            nvptx.cache.store(.{ .operator = .cache_streaming }, &out_f32[idx0], v[0]);
-                            if (c0 + 1 < c_in) {
-                                nvptx.cache.store(.{ .operator = .cache_streaming }, &out_f32[idx0 + kk], v[1]);
-                            }
+                inline for (0..passes) |pass| {
+                    const idx = tid + @as(u32, pass) * threads;
+                    const ln = idx / pairs_per_row;
+                    const lp = idx % pairs_per_row;
+                    const n = n_base + ln;
+                    const c0 = c_base + lp * 2;
+                    if (n < c_out and c0 < c_in) {
+                        const sw = lp ^ ((ln & 3) * 4);
+                        const v = staged[ln][sw];
+                        const idx0 = split_base + (@as(u64, n) * c_in + c0) * kk + tap;
+                        nvptx.cache.store(.{ .operator = .cache_streaming }, &out_f32[idx0], v[0]);
+                        if (c0 + 1 < c_in) {
+                            nvptx.cache.store(.{ .operator = .cache_streaming }, &out_f32[idx0 + kk], v[1]);
                         }
                     }
                 }
@@ -860,7 +803,7 @@ pub fn GradWeight(
 
                 const strip_a: u32 = if (comptime has_a_d2s) c_a_seen / a_r else 8;
                 const strip_out: u32 = if (comptime has_out_d2s) c_out / out_r else 8;
-                const tap: u32 = if (comptime k == 1) 0 else @workGroupId(1);
+                const tap: u32 = @workGroupId(1);
 
                 const copy_ctx: CopyCtx = .{
                     .grad_out = grad_out,
@@ -892,8 +835,8 @@ pub fn GradWeight(
                     .skip_col = if (s_in_b) s_col - c_a_seen else 0,
                     .slot_g0 = swizzle(g_row_chunks, m_row0, chunk_g),
                     .slot_s0 = swizzle(s_row_chunks, m_row0, chunk_g),
-                    .dy = if (comptime k == 3) @as(i32, @intCast(tap / 3)) - 1 else {},
-                    .dx = if (comptime k == 3) @as(i32, @intCast(tap % 3)) - 1 else {},
+                    .dy = @as(i32, @intCast(tap / 3)) - 1,
+                    .dx = @as(i32, @intCast(tap % 3)) - 1,
                 };
 
                 const wt: WarpTile = .{

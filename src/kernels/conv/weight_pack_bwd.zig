@@ -1,6 +1,5 @@
 //! Backward preparation and deterministic split-M reduction kernels for `conv2d_varlen_bwd`:
 //! - `weightPack3x3`: `[C_out, C_in, 3, 3]` -> `[C_in, C_out, 3, 3]` with spatial flip `(ky, kx) -> (2 - ky, 2 - kx)`.
-//! - `weightPack1x1`: `[C_out, C_in]` -> `[C_in, C_out]` bank-conflict-free shared-memory transpose.
 //! - `gradWeightReduce`: deterministic FP32 `[splits, numel]` -> BF16 `[numel]` reduction (zero atomics).
 
 const std = @import("std");
@@ -109,53 +108,6 @@ pub fn weightPack3x3(args_wire: anytype) void {
             if (c < c_in and n < c_out) {
                 packed_out[@as(u64, c) * c_out_9 + @as(u64, n) * 9 + tap] = tile_3x3[lc][ln][tap];
             }
-        }
-    }
-}
-
-/// Transposes `[C_out, C_in]` BF16 weights into `[C_in, C_out]` using a 32x32 padded shared tile.
-var tile_1x1: [32][33]u16 addrspace(.shared) = undefined;
-
-pub fn weightPack1x1(args_wire: anytype) void {
-    const weight = args_wire.weight;
-    const packed_out = args_wire.packed_out;
-    const c_out = args_wire.c_out;
-    const c_in = args_wire.c_in;
-
-    const tid: u32 = @workItemId(0);
-    const tx: u32 = tid & 31;
-    const ty: u32 = tid >> 5;
-    const c_base: u32 = @workGroupId(0) * 32;
-    const n_base: u32 = @workGroupId(1) * 32;
-    if (c_base >= c_in or n_base >= c_out) return;
-
-    if (comptime hw_base.arch.has_pdl) nvptx.griddepcontrol(.wait);
-
-    const c_load = c_base + tx;
-    inline for (0..4) |pass| {
-        const ly = ty + @as(u32, pass) * 8;
-        const n = n_base + ly;
-        if (n < c_out and c_load < c_in) {
-            tile_1x1[ly][tx] = nvptx.cache.load(
-                .{ .operator = .cache_streaming },
-                &weight[@as(u64, n) * c_in + c_load],
-            );
-        }
-    }
-
-    nvptx.barrierSyncAligned(.work_group, null);
-    if (comptime hw_base.arch.has_pdl) nvptx.griddepcontrol(.launch_dependents);
-
-    const n_store = n_base + tx;
-    inline for (0..4) |pass| {
-        const ly = ty + @as(u32, pass) * 8;
-        const c = c_base + ly;
-        if (c < c_in and n_store < c_out) {
-            nvptx.cache.store(
-                .{ .operator = .cache_streaming },
-                &packed_out[@as(u64, c) * c_out + n_store],
-                tile_1x1[tx][ly],
-            );
         }
     }
 }

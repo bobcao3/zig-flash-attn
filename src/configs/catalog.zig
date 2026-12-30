@@ -153,7 +153,7 @@ pub const families = [_]Family{
     family("activations", "src/host/ops/activations.zig", @import("activations.zig"), &.{"quantize"}),
     family("gemm", "src/host/ops/gemm/root.zig", @import("gemm.zig"), &.{ "norm", "quantize", "activations" }),
     family("attn", "src/host/ops/attn/root.zig", @import("attn.zig"), &.{}),
-    family("conv", "src/host/ops/conv/root.zig", @import("conv.zig"), &.{"gemm"}),
+    family("conv", "src/host/ops/conv/root.zig", @import("conv.zig"), &.{}),
 };
 
 const total_module_count: usize = blk: {
