@@ -243,25 +243,32 @@ fn GluProjection(comptime views: bool) type {
             if (p.w1.dl.device.device_id != dev_id or p.h_out.dl.device.device_id != dev_id or p.h_scale_out.dl.device.device_id != dev_id) {
                 return error.DeviceMismatch;
             }
+            if (p.a.dl.ndim != 2 or p.w1.dl.ndim != 2 or p.h_out.dl.ndim != 2) return error.InvalidRank;
+            if (views and p.w_up.dl.ndim != 2) return error.InvalidRank;
             const dev = env.dev;
-            const m = try dt.toU32(host.layout.leadingAxisProductDL(p.a.dl));
-            const k = try dt.toU32(host.layout.lastAxisDL(p.a.dl));
-            const half = try dt.toU32(host.layout.leadingAxisProductDL(p.w1.dl) / (if (views) @as(u32, 1) else 2));
-            try validateGluScale(dev_id, p.a_scale, p.format, p.a.dl.dim(0), k, true);
-            try validateGluScale(dev_id, p.w1_scale, p.format, p.w1.dl.dim(0), k, false);
+            const m = try dt.toU32(try host.layout.checkedLeadingAxisProductDL(p.a.dl));
+            const k = try dt.toU32(try host.layout.checkedLastAxisDL(p.a.dl));
+            const w1_rows = try p.w1.dl.checkedDim(0);
+            if (!views and w1_rows % 2 != 0) return error.InvalidShape;
+            const half = try dt.toU32(w1_rows / (if (views) @as(u64, 1) else 2));
+            try validateGluScale(dev_id, p.a_scale, p.format, try p.a.dl.checkedDim(0), k, true);
+            try validateGluScale(dev_id, p.w1_scale, p.format, w1_rows, k, false);
             if (views) {
                 if (p.z_out != null or !p.gate_first) return error.UnsupportedOptions;
                 if (!p.w_up.dl.isCuda()) return error.ExpectedCudaTensor;
                 if (p.w_up.dl.device.device_id != dev_id) return error.DeviceMismatch;
                 inline for (.{ p.a, p.w1, p.w_up }) |t| {
-                    if (t.dl.numel() != 0) {
-                        if (t.dl.stride(1) != 1 or (t.dl.dim(0) > 1 and t.dl.stride(0) < k) or (t.dl.dim(0) > 1 and t.dl.stride(0) % 16 != 0) or t.dl.addr() % 16 != 0) return error.InvalidStride;
-                        _ = try dt.toU32(t.dl.stride(0));
+                    if ((try t.dl.checkedNumel()) != 0) {
+                        const d0 = try t.dl.checkedDim(0);
+                        const s0 = try t.dl.checkedStride(0);
+                        const s1 = try t.dl.checkedStride(1);
+                        if (s1 != 1 or (d0 > 1 and s0 < k) or (d0 > 1 and s0 % 16 != 0) or (try t.dl.checkedAddr()) % 16 != 0) return error.InvalidStride;
+                        _ = try dt.toU32(s0);
                     }
                 }
-                if (p.w1.dl.dim(0) > 1 and p.w1.dl.stride(0) != p.w_up.dl.stride(0)) return error.InvalidStride;
-                if (p.w1_scale.dl.numel() != p.up_scale.dl.numel()) return error.InvalidScaleShape;
-                try validateGluScale(dev_id, p.up_scale, p.format, p.w_up.dl.dim(0), k, false);
+                if (w1_rows > 1 and (try p.w1.dl.checkedStride(0)) != (try p.w_up.dl.checkedStride(0))) return error.InvalidStride;
+                if ((try p.w1_scale.dl.checkedNumel()) != (try p.up_scale.dl.checkedNumel())) return error.InvalidScaleShape;
+                try validateGluScale(dev_id, p.up_scale, p.format, try p.w_up.dl.checkedDim(0), k, false);
             }
             if (@backingInt(p.hidden) <= 0) return error.InvalidHidden;
             const hidden = try dt.toU32(@intCast(@backingInt(p.hidden)));
@@ -270,7 +277,7 @@ fn GluProjection(comptime views: bool) type {
             const a_stride = try checkedFlattenedRowStride(p.a.dl);
             const b_stride = try checkedFlattenedRowStride(p.w1.dl);
             if ((m > 1 or a_stride != k) and a_stride % 16 != 0) return error.InvalidStride;
-            if ((p.w1.dl.dim(0) > 1 or b_stride != k) and b_stride % 16 != 0) return error.InvalidStride;
+            if ((w1_rows > 1 or b_stride != k) and b_stride % 16 != 0) return error.InvalidStride;
             if (!dt.isAligned(try p.a.dl.checkedAddr(), 16) or !dt.isAligned(try p.w1.dl.checkedAddr(), 16)) return error.AlignmentRequired;
             if (views) {
                 if (p.w_up.dl.data == null) return error.NullPointer;
@@ -292,17 +299,25 @@ fn GluProjection(comptime views: bool) type {
                 .budget = ws_slice.bytes,
             });
             if (choice.sm89_plan) |sp| {
+                if (sp.scaling == .mxfp8) {
+                    if (!p.a_scale.dl.isContiguous() or !p.w1_scale.dl.isContiguous()) return error.ExpectedContiguous;
+                    if (views and !p.up_scale.dl.isContiguous()) return error.ExpectedContiguous;
+                }
                 const block = sp.scaling.isBlock128();
                 const atom = block and isScale4DAtom(p.a_scale);
                 _ = try checkedScaleRowsCols(p.a_scale, k, block, atom);
                 _ = try checkedScaleRowsCols(p.w1_scale, k, block, false);
                 if (views) _ = try checkedScaleRowsCols(p.up_scale, k, block, false);
                 if (!views and b_stride != k) return error.InvalidStride;
+            } else {
+                // Non-SM89 fused/composed paths take packed scales without explicit stride parameters.
+                if (!p.a_scale.dl.isContiguous() or !p.w1_scale.dl.isContiguous()) return error.ExpectedContiguous;
+                if (views and !p.up_scale.dl.isContiguous()) return error.ExpectedContiguous;
             }
             if (choice.mm_plan) |mm| {
                 const b_align = requiredBScaleAlign(mm);
-                if (!dt.isAligned(p.w1_scale.dl.addr(), b_align)) return error.AlignmentRequired;
-                if (views and !dt.isAligned(p.up_scale.dl.addr(), b_align)) return error.AlignmentRequired;
+                if (!dt.isAligned(try p.w1_scale.dl.checkedAddr(), b_align)) return error.AlignmentRequired;
+                if (views and !dt.isAligned(try p.up_scale.dl.checkedAddr(), b_align)) return error.AlignmentRequired;
             }
             const ka = configs.kernel_abi;
             const h_out_align: u64 = if (choice.h_bytes != 0)

@@ -412,7 +412,13 @@ pub const conv2d_varlen_bwd = struct {
     }
 
     pub fn workCounts(p: Params) !host.WorkCounts {
-        if (p.weight.dl.ndim != 4) return error.InvalidRank;
+        if (p.a.dl.ndim != 2 or p.weight.dl.ndim != 4 or p.grad_out.dl.ndim != 2 or
+            p.image_sizes.dl.ndim != 2 or p.grad_a.dl.ndim != 2 or p.grad_weight.dl.ndim != 4)
+        {
+            return error.InvalidRank;
+        }
+        if (p.skip) |sk| if (sk.dl.ndim != 2) return error.InvalidRank;
+        if (p.grad_skip) |gs| if (gs.dl.ndim != 2) return error.InvalidRank;
         const c_out = try p.weight.dl.checkedDim(0);
         const c_in = try p.weight.dl.checkedDim(1);
         const k: u64 = @intCast(@max(@backingInt(p.kernel), 0));

@@ -56,7 +56,10 @@ pub const attn_fwd = struct {
                 .window = .{ .left = wl, .right = wr },
                 .budget = std.math.maxInt(u64),
             };
-            const selected = select(dev, req) catch return 0;
+            const selected = select(dev, req) catch |err| switch (err) {
+                error.ShapeOverflow => return error.ShapeOverflow,
+                else => return 0,
+            };
             return selected.ws.total_bytes;
         }
         pub fn boundBytes(eval: anytype, w: anytype) @TypeOf(eval.*).Extent {
@@ -170,40 +173,46 @@ pub const attn_fwd = struct {
     }
 
     pub fn workCounts(p: Params) !host.WorkCounts {
+        if ((p.cu_seqlens_q == null) != (p.cu_seqlens_k == null)) return error.InvalidBatch;
+        const varlen = p.cu_seqlens_q != null;
+        const expected_ndim: i32 = if (varlen) 3 else 4;
+        if (p.q.dl.ndim != expected_ndim or p.k.dl.ndim != expected_ndim or p.v.dl.ndim != expected_ndim or
+            p.out.dl.ndim != expected_ndim or p.lse.dl.ndim != expected_ndim - 1)
+        {
+            return error.InvalidRank;
+        }
+        if (varlen) {
+            if (p.cu_seqlens_q.?.dl.ndim != 1 or p.cu_seqlens_k.?.dl.ndim != 1) return error.InvalidRank;
+        }
         const ca = host.layout.checkedAddU64;
         const read_bytes = try ca(
             try ca(try ca(try p.q.dl.checkedNbytes(), try p.k.dl.checkedNbytes()), try p.v.dl.checkedNbytes()),
             try ca(try host.layout.checkedOptionalBytesDL(p.cu_seqlens_q), try host.layout.checkedOptionalBytesDL(p.cu_seqlens_k)),
         );
         const write_bytes = try ca(try p.out.dl.checkedNbytes(), try p.lse.dl.checkedNbytes());
-        const flops: u64 = if (p.q.dl.ndim == 3 and p.k.dl.ndim == 3) blk: {
-            const b: u64 = if (p.cu_seqlens_q) |c|
-                (if (c.dl.ndim == 1 and (try c.dl.checkedDim(0)) > 0) (try c.dl.checkedDim(0)) - 1 else 0)
-            else
-                1;
+        const flops: u64 = if (varlen) blk: {
+            const cu_len = try p.cu_seqlens_q.?.dl.checkedDim(0);
+            if (cu_len == 0) return error.InvalidBatch;
             break :blk try varlenAttnFlops(
                 try p.q.dl.checkedDim(0),
                 try p.k.dl.checkedDim(0),
-                b,
+                cu_len - 1,
                 try p.q.dl.checkedDim(1),
                 try p.q.dl.checkedDim(2),
                 p.window_left,
                 p.window_right,
                 4,
             );
-        } else if (p.q.dl.ndim == 4 and p.k.dl.ndim == 4)
-            try attnFlops(
-                try p.q.dl.checkedDim(0),
-                try p.q.dl.checkedDim(1),
-                try p.k.dl.checkedDim(1),
-                try p.q.dl.checkedDim(2),
-                try p.q.dl.checkedDim(3),
-                p.window_left,
-                p.window_right,
-                4,
-            )
-        else
-            return error.InvalidRank;
+        } else try attnFlops(
+            try p.q.dl.checkedDim(0),
+            try p.q.dl.checkedDim(1),
+            try p.k.dl.checkedDim(1),
+            try p.q.dl.checkedDim(2),
+            try p.q.dl.checkedDim(3),
+            p.window_left,
+            p.window_right,
+            4,
+        );
         return .{
             .flop_count = flops,
             .read_bytes = read_bytes,
@@ -222,7 +231,7 @@ pub const attn_fwd = struct {
     fn select(dev: dt.DeviceInfo, req: Request) !Selected {
         const idx = try selection.selectAttnFwd(dev, req.facts, req.window, req.bps, req.budget);
         const info = dt.attn_modules[idx].launch;
-        const ws = selection.computeFwdWorkspace(dev, info, req.facts, req.window, req.bps orelse selection.conservativeBlocksPerSm(dev, info), req.budget);
+        const ws = try selection.computeFwdWorkspace(dev, info, req.facts, req.window, req.bps orelse selection.conservativeBlocksPerSm(dev, info), req.budget);
         if (ws.total_bytes > req.budget) return if (req.budget == 0) error.WorkspaceRequired else error.WorkspaceTooSmall;
         return .{ .mod_idx = idx, .ws = ws };
     }
@@ -287,10 +296,13 @@ pub const attn_fwd = struct {
         const facts = selection.ShapeFacts.init(varlen, batch, row_q, row_k, num_head_q, num_head_kv, head_dim, @backingInt(p.max_seqlen_q), @backingInt(p.max_seqlen_k));
 
         const raw_ws = env.workspace;
-        const ws_aligned = if (raw_ws.bytes > 0) dt.alignUp(raw_ws.ptr, selection.workspace_align) else 0;
-        const ws_pad = if (raw_ws.bytes > 0) ws_aligned - raw_ws.ptr else 0;
-        const ws_budget = if (raw_ws.bytes > ws_pad) raw_ws.bytes - ws_pad else 0;
-        const ws_base = if (ws_budget > 0) ws_aligned else 0;
+        const ws_rem: u64 = if (raw_ws.bytes > 0) raw_ws.ptr % selection.workspace_align else 0;
+        const ws_pad: u64 = if (ws_rem == 0) 0 else selection.workspace_align - ws_rem;
+        const ws_budget: u64 = if (raw_ws.bytes > ws_pad) raw_ws.bytes - ws_pad else 0;
+        const ws_base: u64 = if (ws_budget > 0)
+            (std.math.add(u64, raw_ws.ptr, ws_pad) catch return error.AddressOverflow)
+        else
+            0;
         std.debug.assert(ws_budget <= raw_ws.bytes);
         if (ws_budget > 0) {
             std.debug.assert(ws_base >= raw_ws.ptr);

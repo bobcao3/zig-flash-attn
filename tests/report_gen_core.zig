@@ -459,6 +459,25 @@ fn cubinHasSpecificArch(cubin_stem: []const u8) bool {
         std.mem.indexOf(u8, cubin_stem, "_sm120") != null;
 }
 
+fn isSm89Fp8StoreOrGated(cubin_stem: []const u8) bool {
+    return std.mem.startsWith(u8, cubin_stem, "gemm_fp8_") and
+        cubinMatchesArchSuffix(cubin_stem, 89) and
+        std.mem.indexOf(u8, cubin_stem, "_glu_quantize") == null;
+}
+
+fn isSm89Mxfp8Store(cubin_stem: []const u8) bool {
+    return std.mem.startsWith(u8, cubin_stem, "gemm_mxfp8") and
+        cubinMatchesArchSuffix(cubin_stem, 89) and
+        std.mem.indexOf(u8, cubin_stem, "_low_rank") == null and
+        std.mem.indexOf(u8, cubin_stem, "_glu_quantize") == null and
+        std.mem.indexOf(u8, cubin_stem, "_qk_rms_norm_rope") == null;
+}
+
+fn isSm89Mxfp8PlainStore(cubin_stem: []const u8) bool {
+    return std.mem.eql(u8, cubin_stem, "gemm_mxfp8_sm89") or
+        std.mem.eql(u8, cubin_stem, "gemm_mxfp8_fast_accum_sm89");
+}
+
 pub fn cubinMatchesOpForArch(op_name: []const u8, sm_arch: u32, cubin_stem: []const u8) bool {
     if (std.mem.eql(u8, op_name, "rms_norm_varlen")) return std.mem.startsWith(u8, cubin_stem, "rms_norm_varlen_");
     if (std.mem.eql(u8, op_name, "grouped_gemm_mxfp8_glu_quantize")) return std.mem.startsWith(u8, cubin_stem, "grouped_gemm_mxfp8_glu_");
@@ -495,28 +514,30 @@ pub fn cubinMatchesOpForArch(op_name: []const u8, sm_arch: u32, cubin_stem: []co
     if (std.mem.eql(u8, op_name, "gemm_fp8")) {
         if (sm_arch < 89) return false;
         if (std.mem.startsWith(u8, cubin_stem, "gemm_decode_reduce")) return sm_arch >= 90;
-        if (std.mem.startsWith(u8, cubin_stem, "gemm_fp8_") or
-            std.mem.startsWith(u8, cubin_stem, "gemm_mxfp8_") or
-            std.mem.startsWith(u8, cubin_stem, "gemm_decode_"))
-        {
-            if (cubinMatchesArchSuffix(cubin_stem, sm_arch)) return true;
-            // Gated, activated, tensorwise, and non-4D block128 FP8 dispatch to SM89 tiled kernels on SM89+.
-            if (std.mem.startsWith(u8, cubin_stem, "gemm_fp8_") and cubinMatchesArchSuffix(cubin_stem, 89)) {
-                return true;
-            }
-        }
-        return false;
+        // Gated, activated, tensorwise, non-4D block128, and inferred-MXFP8 paths dispatch to SM89 store/gated kernels on SM89+.
+        if (isSm89Fp8StoreOrGated(cubin_stem) or isSm89Mxfp8Store(cubin_stem)) return true;
+        return switch (sm_arch) {
+            89 => false,
+            90 => std.mem.eql(u8, cubin_stem, "gemm_fp8_sm90") or
+                (std.mem.startsWith(u8, cubin_stem, "gemm_decode_") and cubinMatchesArchSuffix(cubin_stem, 90)),
+            100, 103 => std.mem.eql(u8, cubin_stem, "gemm_fp8_sm100") or
+                std.mem.eql(u8, cubin_stem, "gemm_decode_sm100"),
+            120, 121 => (std.mem.startsWith(u8, cubin_stem, "gemm_fp8_") and cubinMatchesArchSuffix(cubin_stem, 120)) or
+                std.mem.eql(u8, cubin_stem, "gemm_decode_sm120"),
+            else => false,
+        };
     }
     if (std.mem.eql(u8, op_name, "gemm_mxfp8")) {
         if (sm_arch < 89 or sm_arch == 90) return false;
         if (std.mem.startsWith(u8, cubin_stem, "gemm_decode_reduce")) return sm_arch >= 100;
-        if (std.mem.startsWith(u8, cubin_stem, "gemm_fp8_") or
-            std.mem.startsWith(u8, cubin_stem, "gemm_mxfp8_") or
-            std.mem.startsWith(u8, cubin_stem, "gemm_decode_"))
-        {
-            return cubinMatchesArchSuffix(cubin_stem, sm_arch);
-        }
-        return false;
+        return switch (sm_arch) {
+            89 => isSm89Mxfp8PlainStore(cubin_stem) or std.mem.eql(u8, cubin_stem, "gemm_mxfp8_low_rank_sm89"),
+            100, 103 => std.mem.eql(u8, cubin_stem, "gemm_fp8_sm100") or
+                std.mem.eql(u8, cubin_stem, "gemm_decode_sm100"),
+            120, 121 => std.mem.eql(u8, cubin_stem, "gemm_mxfp8_sm120") or
+                std.mem.eql(u8, cubin_stem, "gemm_decode_sm120"),
+            else => false,
+        };
     }
     if (std.mem.eql(u8, op_name, "gemm_glu_quantize") or std.mem.eql(u8, op_name, "gemm_glu_quantize_views")) {
         if (sm_arch < 89) return false;
@@ -524,31 +545,32 @@ pub fn cubinMatchesOpForArch(op_name: []const u8, sm_arch: u32, cubin_stem: []co
             return true;
         }
         if (std.mem.startsWith(u8, cubin_stem, "gemm_decode_reduce")) return sm_arch >= 90;
-        if (std.mem.startsWith(u8, cubin_stem, "gemm_fp8_") or
-            std.mem.startsWith(u8, cubin_stem, "gemm_mxfp8_") or
-            std.mem.startsWith(u8, cubin_stem, "gemm_decode_"))
-        {
-            if (cubinMatchesArchSuffix(cubin_stem, sm_arch)) return true;
-            if ((sm_arch == 100 or sm_arch == 103) and
-                std.mem.startsWith(u8, cubin_stem, "gemm_fp8_") and
-                cubinMatchesArchSuffix(cubin_stem, 89))
-            {
-                return true;
-            }
-        }
-        return false;
+        return switch (sm_arch) {
+            89 => (std.mem.startsWith(u8, cubin_stem, "gemm_fp8_") and cubinMatchesArchSuffix(cubin_stem, 89) and std.mem.indexOf(u8, cubin_stem, "_gated") == null) or
+                isSm89Mxfp8PlainStore(cubin_stem) or
+                std.mem.eql(u8, cubin_stem, "gemm_mxfp8_glu_quantize_sm89"),
+            90 => std.mem.eql(u8, cubin_stem, "gemm_fp8_sm90") or
+                (std.mem.startsWith(u8, cubin_stem, "gemm_decode_") and cubinMatchesArchSuffix(cubin_stem, 90)),
+            100, 103 => std.mem.eql(u8, cubin_stem, "gemm_fp8_sm100") or
+                std.mem.eql(u8, cubin_stem, "gemm_decode_sm100") or
+                (isSm89Fp8StoreOrGated(cubin_stem) and std.mem.indexOf(u8, cubin_stem, "_gated") == null),
+            120, 121 => ((std.mem.startsWith(u8, cubin_stem, "gemm_fp8_") or std.mem.eql(u8, cubin_stem, "gemm_mxfp8_sm120")) and cubinMatchesArchSuffix(cubin_stem, 120)) or
+                std.mem.eql(u8, cubin_stem, "gemm_decode_sm120"),
+            else => false,
+        };
     }
     if (std.mem.eql(u8, op_name, "gemm_mxfp8_qk_rms_norm_rope")) {
         if (sm_arch < 89 or sm_arch == 90) return false;
         if (std.mem.startsWith(u8, cubin_stem, "qk_rms_norm_rope")) return true;
         if (std.mem.startsWith(u8, cubin_stem, "gemm_decode_reduce")) return sm_arch >= 100;
-        if (std.mem.startsWith(u8, cubin_stem, "gemm_fp8_") or
-            std.mem.startsWith(u8, cubin_stem, "gemm_mxfp8_") or
-            std.mem.startsWith(u8, cubin_stem, "gemm_decode_"))
-        {
-            return cubinMatchesArchSuffix(cubin_stem, sm_arch);
-        }
-        return false;
+        return switch (sm_arch) {
+            89 => isSm89Mxfp8PlainStore(cubin_stem) or std.mem.eql(u8, cubin_stem, "gemm_mxfp8_qk_rms_norm_rope_sm89"),
+            100, 103 => std.mem.eql(u8, cubin_stem, "gemm_fp8_sm100") or
+                std.mem.eql(u8, cubin_stem, "gemm_decode_sm100"),
+            120, 121 => std.mem.eql(u8, cubin_stem, "gemm_mxfp8_sm120") or
+                std.mem.eql(u8, cubin_stem, "gemm_decode_sm120"),
+            else => false,
+        };
     }
     if (std.mem.eql(u8, op_name, "prepare_inter_seq_meta")) {
         const is_persist_hd64 = std.mem.startsWith(u8, cubin_stem, "flash_fwd_persistent_") and

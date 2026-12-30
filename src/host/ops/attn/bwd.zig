@@ -59,7 +59,7 @@ pub const attn_bwd = struct {
     fn select(dev: dt.DeviceInfo, req: Request) !Selected {
         const idx = try selection.selectAttnBwd(dev, req.facts, req.window, req.budget);
         const info = dt.attn_modules[idx].launch;
-        const ws = selection.computeBwdWorkspace(dev, info, req.facts, req.window, req.budget);
+        const ws = try selection.computeBwdWorkspace(dev, info, req.facts, req.window, req.budget);
         if (ws.total_bytes > req.budget) return if (req.budget == 0) error.WorkspaceRequired else error.WorkspaceTooSmall;
         return .{ .mod_idx = idx, .ws = ws };
     }
@@ -82,7 +82,10 @@ pub const attn_bwd = struct {
                 .window = .{ .left = wl, .right = wr },
                 .budget = std.math.maxInt(u64),
             };
-            const selected = select(dev, req) catch return 0;
+            const selected = select(dev, req) catch |err| switch (err) {
+                error.ShapeOverflow => return error.ShapeOverflow,
+                else => return 0,
+            };
             return selected.ws.total_bytes;
         }
         pub fn boundBytes(eval: anytype, w: anytype) @TypeOf(eval.*).Extent {
@@ -252,6 +255,19 @@ pub const attn_bwd = struct {
     }
 
     pub fn workCounts(p: Params) !host.WorkCounts {
+        if ((p.cu_seqlens_q == null) != (p.cu_seqlens_k == null)) return error.InvalidBatch;
+        const varlen = p.cu_seqlens_q != null;
+        const expected_ndim: i32 = if (varlen) 3 else 4;
+        if (p.q.dl.ndim != expected_ndim or p.k.dl.ndim != expected_ndim or p.v.dl.ndim != expected_ndim or
+            p.out.dl.ndim != expected_ndim or p.dout.dl.ndim != expected_ndim or
+            p.dq.dl.ndim != expected_ndim or p.dk.dl.ndim != expected_ndim or p.dv.dl.ndim != expected_ndim or
+            p.lse.dl.ndim != expected_ndim - 1)
+        {
+            return error.InvalidRank;
+        }
+        if (varlen) {
+            if (p.cu_seqlens_q.?.dl.ndim != 1 or p.cu_seqlens_k.?.dl.ndim != 1) return error.InvalidRank;
+        }
         const ca = host.layout.checkedAddU64;
         const read_bytes = try ca(
             try ca(
@@ -264,34 +280,29 @@ pub const attn_bwd = struct {
             ),
         );
         const write_bytes = try ca(try ca(try p.dq.dl.checkedNbytes(), try p.dk.dl.checkedNbytes()), try p.dv.dl.checkedNbytes());
-        const flops: u64 = if (p.q.dl.ndim == 3 and p.k.dl.ndim == 3) blk: {
-            const b: u64 = if (p.cu_seqlens_q) |c|
-                (if (c.dl.ndim == 1 and (try c.dl.checkedDim(0)) > 0) (try c.dl.checkedDim(0)) - 1 else 0)
-            else
-                1;
+        const flops: u64 = if (varlen) blk: {
+            const cu_len = try p.cu_seqlens_q.?.dl.checkedDim(0);
+            if (cu_len == 0) return error.InvalidBatch;
             break :blk try varlenAttnFlops(
                 try p.q.dl.checkedDim(0),
                 try p.k.dl.checkedDim(0),
-                b,
+                cu_len - 1,
                 try p.q.dl.checkedDim(1),
                 try p.q.dl.checkedDim(2),
                 p.window_left,
                 p.window_right,
                 10,
             );
-        } else if (p.q.dl.ndim == 4 and p.k.dl.ndim == 4)
-            try attnFlops(
-                try p.q.dl.checkedDim(0),
-                try p.q.dl.checkedDim(1),
-                try p.k.dl.checkedDim(1),
-                try p.q.dl.checkedDim(2),
-                try p.q.dl.checkedDim(3),
-                p.window_left,
-                p.window_right,
-                10,
-            )
-        else
-            return error.InvalidRank;
+        } else try attnFlops(
+            try p.q.dl.checkedDim(0),
+            try p.q.dl.checkedDim(1),
+            try p.k.dl.checkedDim(1),
+            try p.q.dl.checkedDim(2),
+            try p.q.dl.checkedDim(3),
+            p.window_left,
+            p.window_right,
+            10,
+        );
         return .{
             .flop_count = flops,
             .read_bytes = read_bytes,

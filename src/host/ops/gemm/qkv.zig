@@ -187,11 +187,17 @@ pub const gemm_mxfp8_qk_rms_norm_rope = struct {
         if (p.z_out) |zo| {
             if (!zo.dl.isCuda()) return error.ExpectedCudaTensor;
             if (zo.dl.device.device_id != dev_id) return error.DeviceMismatch;
+            if (zo.dl.ndim != 2) return error.InvalidRank;
+        }
+        if (p.a.dl.ndim != 2 or p.b.dl.ndim != 2 or p.q_out.dl.ndim != 2 or p.kv_out.dl.ndim != 2) {
+            return error.InvalidRank;
         }
         const dev = env.dev;
-        const m = try dt.toU32(host.layout.leadingAxisProductDL(p.a.dl));
-        const k = try dt.toU32(host.layout.lastAxisDL(p.a.dl));
-        const dim = try dt.toU32(host.layout.lastAxisDL(p.q_out.dl));
+        const m = try dt.toU32(try host.layout.checkedLeadingAxisProductDL(p.a.dl));
+        const k = try dt.toU32(try host.layout.checkedLastAxisDL(p.a.dl));
+        const dim = try dt.toU32(try host.layout.checkedLastAxisDL(p.q_out.dl));
+        const n_total = try dt.toU32(std.math.mul(u64, 3, dim) catch return error.InvalidShape);
+        if ((try p.b.dl.checkedDim(0)) != n_total) return error.ShapeMismatch;
         if (m == 0 or dim == 0 or k == 0) return null;
         if (p.a.dl.data == null or p.b.dl.data == null or p.q_out.dl.data == null or p.kv_out.dl.data == null or
             p.qk_scales.dl.data == null or p.rope.dl.data == null)
@@ -201,33 +207,33 @@ pub const gemm_mxfp8_qk_rms_norm_rope = struct {
         const a_stride = try checkedFlattenedRowStride(p.a.dl);
         const b_stride = try checkedFlattenedRowStride(p.b.dl);
         if ((m > 1 or a_stride != k) and a_stride % 16 != 0) return error.InvalidStride;
-        if ((3 * dim > 1 or b_stride != k) and b_stride % 16 != 0) return error.InvalidStride;
+        if ((n_total > 1 or b_stride != k) and b_stride % 16 != 0) return error.InvalidStride;
         if (!dt.isAligned(try p.a.dl.checkedAddr(), 16) or !dt.isAligned(try p.b.dl.checkedAddr(), 16)) return error.AlignmentRequired;
         if (p.z_out) |zo| if (zo.dl.data == null) return error.NullPointer;
         if (p.head_dim <= 0) return error.UnsupportedHeadDim;
         const head_dim = try dt.toU32(@intCast(p.head_dim));
         if (!p.rope.dl.isContiguous() or !p.qk_scales.dl.isContiguous()) return error.ExpectedContiguous;
-        if (dim % head_dim != 0 or p.qk_scales.dl.numel() != dim / head_dim) return error.InvalidScaleCount;
+        if (dim % head_dim != 0 or (try p.qk_scales.dl.checkedNumel()) != dim / head_dim) return error.InvalidScaleCount;
         try validateRuntimeScale(dev_id, p.a_scale.dl);
         try validateRuntimeScale(dev_id, p.b_scale.dl);
         if (!p.a_scale.dl.isE8m0() or !p.b_scale.dl.isE8m0()) return error.InvalidScaleDtype;
         if (!p.a_scale.dl.isContiguous() or !p.b_scale.dl.isContiguous()) return error.ExpectedContiguous;
         const sa = try ScaleDescriptor.fromDL(p.a_scale.dl);
         const sb = try ScaleDescriptor.fromDL(p.b_scale.dl);
-        try validateScaleShapes(.mxfp8, sa, sb, null, m, 3 * dim, k, false);
+        try validateScaleShapes(.mxfp8, sa, sb, null, m, n_total, k, false);
         const ka = configs.kernel_abi;
-        if (!dt.isAligned(p.q_out.dl.addr(), ka.pointerAlign(configs.gemm.Sm89Qkv, "q"))) return error.AlignmentRequired;
-        if (!dt.isAligned(p.kv_out.dl.addr(), ka.pointerAlign(configs.gemm.Sm89Qkv, "kv"))) return error.AlignmentRequired;
-        if (p.z_out) |zo| if (!dt.isAligned(zo.dl.addr(), ka.pointerAlign(configs.gemm.Sm89Qkv, "z"))) return error.AlignmentRequired;
-        if (!dt.isAligned(p.rope.dl.addr(), ka.pointerAlign(configs.gemm.Sm89Qkv, "rope"))) return error.AlignmentRequired;
+        if (!dt.isAligned(try p.q_out.dl.checkedAddr(), ka.pointerAlign(configs.gemm.Sm89Qkv, "q"))) return error.AlignmentRequired;
+        if (!dt.isAligned(try p.kv_out.dl.checkedAddr(), ka.pointerAlign(configs.gemm.Sm89Qkv, "kv"))) return error.AlignmentRequired;
+        if (p.z_out) |zo| if (!dt.isAligned(try zo.dl.checkedAddr(), ka.pointerAlign(configs.gemm.Sm89Qkv, "z"))) return error.AlignmentRequired;
+        if (!dt.isAligned(try p.rope.dl.checkedAddr(), ka.pointerAlign(configs.gemm.Sm89Qkv, "rope"))) return error.AlignmentRequired;
         const qk_scale_align: u64 = if (p.qk_scales.dl.isBf16())
             ka.pointerAlign(configs.gemm.Sm89Qkv, "qk_scales")
         else if (p.qk_scales.dl.isF32())
             @alignOf(f32)
         else
             return error.UnsupportedScaleDtype;
-        if (!dt.isAligned(p.qk_scales.dl.addr(), qk_scale_align)) return error.AlignmentRequired;
-        const width = try @import("norm").selection.ropeWidth(p.rope.dl.numel(), m, head_dim);
+        if (!dt.isAligned(try p.qk_scales.dl.checkedAddr(), qk_scale_align)) return error.AlignmentRequired;
+        const width = try @import("norm").selection.ropeWidth(try p.rope.dl.checkedNumel(), m, head_dim);
         const ws_slice = env.workspace;
         const choice = try select(dev, .{
             .m = m,

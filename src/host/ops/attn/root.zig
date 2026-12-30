@@ -36,11 +36,17 @@ pub fn validateAttnDataTensor(dev_id: i32, dl: *const host.DLTensor, expected_nd
         if (dl.data == null) return error.NullPointer;
         const span = try dl.checkedSpanBytes();
         _ = std.math.add(u64, base, span) catch return error.AddressOverflow;
+        if (!dt.isAligned(base, 16)) return error.AlignmentRequired;
     }
     try requireLastAxisUnitStride(dl);
-    // Validate non-negative strides on all axes.
+    // Validate non-negative strides on all axes and 8-element (16-byte) vector stride alignment on active outer axes.
     const nd: usize = @intCast(dl.ndim);
-    for (0..nd) |i| _ = try dl.checkedStride(i);
+    for (0..nd) |i| {
+        const st = try dl.checkedStride(i);
+        if (total > 0 and i + 1 < nd and (try dl.checkedDim(i)) > 1 and st % 8 != 0) {
+            return error.InvalidStride;
+        }
+    }
     if (non_overlapping) try dl.requireNonOverlapping();
 }
 
@@ -55,6 +61,7 @@ pub fn validateLseTensor(dev_id: i32, dl: *const host.DLTensor, expected_ndim: i
         if (dl.data == null) return error.NullPointer;
         const span = try dl.checkedSpanBytes();
         _ = std.math.add(u64, base, span) catch return error.AddressOverflow;
+        if (!dt.isAligned(base, 4)) return error.AlignmentRequired;
     }
     try requireLastAxisUnitStride(dl);
     const nd: usize = @intCast(dl.ndim);
@@ -165,7 +172,9 @@ pub fn encodeAttnMap(
     const h: u64 = if (varlen) dl.dim(1) else dl.dim(2);
     const d: u64 = if (varlen) dl.dim(2) else dl.dim(3);
     const st = tensorStrides3(dl, varlen);
-    const sb: u64 = if (varlen) s * st.r else st.b;
+    const sh: u64 = if (h > 1) st.h else d;
+    const ss: u64 = if (s > 1) st.r else h * sh;
+    const sb: u64 = if (varlen or b <= 1) s * ss else st.b;
     return ctx.encodeTmaAttn4D(
         dl.addr(),
         b,
@@ -173,8 +182,8 @@ pub fn encodeAttnMap(
         h,
         d,
         sb,
-        st.r,
-        st.h,
+        ss,
+        sh,
         box_cols,
         box_heads,
         box_rows,

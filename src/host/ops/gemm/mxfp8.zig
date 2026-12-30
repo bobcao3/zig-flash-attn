@@ -257,7 +257,7 @@ pub const gemm_mxfp8 = struct {
             if ((try checkedProdLeadingDims(low.dl)) != m) return error.ShapeMismatch;
             const rank = try checkedLastDim(low.dl);
             if (rank == 0) return error.InvalidShape;
-            if ((try dt.toU32(up.dl.dim(0))) != n or (try checkedLastDim(up.dl)) != rank) return error.ShapeMismatch;
+            if ((try dt.toU32(try up.dl.checkedDim(0))) != n or (try checkedLastDim(up.dl)) != rank) return error.ShapeMismatch;
             if (is_sm100_lr and rank % configs.gemm.gemm_fp8_sm100.rank_step != 0) return error.InvalidShape;
         }
         const ws = try requireWorkspaceSlice(ws_slice, choice.total_workspace_bytes);

@@ -285,10 +285,6 @@ pub fn byteCounts(p: anytype) WorkCounts {
 }
 pub fn checkedWorkCountsForOp(comptime Op: type, p: Op.Params) !WorkCounts {
     if (@hasDecl(Op, "workCounts")) {
-        const Ret = @typeInfo(@TypeOf(Op.workCounts)).@"fn".return_type.?;
-        if (comptime @typeInfo(Ret) == .error_union) {
-            return Op.workCounts(p);
-        }
         return Op.workCounts(p);
     }
     return checkedByteCounts(p);

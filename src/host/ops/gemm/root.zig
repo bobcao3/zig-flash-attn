@@ -278,9 +278,17 @@ pub fn checkedFlattenedRowStride(dl: *const host.DLTensor) !u32 {
     while (i > 0) {
         i -= 1;
         const d = try dl.checkedDim(i);
-        if (d == 0) return cols;
-        if (d == 1) continue;
         const st = try dl.checkedStride(i);
+        if (d == 0) {
+            var j: usize = i;
+            while (j > 0) {
+                j -= 1;
+                _ = try dl.checkedDim(j);
+                _ = try dl.checkedStride(j);
+            }
+            return cols;
+        }
+        if (d == 1) continue;
         if (row_stride == null) {
             if (st < cols) return error.InvalidStride;
             row_stride = st;

@@ -577,7 +577,9 @@ pub const conv2d_varlen = struct {
     }
 
     pub fn workCounts(p: Params) !host.WorkCounts {
-        if (p.weight.dl.ndim != 4) return error.InvalidRank;
+        if (p.a.dl.ndim != 2 or p.weight.dl.ndim != 4 or p.image_sizes.dl.ndim != 2 or p.out.dl.ndim != 2) return error.InvalidRank;
+        if (p.skip) |sk| if (sk.dl.ndim != 2) return error.InvalidRank;
+        if (p.pre_act) |pa| if (pa.dl.ndim != 2) return error.InvalidRank;
         const pixels_i = @backingInt(p.pixels);
         const kernel_i = @backingInt(p.kernel);
         const pixels: u64 = if (pixels_i > 0) @intCast(pixels_i) else 0;

@@ -256,6 +256,7 @@ pub const pixel_shuffle_varlen = struct {
     }
 
     pub fn workCounts(p: Params) !host.WorkCounts {
+        if (p.a.dl.ndim != 2 or p.image_sizes.dl.ndim != 2 or p.out.dl.ndim != 2) return error.InvalidRank;
         return .{
             .flop_count = 0,
             .read_bytes = try p.a.dl.checkedNbytes(),
@@ -292,6 +293,7 @@ pub const pixel_unshuffle_varlen = struct {
     }
 
     pub fn workCounts(p: Params) !host.WorkCounts {
+        if (p.a.dl.ndim != 2 or p.image_sizes.dl.ndim != 2 or p.out.dl.ndim != 2) return error.InvalidRank;
         return .{
             .flop_count = 0,
             .read_bytes = try p.a.dl.checkedNbytes(),

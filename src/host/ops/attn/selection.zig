@@ -119,14 +119,41 @@ fn packBoundedArch(arch: u32) bool {
     return arch == 90 or arch == 100;
 }
 
+fn checkedAddU64(a: u64, b: u64) !u64 {
+    return std.math.add(u64, a, b) catch error.ShapeOverflow;
+}
+
+fn checkedMulU64(a: u64, b: u64) !u64 {
+    return std.math.mul(u64, a, b) catch error.ShapeOverflow;
+}
+
+fn checkedAlignUpU64(a: u64, alignment: u64) !u64 {
+    std.debug.assert(alignment > 0);
+    const rem = a % alignment;
+    if (rem == 0) return a;
+    return checkedAddU64(a, alignment - rem);
+}
+
+fn checkedCeilDivU64(a: u64, b: u64) !u64 {
+    std.debug.assert(b > 0);
+    if (a == 0) return 0;
+    return (try checkedAddU64(a - 1, b)) / b;
+}
+
 fn fillRatio(rows: u32, tile: u32) f64 {
     if (rows == 0 or tile == 0) return 1.0;
-    const tiles = ceilDiv(rows, tile);
+    const tiles: u64 = ceilDiv(rows, tile);
     return @as(f64, @floatFromInt(rows)) / @as(f64, @floatFromInt(tiles * tile));
 }
 
 pub fn clusterBlockM(info: AttnLaunch) u32 {
     return @max(info.cluster_ctas, 1) * info.block_m;
+}
+
+fn varlenBlocksU64(rows: u64, batch: u64, blk: u64) !u64 {
+    if (rows == 0 or blk == 0) return 0;
+    const pad = try checkedMulU64(batch, blk - 1);
+    return (try checkedAddU64(rows, pad)) / blk;
 }
 
 pub fn varlenBlocks(rows: u32, batch: u32, blk: u32) u32 {
@@ -138,11 +165,13 @@ pub fn varlenBlocks(rows: u32, batch: u32, blk: u32) u32 {
 pub fn schedulerMetadataEntries(rows: u32, batch: u32, blk: u32) u32 {
     if (rows == 0) return 0;
     if (batch == 0) return rows;
-    return @min(varlenBlocks(rows, batch, blk), rows);
+    const blocks = varlenBlocksU64(rows, batch, blk) catch return rows;
+    return @intCast(@min(blocks, rows));
 }
 
-pub fn dkStateChunks(rows_total: u64, head_dim: u32) u64 {
-    return ceilDiv(rows_total * (head_dim / 8), 4);
+pub fn dkStateChunks(rows_total: u64, head_dim: u32) !u64 {
+    const units = try checkedMulU64(rows_total, head_dim / 8);
+    return checkedCeilDivU64(units, 4);
 }
 
 pub fn stdArch(dev: DeviceInfo) ?u32 {
@@ -242,10 +271,12 @@ pub fn fewerWaves(dev: DeviceInfo, info: AttnLaunch, facts: ShapeFacts, rows: u3
     }
     const batch = facts.batch_size orelse return false;
     if (batch == 0 or facts.num_head_kv == 0 or dev.sm_count == 0) return false;
-    const cbm = clusterBlockM(info);
-    const unpacked: u64 = @as(u64, batch) * facts.num_head_kv * facts.qhead_per_kvhead * ceilDiv(rows, cbm);
-    const packed_tiles: u64 = @as(u64, batch) * facts.num_head_kv * ceilDiv(rows * facts.qhead_per_kvhead, cbm);
-    return ceilDiv(packed_tiles, dev.sm_count) < ceilDiv(unpacked, dev.sm_count);
+    const cbm: u64 = clusterBlockM(info);
+    const unpacked: u64 = std.math.mul(u64, std.math.mul(u64, batch, facts.num_head_kv) catch return false, std.math.mul(u64, facts.qhead_per_kvhead, ceilDiv(rows, @as(u32, @intCast(cbm)))) catch return false) catch return false;
+    const packed_rows: u64 = @as(u64, rows) * facts.qhead_per_kvhead;
+    const packed_row_tiles: u64 = checkedCeilDivU64(packed_rows, cbm) catch return false;
+    const packed_tiles: u64 = std.math.mul(u64, std.math.mul(u64, batch, facts.num_head_kv) catch return false, packed_row_tiles) catch return false;
+    return (checkedCeilDivU64(packed_tiles, dev.sm_count) catch return false) < (checkedCeilDivU64(unpacked, dev.sm_count) catch return false);
 }
 
 pub fn packPays(dev: DeviceInfo, info: AttnLaunch, facts: ShapeFacts, arch: u32) bool {
@@ -253,8 +284,9 @@ pub fn packPays(dev: DeviceInfo, info: AttnLaunch, facts: ShapeFacts, arch: u32)
     const rows = @min(facts.mean_seqlen_q, facts.hint_q orelse facts.mean_seqlen_q);
     if (packByWaves(arch) and fewerWaves(dev, info, facts, rows)) return true;
     const cbm = clusterBlockM(info);
-    if (rows > packMaxTiles(arch) * cbm) return false;
-    return fillRatio(rows, cbm) < pack_efficiency * fillRatio(rows * facts.qhead_per_kvhead, cbm);
+    if (@as(u64, rows) > @as(u64, packMaxTiles(arch)) * cbm) return false;
+    const packed_rows = std.math.cast(u32, @as(u64, rows) * facts.qhead_per_kvhead) orelse return false;
+    return fillRatio(rows, cbm) < pack_efficiency * fillRatio(packed_rows, cbm);
 }
 
 fn within(seqlen: ?u32, low: u32, high: u32) bool {
@@ -315,31 +347,36 @@ pub fn splitKvPlan(
     const seqlen_k = facts.row_axis_len_k;
     const packing: u32 = if (info.pack_gqa != 0) facts.qhead_per_kvhead else 1;
     if (packing == 0 or info.block_m == 0 or info.block_n == 0) return .{};
-    const rows = seqlen_q * packing;
-    const tiles = batch * (facts.num_head_q / packing) * ceilDiv(rows, info.block_m);
+    const rows_u64 = @as(u64, seqlen_q) * packing;
+    const row_tiles_u64 = checkedCeilDivU64(rows_u64, info.block_m) catch return .{};
+    const tiles_u64 = std.math.mul(u64, @as(u64, batch) * (facts.num_head_q / packing), row_tiles_u64) catch return .{};
+    const tiles = std.math.cast(u32, tiles_u64) orelse return .{};
     const keys: u32 = if (window.left < 0)
         seqlen_k
-    else
-        @min(seqlen_k, @as(u32, @intCast(window.left)) + seqlen_q + @as(u32, @intCast(@max(window.right, 0))));
+    else blk: {
+        const win_span = @as(u64, @intCast(window.left)) + @as(u64, seqlen_q) + @as(u64, @intCast(@max(window.right, 0)));
+        break :blk @intCast(@min(@as(u64, seqlen_k), win_span));
+    };
 
-    const resident = dev.sm_count * @max(blocks_per_sm, 1);
+    const resident: u64 = @as(u64, dev.sm_count) * @max(blocks_per_sm, 1);
     var splits: u32 = 1;
-    if (tiles > 0 and keys >= split_kv_keys_per_query * seqlen_q) {
-        const cap_res = resident / tiles;
-        const cap_keys = keys / info.block_n / split_kv_min_blocks;
-        splits = @max(1, @min(@min(cap_res, cap_keys), split_kv_max_splits));
+    if (tiles > 0 and @as(u64, keys) >= @as(u64, split_kv_keys_per_query) * seqlen_q) {
+        const cap_res: u64 = resident / tiles;
+        const cap_keys: u64 = keys / info.block_n / split_kv_min_blocks;
+        splits = @intCast(@max(@as(u64, 1), @min(@min(cap_res, cap_keys), split_kv_max_splits)));
     }
 
     const warps = info.threads / 32;
     const warp_rows = @max(1, info.block_m / warps);
-    const o_accum_warps = @min(warps, ceilDiv(@min(rows, info.block_m), warp_rows));
+    const o_accum_warps = @min(warps, ceilDiv(@as(u32, @intCast(@min(rows_u64, info.block_m))), warp_rows));
     const partial_bytes: u64 = @as(u64, warp_rows / 16) * (facts.head_dim / 8 + 1) * 32 * 16;
-    const counter_words = alignUp(tiles, 4);
+    const counter_words_u64 = checkedAlignUpU64(tiles, 4) catch return .{};
+    const counter_words = std.math.cast(u32, counter_words_u64) orelse return .{};
 
     if (splits > 1) {
         const usable: u64 = (max_workspace_bytes / workspace_align) * workspace_align;
         const counter_bytes: u64 = @as(u64, counter_words) * 4;
-        const per_split_bytes: u64 = @as(u64, tiles) * o_accum_warps * partial_bytes;
+        const per_split_bytes: u64 = std.math.mul(u64, @as(u64, tiles) * o_accum_warps, partial_bytes) catch return .{};
         if (usable <= counter_bytes or per_split_bytes == 0) {
             splits = 1;
         } else {
@@ -349,10 +386,10 @@ pub fn splitKvPlan(
         }
     }
 
-    const words: u64 = if (splits > 1)
-        @as(u64, counter_words) + @as(u64, tiles) * splits * o_accum_warps * (partial_bytes / 4)
-    else
-        0;
+    const words: u64 = if (splits > 1) blk: {
+        const split_tiles = std.math.mul(u64, @as(u64, tiles) * splits, @as(u64, o_accum_warps) * (partial_bytes / 4)) catch return .{};
+        break :blk std.math.add(u64, counter_words, split_tiles) catch return .{};
+    } else 0;
     return .{
         .splits = splits,
         .tiles = tiles,
@@ -369,7 +406,8 @@ pub fn twoCtaHeadSplits(dev: DeviceInfo, info: AttnLaunch, facts: ShapeFacts, wi
     const batch = facts.batch_size orelse return 1;
     const c_ctas = info.cluster_ctas;
     if (c_ctas == 0 or info.block_n == 0) return 1;
-    const clusters = batch * facts.num_head_kv * ceilDiv(facts.row_axis_len_k, c_ctas * info.block_n);
+    const clusters_u64 = std.math.mul(u64, @as(u64, batch) * facts.num_head_kv, ceilDiv(facts.row_axis_len_k, c_ctas * info.block_n)) catch return 1;
+    const clusters = std.math.cast(u32, clusters_u64) orelse return 1;
     const slots = dev.sm_count / c_ctas;
     if (slots == 0) return 1;
     var best_s: u32 = 1;
@@ -377,7 +415,8 @@ pub fn twoCtaHeadSplits(dev: DeviceInfo, info: AttnLaunch, facts: ShapeFacts, wi
     if (best_eff >= wave_split_target_efficiency) return 1;
     var s: u32 = 2;
     while (facts.qhead_per_kvhead % s == 0) : (s *= 2) {
-        const eff = fillRatio(clusters * s, slots);
+        const scaled = std.math.cast(u32, @as(u64, clusters) * s) orelse break;
+        const eff = fillRatio(scaled, slots);
         if (eff >= wave_split_target_efficiency) {
             std.debug.assert(s >= 1);
             std.debug.assert(s <= facts.qhead_per_kvhead);
@@ -572,13 +611,13 @@ pub fn selectAttnFwd(
             blocks_per_sm_override orelse conservativeBlocksPerSm(dev, m.launch)
         else
             1;
-        const ws = computeFwdWorkspace(dev, m.launch, facts, window, bps, max_workspace_bytes);
+        const ws = try computeFwdWorkspace(dev, m.launch, facts, window, bps, max_workspace_bytes);
         if (m.launch.split_kv != 0 and !ws.has_split_kv) continue;
         if (ws.total_bytes > max_workspace_bytes) continue;
         return @intCast(i);
     }
     const fb = fallback orelse return error.UnsupportedHeadDim;
-    const fb_ws = computeFwdWorkspace(dev, dt.attn_modules[fb].launch, facts, window, 1, max_workspace_bytes);
+    const fb_ws = try computeFwdWorkspace(dev, dt.attn_modules[fb].launch, facts, window, 1, max_workspace_bytes);
     if (fb_ws.total_bytes > max_workspace_bytes) {
         return if (max_workspace_bytes == 0) error.WorkspaceRequired else error.WorkspaceTooSmall;
     }
@@ -601,7 +640,7 @@ pub fn selectAttnBwd(
     if (regular_info.head_split != 0 and regular_info.cluster_ctas != 0 and
         headSplitPays(dev, regular_info, facts, window))
     {
-        const regular_ws = computeBwdWorkspace(dev, regular_info, facts, window, max_workspace_bytes);
+        const regular_ws = try computeBwdWorkspace(dev, regular_info, facts, window, max_workspace_bytes);
         if (regular_ws.total_bytes <= max_workspace_bytes) return regular_idx;
     }
 
@@ -610,7 +649,7 @@ pub fn selectAttnBwd(
         if (!serves(m.launch, facts)) continue;
         if (!accepts(dev, m.launch, facts, Window.unbounded)) continue;
         if (m.launch.head_split != 0 and !headSplitPays(dev, m.launch, facts, window)) continue;
-        const ws = computeBwdWorkspace(dev, m.launch, facts, window, max_workspace_bytes);
+        const ws = try computeBwdWorkspace(dev, m.launch, facts, window, max_workspace_bytes);
         if (ws.total_bytes > max_workspace_bytes) continue;
         if (max_workspace_bytes < std.math.maxInt(u64) and
             m.launch.head_split != 0 and m.launch.cluster_ctas <= 1 and !ws.use_dkv_accum)
@@ -619,7 +658,7 @@ pub fn selectAttnBwd(
         }
         return @intCast(i);
     }
-    const regular_ws = computeBwdWorkspace(dev, regular_info, facts, window, max_workspace_bytes);
+    const regular_ws = try computeBwdWorkspace(dev, regular_info, facts, window, max_workspace_bytes);
     if (regular_ws.total_bytes > max_workspace_bytes) {
         return if (max_workspace_bytes == 0) error.WorkspaceRequired else error.WorkspaceTooSmall;
     }
@@ -728,7 +767,7 @@ pub fn computeFwdWorkspace(
     window: Window,
     blocks_per_sm: u32,
     max_workspace_bytes: u64,
-) FwdWorkspaceLayout {
+) !FwdWorkspaceLayout {
     var cursor: u64 = 0;
     const batch = facts.batch_size orelse 1;
     const cbm = clusterBlockM(info);
@@ -737,7 +776,7 @@ pub fn computeFwdWorkspace(
     var sem_off: u64 = 0;
     if (has_sem) {
         sem_off = cursor;
-        cursor = alignUp(cursor + 4, workspace_align);
+        cursor = try checkedAlignUpU64(try checkedAddU64(cursor, 4), workspace_align);
     }
 
     const has_sched = info.scheduler_metadata != 0 and facts.varlen;
@@ -746,7 +785,7 @@ pub fn computeFwdWorkspace(
     if (has_sched) {
         sched_entries = schedulerMetadataEntries(facts.row_axis_len_q, batch, cbm);
         sched_off = cursor;
-        cursor = alignUp(cursor + @as(u64, sched_entries) * 8, workspace_align);
+        cursor = try checkedAlignUpU64(try checkedAddU64(cursor, try checkedMulU64(sched_entries, 8)), workspace_align);
     }
 
     const split_budget: u64 = if (max_workspace_bytes > cursor) max_workspace_bytes - cursor else 0;
@@ -757,9 +796,10 @@ pub fn computeFwdWorkspace(
     const has_split = info.split_kv != 0 and plan.splits > 1;
     var split_off: u64 = 0;
     if (has_split) {
-        std.debug.assert(plan.words * 4 <= split_budget);
+        const split_bytes = try checkedMulU64(plan.words, 4);
+        std.debug.assert(split_bytes <= split_budget);
         split_off = cursor;
-        cursor = alignUp(cursor + plan.words * 4, workspace_align);
+        cursor = try checkedAlignUpU64(try checkedAddU64(cursor, split_bytes), workspace_align);
     }
     std.debug.assert(cursor % workspace_align == 0);
 
@@ -805,52 +845,62 @@ pub fn computeBwdWorkspace(
     facts: ShapeFacts,
     window: Window,
     max_workspace_bytes: u64,
-) BwdWorkspaceLayout {
+) !BwdWorkspaceLayout {
     const batch = facts.batch_size orelse 1;
     const rows_q_total: u64 = if (facts.varlen) facts.row_axis_len_q else @as(u64, batch) * facts.row_axis_len_q;
     const rows_k_total: u64 = if (facts.varlen) facts.row_axis_len_k else @as(u64, batch) * facts.row_axis_len_k;
 
     const lse_pad: u64 = @max(info.block_m, info.dq_block_m);
-    const accum_pad: u64 = @max(@as(u32, 128), info.block_m) +
-        (if (facts.varlen and info.arch == 80) @as(u64, sm80_sequence_row_alignment) * batch else 0);
+    const accum_pad: u64 = try checkedAddU64(
+        @max(@as(u32, 128), info.block_m),
+        if (facts.varlen and info.arch == 80) @as(u64, sm80_sequence_row_alignment) * batch else 0,
+    );
 
-    const lse_elems: u64 = @as(u64, facts.num_head_q) * rows_q_total + lse_pad;
-    const pivot_stride: u64 = alignUp(lse_elems, 4);
-    const accum_rows_q: u64 = rows_q_total + accum_pad;
-    const accum_rows_k: u64 = rows_k_total + accum_pad;
-    const dq_accum_elems: u64 = @as(u64, facts.num_head_q) * accum_rows_q * facts.head_dim;
+    const lse_elems: u64 = try checkedAddU64(try checkedMulU64(facts.num_head_q, rows_q_total), lse_pad);
+    const pivot_stride: u64 = try checkedAlignUpU64(lse_elems, 4);
+    const accum_rows_q: u64 = try checkedAddU64(rows_q_total, accum_pad);
+    const accum_rows_k: u64 = try checkedAddU64(rows_k_total, accum_pad);
+    const dq_accum_elems: u64 = try checkedMulU64(try checkedMulU64(facts.num_head_q, accum_rows_q), facts.head_dim);
 
     var head_splits: u32 = if (info.head_split != 0 and headSplitPays(dev, info, facts, window)) blk: {
         if (info.cluster_ctas > 1) break :blk twoCtaHeadSplits(dev, info, facts, window);
         break :blk head_splits_default;
     } else 1;
 
-    const dk_half_elems: u64 = @as(u64, facts.num_head_kv) * accum_rows_k * facts.head_dim;
-    const state_chunks: u64 = dkStateChunks(@as(u64, facts.num_head_kv) * accum_rows_k, facts.head_dim);
+    const kv_rows: u64 = try checkedMulU64(facts.num_head_kv, accum_rows_k);
+    const dk_half_elems: u64 = try checkedMulU64(kv_rows, facts.head_dim);
+    const state_chunks: u64 = try dkStateChunks(kv_rows, facts.head_dim);
+
+    const lse_bytes: u64 = try checkedMulU64(lse_elems, 4);
+    const pivot_bytes: u64 = try checkedMulU64(pivot_stride, 4);
+    const dq_bytes: u64 = try checkedMulU64(dq_accum_elems, 4);
+    const dk_half_bytes: u64 = try checkedMulU64(dk_half_elems, 4);
+    const dk_accum_bytes: u64 = try checkedMulU64(dk_half_bytes, 2);
+    const state_bytes: u64 = try checkedMulU64(state_chunks, 16);
 
     var cursor: u64 = 0;
     const lse_log2_off = cursor;
-    cursor = alignUp(cursor + lse_elems * 4, workspace_align);
+    cursor = try checkedAlignUpU64(try checkedAddU64(cursor, lse_bytes), workspace_align);
 
     const dpsum_off = cursor;
-    cursor = alignUp(cursor + lse_elems * 4, workspace_align);
+    cursor = try checkedAlignUpU64(try checkedAddU64(cursor, lse_bytes), workspace_align);
 
     const pivot_sum_off = cursor;
-    const pivot_key_off = pivot_sum_off + pivot_stride * 4;
-    cursor = alignUp(cursor + 2 * pivot_stride * 4, workspace_align);
+    const pivot_key_off = try checkedAddU64(pivot_sum_off, pivot_bytes);
+    cursor = try checkedAlignUpU64(try checkedAddU64(pivot_key_off, pivot_bytes), workspace_align);
 
     const dq_accum_off = cursor;
-    cursor = alignUp(cursor + dq_accum_elems * 4, workspace_align);
+    cursor = try checkedAlignUpU64(try checkedAddU64(cursor, dq_bytes), workspace_align);
 
     const has_sched = info.scheduler_metadata != 0 and facts.varlen;
     const sched_entries: u32 = if (has_sched)
         schedulerMetadataEntries(facts.row_axis_len_k, batch, @max(info.cluster_ctas, 1) * info.block_n)
     else
         0;
-    const sched_bytes: u64 = if (has_sched) alignUp(@as(u64, sched_entries) * 8, workspace_align) else 0;
+    const sched_bytes: u64 = if (has_sched) try checkedAlignUpU64(try checkedMulU64(sched_entries, 8), workspace_align) else 0;
 
     if (info.dq_block_m == 0 and head_splits > 1 and (info.head_split == 0 or info.cluster_ctas > 1)) {
-        const dkv_accum_total = alignUp(cursor + 2 * dk_half_elems * 4, workspace_align) + sched_bytes;
+        const dkv_accum_total = try checkedAddU64(try checkedAlignUpU64(try checkedAddU64(cursor, dk_accum_bytes), workspace_align), sched_bytes);
         if (dkv_accum_total > max_workspace_bytes) {
             head_splits = 1;
         }
@@ -862,17 +912,17 @@ pub fn computeBwdWorkspace(
     var dk_states_off: u64 = 0;
     if (use_dkv_accum) {
         dkv_or_dk_fix_off = cursor;
-        cursor = alignUp(cursor + 2 * dk_half_elems * 4, workspace_align);
+        cursor = try checkedAlignUpU64(try checkedAddU64(cursor, dk_accum_bytes), workspace_align);
     } else if (use_dk_fix) {
         dkv_or_dk_fix_off = cursor;
-        dk_states_off = dkv_or_dk_fix_off + dk_half_elems * 4;
-        cursor = alignUp(cursor + dk_half_elems * 4 + state_chunks * 16, workspace_align);
+        dk_states_off = try checkedAddU64(dkv_or_dk_fix_off, dk_half_bytes);
+        cursor = try checkedAlignUpU64(try checkedAddU64(dk_states_off, state_bytes), workspace_align);
     }
 
     var sched_off: u64 = 0;
     if (has_sched) {
         sched_off = cursor;
-        cursor = alignUp(cursor + @as(u64, sched_entries) * 8, workspace_align);
+        cursor = try checkedAlignUpU64(try checkedAddU64(cursor, try checkedMulU64(sched_entries, 8)), workspace_align);
     }
 
     return .{
@@ -924,24 +974,25 @@ pub fn computeInterSeqFwdWorkspace(
     head_dim: u32,
     resident_ctas: u32,
     max_workspace_bytes: u64,
-) InterSeqFwdWorkspaceLayout {
-    const capacity = schedulerMetadataEntries(total_q * packing, num_seq, 64);
-    const bt_bytes: u64 = 16 + @as(u64, 32) * capacity;
+) !InterSeqFwdWorkspaceLayout {
+    const packed_q: u32 = std.math.mul(u32, total_q, packing) catch return error.ShapeOverflow;
+    const capacity = schedulerMetadataEntries(packed_q, num_seq, 64);
+    const bt_bytes: u64 = try checkedAddU64(16, try checkedMulU64(32, capacity));
     const bt0: u64 = 0;
     const bt1: u64 = bt_bytes;
-    const bt2: u64 = 2 * bt_bytes;
-    const bt3: u64 = 3 * bt_bytes;
-    const order_off: u64 = 4 * bt_bytes;
-    const records_off: u64 = alignUp(order_off + @as(u64, 4) * num_seq, 64);
-    const records_end: u64 = records_off + @as(u64, 64) * num_seq;
+    const bt2: u64 = try checkedMulU64(2, bt_bytes);
+    const bt3: u64 = try checkedMulU64(3, bt_bytes);
+    const order_off: u64 = try checkedMulU64(4, bt_bytes);
+    const records_off: u64 = try checkedAlignUpU64(try checkedAddU64(order_off, try checkedMulU64(4, num_seq)), 64);
+    const records_end: u64 = try checkedAddU64(records_off, try checkedMulU64(64, num_seq));
 
     const use_splits = persistent and resident_ctas <= dev.sm_count and info.arch != 100 and resident_ctas > 0;
     if (use_splits) {
-        const o_accum_off = alignUp(records_end, workspace_align);
-        const splits: u32 = inter_seq_splits_per_cta * resident_ctas;
-        const split_bytes: u64 = @as(u64, @min(head_dim, 256) / 8 + 1) * info.threads * 16;
-        const split_counters_off = o_accum_off + @as(u64, splits) * split_bytes;
-        const total = split_counters_off + @as(u64, 4) * splits;
+        const o_accum_off = try checkedAlignUpU64(records_end, workspace_align);
+        const splits: u32 = std.math.mul(u32, inter_seq_splits_per_cta, resident_ctas) catch return error.ShapeOverflow;
+        const split_bytes: u64 = try checkedMulU64(try checkedMulU64(@min(head_dim, 256) / 8 + 1, info.threads), 16);
+        const split_counters_off = try checkedAddU64(o_accum_off, try checkedMulU64(splits, split_bytes));
+        const total = try checkedAddU64(split_counters_off, try checkedMulU64(4, splits));
         if (total <= max_workspace_bytes) {
             return .{
                 .block_table_m64_off = bt0,
@@ -1003,33 +1054,40 @@ pub fn computeInterSeqBwdWorkspace(
     num_head_q: u32,
     num_head_kv: u32,
     head_dim: u32,
-) InterSeqBwdWorkspaceLayout {
-    const padding: u64 = @max(@as(u32, 128), info.block_m) + @as(u64, sm80_sequence_row_alignment) * num_seq;
-    const lse_elems: u64 = @as(u64, num_head_q) * total_q + info.block_m;
-    const pivot_stride: u64 = alignUp(lse_elems, 4);
-    const accum_rows_q: u64 = total_q + padding;
-    const accum_rows_k: u64 = total_k + padding;
-    const dq_accum_elems: u64 = @as(u64, num_head_q) * accum_rows_q * head_dim;
-    const dk_half_elems: u64 = @as(u64, num_head_kv) * accum_rows_k * head_dim;
-    const state_chunks: u64 = dkStateChunks(@as(u64, num_head_kv) * accum_rows_k, head_dim);
+) !InterSeqBwdWorkspaceLayout {
+    const padding: u64 = try checkedAddU64(@max(@as(u32, 128), info.block_m), try checkedMulU64(sm80_sequence_row_alignment, num_seq));
+    const lse_elems: u64 = try checkedAddU64(try checkedMulU64(num_head_q, total_q), info.block_m);
+    const pivot_stride: u64 = try checkedAlignUpU64(lse_elems, 4);
+    const accum_rows_q: u64 = try checkedAddU64(total_q, padding);
+    const accum_rows_k: u64 = try checkedAddU64(total_k, padding);
+    const dq_accum_elems: u64 = try checkedMulU64(try checkedMulU64(num_head_q, accum_rows_q), head_dim);
+    const kv_rows: u64 = try checkedMulU64(num_head_kv, accum_rows_k);
+    const dk_half_elems: u64 = try checkedMulU64(kv_rows, head_dim);
+    const state_chunks: u64 = try dkStateChunks(kv_rows, head_dim);
+
+    const lse_bytes: u64 = try checkedMulU64(lse_elems, 4);
+    const pivot_bytes: u64 = try checkedMulU64(pivot_stride, 4);
+    const dq_bytes: u64 = try checkedMulU64(dq_accum_elems, 4);
+    const dk_half_bytes: u64 = try checkedMulU64(dk_half_elems, 4);
+    const state_bytes: u64 = try checkedMulU64(state_chunks, 16);
 
     var cursor: u64 = 0;
     const lse_log2_off = cursor;
-    cursor = alignUp(cursor + lse_elems * 4, workspace_align);
+    cursor = try checkedAlignUpU64(try checkedAddU64(cursor, lse_bytes), workspace_align);
 
     const dpsum_off = cursor;
-    cursor = alignUp(cursor + lse_elems * 4, workspace_align);
+    cursor = try checkedAlignUpU64(try checkedAddU64(cursor, lse_bytes), workspace_align);
 
     const pivot_sum_off = cursor;
-    const pivot_key_off = pivot_sum_off + pivot_stride * 4;
-    cursor = alignUp(cursor + 2 * pivot_stride * 4, workspace_align);
+    const pivot_key_off = try checkedAddU64(pivot_sum_off, pivot_bytes);
+    cursor = try checkedAlignUpU64(try checkedAddU64(pivot_key_off, pivot_bytes), workspace_align);
 
     const dq_accum_off = cursor;
-    cursor = alignUp(cursor + dq_accum_elems * 4, workspace_align);
+    cursor = try checkedAlignUpU64(try checkedAddU64(cursor, dq_bytes), workspace_align);
 
     const dk_accum_off = cursor;
-    const dk_states_off = dk_accum_off + dk_half_elems * 4;
-    cursor = alignUp(cursor + dk_half_elems * 4 + state_chunks * 16, workspace_align);
+    const dk_states_off = try checkedAddU64(dk_accum_off, dk_half_bytes);
+    cursor = try checkedAlignUpU64(try checkedAddU64(dk_states_off, state_bytes), workspace_align);
 
     const has_sched = info.scheduler_metadata != 0;
     var sched_off: u64 = 0;
@@ -1037,7 +1095,7 @@ pub fn computeInterSeqBwdWorkspace(
     if (has_sched) {
         sched_entries = schedulerMetadataEntries(total_k, num_seq, info.block_n);
         sched_off = cursor;
-        cursor = alignUp(cursor + @as(u64, sched_entries) * 8, workspace_align);
+        cursor = try checkedAlignUpU64(try checkedAddU64(cursor, try checkedMulU64(sched_entries, 8)), workspace_align);
     }
 
     return .{

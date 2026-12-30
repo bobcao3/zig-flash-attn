@@ -317,7 +317,7 @@ test "Attention and QKV selector edge cases: SM120 QKV k-alignment, twoCtaHeadSp
                 if (varlen) try std.testing.expectEqual(@as(u32, 1), splits_unb);
                 const splits_causal = attn.twoCtaHeadSplits(dev100, bwd_info, facts, .{ .left = -1, .right = 0 });
                 try std.testing.expectEqual(@as(u32, 1), splits_causal);
-                const ws = attn.computeBwdWorkspace(dev100, bwd_info, facts, attn.Window.unbounded, unlimited_ws);
+                const ws = try attn.computeBwdWorkspace(dev100, bwd_info, facts, attn.Window.unbounded, unlimited_ws);
                 try std.testing.expect(ws.total_bytes % attn.workspace_align == 0);
             }
         }
@@ -744,7 +744,7 @@ test "strict workspace-budget enforcement across SM80/SM89/SM90/SM100/SM120 GEMM
                 const mod_idx = try attn.selectAttnFwd(dev, facts, attn.Window.unbounded, null, budget);
                 const info = host.runtime.device_table.attn_modules[mod_idx].launch;
                 const bps = if (info.split_kv != 0) attn.conservativeBlocksPerSm(dev, info) else 1;
-                const ws = attn.computeFwdWorkspace(dev, info, facts, attn.Window.unbounded, bps, budget);
+                const ws = try attn.computeFwdWorkspace(dev, info, facts, attn.Window.unbounded, bps, budget);
                 try std.testing.expect(ws.total_bytes <= budget);
                 if (budget == 0) {
                     try std.testing.expectEqual(@as(u64, 0), ws.total_bytes);
@@ -761,7 +761,7 @@ test "strict workspace-budget enforcement across SM80/SM89/SM90/SM100/SM120 GEMM
     const sm90_facts = attn.ShapeFacts.init(false, 2, 1024, 1024, 16, 4, 128, 1024, 1024);
     try std.testing.expectError(error.WorkspaceRequired, attn.selectAttnFwd(dev90, sm90_facts, attn.Window.unbounded, null, 0));
     const sm90_mod = try attn.selectAttnFwd(dev90, sm90_facts, attn.Window.unbounded, null, 256);
-    const sm90_ws = attn.computeFwdWorkspace(dev90, host.runtime.device_table.attn_modules[sm90_mod].launch, sm90_facts, attn.Window.unbounded, 1, 256);
+    const sm90_ws = try attn.computeFwdWorkspace(dev90, host.runtime.device_table.attn_modules[sm90_mod].launch, sm90_facts, attn.Window.unbounded, 1, 256);
     try std.testing.expectEqual(@as(u64, 256), sm90_ws.total_bytes);
 }
 
@@ -911,12 +911,12 @@ test "host boundary regressions: head-split bwd budget, swizzled scale alignment
             const facts = attn_sel.ShapeFacts.init(false, 1, seq, seq, 8, 2, hd, 0, 0);
             const full_idx = try attn_sel.selectAttnBwd(dev80, facts, attn_sel.Window.unbounded, std.math.maxInt(u64));
             const full_info = host.runtime.device_table.attn_modules[full_idx].launch;
-            const full_ws = attn_sel.computeBwdWorkspace(dev80, full_info, facts, attn_sel.Window.unbounded, std.math.maxInt(u64));
+            const full_ws = try attn_sel.computeBwdWorkspace(dev80, full_info, facts, attn_sel.Window.unbounded, std.math.maxInt(u64));
             if (full_ws.total_bytes == 0) continue;
             const tight_budget = full_ws.total_bytes - 1;
             const fallback_idx = attn_sel.selectAttnBwd(dev80, facts, attn_sel.Window.unbounded, tight_budget) catch continue;
             const fallback_info = host.runtime.device_table.attn_modules[fallback_idx].launch;
-            const fallback_ws = attn_sel.computeBwdWorkspace(dev80, fallback_info, facts, attn_sel.Window.unbounded, tight_budget);
+            const fallback_ws = try attn_sel.computeBwdWorkspace(dev80, fallback_info, facts, attn_sel.Window.unbounded, tight_budget);
             try std.testing.expect(fallback_ws.total_bytes <= tight_budget);
             try std.testing.expect(fallback_ws.total_bytes < full_ws.total_bytes);
             verified_bwd_fallback = true;

@@ -105,6 +105,12 @@ pub const prepare_inter_seq_meta = struct {
     }
 
     pub fn workCounts(p: Params) !host.WorkCounts {
+        if (p.cu_seqlens_q.dl.ndim != 1 or p.cu_seqlens_k.dl.ndim != 1 or
+            p.cu_visible_k.dl.ndim != 1 or p.cu_visible_q.dl.ndim != 1 or
+            p.visibility_bits.dl.ndim != 2 or p.visibility_bits_t.dl.ndim != 2)
+        {
+            return error.InvalidRank;
+        }
         const ca = host.layout.checkedAddU64;
         return .{
             .flop_count = 0,
@@ -202,7 +208,10 @@ pub const inter_seq_attn_fwd = struct {
                 .hq = try dt.toU32(w.hq),
                 .hkv = try dt.toU32(w.hkv),
                 .d = try dt.toU32(w.d),
-            }) catch return 0;
+            }) catch |err| switch (err) {
+                error.ShapeOverflow => return error.ShapeOverflow,
+                else => return 0,
+            };
             return selected.ws.total_bytes;
         }
         pub fn boundBytes(eval: anytype, w: anytype) @TypeOf(eval.*).Extent {
@@ -267,6 +276,7 @@ pub const inter_seq_attn_fwd = struct {
         try eval.requireExtentEq(eval.axis(args.visibility_bits, 0), num_seq);
         try eval.requireExtentEq(eval.axis(args.visibility_bits, 1), nwords);
         if (comptime !@TypeOf(eval.*).is_symbolic) {
+            if (num_seq == 0 and (tq > 0 or tk > 0)) return error.InvalidBatch;
             if (args.window_sizes) |ws_desc| {
                 try eval.requireSameCudaDevice(args.q, ws_desc);
                 try eval.requireElement(ws_desc, .i32, error.InvalidDtype);
@@ -296,7 +306,15 @@ pub const inter_seq_attn_fwd = struct {
     }
 
     pub fn workCounts(p: Params) !host.WorkCounts {
-        if (p.q.dl.ndim != 3 or p.k.dl.ndim != 3 or p.cu_seqlens_q.dl.ndim != 1) return error.InvalidRank;
+        if (p.q.dl.ndim != 3 or p.k.dl.ndim != 3 or p.v.dl.ndim != 3 or p.out.dl.ndim != 3 or
+            p.lse.dl.ndim != 2 or p.cu_seqlens_q.dl.ndim != 1 or p.cu_seqlens_k.dl.ndim != 1 or
+            p.cu_visible_k.dl.ndim != 1 or p.visibility_bits.dl.ndim != 2)
+        {
+            return error.InvalidRank;
+        }
+        if (p.window_sizes) |ws| {
+            if (ws.dl.ndim != 1 and ws.dl.ndim != 2) return error.InvalidRank;
+        }
         const ca = host.layout.checkedAddU64;
         const read_bytes = try ca(
             try ca(
@@ -310,19 +328,17 @@ pub const inter_seq_attn_fwd = struct {
         );
         const write_bytes = try ca(try p.out.dl.checkedNbytes(), try p.lse.dl.checkedNbytes());
         const cu_len = try p.cu_seqlens_q.dl.checkedDim(0);
-        const flops: u64 = if (cu_len > 0)
-            try varlenAttnFlops(
-                try p.q.dl.checkedDim(0),
-                try p.k.dl.checkedDim(0),
-                cu_len - 1,
-                try p.q.dl.checkedDim(1),
-                try p.q.dl.checkedDim(2),
-                p.window_left,
-                p.window_right,
-                4,
-            )
-        else
-            0;
+        if (cu_len == 0) return error.InvalidBatch;
+        const flops = try varlenAttnFlops(
+            try p.q.dl.checkedDim(0),
+            try p.k.dl.checkedDim(0),
+            cu_len - 1,
+            try p.q.dl.checkedDim(1),
+            try p.q.dl.checkedDim(2),
+            p.window_left,
+            p.window_right,
+            4,
+        );
         return .{
             .flop_count = flops,
             .read_bytes = read_bytes,
@@ -335,7 +351,7 @@ pub const inter_seq_attn_fwd = struct {
     fn select(dev: dt.DeviceInfo, req: Request) !Selected {
         const choice = try selection.selectInterSeqFwd(dev, req.d, if (req.hkv > 0) req.hq / req.hkv else 1);
         const info = dt.attn_modules[choice.mod_idx].launch;
-        const ws = selection.computeInterSeqFwdWorkspace(dev, info, choice.persistent, choice.packing, req.num_seq, req.tq, req.d, dev.sm_count * @max(req.bps, 1), req.budget);
+        const ws = try selection.computeInterSeqFwdWorkspace(dev, info, choice.persistent, choice.packing, req.num_seq, req.tq, req.d, dev.sm_count * @max(req.bps, 1), req.budget);
         if (req.budget < ws.total_bytes) return error.WorkspaceTooSmall;
         return .{ .ws = ws, .choice = choice };
     }
@@ -385,6 +401,10 @@ pub const inter_seq_attn_fwd = struct {
         const num_head_kv = try dt.toU32(try k_dl.checkedDim(1));
         const head_dim = try dt.toU32(try q_dl.checkedDim(2));
         if (num_head_q == 0 or num_head_kv == 0 or num_head_q % num_head_kv != 0) return error.InvalidShape;
+        if (num_seq == 0) {
+            if (total_q > 0 or total_k > 0) return error.InvalidBatch;
+            return null;
+        }
         if (total_q == 0) return null;
         const qpk = num_head_q / num_head_kv;
         const wl = std.math.cast(i32, p.window_left) orelse return error.InvalidShape;
@@ -645,7 +665,7 @@ pub const inter_seq_attn_bwd = struct {
     const Selected = struct { mod_idx: u16, ws: selection.InterSeqBwdWorkspaceLayout };
     fn select(dev: dt.DeviceInfo, req: Request) !Selected {
         const idx = try selection.selectInterSeqBwd(dev, req.d);
-        const ws = selection.computeInterSeqBwdWorkspace(dt.attn_modules[idx].launch, req.num_seq, req.tq, req.tk, req.hq, req.hkv, req.d);
+        const ws = try selection.computeInterSeqBwdWorkspace(dt.attn_modules[idx].launch, req.num_seq, req.tq, req.tk, req.hq, req.hkv, req.d);
         if (req.budget < ws.total_bytes) return error.WorkspaceTooSmall;
         return .{ .ws = ws, .mod_idx = idx };
     }
@@ -660,7 +680,10 @@ pub const inter_seq_attn_bwd = struct {
                 .hq = try dt.toU32(w.hq),
                 .hkv = try dt.toU32(w.hkv),
                 .d = try dt.toU32(w.d),
-            }) catch return 0;
+            }) catch |err| switch (err) {
+                error.ShapeOverflow => return error.ShapeOverflow,
+                else => return 0,
+            };
             return selected.ws.total_bytes;
         }
         pub fn boundBytes(eval: anytype, w: anytype) @TypeOf(eval.*).Extent {
@@ -753,6 +776,7 @@ pub const inter_seq_attn_bwd = struct {
         try eval.requireExtentEq(eval.axis(args.visibility_bits_t, 0), num_seq);
         try eval.requireExtentEq(eval.axis(args.visibility_bits_t, 1), nwords);
         if (comptime !@TypeOf(eval.*).is_symbolic) {
+            if (num_seq == 0 and (tq > 0 or tk > 0)) return error.InvalidBatch;
             if (args.window_sizes) |ws_desc| {
                 try eval.requireSameCudaDevice(args.q, ws_desc);
                 try eval.requireElement(ws_desc, .i32, error.InvalidDtype);
@@ -783,7 +807,16 @@ pub const inter_seq_attn_bwd = struct {
     }
 
     pub fn workCounts(p: Params) !host.WorkCounts {
-        if (p.q.dl.ndim != 3 or p.k.dl.ndim != 3 or p.cu_seqlens_q.dl.ndim != 1) return error.InvalidRank;
+        if (p.q.dl.ndim != 3 or p.k.dl.ndim != 3 or p.v.dl.ndim != 3 or p.out.dl.ndim != 3 or
+            p.dout.dl.ndim != 3 or p.dq.dl.ndim != 3 or p.dk.dl.ndim != 3 or p.dv.dl.ndim != 3 or
+            p.lse.dl.ndim != 2 or p.cu_seqlens_q.dl.ndim != 1 or p.cu_seqlens_k.dl.ndim != 1 or
+            p.cu_visible_q.dl.ndim != 1 or p.visibility_bits_t.dl.ndim != 2)
+        {
+            return error.InvalidRank;
+        }
+        if (p.window_sizes) |ws| {
+            if (ws.dl.ndim != 1 and ws.dl.ndim != 2) return error.InvalidRank;
+        }
         const ca = host.layout.checkedAddU64;
         const read_bytes = try ca(
             try ca(
@@ -803,19 +836,17 @@ pub const inter_seq_attn_bwd = struct {
         );
         const write_bytes = try ca(try ca(try p.dq.dl.checkedNbytes(), try p.dk.dl.checkedNbytes()), try p.dv.dl.checkedNbytes());
         const cu_len = try p.cu_seqlens_q.dl.checkedDim(0);
-        const flops: u64 = if (cu_len > 0)
-            try varlenAttnFlops(
-                try p.q.dl.checkedDim(0),
-                try p.k.dl.checkedDim(0),
-                cu_len - 1,
-                try p.q.dl.checkedDim(1),
-                try p.q.dl.checkedDim(2),
-                p.window_left,
-                p.window_right,
-                10,
-            )
-        else
-            0;
+        if (cu_len == 0) return error.InvalidBatch;
+        const flops = try varlenAttnFlops(
+            try p.q.dl.checkedDim(0),
+            try p.k.dl.checkedDim(0),
+            cu_len - 1,
+            try p.q.dl.checkedDim(1),
+            try p.q.dl.checkedDim(2),
+            p.window_left,
+            p.window_right,
+            10,
+        );
         return .{
             .flop_count = flops,
             .read_bytes = read_bytes,
@@ -886,6 +917,10 @@ pub const inter_seq_attn_bwd = struct {
         const num_head_kv = try dt.toU32(try k_dl.checkedDim(1));
         const head_dim = try dt.toU32(try q_dl.checkedDim(2));
         if (num_head_q == 0 or num_head_kv == 0 or num_head_q % num_head_kv != 0) return error.InvalidShape;
+        if (num_seq == 0) {
+            if (total_q > 0 or total_k > 0) return error.InvalidBatch;
+            return null;
+        }
         if (total_q == 0 and total_k == 0) return null;
         const qpk = num_head_q / num_head_kv;
         const wl = std.math.cast(i32, p.window_left) orelse return error.InvalidShape;
