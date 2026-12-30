@@ -10,7 +10,7 @@ const fragments = hw_base.fragments;
 const smem = hw_base.smem;
 const thread = hw_base.thread;
 const mbarrier = hw_async.mbarrier;
-const common = attn.inter_seq.common;
+const common = @import("attn_inter_seq").common;
 
 const Chunk = fragments.Chunk;
 const Accumulator = fragments.Accumulator;

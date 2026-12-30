@@ -3,7 +3,7 @@ const nvptx = std.nvptx;
 const configurations = @import("configs");
 const hw_base = @import("hw_base");
 const flash_bwd_preprocess = @import("preprocess.zig");
-const BackwardParams = @import("../params/BackwardParams.zig");
+const BackwardParams = @import("attn").BackwardParams;
 
 const arch = hw_base.arch;
 const bf16 = hw_base.bf16;

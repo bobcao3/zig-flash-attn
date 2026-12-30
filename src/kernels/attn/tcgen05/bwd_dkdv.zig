@@ -5,7 +5,7 @@ const hw_base = @import("hw_base");
 const hw_async = @import("hw_async");
 const tcgen05 = @import("hw_tcgen05");
 const attn = @import("attn");
-const f32x2 = @import("f32x2.zig");
+const f32x2 = @import("f32x2");
 
 const fragments = hw_base.fragments;
 const smem = hw_base.smem;

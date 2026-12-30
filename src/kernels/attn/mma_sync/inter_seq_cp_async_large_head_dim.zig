@@ -11,7 +11,7 @@ const fragments = hw_base.fragments;
 const smem = hw_base.smem;
 const thread = hw_base.thread;
 const mbarrier = hw_async.mbarrier;
-const forward = attn.inter_seq.common;
+const forward = @import("attn_inter_seq").common;
 
 const Chunk = fragments.Chunk;
 const Accumulator = fragments.Accumulator;

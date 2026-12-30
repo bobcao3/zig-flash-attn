@@ -234,17 +234,148 @@ const attn_pkg = spec.DeviceImport{
     .imports = &[_]spec.DeviceImport{ spec.hw, spec.async_hw },
 };
 
-fn device(comptime source: Source) spec.DeviceImport {
-    const pkg = spec.DeviceImport{
-        .name = "kernels",
-        .path = "src/kernels/attn/" ++ @tagName(source.family()) ++ "/root.zig",
-        .imports = &[_]spec.DeviceImport{ spec.hw, spec.async_hw, attn_pkg } ++ switch (source.family()) {
-            .mma_sync => .{},
-            .wgmma => .{spec.wgmma},
-            .tcgen05 => .{spec.tcgen05},
+const attn_bwd_aux_pkg = spec.DeviceImport{
+    .name = "attn_bwd_aux",
+    .path = "src/attn/bwd_aux/root.zig",
+    .imports = &[_]spec.DeviceImport{ spec.hw, attn_pkg },
+};
+
+const attn_inter_seq_pkg = spec.DeviceImport{
+    .name = "attn_inter_seq",
+    .path = "src/attn/inter_seq/root.zig",
+    .imports = &[_]spec.DeviceImport{ spec.hw, spec.async_hw, attn_pkg },
+};
+
+const mma_sync_fwd_pkg = spec.DeviceImport{
+    .name = "mma_sync_fwd",
+    .path = "src/kernels/attn/mma_sync/fwd.zig",
+    .imports = &[_]spec.DeviceImport{ spec.hw, spec.async_hw, attn_pkg },
+};
+
+const mma_sync_bwd_pkg = spec.DeviceImport{
+    .name = "mma_sync_bwd",
+    .path = "src/kernels/attn/mma_sync/bwd.zig",
+    .imports = &[_]spec.DeviceImport{ spec.hw, attn_pkg },
+};
+
+const mma_sync_tma_storage_pkg = spec.DeviceImport{
+    .name = "mma_sync_tma_storage",
+    .path = "src/kernels/attn/mma_sync/tma_storage.zig",
+    .imports = &[_]spec.DeviceImport{ spec.hw, spec.async_hw, attn_pkg },
+};
+
+const tcgen05_f32x2_pkg = spec.DeviceImport{
+    .name = "f32x2",
+    .path = "src/kernels/attn/tcgen05/f32x2.zig",
+    .imports = &[_]spec.DeviceImport{ spec.hw, attn_pkg },
+};
+
+const tcgen05_bwd_dkdv_pkg = spec.DeviceImport{
+    .name = "tcgen05_bwd_dkdv",
+    .path = "src/kernels/attn/tcgen05/bwd_dkdv.zig",
+    .imports = &[_]spec.DeviceImport{ spec.hw, spec.async_hw, spec.tcgen05, attn_pkg, tcgen05_f32x2_pkg },
+};
+
+const tcgen05_bwd_dq_pkg = spec.DeviceImport{
+    .name = "tcgen05_bwd_dq",
+    .path = "src/kernels/attn/tcgen05/bwd_dq.zig",
+    .imports = &[_]spec.DeviceImport{ spec.hw, spec.async_hw, spec.tcgen05, attn_pkg, tcgen05_f32x2_pkg },
+};
+
+fn device(comptime source: Source, comptime hd: u32, comptime index: usize) spec.DeviceImport {
+    const kernel_pkg: spec.DeviceImport = switch (source) {
+        .flash_fwd_sm80 => .{
+            .name = "kernel",
+            .path = "src/kernels/attn/mma_sync/fwd.zig",
+            .imports = &[_]spec.DeviceImport{ spec.hw, spec.async_hw, attn_pkg },
+        },
+        .flash_fwd_sm120 => .{
+            .name = "kernel",
+            .path = "src/kernels/attn/mma_sync/fwd_sm120.zig",
+            .imports = &[_]spec.DeviceImport{ mma_sync_fwd_pkg, mma_sync_tma_storage_pkg },
+        },
+        .flash_fwd_sm90 => .{
+            .name = "kernel",
+            .path = "src/kernels/attn/wgmma/fwd.zig",
+            .imports = &[_]spec.DeviceImport{ spec.hw, spec.async_hw, spec.wgmma, attn_pkg },
+        },
+        .flash_fwd_sm100 => .{
+            .name = "kernel",
+            .path = "src/kernels/attn/tcgen05/fwd.zig",
+            .imports = &[_]spec.DeviceImport{ spec.hw, spec.async_hw, spec.tcgen05, attn_pkg, tcgen05_f32x2_pkg },
+        },
+        .flash_bwd_sm80 => .{
+            .name = "kernel",
+            .path = "src/kernels/attn/mma_sync/bwd.zig",
+            .imports = &[_]spec.DeviceImport{ spec.hw, attn_pkg },
+        },
+        .flash_bwd_sm120 => .{
+            .name = "kernel",
+            .path = "src/kernels/attn/mma_sync/bwd_sm120.zig",
+            .imports = &[_]spec.DeviceImport{ mma_sync_bwd_pkg, mma_sync_tma_storage_pkg },
+        },
+        .flash_bwd_sm90 => .{
+            .name = "kernel",
+            .path = "src/kernels/attn/wgmma/bwd.zig",
+            .imports = &[_]spec.DeviceImport{ spec.hw, spec.async_hw, spec.wgmma, attn_pkg },
+        },
+        .flash_bwd_sm100 => blk: {
+            const t = variants(.flash_bwd_sm100, hd)[index].tiling;
+            if (t.dq_block_m != 0) break :blk .{
+                .name = "kernel",
+                .path = "src/kernels/attn/tcgen05/bwd_split.zig",
+                .imports = &[_]spec.DeviceImport{ tcgen05_bwd_dkdv_pkg, tcgen05_bwd_dq_pkg },
+            };
+            if (t.use_2cta_instrs) break :blk .{
+                .name = "kernel",
+                .path = "src/kernels/attn/tcgen05/bwd_2cta.zig",
+                .imports = &[_]spec.DeviceImport{ spec.hw, spec.async_hw, spec.tcgen05, attn_pkg, tcgen05_f32x2_pkg },
+            };
+            break :blk .{
+                .name = "kernel",
+                .path = "src/kernels/attn/tcgen05/bwd.zig",
+                .imports = &[_]spec.DeviceImport{ spec.hw, spec.async_hw, spec.tcgen05, attn_pkg, tcgen05_f32x2_pkg },
+            };
+        },
+        .flash_fwd_persistent_sm80 => .{
+            .name = "kernel",
+            .path = if (inter_sequence.inter_sequence_persistent.largeHeadDim(hd))
+                "src/kernels/attn/mma_sync/inter_seq_cp_async_large_head_dim.zig"
+            else
+                "src/kernels/attn/mma_sync/inter_seq_cp_async.zig",
+            .imports = &[_]spec.DeviceImport{ spec.hw, spec.async_hw, attn_pkg, attn_inter_seq_pkg },
+        },
+        .flash_fwd_persistent_sm90 => .{
+            .name = "kernel",
+            .path = "src/kernels/attn/wgmma/inter_seq_fwd.zig",
+            .imports = &[_]spec.DeviceImport{ spec.hw, spec.async_hw, spec.wgmma, attn_pkg, attn_inter_seq_pkg },
+        },
+        .flash_fwd_persistent_sm100 => .{
+            .name = "kernel",
+            .path = "src/kernels/attn/tcgen05/inter_seq_fwd.zig",
+            .imports = &[_]spec.DeviceImport{ spec.hw, spec.async_hw, spec.tcgen05, attn_pkg, attn_inter_seq_pkg, tcgen05_f32x2_pkg },
+        },
+        .flash_fwd_persistent_sm120 => .{
+            .name = "kernel",
+            .path = "src/kernels/attn/mma_sync/inter_seq_tma.zig",
+            .imports = &[_]spec.DeviceImport{ spec.hw, spec.async_hw, attn_pkg, attn_inter_seq_pkg },
         },
     };
-    return .{ .name = "attention", .path = "src/kernels/attn/body.zig", .imports = &.{ pkg, attn_pkg } };
+    if (source.isBackward()) return .{
+        .name = "attention",
+        .path = "src/kernels/attn/backward_body.zig",
+        .imports = &.{ kernel_pkg, attn_pkg, attn_bwd_aux_pkg },
+    };
+    if (source.isPersistent()) return .{
+        .name = "attention",
+        .path = "src/kernels/attn/persistent_body.zig",
+        .imports = &.{ kernel_pkg, attn_pkg, attn_inter_seq_pkg },
+    };
+    return .{
+        .name = "attention",
+        .path = "src/kernels/attn/forward_body.zig",
+        .imports = &.{ kernel_pkg, attn_pkg },
+    };
 }
 
 pub fn Key(comptime inst: Instance, comptime role: AttnKernelKind) type {
@@ -307,7 +438,7 @@ pub fn deviceModule(comptime source: Source, comptime hd: u32, comptime index: u
     const final_ks = ks;
     return .{
         .name = moduleName(source, hd, index),
-        .package = device(source),
+        .package = device(source, hd, index),
         .arch = source.arch(),
         .kernels = &final_ks,
     };
@@ -365,12 +496,12 @@ pub const build_tables: BuildTables = blk: {
     var launches: [module_count]Launch = undefined;
     var idx: usize = 0;
     for (std.enums.values(Source)) |src| {
-        const pkg = device(src);
         const ptx_cpu = src.ptxTarget();
         const c_targets = src.cubinTargets();
         const d_targets = src.defaultTargets();
         for (src.headDims()) |hd| {
             for (0..variants(src, hd).len) |i| {
+                const pkg = device(src, hd, i);
                 const info = launch(src, hd, i);
                 const roles = types.kernelRoles(src, info);
                 var ks: [roles.len]spec.BuildKernel = undefined;

@@ -2,9 +2,10 @@ const std = @import("std");
 const nvptx = std.nvptx;
 const configurations = @import("configs");
 const hw_base = @import("hw_base");
-const SeqlenInfoQK = @import("../params/SeqlenInfoQK.zig");
-const tile_scheduler = @import("../scheduler/tile_scheduler.zig");
-const BlockInfo = @import("../BlockInfo.zig");
+const attn = @import("attn");
+const SeqlenInfoQK = attn.SeqlenInfoQK;
+const tile_scheduler = attn.tile_scheduler;
+const BlockInfo = attn.BlockInfo;
 
 const fragments = hw_base.fragments;
 const elect = hw_base.elect;

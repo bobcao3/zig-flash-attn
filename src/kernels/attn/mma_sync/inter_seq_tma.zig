@@ -13,8 +13,9 @@ const tma = hw_async.tma;
 const mbarrier = hw_async.mbarrier;
 const cluster = hw_async.cluster;
 const Ring = hw_async.ring.Ring;
-const forward = attn.inter_seq.common;
-const tma_args = attn.inter_seq.tma_args;
+const inter_seq = @import("attn_inter_seq");
+const forward = inter_seq.common;
+const tma_args = inter_seq.tma_args;
 const BlockInfo = attn.BlockInfo;
 const SchedulingMode = configurations.SchedulingMode;
 

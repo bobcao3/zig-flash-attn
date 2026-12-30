@@ -13,7 +13,6 @@ pub const tile_scheduler = @import("scheduler/tile_scheduler.zig");
 pub const m_block_work = @import("scheduler/m_block_work.zig");
 pub const n_block_work = @import("scheduler/n_block_work.zig");
 
-pub const bwd_aux = @import("bwd_aux/root.zig");
-pub const inter_seq = @import("inter_seq/root.zig");
+pub const inter_seq_table = @import("inter_seq/table.zig");
 
 pub const profile = @import("profile.zig");

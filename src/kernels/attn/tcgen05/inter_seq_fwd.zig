@@ -5,7 +5,7 @@ const hw_base = @import("hw_base");
 const hw_async = @import("hw_async");
 const tcgen05 = @import("hw_tcgen05");
 const attn = @import("attn");
-const f32x2 = @import("f32x2.zig");
+const f32x2 = @import("f32x2");
 
 const fragments = hw_base.fragments;
 const smem = hw_base.smem;
@@ -17,8 +17,9 @@ const mbarrier = hw_async.mbarrier;
 const WarpSpecializedKernel = hw_async.warp_specialized.WarpSpecializedKernel;
 const tile_scheduler = attn.tile_scheduler;
 const maskR2p = attn.mask.maskR2p;
-const forward = attn.inter_seq.common;
-const tma_args = attn.inter_seq.tma_args;
+const inter_seq = @import("attn_inter_seq");
+const forward = inter_seq.common;
+const tma_args = inter_seq.tma_args;
 
 const Chunk = fragments.Chunk;
 const Params = forward.Params;

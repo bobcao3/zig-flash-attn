@@ -18,7 +18,7 @@ const tile_scheduler = attn.tile_scheduler;
 const prepare_scheduler = attn.prepare_scheduler;
 const applyMask = attn.mask.applyMask;
 const ColLimits = attn.BlockInfo.ColLimits;
-const inter_sequence = attn.inter_seq.table;
+const inter_sequence = attn.inter_seq_table;
 const profile = attn.profile;
 const Zone = profile.Zone;
 
