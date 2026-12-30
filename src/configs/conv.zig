@@ -82,7 +82,7 @@ pub const Conv2dVarlenGradWeightReduce = struct {
     numel: u32,
 };
 
-const act = ops.DeviceImport{ .name = "activations", .path = "src/kernels/activations/root.zig", .imports = &.{ops.hw} };
+const act = ops.DeviceImport{ .name = "activations", .path = "src/kernels/activations/root.zig", .imports = &.{ ops.hw, ops.hw_fp8 } };
 pub const package = ops.DeviceImport{
     .name = "conv",
     .path = "src/kernels/conv/root.zig",

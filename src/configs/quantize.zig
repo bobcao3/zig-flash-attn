@@ -126,7 +126,7 @@ pub const quantize_fp8_linear = struct {
     pub const modules: []const ops.DeviceModule = &.{.{
         .name = "quantize_fp8_linear_sm89",
 
-        .package = .{ .name = "quantize", .path = "src/kernels/quantize/root.zig", .imports = &.{ops.hw} },
+        .package = .{ .name = "quantize", .path = "src/kernels/quantize/root.zig", .imports = &.{ ops.hw, ops.hw_fp8 } },
         .arch = 89,
         .kernels = quantizerKernels(),
     }};
@@ -300,7 +300,7 @@ pub const quantize_fp8_swizzled = struct {
             list[index] = .{
                 .name = moduleName(kind),
 
-                .package = .{ .name = "quantize", .path = "src/kernels/quantize/root.zig", .imports = &.{ops.hw} },
+                .package = .{ .name = "quantize", .path = "src/kernels/quantize/root.zig", .imports = &.{ ops.hw, ops.hw_fp8 } },
 
                 .arch = 89,
                 .kernels = kindKernels(kind),

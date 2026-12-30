@@ -137,7 +137,7 @@ pub const glu_quantize = struct {
     pub const modules: []const ops.DeviceModule = &.{.{
         .name = "glu_quantize_sm89",
 
-        .package = .{ .name = "activations", .path = "src/kernels/activations/root.zig", .imports = &.{ops.hw} },
+        .package = .{ .name = "activations", .path = "src/kernels/activations/root.zig", .imports = &.{ ops.hw, ops.hw_fp8 } },
         .arch = 89,
         .kernels = kernels(),
     }};
@@ -195,7 +195,7 @@ pub const glu_bwd = struct {
     pub const modules: []const ops.DeviceModule = &.{.{
         .name = "glu_bwd_sm89",
 
-        .package = .{ .name = "activations", .path = "src/kernels/activations/root.zig", .imports = &.{ops.hw} },
+        .package = .{ .name = "activations", .path = "src/kernels/activations/root.zig", .imports = &.{ ops.hw, ops.hw_fp8 } },
         .arch = 89,
         .kernels = kernels(),
     }};

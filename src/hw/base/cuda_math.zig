@@ -97,3 +97,21 @@ pub inline fn erff(x: f32) f32 {
 pub inline fn gelu(x: f32) f32 {
     return (x * 0.5) * (erff(x * @as(f32, @bitCast(@as(u32, 0x3F3504F3)))) + 1.0);
 }
+
+/// Unlike `@max`, returns NaN for a NaN operand, as `torch.amax` does (PTX ISA 9.7.3.12).
+pub inline fn maxNan(a: f32, b: f32) f32 {
+    return asm ("max.NaN.f32 %[d], %[a], %[b];"
+        : [d] "=f" (-> f32),
+        : [a] "f" (a),
+          [b] "f" (b),
+    );
+}
+
+/// Unlike `@min`, returns NaN for a NaN operand (PTX ISA 9.7.3.11).
+pub inline fn minNan(a: f32, b: f32) f32 {
+    return asm ("min.NaN.f32 %[d], %[a], %[b];"
+        : [d] "=f" (-> f32),
+        : [a] "f" (a),
+          [b] "f" (b),
+    );
+}

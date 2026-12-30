@@ -34,7 +34,7 @@ fn decodeE4m3Fn(byte: u8) f64 {
 }
 
 test "preshiftE4m3x4 exhaustive bit-exactness across all 256 byte values, 4 lanes, and d=0..8" {
-    const fp8 = @import("hw_base").fp8;
+    const fp8 = @import("hw_fp8");
     const neighbor_bytes = [_]u8{ 0x00, 0x01, 0x07, 0x17, 0x18, 0x1F, 0x7E, 0x7F, 0x80, 0x81, 0x98, 0xFE, 0xFF };
     inline for (.{ 0, 1, 2, 3, 4, 5, 6, 7, 8 }) |d| {
         const shift: u4 = @intCast(d);
@@ -181,7 +181,7 @@ test "configs.tile_order.serpentineTile is a bijection across odd/non-divisible 
 }
 
 test "E8M0 scale decoding preserves both exceptional encodings in FP32 and BF16" {
-    const fp8 = @import("hw_base").fp8;
+    const fp8 = @import("hw_fp8");
     for (0..256) |i| {
         const byte: u8 = @intCast(i);
         const bits: u32 = switch (byte) {

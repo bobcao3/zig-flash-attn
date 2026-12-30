@@ -8,7 +8,7 @@ const nvptx = std.nvptx;
 const math = nvptx.math;
 const hw_base = @import("hw_base");
 const bf16 = hw_base.bf16;
-const fp8 = hw_base.fp8;
+const cuda_math = hw_base.cuda_math;
 const pair = hw_base.pair;
 
 pub const negative_log2e: f32 = @bitCast(@as(u32, 0xbfb8_aa3b));
@@ -19,10 +19,10 @@ pub const gelu_cubic: f32 = @bitCast(@as(u32, 0x3dd2_d3e8));
 /// 9.7.3.11-12) and `rcp.approx.ftz(1 + ex2.approx.ftz(-log2(e) * g))` sigmoid (PTX ISA 9.7.3.13,
 /// 9.7.3.21), returning packed BF16x2 (`FMUL2`/`FADD2` on SM100).
 pub inline fn swiglu2(up: pair.Pair, gate: pair.Pair, limit: f32) u32 {
-    const g: pair.Pair = .{ fp8.minNan(gate[0], limit), fp8.minNan(gate[1], limit) };
+    const g: pair.Pair = .{ cuda_math.minNan(gate[0], limit), cuda_math.minNan(gate[1], limit) };
     const u: pair.Pair = .{
-        fp8.maxNan(fp8.minNan(up[0], limit), -limit),
-        fp8.maxNan(fp8.minNan(up[1], limit), -limit),
+        cuda_math.maxNan(cuda_math.minNan(up[0], limit), -limit),
+        cuda_math.maxNan(cuda_math.minNan(up[1], limit), -limit),
     };
     const exponent = pair.mulFtz(g, @splat(negative_log2e));
     const power: pair.Pair = .{ math.ex2ApproxF32(true, exponent[0]), math.ex2ApproxF32(true, exponent[1]) };

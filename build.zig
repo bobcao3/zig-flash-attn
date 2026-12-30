@@ -913,6 +913,15 @@ fn buildTestHost(
         .optimize = test_optimize,
         .imports = &.{.{ .name = "configs", .module = configs_mod }},
     });
+    const hw_fp8 = b.createModule(.{
+        .root_source_file = b.path("src/hw/base/fp8.zig"),
+        .target = host_target,
+        .optimize = test_optimize,
+        .imports = &.{
+            .{ .name = "configs", .module = configs_mod },
+            .{ .name = "hw_base", .module = hw_base },
+        },
+    });
     // Run each operator family's inline tests directly against its production module
     // (preserving exact `family_deps` isolation and keeping single-family rebuilds incremental).
     const families = meta_mod.import_table.get("ops_index").?;
@@ -935,6 +944,7 @@ fn buildTestHost(
             .imports = &.{
                 .{ .name = "configs", .module = configs_mod },
                 .{ .name = "hw_base", .module = hw_base },
+                .{ .name = "hw_fp8", .module = hw_fp8 },
                 .{ .name = "segments", .module = b.createModule(.{ .root_source_file = b.path("src/kernels/gemm/mma_sync/segments.zig"), .target = host_target, .optimize = test_optimize }) },
                 .{ .name = "host", .module = meta_mod },
                 .{ .name = "cases_index", .module = casesIndex(b, meta_mod, layouts) },

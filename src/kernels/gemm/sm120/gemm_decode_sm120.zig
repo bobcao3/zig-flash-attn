@@ -18,7 +18,7 @@ const tma = hw_async.tma_nd;
 const pipeline = hw_async.pipeline;
 const mbarrier = hw_async.mbarrier;
 const bf16 = hw_base.bf16;
-const fp8_swizzled = hw_base.fp8.swizzled;
+const fp8_swizzled = @import("hw_fp8").swizzled;
 const decode_schedule = gemm_common.decode_schedule;
 
 const Recipe = configurations.Recipe;

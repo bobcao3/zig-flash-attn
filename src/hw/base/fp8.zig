@@ -3,9 +3,11 @@
 const std = @import("std");
 const nvptx = std.nvptx;
 const configs = @import("configs");
-const warp = @import("warp.zig");
-const bf16 = @import("bf16.zig");
-const pair = @import("pair.zig");
+const hw_base = @import("hw_base");
+const warp = hw_base.warp;
+const bf16 = hw_base.bf16;
+const pair = hw_base.pair;
+const cuda_math = hw_base.cuda_math;
 
 pub const e4m3_max = 448;
 
@@ -29,23 +31,8 @@ pub fn Scale(comptime format: ScaleFormat) type {
     };
 }
 
-/// Unlike `@max`, returns NaN for a NaN operand, as `torch.amax` does (PTX ISA 9.7.3.12).
-pub inline fn maxNan(a: f32, b: f32) f32 {
-    return asm ("max.NaN.f32 %[d], %[a], %[b];"
-        : [d] "=f" (-> f32),
-        : [a] "f" (a),
-          [b] "f" (b),
-    );
-}
-
-/// Unlike `@min`, returns NaN for a NaN operand (PTX ISA 9.7.3.11).
-pub inline fn minNan(a: f32, b: f32) f32 {
-    return asm ("min.NaN.f32 %[d], %[a], %[b];"
-        : [d] "=f" (-> f32),
-        : [a] "f" (a),
-          [b] "f" (b),
-    );
-}
+pub const maxNan = cuda_math.maxNan;
+pub const minNan = cuda_math.minNan;
 
 pub inline fn maxNanOverLanes(x: f32, comptime lanes: u32) f32 {
     var result = x;

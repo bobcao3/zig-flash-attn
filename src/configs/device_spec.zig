@@ -158,6 +158,7 @@ pub const DeviceImport = struct {
 };
 
 pub const hw = DeviceImport{ .name = "hw_base", .path = "src/hw/base/root.zig" };
+pub const hw_fp8 = DeviceImport{ .name = "hw_fp8", .path = "src/hw/base/fp8.zig", .imports = &.{hw} };
 pub const async_hw = DeviceImport{ .name = "hw_async", .path = "src/hw/async/root.zig", .imports = &.{hw} };
 pub const wgmma = DeviceImport{ .name = "hw_wgmma", .path = "src/hw/wgmma/root.zig" };
 pub const tcgen05 = DeviceImport{ .name = "hw_tcgen05", .path = "src/hw/tcgen05/root.zig", .imports = &.{hw} };
