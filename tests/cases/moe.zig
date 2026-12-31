@@ -83,6 +83,8 @@ const routes = [_]kc.Routing{
     .{ .tokens = 31, .experts = 32, .top_k = 8, .pattern = .concentrated },
     .{ .tokens = 31, .experts = 32, .top_k = 8 },
     .{ .tokens = 2052, .experts = 32, .top_k = 8 },
+    .{ .tokens = 4612, .experts = 32, .top_k = 8 },
+    .{ .tokens = 8196, .experts = 32, .top_k = 8 },
 };
 fn routingCases(comptime op: []const u8) []const kc.KernelCase(@field(moe, op).Params) {
     @setEvalBranchQuota(20_000_000);
@@ -158,13 +160,14 @@ fn mxCase(comptime glu: bool, comptime tag: []const u8, comptime p: u32, comptim
 }
 pub const grouped_gemm_mxfp8_cases: []const kc.KernelCase(moe.grouped_gemm_mxfp8.Params) = &.{
     mxCase(false, "aligned_384x256", 384, 256, 1, false, false), mxCase(false, "aligned_512x256", 512, 256, 1, false, false), mxCase(false, "tail_391x137", 391, 137, 1, false, false), mxCase(false, "empty_128x136", 128, 136, 1, false, false),
-    routedProjection("grouped_gemm_mxfp8", 31),                  routedProjection("grouped_gemm_mxfp8", 2052),
+    routedProjection("grouped_gemm_mxfp8", 31),                  routedProjection("grouped_gemm_mxfp8", 2052),                routedProjection("grouped_gemm_mxfp8", 4612),             routedProjection("grouped_gemm_mxfp8", 8196),
 };
 pub const grouped_gemm_mxfp8_glu_quantize_cases: []const kc.KernelCase(moe.grouped_gemm_mxfp8_glu_quantize.Params) = &.{
     mxCase(true, "silu_384x256", 384, 256, 1, false, false),                mxCase(true, "silu_512x256", 512, 256, 1, false, false),
     mxCase(true, "silu_up_first_391x137", 391, 137, 2, true, false),        mxCase(true, "silu_padded_half_384x128", 384, 128, 1, false, false),
     mxCase(true, "gelu_tanh_gate_first_384x256", 384, 256, 2, false, true), mxCase(true, "gelu_tanh_gap_384x256", 384, 256, 3, true, true),
     routedProjection("grouped_gemm_mxfp8_glu_quantize", 31),                routedProjection("grouped_gemm_mxfp8_glu_quantize", 2052),
+    routedProjection("grouped_gemm_mxfp8_glu_quantize", 4612),              routedProjection("grouped_gemm_mxfp8_glu_quantize", 8196),
 };
 
 fn routedProjection(comptime op: []const u8, comptime t: u32) kc.KernelCase(@field(moe, op).Params) {
