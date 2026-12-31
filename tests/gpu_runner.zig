@@ -2596,6 +2596,7 @@ fn runBench(init: std.process.Init, args: []const []const u8) !u8 {
     var opts: tui_report.ReportOptions = .{};
     var warm_l2 = false;
     var skip_unsupported = false;
+    var skip_sol_microbench = false;
 
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
@@ -2608,6 +2609,8 @@ fn runBench(init: std.process.Init, args: []const []const u8) !u8 {
             warm_l2 = true;
         } else if (std.mem.eql(u8, a, "--skip-unsupported")) {
             skip_unsupported = true;
+        } else if (std.mem.eql(u8, a, "--skip-sol-microbench")) {
+            skip_sol_microbench = true;
         } else if (parseOptValue(args, &i, "--op")) |v| {
             op_filter = v;
         } else if (parseOptValue(args, &i, "--filter")) |v| {
@@ -2640,7 +2643,7 @@ fn runBench(init: std.process.Init, args: []const []const u8) !u8 {
     var lock = try GpuLock.acquire(io, lock_file);
     defer lock.release(io);
 
-    const sol = try sol_bench.measureSol(gpa, cubins, 0);
+    const sol = try sol_bench.measureSolWithOptions(gpa, cubins, 0, skip_sol_microbench);
 
     var cuda = try CudaRuntime.init(0);
     defer cuda.deinit();

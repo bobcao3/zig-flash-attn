@@ -959,6 +959,15 @@ pub fn measureSol(
     cubin_dir: []const u8,
     device_id: i32,
 ) !SolCalibration {
+    return measureSolWithOptions(gpa, cubin_dir, device_id, false);
+}
+
+pub fn measureSolWithOptions(
+    gpa: std.mem.Allocator,
+    cubin_dir: []const u8,
+    device_id: i32,
+    skip_microbench: bool,
+) !SolCalibration {
     const cuda = try CudaApi.load();
     defer cuda.deinit();
 
@@ -1018,6 +1027,8 @@ pub fn measureSol(
     cal.spec_fp8_tflops = resolved.spec.fp8_tflops;
     cal.spec_fp8_fast_accum_tflops = resolved.spec.fp8_fast_accum_tflops;
     cal.spec_mxfp8_tflops = resolved.spec.fp8_tflops;
+
+    if (skip_microbench) return cal;
 
     var start_ev: CUevent = null;
     var stop_ev: CUevent = null;
