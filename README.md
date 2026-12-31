@@ -51,75 +51,23 @@ The GEMM family implements BF16, FP8, and MXFP8 matrix multiplication with optio
 - `gemm_mxfp8_glu_quantize` and `gemm_mxfp8_glu_quantize_fast_accum`
 - `gemm_mxfp8_qk_rms_norm_rope` and `gemm_mxfp8_qk_rms_norm_rope_fast_accum`
 
-The dense GLU quantizers accept independent gate and up weights as
-`(a, w_gate, w_up, a_scale, gate_scale, up_scale)`. Packed weights and
-`gate_first` remain available through the original binding.
-
 ### Grouped GEMM and mixture of experts
 
-[`python/zigfa/moe.py`](python/zigfa/moe.py) provides forward-only operators. Each
-grouped projection uses one grid for all experts. Inputs and routing maps
-stay on the same CUDA device.
+The MoE family implements forward-only expert routing, token dispatch and combine, and single-grid BF16 and MXFP8 grouped GEMM and MLP projections. It exposes 16 functions in [`python/zigfa/moe.py`](python/zigfa/moe.py):
 
-- `select_experts` accepts contiguous FP32 logits of shape `[T, E]` and returns
-  int32 expert IDs and FP32 weights of shape `[T, K]`. It supports 1–1024
-  experts and `1 <= K <= min(E, 32)`. Choose `softmax`, `softmax_renorm`,
-  `sigmoid_renorm` (default), or `sqrtsoftplus_renorm`. Lower IDs win ties.
-  An optional bias changes selection only. Use int32 `bias_rows[T]` to
-  index a bias matrix. The optional `expert_scale[E]` scales weights only.
-  Grouped sigmoid routing ranks equal-width groups by the sum of their
-  best two biased scores and keeps `topk_group` of `n_group` groups.
-- `sort_routing` stably sorts pairs into expert-major order. It returns
-  `padded_order, padded_offsets, gather_index, padded_to_src, combine_sorted, counts`.
-  Set `pad_align=1` for ragged rows or use the default 128. A nonnegative
-  `expert_start` restricts sorting to the following `num_experts` global IDs.
-  Excluded slots have gather index -1 and contribute zero. Padding maps use
-  -1 and unused sorted weights use zero.
-- `route_tokens` composes selection and sorting. The `_with_row_counts`
-  versions of both routing helpers append counts by bias row (up to eight).
-  For example, `maps = zigfa.route_tokens(logits, top_k=8)` feeds
-  `zigfa.routed_mlp_bf16(x, gate, up, down, *maps[:5], top_k=8)`.
-- `dispatch_tokens_bf16` and `dispatch_tokens_mxfp8` expand token rows using
-  `padded_order`. Each entry is a flattened token and slot index or `-1` for padding.
-- `grouped_gemm_bf16` and `grouped_gemm_mxfp8` multiply rows in each segment
-  by the corresponding transposed expert weight. The gated forms are
-  `grouped_gemm_bf16_gated` and `grouped_gemm_mxfp8_glu_quantize`. Gate and
-  up weights may be views of a packed allocation in either order.
-- `combine_tokens_bf16` uses `gather_index` to find each slot, indexes
-  `combine_sorted` through `padded_to_src`, and accumulates in FP32.
-- `grouped_mlp_bf16` and `grouped_mlp_mxfp8` compose the two projections.
-  `routed_mlp_bf16` and `routed_mlp_mxfp8` add dispatch, weighted combination
-  after the down projection, and an optional unweighted shared expert.
-
-For `E` experts, pass contiguous int32 offsets of length `E + 1`. They must
-start at zero, never decrease, and end within row capacity. Equal offsets
-represent empty experts. Only rows before the final offset are defined.
-BF16 accepts ragged segments and multiples of eight features. MXFP8 requires
-128-row boundaries and complete 128-column atoms. Use `hidden` and `n` to
-specify logical widths inside padded weights. Each scale atom has shape
-`[32, 16]`. Quantize tokens once before dispatch.
+- `select_experts`, `sort_routing`, `sort_routing_with_row_counts`, `route_tokens`, and `route_tokens_with_row_counts`
+- `dispatch_tokens_bf16`, `dispatch_tokens_mxfp8`, and `combine_tokens_bf16`
+- `grouped_gemm_bf16`, `grouped_gemm_bf16_gated`, `grouped_gemm_mxfp8`, and `grouped_gemm_mxfp8_glu_quantize`
+- `grouped_mlp_bf16`, `grouped_mlp_mxfp8`, `routed_mlp_bf16`, and `routed_mlp_mxfp8`
 
 ### Normalization and RoPE
 
-The normalization family runs RMSNorm with the register engine only and implements standalone QK RMSNorm with interleaved RoPE. It exposes nine functions in [`python/zigfa/norm.py`](python/zigfa/norm.py):
+The normalization family implements dense, residual, and packed variable-length RMSNorm with optional FP8 and MXFP8 quantization, plus standalone QK RMSNorm with interleaved RoPE. It exposes nine functions in [`python/zigfa/norm.py`](python/zigfa/norm.py):
 
-- `rms_norm`
-- `rms_norm_residual`
-- `rms_norm_quantize_fp8`
-- `rms_norm_residual_quantize_fp8`
-- `rms_norm_quantize_mxfp8`
-- `rms_norm_varlen`
-- `rms_norm_varlen_quantize_fp8`
-- `rms_norm_varlen_quantize_mxfp8`
+- `rms_norm` and `rms_norm_residual`
+- `rms_norm_quantize_fp8`, `rms_norm_residual_quantize_fp8`, and `rms_norm_quantize_mxfp8`
+- `rms_norm_varlen`, `rms_norm_varlen_quantize_fp8`, and `rms_norm_varlen_quantize_mxfp8`
 - `qk_rms_norm_rope`
-
-Packed RMSNorm takes `x[T, D]`, `weight[B, D]` and contiguous int32
-`cu_seqlens[B + 1]` from zero through `T`. Repeated boundaries skip empty
-sequences. Dense and packed BF16 inputs accept BF16 or FP32 gain matrices.
-Both variants can emit rowwise or block128 scales in FP32 or E8M0, or
-swizzled MXFP8 scales. Block128 and MXFP8 require `D` divisible by 128.
-Residual RMSNorm retains its original formats. Rowwise FP8 GEMM requires
-FP32 scales.
 
 ### Quantization
 
@@ -137,11 +85,10 @@ The activations family implements standalone GLU activations with quantization a
 
 ### Convolution and pixel shuffle
 
-The convolution family implements variable-size packed `3x3` 2D convolutions with ONNX DCR sub-pixel-major layouts, optional skip concatenation, fused SiLU, deterministic split-M weight gradients, and standalone DCR pixel shuffle and unshuffle with full autograd support. It exposes `PackedGrids`, `ConvLayout`, and three functions in [`python/zigfa/conv.py`](python/zigfa/conv.py):
+The convolution family implements variable-size packed `3x3` 2D convolutions with ONNX DCR pixel-shuffle layouts, optional skip concatenation, fused SiLU, and autograd support, alongside standalone pixel shuffle and unshuffle. It exposes `PackedGrids`, `ConvLayout`, and three functions in [`python/zigfa/conv.py`](python/zigfa/conv.py):
 
-- `conv2d_varlen` (backed by `conv2d_varlen` forward and `conv2d_varlen_bwd` backward)
-- `pixel_shuffle_varlen`
-- `pixel_unshuffle_varlen`
+- `conv2d_varlen`
+- `pixel_shuffle_varlen` and `pixel_unshuffle_varlen`
 
 ### Elementwise
 
@@ -213,7 +160,7 @@ You can invoke [`build.zig`](build.zig) directly without Python packaging. The b
 | `bench` | Run live speed-of-light calibration and cold-L2 GPU benchmarks. |
 | `test-bundle` | Package a self-contained `zig-out/test-bundle/` directory for remote GPU tests. |
 
-Pass `-Dprofiling=true` to compile FlashAttention forward cubins and `libzigfa.so` with warp-zone profiling enabled. The runtime verifies `profile_zones` parity when loading each attention cubin and rejects mismatched builds with `ProfilingAbiMismatch`.
+Pass `-Dprofiling=true` to compile FlashAttention forward cubins and `libzigfa.so` with warp-zone profiling enabled.
 
 Run CPU host tests without a GPU:
 
@@ -234,7 +181,7 @@ When you omit `-Dsm`, [`build.zig`](build.zig) and [`src/configs/device_module.z
 
 | Module group | Modules | Default targets |
 | --- | --- | --- |
-| Architecture 80 | Attention SM80, BF16 GEMM and MoE, BF16 and FP32 RMSNorm, `axpby`, `randn`, and `sol_bw` | `sm_80`, `sm_89`, `sm_90`, `sm_100f`, `sm_120f`, `ptx_80` |
+| Architecture 80 | Attention SM80, BF16 GEMM and MoE, BF16 and FP32 RMSNorm, convolution and pixel shuffle, `axpby`, `randn`, and `sol_bw` | `sm_80`, `sm_89`, `sm_90`, `sm_100f`, `sm_120f`, `ptx_80` |
 | Architecture 89 | FP8 GEMM, MXFP8 MoE, quantizers, GLU, `qk_rms_norm_rope`, `gemm_decode_reduce`, and FP8 RMSNorm | `sm_89`, `sm_90`, `sm_100f`, `sm_120f` |
 | Hopper WGMMA | Hopper attention and WGMMA GEMM modules | `sm_90a` |
 | Blackwell 10.x | Blackwell 10.x attention and `tcgen05` GEMM modules | `sm_100f` |
