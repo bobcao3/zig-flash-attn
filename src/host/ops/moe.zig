@@ -216,7 +216,15 @@ pub const selection = struct {
         const tiles_m = dt.ceilDiv(rows, 128);
         const tiles_n = dt.ceilDiv(columns, l.tile_n);
         const gx = try dt.toGridDim(tiles_m * tiles_n);
-        const panel = groupedPanel(dev.l2_cache_bytes, @intCast(tiles_m), @intCast(tiles_n), @intCast(experts), glu_tile.n, @intCast(k));
+        const panel = groupedStorePanel(
+            dev.l2_cache_bytes,
+            dev.sm_count,
+            @intCast(tiles_m),
+            @intCast(tiles_n),
+            @intCast(experts),
+            glu_tile.n,
+            @intCast(k),
+        );
         return .{
             .kernel = kern,
             .launch = .{
@@ -822,7 +830,7 @@ fn Grouped(comptime mx: bool, comptime gated: bool) type {
                         else => return err,
                     };
                     if (gated) {
-                        const box_rows = configs.moe.gemm_fp8_sm120.glu_box_rows;
+                        const box_rows = configs.moe.gemm_fp8_sm120.dense_glu_box_rows;
                         const gate_map = ctx.encodeTma3D(
                             host.tma.DATA_TYPE_UINT8,
                             s.gate_addr,
@@ -1575,10 +1583,28 @@ test "sm120 grouped_gemm_mxfp8 and grouped_gemm_mxfp8_glu_quantize dispatch, rin
         };
         const g120 = (try grouped_gemm_mxfp8_glu_quantize.plan(.{ .dev = dev120 }, glu_params)).?;
         try std.testing.expect(g120 == .sm120 and g120.sm120.config.pdl and g120.sm120.fallback.config.pdl);
-        try std.testing.expectEqual(@as(u32, 256), g120.sm120.config.block[0]);
+        try std.testing.expectEqual(@as(u32, 384), g120.sm120.config.block[0]);
         try std.testing.expectEqual(@as(u32, 8), g120.sm120.config.grid[0]);
         try std.testing.expectEqual(@as(u64, 3 * 256 * 128), g120.sm120.gate_stride);
         try std.testing.expectEqual(@as(u64, 2 * 256 * 128), g120.sm120.up_stride);
+
+        const glu_t31 = try selection.selectGroupedMxfp8GluSm120(dev120, glu_act, 4344, 1280, 2560, 32);
+        try std.testing.expectEqual(@as(u32, 384), glu_t31.launch.block[0]);
+        try std.testing.expectEqual(@as(u32, 34 * 10), glu_t31.launch.grid[0]);
+        try std.testing.expectEqual(@as(u32, 1), glu_t31.panel);
+        try std.testing.expect(glu_t31.launch.pdl);
+
+        const glu_t2052 = try selection.selectGroupedMxfp8GluSm120(dev120, glu_act, 20512, 1280, 2560, 32);
+        try std.testing.expectEqual(@as(u32, 161 * 10), glu_t2052.launch.grid[0]);
+        try std.testing.expectEqual(@as(u32, 5), glu_t2052.panel);
+
+        const glu_t4612 = try selection.selectGroupedMxfp8GluSm120(dev120, glu_act, 40992, 1280, 2560, 32);
+        try std.testing.expectEqual(@as(u32, 321 * 10), glu_t4612.launch.grid[0]);
+        try std.testing.expectEqual(@as(u32, 10), glu_t4612.panel);
+
+        const glu_t8196 = try selection.selectGroupedMxfp8GluSm120(dev120, glu_act, 69664, 1280, 2560, 32);
+        try std.testing.expectEqual(@as(u32, 545 * 10), glu_t8196.launch.grid[0]);
+        try std.testing.expectEqual(@as(u32, 17), glu_t8196.panel);
 
         var glu_below = dev120;
         glu_below.max_shared_mem_optin = 99_359;
@@ -1644,6 +1670,27 @@ test "sm120 grouped MXFP8 64-bit scale pointer offsets match reference swizzled 
                             try std.testing.expectEqual(ref_off, fast_off);
                         }
                     }
+                }
+            }
+        }
+    }
+
+    // Verify immediate-offset swizzled output-scale addressing used by SM120 GLU `storeGlu`.
+    const atoms_per_row: u32 = 10;
+    for ([_]u32{ 0, 128, 384 }) |tile_row| {
+        for (0..8) |warp_usize| {
+            const warp: u32 = @intCast(warp_usize);
+            const row0 = tile_row + (warp / 4) * 64;
+            const col0 = (warp % 4) * 32;
+            for (0..32) |lane_usize| {
+                const lane: u32 = @intCast(lane_usize);
+                const base = atomIndex(row0 + lane / 4, col0 / 32, atoms_per_row);
+                for (0..8) |r_usize| {
+                    const r: u32 = @intCast(r_usize);
+                    const row = row0 + (r / 2) * 16 + lane / 4 + (r % 2) * 8;
+                    const ref = atomIndex(row, col0 / 32, atoms_per_row);
+                    const fast = base + (r % 4) * 128 + (r / 4) * 4;
+                    try std.testing.expectEqual(ref, fast);
                 }
             }
         }

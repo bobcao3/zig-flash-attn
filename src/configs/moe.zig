@@ -350,7 +350,7 @@ pub const sm120 = struct {
     pub const store_wide_producer_warps: u32 = 4;
     pub const store_wide_producer_registers: u32 = 40;
     pub const store_wide_consumer_registers: u32 = 232;
-    pub const glu_tile = gemm_fp8_sm120.wide;
+    pub const glu_tile = gemm_fp8_sm120.dense_wide;
     pub const glu_activations = [_]ops.GluActivation{ .swiglu, .geglu_tanh };
 
     pub fn storeThreads(comptime tile: Tile) u32 {
@@ -460,6 +460,7 @@ pub const sm120 = struct {
             list[i] = .{
                 .Key = GluKey(act),
                 .block = .required,
+                .max_registers = glu_tile.entryMaxRegisters(),
                 .KernelAbi = GroupedMxfp8GluSm120,
                 .launch = launchMeta(glu_tile, true),
             };
