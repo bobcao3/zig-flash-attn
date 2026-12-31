@@ -2100,7 +2100,6 @@ test "gemm_fp8.plan, attn_fwd.plan, and scale validation enforce alignment, TMA,
         .cu_visible_q = .{ .dl = &cu1_dl },
     }));
 
-    // inter_seq_attn_fwd validates window_sizes length and rejects short or transposed [num_seq, 2] window tensors.
     var vis1_sh = [_]i64{ 1, 1 };
     var win_ok_sh = [_]i64{ 2, 1 };
     var win_short_sh = [_]i64{1};

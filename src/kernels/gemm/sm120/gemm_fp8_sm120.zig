@@ -108,9 +108,6 @@ pub fn Gemm(comptime tile: Tile, comptime epilogue: Epilogue) type {
     return struct {
         const glu = epilogue == .swiglu or epilogue == .geglu_tanh;
         const split_k = epilogue == .split;
-        /// A GLU tile computes `glu_columns` columns of `h`. Each warp multiplies its 32 columns
-        /// of `lo` and of `hi`, which the B stage holds as two contiguous 128-row halves:
-        /// `lo[0..128]` followed by `hi[0..128]`.
         const glu_columns = tile_n / 2;
         const Ring = pipeline.Pipeline(tile.stages, .cta);
         const tile_m = tile.m;
@@ -1280,8 +1277,6 @@ pub fn Gemm(comptime tile: Tile, comptime epilogue: Epilogue) type {
                             ring_phase = phase;
                         }
 
-                        // Pop the next tile and issue its block-0 scale loads before the epilogue
-                        // so both TMA loads (blocks 0..1) and cold scale LDGs overlap the epilogue.
                         mbarrier.waitPhaseBounded(
                             &work_full,
                             work_phase,
@@ -1594,10 +1589,6 @@ pub fn Gemm(comptime tile: Tile, comptime epilogue: Epilogue) type {
                     return totals;
                 }
 
-                /// Decoupled SM120 fused QKV RMSNorm + RoPE epilogue. Uses dedicated 512-byte
-                /// `qkv_partials: [4][32]f32` and consumer-only `BAR.SYNC 1, 256` across two
-                /// 32-row passes so the producer warpgroup exits after `produce()` with zero
-                /// epilogue barriers.
                 inline fn storeQkv(
                     p: Problem,
                     tile_row: u32,
@@ -1665,7 +1656,6 @@ pub fn Gemm(comptime tile: Tile, comptime epilogue: Epilogue) type {
                     const out = if (plane == 0) @as([*]addrspace(.global) Chunk, @ptrFromInt(p.q)) else kv;
                     const row_stride = if (plane == 0) stride else 2 * stride;
 
-                    // CTA-uniform fast path so all 8 consumer warps hit `BAR.SYNC 1, 256` together.
                     if (p.z == 0 and tile_row + tile_m <= p.m and p.rope_width == 128 and p.rope % 32 == 0) {
                         const out_row_step = row_stride * 8;
                         var out_ptr = out + @as(u64, row0 + lane / 4) * row_stride + col_in_plane / 8 + quad;
@@ -1876,7 +1866,6 @@ pub fn Gemm(comptime tile: Tile, comptime epilogue: Epilogue) type {
                     }
                 }
 
-                /// Fast branchless GLU row for full in-bounds tiles with `p.z == 0` (`.mxfp8`).
                 inline fn gluRowFast(
                     p: Problem,
                     comptime r: u32,
@@ -2019,8 +2008,6 @@ pub fn Gemm(comptime tile: Tile, comptime epilogue: Epilogue) type {
                             const block = column0 / 128;
                             const atoms_per_row = (p.half + 511) / 512;
                             if (comptime use_clc and recipe == .fp8_block128_e8m0) {
-                                // Use dedicated 512-byte `glu_partials` across four 2-row passes
-                                // so `storeGlu` never collides with the next CLC tile's TMA stage 0.
                                 inline for (0..m_tiles) |pass| {
                                     var rows: [2]Chunk = undefined;
                                     var amaxes: [2]f32 = undefined;

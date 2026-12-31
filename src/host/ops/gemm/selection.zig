@@ -1407,15 +1407,10 @@ fn sm120WideWaveCost(tiles: u32, sms: u32) f64 {
     if (rem == 0) return @floatFromInt(full);
     const avg = @as(f64, @floatFromInt(tiles)) / @as(f64, @floatFromInt(sms));
     const quant = @as(f64, @floatFromInt(sms - rem)) / @as(f64, @floatFromInt(sms));
-    // CLC dynamic work-stealing smooths final-wave quantization across preceding full waves.
     const decay = 1.0 / (1.0 + 0.05 * @as(f64, @floatFromInt(full)));
     return avg + quant * decay;
 }
 
-/// Wave-tail cost model for SM120 fused QKV / GLU projections (`dense_wide` CLC main launch
-/// plus optional `square_proj` 128x128 tail launch). Accounts for CLC tail smoothing on the
-/// wide grid, actual SM occupancy of the `square_proj` tail wave, second-launch sync overhead,
-/// and cold weight re-read traffic when the main launch exceeds 3/4 of L2.
 fn sm120ProjTailCost(
     bands: u32,
     wide_cols: u32,
@@ -1945,10 +1940,6 @@ fn fusedProjection(dev: dt.DeviceInfo, gen: dt.SmGen, kern: ProjectionKernel, m:
     };
 }
 
-/// Zero-workspace SM120 wave-tail planner for fused QKV and GLU projections.
-/// Peels `tail_bands` 128-row bands onto `square_proj` (`128x128x128`) whenever `sm120ProjTailCost`
-/// improves over an all-wide launch, or launches `square_proj` alone when all square tiles fit
-/// in a single wave (doubling active SMs on small grids).
 fn fusedProjectionSm120(
     dev: dt.DeviceInfo,
     wide_kern: ProjectionKernel,

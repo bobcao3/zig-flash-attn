@@ -1637,7 +1637,6 @@ test "SM120 fused QKV and GLU wave-tail dispatch selects square_proj tail bands 
     const gemm = selection;
     const dev120 = DeviceInfo.synthetic(120, 188);
 
-    // QKV 1024x12288x4096 (attn_dim=4096): 8x48 wide -> 7x48=336 wide + 1x96=96 square_proj.
     for ([_]bool{ false, true }) |has_z| {
         const qkv1024 = try gemm.selectGemmMxfp8QkRmsNormRope(dev120, 1024, 4096, 4096, 128, has_z, false, 0);
         try std.testing.expect(qkv1024.fused and qkv1024.kernel == .sm120_qkv);
@@ -1653,15 +1652,12 @@ test "SM120 fused QKV and GLU wave-tail dispatch selects square_proj tail bands 
         try std.testing.expect(qkv1024.launch.pdl and qkv1024.tail_launch.pdl);
     }
 
-    // QKV 4096x12288x4096 (attn_dim=4096): 32x48 wide -> 31x48=1488 wide + 1x96=96 square_proj.
     const qkv4096 = try gemm.selectGemmMxfp8QkRmsNormRope(dev120, 4096, 4096, 4096, 128, false, false, 0);
     try std.testing.expect(qkv4096.fused and qkv4096.kernel == .sm120_qkv);
     try std.testing.expectEqual(@as(u32, 1), qkv4096.tail_bands);
     try std.testing.expectEqual(@as(u32, 1488), qkv4096.launch.grid[0]);
     try std.testing.expectEqual(@as(u32, 96), qkv4096.tail_launch.grid[0]);
 
-    // QKV single-wave small grid (128x12288x4096) and odd-head attn_dim=384 (%128==0, %256!=0)
-    // both fuse directly on square_proj with zero workspace.
     const qkv128 = try gemm.selectGemmMxfp8QkRmsNormRope(dev120, 128, 4096, 4096, 128, false, false, 0);
     try std.testing.expect(qkv128.fused and qkv128.kernel == .sm120_qkv);
     try std.testing.expectEqual(@as(u32, 0), qkv128.tail_bands);
@@ -1677,7 +1673,6 @@ test "SM120 fused QKV and GLU wave-tail dispatch selects square_proj tail bands 
     try std.testing.expectEqual(@as(u32, 8 * 9), qkv_odd.launch.grid[0]);
     try std.testing.expectEqual(@as(u32, 288), qkv_odd.launch.block[0]);
 
-    // GLU 1124x16384x6144 (half=8192): 9x64 wide -> 8x64=512 wide + 1x128=128 square_proj.
     for ([_]gemm.GluActivation{ .swiglu, .geglu_tanh }) |act| {
         for ([_]bool{ false, true }) |two_view| {
             const has_z_cases: []const bool = if (two_view) &.{false} else &.{ false, true };
@@ -1697,9 +1692,6 @@ test "SM120 fused QKV and GLU wave-tail dispatch selects square_proj tail bands 
         }
     }
 
-    // GLU 4196x16384x6144 (half=8192): 33x64=2112 wide stays single-launch CLC wide (tail=0)
-    // on both default 96 MiB synthetic L2 and 128 MiB RTX Pro 6000 L2, while QKV 1024/4096 and
-    // GLU 1124 keep their 1-band square_proj tail on both L2 sizes.
     var dev120_128m = dev120;
     dev120_128m.l2_cache_bytes = 128 * 1024 * 1024;
     for ([_]DeviceInfo{ dev120, dev120_128m }) |d| {
@@ -1717,7 +1709,6 @@ test "SM120 fused QKV and GLU wave-tail dispatch selects square_proj tail bands 
         try std.testing.expectEqual(@as(u32, 384), g4196.launch.block[0]);
     }
 
-    // Rowwise GLU also uses square_proj tail bands; block-128 GLU stays wide-only (128-col amax).
     const rw1124 = try gemm.selectGemmGluQuantize(dev120, .fp8_rowwise, .swiglu, 1124, 8192, 8192, 6144, false, false, unlimited_ws);
     try std.testing.expect(rw1124.fused and rw1124.tail_bands == 1 and rw1124.tail_kernel != null);
     try std.testing.expectEqual(@as(u64, 1124 * 8192 * 2), rw1124.total_workspace_bytes);
@@ -1729,7 +1720,6 @@ test "SM120 fused QKV and GLU wave-tail dispatch selects square_proj tail bands 
         try std.testing.expectEqual(@as(u32, 9 * 64), p.launch.grid[0]);
     }
 
-    // Verify QKV plan() accepts rope_width=64/128 and saved z_out on SM120 tail-band & odd-head plans.
     const env120: host.PlanEnv = .{ .dev = dev120, .workspace = .{ .ptr = 0, .bytes = 0 } };
     const tl = host.layout;
     const mk = struct {
@@ -1794,7 +1784,6 @@ test "SM120 skip_acqbulk flag is set only on two-launch tail Launch 2 and never 
     const flag = gemm.sm120_skip_acqbulk_flag;
     const dev120 = DeviceInfo.synthetic(120, 188);
 
-    // 1. selectGemmFp8: two-launch tail shape (8192x4096x4096) sets flag on Launch 2 only.
     for ([_]gemm.Fp8Format{ .mxfp8, .fp8_rowwise, .fp8_block128_e8m0, .fp8_block128_f32 }) |recipe| {
         const tail_plan = try gemm.selectGemmFp8(dev120, recipe, 8192, 4096, 4096, 4096, false, false, false, false, false, 0);
         try std.testing.expectEqual(gemm.ArchPath.sm120_tiled, tail_plan.path);
@@ -1803,7 +1792,6 @@ test "SM120 skip_acqbulk flag is set only on two-launch tail Launch 2 and never 
         try std.testing.expectEqual(flag, tail_plan.tail_by_columns & flag);
         try std.testing.expect((tail_plan.tail_by_columns & ~flag) <= 1);
 
-        // Solo Launch 1 shape (4096x4096x4096 with 32*16=512 tiles or 128x4096x4096): flag never set.
         const solo_plan = try gemm.selectGemmFp8(dev120, recipe, 256, 4096, 4096, 4096, false, false, false, false, false, 0);
         try std.testing.expectEqual(gemm.ArchPath.sm120_tiled, solo_plan.path);
         try std.testing.expectEqual(@as(u32, 0), solo_plan.tail_bands);
@@ -1812,8 +1800,6 @@ test "SM120 skip_acqbulk flag is set only on two-launch tail Launch 2 and never 
         try std.testing.expectEqual(@as(u32, 0), solo_plan.tail_by_columns & flag);
     }
 
-    // 2. selectGemmMxfp8QkRmsNormRope: two-launch QKV 1024/4096 sets flag on Launch 2 only;
-    //    solo square_proj launches (small single-wave QKV 128 and odd-head attn_dim=384) never set it.
     for ([_]u32{ 1024, 4096 }) |m| {
         const qkv_tail = try gemm.selectGemmMxfp8QkRmsNormRope(dev120, m, 4096, 4096, 128, false, false, 0);
         try std.testing.expect(qkv_tail.fused and qkv_tail.tail_bands > 0 and qkv_tail.tail_kernel != null);
@@ -1832,8 +1818,6 @@ test "SM120 skip_acqbulk flag is set only on two-launch tail Launch 2 and never 
     try std.testing.expectEqual(@as(u32, 0), qkv_solo_odd.by_columns & flag);
     try std.testing.expectEqual(@as(u32, 0), qkv_solo_odd.tail_by_columns & flag);
 
-    // 3. selectGemmGluQuantize: GLU 1124 sets flag on Launch 2 only;
-    //    solo GLU 4196 (wide) and solo GLU 128 (square_proj) never set it.
     const glu_tail = try gemm.selectGemmGluQuantize(dev120, .mxfp8, .swiglu, 1124, 8192, 8192, 6144, false, false, 0);
     try std.testing.expect(glu_tail.fused and glu_tail.tail_bands == 1 and glu_tail.tail_kernel != null);
     try std.testing.expectEqual(@as(u32, 0), glu_tail.by_columns & flag);

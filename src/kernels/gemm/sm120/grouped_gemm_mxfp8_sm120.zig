@@ -455,10 +455,6 @@ pub fn GroupedStore(comptime tile: Tile) type {
             }
         };
 
-        /// Compact 2-register swizzled stage-0 base addresses anchored at `s = 1` (`a1, b1`).
-        /// Because `base`, `a_bytes`, and `stage_bytes` are multiples of 1024 (`swizzle_alignment`),
-        /// XORing `(s ^ 1) * 32` (`< 128`) reproduces `(a_lane ^ (s * 2)) * 16` exactly while keeping
-        /// only 2 registers live across `storeBf16Clc` and giving `s = 1` zero-op addressing.
         const StageAddrs = struct {
             a1: u32,
             b1: u32,
@@ -479,8 +475,6 @@ pub fn GroupedStore(comptime tile: Tile) type {
             }
         };
 
-        /// Expanded 8-register swizzled addresses built once inside `if (k_blocks > 0)` so
-        /// `Loop[0]` never recomputes XORs while remaining dead across `storeBf16Clc`.
         const LoopAddrs = struct {
             a: [k_steps]u32,
             b: [k_steps]u32,
@@ -1026,8 +1020,6 @@ pub fn GroupedStore(comptime tile: Tile) type {
                     var phase = ring_phase;
                     const alt_phase = phase ^ 1;
                     var block: u32 = 0;
-                    // 4x unrolled steady-state K-loop: keeps `phase` and `alt_phase` loop-invariant
-                    // and halves loop back-edge QMMA drain stalls (`1` back-edge per `512` QMMAs).
                     while (block + 4 < base_p.k_blocks) : (block += 4) {
                         var scales1: BlockScales = undefined;
                         const frags1 = stepStage(0, ring_ptr, k_addrs, frags0, scales, &sums, is_lane0, true, .single, phase, &scale_ptrs, &scales1, base_p.zero_mask);
@@ -1064,9 +1056,6 @@ pub fn GroupedStore(comptime tile: Tile) type {
                     ring_phase = phase;
                 }
 
-                // Pop the next tile and overwrite block-0 scale pointers/loads directly before
-                // storeBf16Clc() so cold scale LDGs overlap the entire BF16 epilogue and land
-                // straight into tile t+1's first QMMA.SF with zero back-edge MOV stall.
                 const next_item = popWork(&work_step, is_lane0);
                 const ep_lane = volatileLane();
                 const has_next = next_item.valid != 0;

@@ -828,7 +828,6 @@ pub fn Kernel(comptime head_dim: u32, comptime packs: bool, comptime scheduling:
             const pre_pairs = row_chunks / 4;
             const is_lane0 = thread.lane() == 0;
 
-            // Prologue: score and softmax the first unmasked block; rescale prior output eagerly.
             var prev_v = position.*;
             position.advance();
             var prev_probs: Online.Probabilities = undefined;
@@ -850,9 +849,6 @@ pub fn Kernel(comptime head_dim: u32, comptime packs: bool, comptime scheduling:
                 prev_probs = step0.probabilities;
             }
 
-            // Steady-state 3x-unrolled loop matching PairRing(3): ring indices (idx0, idx1, idx2)
-            // and their SMEM tile/mbarrier pointers are 100% loop-invariant across every 3-block
-            // stride, eliminating all mod-3 ring arithmetic and amortizing the loop back-edge 3x.
             var rem = count - 1;
             var k_b0: @Vector(4, u32) = undefined;
             var k_b1: @Vector(4, u32) = undefined;
@@ -883,7 +879,6 @@ pub fn Kernel(comptime head_dim: u32, comptime packs: bool, comptime scheduling:
                     const p3 = p2 ^ flip2;
                     const previous_scaled_max = softmax.row_max * scale;
 
-                    // --- Sub-iteration 0: prev=idx2, cur=(idx0,p0), pf=(idx1,p1) ---
                     trace.begin(.scores);
                     trace.begin(.qk_mma);
                     const scores0 = qkScoresPrefetched(query, k_tile0, lanes.k, k_b0, k_b1, null, prev_probs, softmax.rest_sum);
@@ -969,7 +964,6 @@ pub fn Kernel(comptime head_dim: u32, comptime packs: bool, comptime scheduling:
                     trace.end(.pv_mma);
                     trace.end(.output);
 
-                    // --- Sub-iteration 1: prev=idx0, cur=(idx1,p1), pf=(idx2,p2) ---
                     trace.begin(.scores);
                     trace.begin(.qk_mma);
                     const scores1 = qkScoresPrefetched(query, k_tile1, lanes.k, k_b0, k_b1, 4, prev_probs, softmax.rest_sum);
@@ -1055,7 +1049,6 @@ pub fn Kernel(comptime head_dim: u32, comptime packs: bool, comptime scheduling:
                     trace.end(.pv_mma);
                     trace.end(.output);
 
-                    // --- Sub-iteration 2: prev=idx1, cur=(idx2,p2), pf=more2?(idx0,p3):(idx2,p2) ---
                     const more2 = rem > 3;
                     const pf_pair2 = if (more2) idx0 else idx2;
                     const pf_phase2 = if (more2) p3 else p2;
@@ -1256,7 +1249,6 @@ pub fn Kernel(comptime head_dim: u32, comptime packs: bool, comptime scheduling:
                 rem -= 1;
             }
 
-            // Epilogue: V for the final unmasked block is already resident from its pair wait.
             const last_v_tile = slot(prev_v.index * 2 + 1);
             trace.begin(.output);
             trace.begin(.pv_mma);

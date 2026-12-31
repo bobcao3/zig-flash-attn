@@ -373,9 +373,6 @@ pub fn GroupedGlu(comptime tile: Tile, comptime activation: Activation) type {
             }
         };
 
-        /// Chunk offset of `B` fragment pair `pair` inside `stage_idx`. The B stage stores
-        /// `w_gate[0..128]` followed by `w_up[0..128]`, so pairs `0..1` read `w_gate` and pairs
-        /// `2..3` read `w_up`.
         inline fn bChunkOffset(comptime stage_idx: u32, comptime pair: u32) u32 {
             const stage_chunks = stage_idx * (stage_bytes / 16);
             const half_chunks = (pair / (n_tiles / 4)) * (glu_columns * row_chunks);
@@ -480,10 +477,6 @@ pub fn GroupedGlu(comptime tile: Tile, comptime activation: Activation) type {
             scales: BlockScales,
         };
 
-        /// Executes all 4 K-steps of `stage_idx`. Prefetches the next K-block's scales AFTER
-        /// `mmaStep(0)` has retired the current stage's `LDG` scoreboard barrier, predicating
-        /// the loads on `(bitCast(sums[0][0][0]) & zero_mask) == 0` so `ptxas` cannot hoist any
-        /// of the three `LDG`s above `mmaStep(0)`'s `W`-barrier wait.
         inline fn stepStage(
             comptime stage_idx: u32,
             addrs: StageAddrs,
@@ -707,8 +700,6 @@ pub fn GroupedGlu(comptime tile: Tile, comptime activation: Activation) type {
                     ring_phase = phase;
                 }
 
-                // Pop the next tile and issue its block-0 scale loads before storeGlu() so both
-                // TMA loads (blocks 0..1) and cold scale LDGs overlap the GLU+quantize epilogue.
                 const next_item = popWork(&work_phase, lane);
                 const next_row0 = next_item.tile_row + warp_row;
                 const next_column0 = next_item.tile_column + warp_b_column;

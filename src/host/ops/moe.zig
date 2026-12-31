@@ -1509,7 +1509,6 @@ test "sm120 grouped_gemm_mxfp8 and grouped_gemm_mxfp8_glu_quantize dispatch, rin
     const fb_no_tma = (try grouped_gemm_mxfp8.plan(.{ .dev = no_tma }, store_params)).?;
     try std.testing.expect(fb_no_tma == .sm89 and fb_no_tma.sm89.config.pdl);
 
-    // Exact static ringBytes() boundaries: square needs 99,328 + 48 = 99,376 B; wide/GLU needs 99,328 + 32 = 99,360 B.
     var sq_below = dev120;
     sq_below.max_shared_mem_optin = 99_375;
     try std.testing.expect((try grouped_gemm_mxfp8.plan(.{ .dev = sq_below }, store_params)).? == .sm89);
@@ -1521,7 +1520,6 @@ test "sm120 grouped_gemm_mxfp8 and grouped_gemm_mxfp8_glu_quantize dispatch, rin
     low_smem.max_shared_mem_optin = 80 * 1024;
     try std.testing.expectError(error.InsufficientSharedMemory, grouped_gemm_mxfp8.plan(.{ .dev = low_smem }, store_params));
 
-    // Exact 40-bit TMA global stride boundary.
     var max_ok_st = [_]i64{ @intCast(host.tma.max_global_stride_bytes), 128, 1 };
     const max_ok_dl = mk(0x20000, .fp8_e4m3, &b_sh, &max_ok_st);
     var max_ok_params = store_params;
@@ -1534,7 +1532,6 @@ test "sm120 grouped_gemm_mxfp8 and grouped_gemm_mxfp8_glu_quantize dispatch, rin
     huge_store_params.b = .{ .dl = &huge_b_dl };
     try std.testing.expect((try grouped_gemm_mxfp8.plan(.{ .dev = dev120 }, huge_store_params)).? == .sm89);
 
-    // K exceeding signed i32 TMA coordinates falls back cleanly to SM89.
     var big_k_a_sh = [_]i64{ 128, 1 << 31 };
     var big_k_b_sh = [_]i64{ 1, 128, 1 << 31 };
     var big_k_as_sh = [_]i64{ 1, (1 << 31) / 128, 32, 16 };
@@ -1557,7 +1554,6 @@ test "sm120 grouped_gemm_mxfp8 and grouped_gemm_mxfp8_glu_quantize dispatch, rin
     })).?;
     try std.testing.expect(big_k_exec == .sm89 and big_k_exec.sm89.config.pdl);
 
-    // GLU: swiglu + geglu_tanh, independent expert strides, tail hidden=137, wide ringBytes() boundary.
     var up_gap_st = [_]i64{ 2 * 256 * 128, 128, 1 };
     var su_gap_st = [_]i64{ 2 * 2 * 512, 512, 512, 16, 1 };
     var h_sh = [_]i64{ 391, 256 };
@@ -1675,7 +1671,6 @@ test "sm120 grouped MXFP8 64-bit scale pointer offsets match reference swizzled 
         }
     }
 
-    // Verify immediate-offset swizzled output-scale addressing used by SM120 GLU `storeGlu`.
     const atoms_per_row: u32 = 10;
     for ([_]u32{ 0, 128, 384 }) |tile_row| {
         for (0..8) |warp_usize| {
