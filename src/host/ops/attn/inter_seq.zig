@@ -469,8 +469,14 @@ pub const inter_seq_attn_fwd = struct {
         const cu_k = p.cu_seqlens_k.dl.addr();
         const vis = p.visibility_bits.dl.addr();
         const cvk = p.cu_visible_k.dl.addr();
+        const sec_heads = selection.sectionHeads(dev, num_head_q, num_head_kv, head_dim, total_k);
+        const max_block_work: u64 = @as(u64, info.block_m / 64) * dt.ceilDiv(total_k, 64);
+        const may_split = entry.source != .flash_fwd_persistent_sm120 or
+            sec_heads < num_head_q or
+            max_block_work >= configs.inter_sequence_splits.min_block_work;
+        const effective_splits: u32 = if (may_split) ws.o_accum_splits else 0;
         const seq_rec_ptr = ws_base + ws.sequence_records_off;
-        const split_counters_ptr: u64 = if (ws.o_accum_splits > 0) ws_base + ws.split_counters_off else 0;
+        const split_counters_ptr: u64 = if (effective_splits > 0) ws_base + ws.split_counters_off else 0;
 
         // 1. Build block table (always from unpacked persistent instance when persistent).
         try launchInterSeqBlockTable(
@@ -483,7 +489,7 @@ pub const inter_seq_attn_fwd = struct {
             ws.capacity,
             num_seq,
             split_counters_ptr,
-            ws.o_accum_splits,
+            effective_splits,
             seq_rec_ptr,
             win_sizes_ptr,
             wl,
@@ -497,7 +503,6 @@ pub const inter_seq_attn_fwd = struct {
         const v_st = tensorStrides3(v_dl, true);
         const o_st = tensorStrides3(o_dl, true);
         const l_st = lseStrides(lse_dl, true);
-        const sec_heads = selection.sectionHeads(dev, num_head_q, num_head_kv, head_dim, total_k);
         const scale_log2: f32 = @floatCast(p.softmax_scale * std.math.log2e);
         const o_addr = o_dl.addr();
         const lse_addr = lse_dl.addr();
@@ -555,12 +560,20 @@ pub const inter_seq_attn_fwd = struct {
         const bt1 = ws_base + ws.block_table_m128_off;
         const bt2 = ws_base + ws.block_table_m192_off;
         const bt3 = ws_base + ws.block_table_m256_off;
-        const o_accum_addr: u64 = if (ws.o_accum_splits > 0) ws_base + ws.o_accum_off else 0;
+        const o_accum_addr: u64 = if (effective_splits > 0) ws_base + ws.o_accum_off else 0;
 
         const grid_x: u32 = if (info.scheduling_mode == .clc) blk: {
+            comptime std.debug.assert(configs.inter_sequence_splits.max_splits == 4);
             const blocks = selection.varlenBlocks(total_q * choice.packing, num_seq, info.block_m);
-            const extra: u32 = if (ws.o_accum_splits > 0) 3 * resident_ctas else 0;
-            break :blk blocks * (num_head_q / choice.packing) + extra;
+            const base_tiles = blocks * (num_head_q / choice.packing);
+            const extra: u32 = if (effective_splits > 0)
+                @intCast(@min(
+                    @as(u64, 3) * base_tiles,
+                    (@as(u64, 4) * resident_ctas) / 3,
+                ))
+            else
+                0;
+            break :blk base_tiles + extra;
         } else resident_ctas;
 
         if (entry.source == .flash_fwd_persistent_sm80) {
@@ -658,7 +671,7 @@ pub const inter_seq_attn_fwd = struct {
             .section_heads = sec_heads,
             .table_capacity = ws.capacity,
             .o_accum = o_accum_addr,
-            .o_accum_splits = ws.o_accum_splits,
+            .o_accum_splits = effective_splits,
             .num_sm = dev.sm_count,
         });
     }

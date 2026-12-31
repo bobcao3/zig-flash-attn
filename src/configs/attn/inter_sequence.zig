@@ -73,10 +73,14 @@ pub const inter_sequence_sm120 = struct {
     pub const block_n = inter_sequence_persistent.block_n;
     pub const consumer_warps = inter_sequence_persistent.cta_warps;
     pub const producer_warps = attn_tiling.warps_per_warp_group;
-    pub const producer_registers = 40;
-    pub const consumer_registers = 232;
+    pub const producer_registers = 56;
+    pub const consumer_registers = 224;
     pub const slot_rows = 64;
     pub const work_slots = 8;
+
+    pub fn workSlots(head_dim: u32) u32 {
+        return if (head_dim > 64) 4 else work_slots;
+    }
     pub const box_columns = 64;
     pub const swizzle_bytes = 128;
     pub const supported_head_dims = [_]u32{ 64, 128 };
