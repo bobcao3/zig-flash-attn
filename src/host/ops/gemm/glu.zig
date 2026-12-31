@@ -603,9 +603,8 @@ fn GluProjection(comptime views: bool) type {
                     });
                 },
                 .sm120_glu => |kern| {
-                    const gen = dev.smGen() orelse return error.UnsupportedOnArch;
                     const a_map = try fp8Map(ctx, a, m, k, a_stride, 128);
-                    const b_rows = gen.resources().glu_b_map_rows;
+                    const b_rows = configs.gemm.gemm_fp8_sm120.dense_glu_box_rows;
                     const b_hi = if (views) p.w_up.dl.addr() else b + @as(u64, half) * b_stride;
                     const b_hi_stride = if (views) try checkedFlattenedRowStride(p.w_up.dl) else b_stride;
                     const sb_hi = if (views)

@@ -1343,16 +1343,22 @@ fn decodeSm120Kernel(recipe: Fp8Format, token_tile: u32) dt.Slots(configs.gemm.S
 
 fn gemmFp8Sm120WideKernel(recipe: Fp8Format, has_low_rank: bool) GemmFp8Kernel {
     const cfg = configs.gemm.gemm_fp8_sm120;
-    if (has_low_rank) return .{ .sm120_low_rank = dt.slot(cfg.lowRankKernelKey(cfg.wide)) };
+    if (has_low_rank) return .{ .sm120_low_rank = dt.slot(cfg.lowRankKernelKey(cfg.wideTile(.mxfp8))) };
     return .{ .sm120_store = switch (recipe) {
-        inline else => |r| dt.slot(cfg.Key(@field(cfg.Recipe, @tagName(r)), cfg.wide)),
+        inline else => |r| blk: {
+            const rec = @field(cfg.Recipe, @tagName(r));
+            break :blk dt.slot(cfg.Key(rec, cfg.wideTile(rec)));
+        },
     } };
 }
 
 fn gemmFp8Sm120SplitKernel(recipe: Fp8Format) dt.Slots(configs.gemm.Sm120SplitHost) {
     const cfg = configs.gemm.gemm_fp8_sm120;
     return switch (recipe) {
-        inline else => |r| dt.slot(cfg.splitKernelKey(@field(cfg.Recipe, @tagName(r)), cfg.wide)),
+        inline else => |r| blk: {
+            const rec = @field(cfg.Recipe, @tagName(r));
+            break :blk dt.slot(cfg.splitKernelKey(rec, cfg.wideTile(rec)));
+        },
     };
 }
 
@@ -1824,10 +1830,14 @@ fn gemmFp8Sm120GluKernel(recipe: Fp8Format, act: GluActivation) dt.Slots(configs
     const cfg = configs.gemm.gemm_fp8_sm120;
     const ep: cfg.Epilogue = if (act == .swiglu) .swiglu else .geglu_tanh;
     return switch (recipe) {
-        inline else => |r| switch (ep) {
-            .swiglu => dt.slot(cfg.gluKernelKey(@field(cfg.Recipe, @tagName(r)), .swiglu, cfg.wide)),
-            .geglu_tanh => dt.slot(cfg.gluKernelKey(@field(cfg.Recipe, @tagName(r)), .geglu_tanh, cfg.wide)),
-            else => unreachable,
+        inline else => |r| blk: {
+            const rec = @field(cfg.Recipe, @tagName(r));
+            const tile = comptime cfg.wideTile(rec);
+            break :blk switch (ep) {
+                .swiglu => dt.slot(cfg.gluKernelKey(rec, .swiglu, tile)),
+                .geglu_tanh => dt.slot(cfg.gluKernelKey(rec, .geglu_tanh, tile)),
+                else => unreachable,
+            };
         },
     };
 }
@@ -1998,7 +2008,7 @@ pub fn selectGemmMxfp8QkRmsNormRope(
             .sm100 => if (attn_dim % 128 == 0)
                 return fusedProjection(dev, gen, .{ .sm100_qkv = dt.slot(configs.gemm.gemm_fp8_sm100.Key(.mxfp8, .gemm_qk_rms_norm_rope)) }, m, 3 * attn_dim, k, 0),
             .sm120 => if (attn_dim % 256 == 0)
-                return fusedProjection(dev, gen, .{ .sm120_qkv = dt.slot(configs.gemm.gemm_fp8_sm120.qkRmsNormRopeKernelKey(configs.gemm.gemm_fp8_sm120.wide)) }, m, 3 * attn_dim, k, 0),
+                return fusedProjection(dev, gen, .{ .sm120_qkv = dt.slot(configs.gemm.gemm_fp8_sm120.qkRmsNormRopeKernelKey(configs.gemm.gemm_fp8_sm120.wideTile(.mxfp8))) }, m, 3 * attn_dim, k, 0),
             .sm80, .sm86, .sm90 => {},
         }
     }

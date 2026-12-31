@@ -15,9 +15,24 @@ pub const Tile = struct {
     warps_m: u32 = 2,
     warps_n: u32 = 4,
     producer_warp: bool = true,
+    producer_warps: u32 = 0,
+    producer_registers: u32 = 0,
+    consumer_registers: u32 = 0,
+
+    pub fn producerWarpCount(tile: Tile) u32 {
+        return if (tile.producer_warps != 0)
+            tile.producer_warps
+        else
+            @as(u32, @intFromBool(tile.producer_warp));
+    }
 
     pub fn threads(tile: Tile) u32 {
-        return (consumer_warps + @as(u32, @intFromBool(tile.producer_warp))) * 32;
+        return (consumer_warps + tile.producerWarpCount()) * 32;
+    }
+
+    pub fn entryMaxRegisters(tile: Tile) ?u32 {
+        if (tile.producer_registers == 0 and tile.consumer_registers == 0) return null;
+        return (65_536 / tile.threads()) & ~@as(u32, 7);
     }
 
     pub fn stageBytes(tile: Tile) u32 {
@@ -48,13 +63,31 @@ pub const Tile = struct {
 
 pub const square: Tile = .{ .m = 128, .n = 128, .stages = 3 };
 pub const wide: Tile = .{ .m = 128, .n = 256, .stages = 2, .producer_warp = false };
+pub const dense_wide: Tile = .{
+    .m = 128,
+    .n = 256,
+    .stages = 2,
+    .producer_warp = true,
+    .producer_warps = 4,
+    .producer_registers = 40,
+    .consumer_registers = 232,
+};
 
 pub const consumer_warps = 8;
 pub const glu_box_rows = 32;
+pub const dense_glu_box_rows = 128;
 pub const swizzle_alignment = 1024;
 pub const wait_limit_ns = 1_000_000_000;
 
 pub const tiles: []const Tile = &.{ square, wide };
+
+/// Dense 128x256x128 tile per recipe. `fp8_block128_f32` reaches 255 registers and stays at
+/// 256 threads (`producer_warp = false`); the other recipes fit <= 232 registers and use a
+/// dedicated producer warpgroup (384 threads with `setmaxnreg` 40 / 232, matching SM120's
+/// 65,536-register CTA file with zero register spill).
+pub fn wideTile(comptime recipe: Recipe) Tile {
+    return if (recipe == .fp8_block128_f32) wide else dense_wide;
+}
 
 pub fn Key(comptime recipe: Recipe, comptime tile: Tile) type {
     return struct {
@@ -99,7 +132,7 @@ pub fn splitKernelName(comptime recipe: Recipe, comptime tile: Tile) []const u8 
 }
 
 pub fn hasSplit(comptime tile: Tile) bool {
-    return std.meta.eql(tile, wide);
+    return tile.m == 128 and tile.n == 256;
 }
 
 pub fn lowRankKernelKey(comptime tile: Tile) type {
@@ -187,10 +220,12 @@ pub const module_recipes = std.enums.values(Recipe);
 
 fn recipeKernels(comptime recipe: Recipe) []const ops.KernelSpec {
     var list: []const ops.KernelSpec = &.{};
-    for (tiles) |tile| {
+    for ([_]Tile{ square, wideTile(recipe) }) |tile| {
+        const max_registers = tile.entryMaxRegisters();
         list = list ++ .{ops.KernelSpec{
             .Key = Key(recipe, tile),
             .block = .required,
+            .max_registers = max_registers,
             .KernelAbi = gemm.Sm120Store(recipe),
             .launch = tile.launch(),
         }};
@@ -198,6 +233,7 @@ fn recipeKernels(comptime recipe: Recipe) []const ops.KernelSpec {
             list = list ++ .{ops.KernelSpec{
                 .Key = splitKernelKey(recipe, tile),
                 .block = .required,
+                .max_registers = max_registers,
                 .KernelAbi = gemm.Sm120Split(recipe),
                 .launch = tile.launch(),
             }};
@@ -206,6 +242,7 @@ fn recipeKernels(comptime recipe: Recipe) []const ops.KernelSpec {
             list = list ++ .{ops.KernelSpec{
                 .Key = lowRankKernelKey(tile),
                 .block = .required,
+                .max_registers = max_registers,
                 .KernelAbi = gemm.Sm120LowRank,
                 .launch = tile.launch(),
             }};
@@ -214,6 +251,7 @@ fn recipeKernels(comptime recipe: Recipe) []const ops.KernelSpec {
             list = list ++ .{ops.KernelSpec{
                 .Key = qkRmsNormRopeKernelKey(tile),
                 .block = .required,
+                .max_registers = max_registers,
                 .KernelAbi = gemm.Sm120Qkv,
                 .launch = tile.launch(),
             }};
@@ -223,6 +261,7 @@ fn recipeKernels(comptime recipe: Recipe) []const ops.KernelSpec {
                 list = list ++ .{ops.KernelSpec{
                     .Key = gluKernelKey(recipe, activation, tile),
                     .block = .required,
+                    .max_registers = max_registers,
                     .KernelAbi = gemm.Sm120Glu(recipe),
                     .launch = tile.launch(),
                 }};

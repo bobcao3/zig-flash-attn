@@ -97,9 +97,9 @@ pub fn Gemm(comptime tile: Tile, comptime epilogue: Epilogue) type {
         const glu = epilogue == .swiglu or epilogue == .geglu_tanh;
         const split_k = epilogue == .split;
         /// A GLU tile computes `glu_columns` columns of `h`. Each warp multiplies its 32 columns
-        /// of `lo` and of `hi`, which the B stage holds as boxes of 32 rows: `lo`, `hi`, `lo`...
+        /// of `lo` and of `hi`, which the B stage holds as two contiguous 128-row halves:
+        /// `lo[0..128]` followed by `hi[0..128]`.
         const glu_columns = tile_n / 2;
-        const glu_box = 32;
         const Ring = pipeline.Pipeline(tile.stages, .cta);
         const tile_m = tile.m;
         const tile_n = tile.n;
@@ -120,8 +120,16 @@ pub fn Gemm(comptime tile: Tile, comptime epilogue: Epilogue) type {
             std.debug.assert(row_chunks == 8);
             std.debug.assert(n_tiles % 4 == 0);
             if (glu or epilogue == .qk_rms_norm_rope) {
-                std.debug.assert(!tile.producer_warp);
                 std.debug.assert(n_tiles == 8);
+            }
+            if (glu) {
+                std.debug.assert(glu_columns == configurations.dense_glu_box_rows);
+            }
+            if (tile.producer_registers != 0 or tile.consumer_registers != 0) {
+                std.debug.assert(tile.producer_warp and tile.producerWarpCount() == 4);
+                const total = (configurations.consumer_warps * tile.consumer_registers +
+                    tile.producerWarpCount() * tile.producer_registers) * 32;
+                std.debug.assert(total <= 65_536);
             }
         }
 
@@ -147,15 +155,18 @@ pub fn Gemm(comptime tile: Tile, comptime epilogue: Epilogue) type {
                 const k: i32 = @intCast((first + block) * tile_k);
                 const full = ring.fullBarrier(slot);
                 tma.load(2, stage, loader.map_a, .{ k, @intCast(loader.tile_row) }, full, null);
+                const column: i32 = @intCast(loader.tile_column);
                 if (glu) {
-                    inline for (0..tile_n / glu_box) |box| {
-                        const map = if (box % 2 == 0) loader.map_b else loader.map_b_hi;
-                        const row: i32 = @intCast(loader.tile_column + box / 2 * glu_box);
-                        const target = stage + a_bytes + @as(u32, box) * glu_box * tile_k;
-                        tma.load(2, target, map, .{ k, row }, full, null);
-                    }
+                    tma.load(2, stage + a_bytes, loader.map_b, .{ k, column }, full, null);
+                    tma.load(
+                        2,
+                        stage + a_bytes + glu_columns * tile_k,
+                        loader.map_b_hi,
+                        .{ k, column },
+                        full,
+                        null,
+                    );
                 } else {
-                    const column: i32 = @intCast(loader.tile_column);
                     tma.load(2, stage + a_bytes, loader.map_b, .{ k, column }, full, null);
                 }
             }
@@ -203,6 +214,96 @@ pub fn Gemm(comptime tile: Tile, comptime epilogue: Epilogue) type {
                     .fp8_rowwise => void,
                 };
 
+                /// For `.mxfp8`, with thread selectors `i % 2` for `A` and `j % 4` for `B`
+                /// (PTX ISA 9.7.16.3), rows `r0` and `r0 + 32` (for `row0 % 64 == 0`) are
+                /// adjacent `u32` words at an 8-byte-aligned offset inside each 512-byte `128x4`
+                /// scale atom, allowing one 64-bit load stepping 512 bytes per K-block. The same
+                /// pairing holds for `B` on `wide` (`warp_n = 64`) when `!glu`.
+                const ScaleLoader = if (recipe == .mxfp8) struct {
+                    a: [*]addrspace(.global) const u8,
+                    b: [*]addrspace(.global) const u8,
+                    b_hi: if (glu) [*]addrspace(.global) const u8 else void,
+
+                    comptime {
+                        std.debug.assert(tile_m % 128 == 0 and warp_m == 64 and m_tiles == 4);
+                        if (!glu and n_tiles / 4 == 2) {
+                            std.debug.assert(tile_n % 128 == 0 and warp_n == 64);
+                        }
+                        if (glu) std.debug.assert(n_tiles == 8);
+                    }
+
+                    inline fn init(p: Problem, row0: u32, tile_column0: u32, lane: u32) @This() {
+                        const k_blocks = if (split_k) p.k_total else p.k_blocks;
+                        const first_step: u64 = if (split_k)
+                            @as(u64, p.k_first) * fp8_swizzled.atom_bytes
+                        else
+                            0;
+                        const r0 = scaleRow(row0, 0, lane);
+                        const a_off = fp8_swizzled.atomIndex(r0, 0, k_blocks) + first_step;
+                        const last_column0 = (p.n -| 1) / 128 * 128 + 128 - warp_n;
+                        const column0 = if (comptime tile_n > 128 and !glu)
+                            @min(tile_column0, last_column0)
+                        else
+                            tile_column0;
+                        const c0 = column0 + (lane % 4) * 8 + lane / 4;
+                        const b_off = fp8_swizzled.atomIndex(c0, 0, k_blocks) + first_step;
+                        return .{
+                            .a = @ptrFromInt(p.scale_a + a_off),
+                            .b = @ptrFromInt(p.scale_b + b_off),
+                            .b_hi = if (glu) @ptrFromInt(p.scale_b_hi + b_off) else {},
+                        };
+                    }
+
+                    inline fn load(
+                        self: @This(),
+                        _: Problem,
+                        rel_block: u32,
+                        _: u32,
+                        _: u32,
+                        _: u32,
+                    ) BlockScales {
+                        const byte_step = @as(u64, rel_block) * fp8_swizzled.atom_bytes;
+                        const a_pair_ptr: *addrspace(.global) const @Vector(2, u32) =
+                            @ptrCast(@alignCast(self.a + byte_step));
+                        const a_pair = a_pair_ptr.*;
+                        var scales: BlockScales = undefined;
+                        scales.a = .{ a_pair[0], a_pair[1] };
+                        if (glu) {
+                            const b_ptr: *addrspace(.global) const u32 =
+                                @ptrCast(@alignCast(self.b + byte_step));
+                            const b_hi_ptr: *addrspace(.global) const u32 =
+                                @ptrCast(@alignCast(self.b_hi + byte_step));
+                            scales.b = .{ b_ptr.*, b_hi_ptr.* };
+                        } else if (comptime n_tiles / 4 == 2) {
+                            const b_pair_ptr: *addrspace(.global) const @Vector(2, u32) =
+                                @ptrCast(@alignCast(self.b + byte_step));
+                            const b_pair = b_pair_ptr.*;
+                            scales.b = .{ b_pair[0], b_pair[1] };
+                        } else {
+                            const b_ptr: *addrspace(.global) const u32 =
+                                @ptrCast(@alignCast(self.b + byte_step));
+                            scales.b = .{b_ptr.*};
+                        }
+                        return scales;
+                    }
+                } else struct {
+                    inline fn init(_: Problem, _: u32, _: u32, _: u32) @This() {
+                        return .{};
+                    }
+
+                    inline fn load(
+                        _: @This(),
+                        p: Problem,
+                        rel_block: u32,
+                        row0: u32,
+                        tile_column0: u32,
+                        lane: u32,
+                    ) BlockScales {
+                        const first = if (split_k) p.k_first else 0;
+                        return blockScales(p, first + rel_block, row0, tile_column0, lane);
+                    }
+                };
+
                 /// With the thread selectors `i % 2` for fragment `i` of `A` and `j % 4` for
                 /// fragment `j` of `B`, the block-scaled MMA takes the byte of row `r` of
                 /// fragment `i` from work item `4 (r % 8) + 2 (i % 2) + r / 8` and the byte of
@@ -223,27 +324,7 @@ pub fn Gemm(comptime tile: Tile, comptime epilogue: Epilogue) type {
                     const span = (k_blocks + 3) / 4;
                     const weight_index = column0 / 128 * (4 * span) + block;
                     switch (recipe) {
-                        .mxfp8 => {
-                            const words_a: [*]addrspace(.global) const u32 = @ptrFromInt(p.scale_a);
-                            const words_b: [*]addrspace(.global) const u32 = @ptrFromInt(p.scale_b);
-                            const words_b_hi: [*]addrspace(.global) const u32 = @ptrFromInt(p.scale_b_hi);
-                            var scales: BlockScales = undefined;
-                            inline for (&scales.a, 0..) |*word, pair| {
-                                const row = scaleRow(row0, pair, lane);
-                                word.* = words_a[fp8_swizzled.atomIndex(row, block * 4, k_blocks) / 4];
-                            }
-                            if (glu) {
-                                const column = column0 + (lane % 4) * 8 + lane / 4;
-                                const idx = fp8_swizzled.atomIndex(column, block * 4, k_blocks) / 4;
-                                scales.b = .{ words_b[idx], words_b_hi[idx] };
-                            } else {
-                                inline for (&scales.b, 0..) |*word, quad| {
-                                    const column = column0 + @as(u32, quad) * 32 + (lane % 4) * 8 + lane / 4;
-                                    word.* = words_b[fp8_swizzled.atomIndex(column, block * 4, k_blocks) / 4];
-                                }
-                            }
-                            return scales;
-                        },
+                        .mxfp8 => comptime unreachable,
                         .fp8_block128_e8m0 => {
                             const bytes_a: [*]addrspace(.global) const u8 = @ptrFromInt(p.scale_a);
                             const bytes_b: [*]addrspace(.global) const u8 = @ptrFromInt(p.scale_b);
@@ -330,8 +411,16 @@ pub fn Gemm(comptime tile: Tile, comptime epilogue: Epilogue) type {
                             var b: [k_steps][n_tiles]mma.B = undefined;
                             inline for (&b, 0..) |*b_step, s| {
                                 inline for (0..n_tiles / 2) |j| {
-                                    const pair = nvptx.ldmatrix(.x4, false, &b_stage[
-                                        (b_lane ^ (s * 2)) + j * 16 * row_chunks
+                                    const b_src = if (glu and j >= n_tiles / 4)
+                                        b_stage + glu_columns * row_chunks
+                                    else
+                                        b_stage;
+                                    const j_local = if (glu and j >= n_tiles / 4)
+                                        j - n_tiles / 4
+                                    else
+                                        j;
+                                    const pair = nvptx.ldmatrix(.x4, false, &b_src[
+                                        (b_lane ^ (s * 2)) + j_local * 16 * row_chunks
                                     ]);
                                     b_step[j * 2] = .{ pair[0], pair[1] };
                                     b_step[j * 2 + 1] = .{ pair[2], pair[3] };
@@ -377,7 +466,18 @@ pub fn Gemm(comptime tile: Tile, comptime epilogue: Epilogue) type {
                             inline for (&a, 0..) |*fragment, i| {
                                 fragment.* = mma.loadA(stage, a_lane, s, i);
                             }
-                            const b = mma.loadB(b_stage, b_lane, s, n_tiles);
+                            const b: [n_tiles]mma.B = if (glu) blk: {
+                                const half_n = n_tiles / 2;
+                                var fragments: [n_tiles]mma.B = undefined;
+                                fragments[0..half_n].* = mma.loadB(b_stage, b_lane, s, half_n);
+                                fragments[half_n..n_tiles].* = mma.loadB(
+                                    b_stage + glu_columns * row_chunks,
+                                    b_lane,
+                                    s,
+                                    half_n,
+                                );
+                                break :blk fragments;
+                            } else mma.loadB(b_stage, b_lane, s, n_tiles);
                             inline for (0..m_tiles) |i| {
                                 inline for (0..n_tiles) |j| {
                                     sums[i][j] = switch (recipe) {
@@ -453,23 +553,24 @@ pub fn Gemm(comptime tile: Tile, comptime epilogue: Epilogue) type {
                     const warp_row = warp / tile.warps_n * warp_m;
                     const warp_column = (warp % tile.warps_n) * warp_n;
                     const a_lane = tma.swizzle128(warp_row + lane % 16, lane / 16);
+                    const warp_b_column = if (glu) warp_column / 2 else warp_column;
                     const b_lane = tma.swizzle128(
-                        warp_column + lane % 8 + lane / 16 * 8,
+                        warp_b_column + lane % 8 + lane / 16 * 8,
                         (lane / 8) % 2,
                     );
                     const row0 = tile_row + warp_row;
                     const column0 = tile_column + if (glu) warp_column / 2 else warp_column;
                     var sums: Accumulators = @splat(@splat(zero));
                     var slot: Ring.Slot = .{};
-                    const first = if (split_k) p.k_first else 0;
+                    const scale_loader: ScaleLoader = .init(p, row0, column0, lane);
                     var scales = if (p.k_blocks > 0)
-                        blockScales(p, first, row0, column0, lane)
+                        scale_loader.load(p, 0, row0, column0, lane)
                     else
                         undefined;
                     var block: u32 = 0;
                     while (block < p.k_blocks) : (block += 1) {
-                        const next_block = first + @min(block + 1, p.k_blocks - 1);
-                        const next_scales = blockScales(p, next_block, row0, column0, lane);
+                        const next_block = @min(block + 1, p.k_blocks - 1);
+                        const next_scales = scale_loader.load(p, next_block, row0, column0, lane);
                         mbarrier.waitPhaseBounded(
                             ring.fullBarrier(slot),
                             slot.phase,
@@ -481,7 +582,7 @@ pub fn Gemm(comptime tile: Tile, comptime epilogue: Epilogue) type {
                         multiply(stage, a_lane, b_lane, lane, scales, &sums);
                         nvptx.barWarpSync(.all);
                         if (lane == 0) ring.consumerRelease(slot);
-                        if (!tile.producer_warp) {
+                        if (comptime !tile.producer_warp) {
                             if (loader) |l| {
                                 if (block + tile.stages < p.k_blocks) {
                                     l.load(slot.advance(tile.stages), block + tile.stages);
@@ -714,13 +815,23 @@ pub fn Gemm(comptime tile: Tile, comptime epilogue: Epilogue) type {
                                 chunk.* = gluRow(p, r, row0, column0, lane, sums, factors);
                                 amax_val.* = fp8.maxNanOverLanes(fp8.amaxOfBf16(chunk.*), 4);
                             }
-                            nvptx.barrierSyncAligned(.work_group, null);
+                            const consumer_barrier: nvptx.NamedBarrier = @fromBackingInt(1);
+                            const consumer_threads = configurations.consumer_warps * 32;
+                            if (comptime tile.producer_warp) {
+                                nvptx.barrierSyncAligned(consumer_barrier, consumer_threads);
+                            } else {
+                                nvptx.barrierSyncAligned(.work_group, null);
+                            }
                             if (quad == 0) {
                                 inline for (amaxes, 0..) |amax_val, r| {
                                     partials[warp * warp_m + r * 8 + lane / 4] = amax_val;
                                 }
                             }
-                            nvptx.barrierSyncAligned(.work_group, null);
+                            if (comptime tile.producer_warp) {
+                                nvptx.barrierSyncAligned(consumer_barrier, consumer_threads);
+                            } else {
+                                nvptx.barrierSyncAligned(.work_group, null);
+                            }
                             const first_warp = warp / tile.warps_n * tile.warps_n;
                             const block = column0 / 128;
                             const atoms_per_row = (p.half + 511) / 512;
@@ -1140,15 +1251,31 @@ pub fn Gemm(comptime tile: Tile, comptime epilogue: Epilogue) type {
                         .tile_column = tile_column,
                         .k_first = p.k_first,
                     };
-                    if (tile.producer_warp and warp == configurations.consumer_warps) {
-                        if (lane == 0) produce(loader, 0, p.k_blocks);
-                        return;
-                    }
-                    if (!tile.producer_warp and thread == 0) {
+                    if (comptime tile.producer_warp) {
+                        if (warp >= configurations.consumer_warps) {
+                            if (comptime tile.producer_registers != 0) {
+                                hw_async.cluster.setMaxRegisters(.dec, tile.producer_registers);
+                            }
+                            if (warp == configurations.consumer_warps and lane == 0) {
+                                produce(loader, 0, p.k_blocks);
+                            }
+                            if (epilogue == .qk_rms_norm_rope and tile_column < 2 * p.attn_dim) {
+                                nvptx.barWarpSync(.all);
+                                nvptx.barrierSyncAligned(.work_group, null);
+                                nvptx.barrierSyncAligned(.work_group, null);
+                            }
+                            return;
+                        }
+                        if (comptime tile.consumer_registers != 0) {
+                            hw_async.cluster.setMaxRegisters(.inc, tile.consumer_registers);
+                        }
+                    } else if (thread == 0) {
                         produce(loader, 0, @min(p.k_blocks, tile.stages));
                     }
-                    const refills = !tile.producer_warp and thread == 0;
-                    const refill_loader: ?Loader = if (refills) loader else null;
+                    const refill_loader: ?Loader = if ((comptime !tile.producer_warp) and thread == 0)
+                        loader
+                    else
+                        null;
                     const consumer = Consumer(recipe);
                     consumer.run(p, refill_loader, base, tile_row, tile_column, warp, lane);
                 }
