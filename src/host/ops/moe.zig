@@ -140,7 +140,7 @@ pub const selection = struct {
         const use_wide = columns > 128 and
             (tiles_m * wide_tiles_n >= sms) and
             (wide_tiles_n * 256 * 4 <= sq_tiles_n * 128 * 5);
-        const wide_tile = configs.moe.gemm_fp8_sm120.wide;
+        const wide_tile = configs.moe.sm120.store_wide;
         const sq_tile = configs.moe.gemm_fp8_sm120.square;
         const ring_bytes = if (use_wide) wide_tile.ringBytes() else sq_tile.ringBytes();
         const kern = if (use_wide)
@@ -1402,7 +1402,7 @@ test "sm120 grouped_gemm_mxfp8 and grouped_gemm_mxfp8_glu_quantize dispatch, rin
 
     const wide_moe = try selection.selectGroupedMxfp8Sm120(dev120, 20512, 2560, 1280, 32);
     try std.testing.expectEqual(@as(u32, 256), wide_moe.tile_n);
-    try std.testing.expectEqual(@as(u32, 256), wide_moe.launch.block[0]);
+    try std.testing.expectEqual(@as(u32, 384), wide_moe.launch.block[0]);
     try std.testing.expectEqual(@as(u32, 161 * 10), wide_moe.launch.grid[0]);
     try std.testing.expect(wide_moe.launch.pdl);
     try std.testing.expectEqual(@as(u32, 6), wide_moe.panel);

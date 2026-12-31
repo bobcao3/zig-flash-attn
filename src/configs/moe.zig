@@ -345,9 +345,27 @@ pub const moe = struct {
 pub const sm120 = struct {
     const Tile = gemm_fp8_sm120.Tile;
 
-    pub const store_tiles = [_]Tile{ gemm_fp8_sm120.square, gemm_fp8_sm120.wide };
+    pub const store_wide: Tile = .{ .m = 128, .n = 256, .stages = 2, .producer_warp = true };
+    pub const store_tiles = [_]Tile{ gemm_fp8_sm120.square, store_wide };
+    pub const store_wide_producer_warps: u32 = 4;
+    pub const store_wide_producer_registers: u32 = 40;
+    pub const store_wide_consumer_registers: u32 = 232;
     pub const glu_tile = gemm_fp8_sm120.wide;
     pub const glu_activations = [_]ops.GluActivation{ .swiglu, .geglu_tanh };
+
+    pub fn storeThreads(comptime tile: Tile) u32 {
+        if (tile.n > 128 and tile.producer_warp) {
+            return (gemm_fp8_sm120.consumer_warps + store_wide_producer_warps) * 32;
+        }
+        return tile.threads();
+    }
+
+    pub fn storeMaxRegisters(comptime tile: Tile) ?u32 {
+        if (tile.n > 128 and tile.producer_warp) {
+            return 65536 / storeThreads(tile) / 8 * 8;
+        }
+        return null;
+    }
 
     const segments = ops.DeviceImport{
         .name = "segments",
@@ -410,7 +428,7 @@ pub const sm120 = struct {
 
     fn launchMeta(comptime tile: Tile, comptime glu: bool) ops.LaunchMeta {
         return .{
-            .threads = tile.threads(),
+            .threads = if (glu) tile.threads() else storeThreads(tile),
             .shared_bytes = tile.sharedBytes(),
             .tile_m = tile.m,
             .tile_n = if (glu) tile.n / 2 else tile.n,
@@ -427,6 +445,7 @@ pub const sm120 = struct {
             list[i] = .{
                 .Key = StoreKey(tile),
                 .block = .required,
+                .max_registers = storeMaxRegisters(tile),
                 .KernelAbi = GroupedMxfp8Sm120,
                 .launch = launchMeta(tile, false),
             };

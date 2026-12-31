@@ -15,7 +15,9 @@ const quad_transpose = @import("quad_transpose");
 const segments = @import("segments");
 
 const configurations = configs.gemm_fp8_sm120;
+const moe_sm120 = configs.sm120;
 const raster = configs.tile_order;
+const cluster = hw_async.cluster;
 const tma = hw_async.tma_nd;
 const pipeline = hw_async.pipeline;
 const mbarrier = hw_async.mbarrier;
@@ -41,6 +43,7 @@ pub fn GroupedStore(comptime tile: Tile) type {
         const n_tiles = warp_n / 8;
         const k_steps = tile_k / 32;
         const a_bytes = tile_m * tile_k;
+        const warpgroup_reg_split = tile_n > 128 and tile.producer_warp;
         const Accumulators = [m_tiles][n_tiles]mma.Accumulator;
 
         var ring: Ring addrspace(.shared) = undefined;
@@ -49,8 +52,16 @@ pub fn GroupedStore(comptime tile: Tile) type {
             std.debug.assert(tile_m == 128 and tile_k == 128);
             std.debug.assert(m_tiles == 4);
             std.debug.assert(n_tiles == 4 or n_tiles == 8);
+            std.debug.assert(tile.producer_warp);
             std.debug.assert(tile.warps_m * tile.warps_n == configurations.consumer_warps);
             std.debug.assert(@sizeOf(Ring) == tile.ringBytes());
+            if (warpgroup_reg_split) {
+                const max_regs = moe_sm120.storeMaxRegisters(tile).?;
+                const total_regs = (configurations.consumer_warps * moe_sm120.store_wide_consumer_registers +
+                    moe_sm120.store_wide_producer_warps * moe_sm120.store_wide_producer_registers) * 32;
+                std.debug.assert(total_regs <= max_regs * moe_sm120.storeThreads(tile));
+                std.debug.assert(total_regs <= 65536);
+            }
         }
 
         const Problem = struct {
@@ -95,10 +106,9 @@ pub fn GroupedStore(comptime tile: Tile) type {
             }
         };
 
-        fn produce(loader: Loader, first: u32, k_blocks: u32) void {
+        fn produce(loader: Loader, k_blocks: u32) void {
             var slot: Ring.Slot = .{};
-            slot = slot.advance(first);
-            var block = first;
+            var block: u32 = 0;
             while (block < k_blocks) : (block += 1) {
                 loader.load(slot, block);
                 slot = slot.next();
@@ -140,21 +150,25 @@ pub fn GroupedStore(comptime tile: Tile) type {
                 };
             }
 
-            inline fn load(ptrs: ScalePtrs, block: u32) BlockScales {
-                const byte_step = @as(u64, block) * fp8_swizzled.atom_bytes;
+            inline fn advance(ptrs: *ScalePtrs) void {
+                ptrs.a += fp8_swizzled.atom_bytes;
+                ptrs.b += fp8_swizzled.atom_bytes;
+            }
+
+            inline fn load(ptrs: ScalePtrs) BlockScales {
                 const a_pair_ptr: *addrspace(.global) const @Vector(2, u32) =
-                    @ptrCast(@alignCast(ptrs.a + byte_step));
+                    @ptrCast(@alignCast(ptrs.a));
                 const a_pair = a_pair_ptr.*;
                 var scales: BlockScales = undefined;
                 scales.a = .{ a_pair[0], a_pair[1] };
                 if (comptime n_tiles / 4 == 2) {
                     const b_pair_ptr: *addrspace(.global) const @Vector(2, u32) =
-                        @ptrCast(@alignCast(ptrs.b + byte_step));
+                        @ptrCast(@alignCast(ptrs.b));
                     const b_pair = b_pair_ptr.*;
                     scales.b = .{ b_pair[0], b_pair[1] };
                 } else {
                     const b_ptr: *addrspace(.global) const u32 =
-                        @ptrCast(@alignCast(ptrs.b + byte_step));
+                        @ptrCast(@alignCast(ptrs.b));
                     scales.b = .{b_ptr.*};
                 }
                 return scales;
@@ -196,6 +210,21 @@ pub fn GroupedStore(comptime tile: Tile) type {
             }
         }
 
+        inline fn packQuadChunk(
+            sums: *const Accumulators,
+            comptime i: u32,
+            comptime h: u32,
+            comptime g: u32,
+            quad: u32,
+        ) Chunk {
+            var words: [4]u32 = undefined;
+            inline for (0..4) |c| {
+                const sum = sums[i][g * 4 + c];
+                words[c] = bf16.pack(sum[h * 2], sum[h * 2 + 1]);
+            }
+            return quad_transpose.transposeQuad(words, quad);
+        }
+
         inline fn storeBf16(
             p: Problem,
             row0: u32,
@@ -204,20 +233,39 @@ pub fn GroupedStore(comptime tile: Tile) type {
             sums: *const Accumulators,
         ) void {
             const quad = lane % 4;
-            const stride_aligned = p.out_stride % 8 == 0;
             const out_chunks: [*]addrspace(.global) Chunk = @ptrFromInt(p.out);
+            const stride_aligned = p.out_stride % 8 == 0;
+            const fast_path = stride_aligned and
+                (row0 + warp_m <= p.live_rows) and
+                (column0 + warp_n <= p.n);
+            if (fast_path) {
+                const stride_chunks: u64 = p.out_stride / 8;
+                const row_step = stride_chunks * 8;
+                var row_ptr = out_chunks +
+                    @as(u64, row0 + lane / 4) * stride_chunks +
+                    (column0 / 8 + quad);
+                inline for (0..m_tiles) |i| {
+                    inline for (0..2) |h| {
+                        inline for (0..n_tiles / 4) |g| {
+                            const chunk = packQuadChunk(sums, i, h, g, quad);
+                            nvptx.cache.store(
+                                .{ .operator = .cache_streaming },
+                                &row_ptr[g * 4],
+                                chunk,
+                            );
+                        }
+                        if (i + 1 < m_tiles or h == 0) row_ptr += row_step;
+                    }
+                }
+                return;
+            }
             const out_u16: [*]addrspace(.global) u16 = @ptrFromInt(p.out);
             inline for (0..m_tiles) |i| {
                 inline for (0..2) |h| {
                     const row = fragmentRow(row0, i, h, lane);
                     const row64: u64 = row;
                     inline for (0..n_tiles / 4) |g| {
-                        var words: [4]u32 = undefined;
-                        inline for (0..4) |c| {
-                            const sum = sums[i][g * 4 + c];
-                            words[c] = bf16.pack(sum[h * 2], sum[h * 2 + 1]);
-                        }
-                        const chunk = quad_transpose.transposeQuad(words, quad);
+                        const chunk = packQuadChunk(sums, i, h, g, quad);
                         const out_column = column0 + (@as(u32, g * 4) + quad) * 8;
                         if (row < p.live_rows and out_column < p.n) {
                             if (stride_aligned and out_column + 8 <= p.n) {
@@ -227,12 +275,12 @@ pub fn GroupedStore(comptime tile: Tile) type {
                                     chunk,
                                 );
                             } else {
-                                const tail_words: @Vector(8, u16) = @bitCast(chunk);
+                                var bits: u128 = @bitCast(chunk);
                                 const row_base = row64 * p.out_stride + out_column;
-                                inline for (0..8) |c| {
-                                    if (out_column + c < p.n) {
-                                        out_u16[row_base + c] = tail_words[c];
-                                    }
+                                var c: u32 = 0;
+                                while (c < 8 and out_column + c < p.n) : (c += 1) {
+                                    out_u16[row_base + c] = @truncate(bits);
+                                    bits >>= 16;
                                 }
                             }
                         }
@@ -243,7 +291,6 @@ pub fn GroupedStore(comptime tile: Tile) type {
 
         fn consume(
             p: Problem,
-            loader: ?Loader,
             base: u32,
             tile_row: u32,
             tile_column: u32,
@@ -261,12 +308,15 @@ pub fn GroupedStore(comptime tile: Tile) type {
             const column0 = tile_column + warp_column;
             var sums: Accumulators = @splat(@splat(zero));
             var slot: Ring.Slot = .{};
-            const scale_ptrs: ScalePtrs = .init(p, row0, column0, lane);
-            var scales = scale_ptrs.load(0);
+            var scale_ptrs: ScalePtrs = .init(p, row0, column0, lane);
+            var scales = scale_ptrs.load();
             var block: u32 = 0;
             while (block < p.k_blocks) : (block += 1) {
-                const next_block = @min(block + 1, p.k_blocks - 1);
-                const next_scales = scale_ptrs.load(next_block);
+                var next_scales: BlockScales = undefined;
+                if (block + 1 < p.k_blocks) {
+                    scale_ptrs.advance();
+                    next_scales = scale_ptrs.load();
+                }
                 mbarrier.waitPhaseBounded(
                     ring.fullBarrier(slot),
                     slot.phase,
@@ -278,14 +328,6 @@ pub fn GroupedStore(comptime tile: Tile) type {
                 multiply(stage, a_lane, b_lane, scales, &sums);
                 nvptx.barWarpSync(.all);
                 if (lane == 0) ring.consumerRelease(slot);
-                if (comptime !tile.producer_warp) {
-                    if (loader) |l| {
-                        if (block + tile.stages < p.k_blocks) {
-                            l.load(slot.advance(tile.stages), block + tile.stages);
-                        }
-                    }
-                    nvptx.barWarpSync(.all);
-                }
                 slot = slot.next();
                 scales = next_scales;
             }
@@ -318,6 +360,33 @@ pub fn GroupedStore(comptime tile: Tile) type {
             nvptx.griddepcontrol(.launch_dependents);
             const live_rows = @min(args_wire.offsets[args_wire.experts], args_wire.m);
             if (tile_row >= live_rows) return;
+            const k_blocks = args_wire.k / tile_k;
+            // On `wide` (`tile_n = 256`), 4 sub-partitions cap a 9-warp block at 168 regs/thread;
+            // launch a 3rd warpgroup (384 threads) and use `setmaxnreg` (PTX ISA 9.7.17) so warps
+            // 8..11 release to 40 regs while the 8 consumer warps expand to 232 regs.
+            if (warp >= configurations.consumer_warps) {
+                if (comptime warpgroup_reg_split) {
+                    cluster.setMaxRegisters(.dec, moe_sm120.store_wide_producer_registers);
+                }
+                if ((comptime !warpgroup_reg_split) or warp == configurations.consumer_warps) {
+                    if (nvptx.electSync(.all)) {
+                        const expert = segments.ownerForRow(args_wire.offsets, args_wire.experts, tile_row);
+                        const loader: Loader = .{
+                            .map_a = args_wire.a_map,
+                            .map_b = args_wire.b_map,
+                            .base = base,
+                            .tile_row = tile_row,
+                            .tile_column = tile_column,
+                            .expert = expert,
+                        };
+                        produce(loader, k_blocks);
+                    }
+                }
+                return;
+            }
+            if (comptime warpgroup_reg_split) {
+                cluster.setMaxRegisters(.inc, moe_sm120.store_wide_consumer_registers);
+            }
             const expert = segments.ownerForRow(args_wire.offsets, args_wire.experts, tile_row);
             const p: Problem = .{
                 .out = @intFromPtr(args_wire.out),
@@ -327,26 +396,9 @@ pub fn GroupedStore(comptime tile: Tile) type {
                 .live_rows = live_rows,
                 .n = args_wire.n,
                 .weight_n = args_wire.weight_n,
-                .k_blocks = args_wire.k / tile_k,
+                .k_blocks = k_blocks,
             };
-            const loader: Loader = .{
-                .map_a = args_wire.a_map,
-                .map_b = args_wire.b_map,
-                .base = base,
-                .tile_row = tile_row,
-                .tile_column = tile_column,
-                .expert = expert,
-            };
-            if (comptime tile.producer_warp) {
-                if (warp == configurations.consumer_warps) {
-                    if (lane == 0) produce(loader, 0, p.k_blocks);
-                    return;
-                }
-            } else {
-                if (thread == 0) produce(loader, 0, @min(p.k_blocks, tile.stages));
-            }
-            const refill_loader: ?Loader = if ((comptime !tile.producer_warp) and thread == 0) loader else null;
-            consume(p, refill_loader, base, tile_row, tile_column, warp, lane);
+            consume(p, base, tile_row, tile_column, warp, lane);
         }
     };
 }
