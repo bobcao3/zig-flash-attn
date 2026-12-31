@@ -79,6 +79,7 @@ const GridRaster = struct {
     tiles_n: u32,
     panel: u32,
     by_columns: bool,
+    skip_acqbulk: bool = false,
 };
 
 /// Returns the tile of C of work group `tile`. Work groups visit tiles in serpentine panels of
@@ -342,6 +343,30 @@ pub fn Gemm(comptime tile: Tile, comptime epilogue: Epilogue) type {
                 }
                 return;
             }
+            if (comptime tile.stages == 3 and tile.producer_warp) {
+                std.debug.assert(first == 0);
+                if (k_blocks == 0) return;
+                loader.loadStage(0, 0, false, 0);
+                if (k_blocks == 1) return;
+                loader.loadStage(1, 1, false, 0);
+                if (k_blocks == 2) return;
+                loader.loadStage(2, 2, false, 0);
+                var block: u32 = 3;
+                var empty_phase: u32 = 0;
+                while (block + 3 <= k_blocks) : (block += 3) {
+                    loader.loadStage(0, block, true, empty_phase);
+                    loader.loadStage(1, block + 1, true, empty_phase);
+                    loader.loadStage(2, block + 2, true, empty_phase);
+                    empty_phase ^= 1;
+                }
+                if (block < k_blocks) {
+                    loader.loadStage(0, block, true, empty_phase);
+                    if (block + 1 < k_blocks) {
+                        loader.loadStage(1, block + 1, true, empty_phase);
+                    }
+                }
+                return;
+            }
             var slot: Ring.Slot = .{};
             slot = slot.advance(first);
             var block = first;
@@ -473,7 +498,7 @@ pub fn Gemm(comptime tile: Tile, comptime epilogue: Epilogue) type {
                         return scales;
                     }
 
-                    /// Predicates scalar GLU scale loads on `(bitCast(anchor) & zero_mask) == 0`
+                    /// Predicates scalar/narrow scale loads on `(bitCast(anchor) & zero_mask) == 0`
                     /// (always true since `zero_mask == 0`) so `ptxas` cannot hoist any `LDG` above
                     /// the `QMMA.SF` that produced `anchor` and retired the current stage's `W`-barrier.
                     inline fn loadAfter(
@@ -486,13 +511,63 @@ pub fn Gemm(comptime tile: Tile, comptime epilogue: Epilogue) type {
                         anchor: f32,
                         zero_mask: u32,
                     ) BlockScales {
+                        const bits: u32 = @bitCast(anchor);
                         if (comptime glu) {
-                            comptime std.debug.assert(m_tiles / 2 == 2);
+                            var b0: u32 = undefined;
+                            var b1: u32 = undefined;
+                            if (comptime m_tiles / 2 == 2) {
+                                var a0: u32 = undefined;
+                                var a1: u32 = undefined;
+                                asm volatile (
+                                    \\{
+                                    \\  .reg .u32 %z;
+                                    \\  .reg .pred %p;
+                                    \\  and.b32 %z, %[bits], %[mask];
+                                    \\  setp.eq.u32 %p, %z, 0;
+                                    \\  @%p ld.global.v2.u32 {%[a0], %[a1]}, [%[pa]];
+                                    \\  @%p ld.global.u32 %[b0], [%[pb]];
+                                    \\  @%p ld.global.u32 %[b1], [%[pbh]];
+                                    \\}
+                                    : [a0] "=r" (a0),
+                                      [a1] "=r" (a1),
+                                      [b0] "=r" (b0),
+                                      [b1] "=r" (b1),
+                                    : [bits] "r" (bits),
+                                      [mask] "r" (zero_mask),
+                                      [pa] "l" (self.a),
+                                      [pb] "l" (self.b),
+                                      [pbh] "l" (self.b_hi),
+                                );
+                                return .{ .a = .{ a0, a1 }, .b = .{ b0, b1 } };
+                            } else {
+                                comptime std.debug.assert(m_tiles / 2 == 1);
+                                var a0: u32 = undefined;
+                                asm volatile (
+                                    \\{
+                                    \\  .reg .u32 %z;
+                                    \\  .reg .pred %p;
+                                    \\  and.b32 %z, %[bits], %[mask];
+                                    \\  setp.eq.u32 %p, %z, 0;
+                                    \\  @%p ld.global.u32 %[a0], [%[pa]];
+                                    \\  @%p ld.global.u32 %[b0], [%[pb]];
+                                    \\  @%p ld.global.u32 %[b1], [%[pbh]];
+                                    \\}
+                                    : [a0] "=r" (a0),
+                                      [b0] "=r" (b0),
+                                      [b1] "=r" (b1),
+                                    : [bits] "r" (bits),
+                                      [mask] "r" (zero_mask),
+                                      [pa] "l" (self.a),
+                                      [pb] "l" (self.b),
+                                      [pbh] "l" (self.b_hi),
+                                );
+                                return .{ .a = .{a0}, .b = .{ b0, b1 } };
+                            }
+                        }
+                        if (comptime m_tiles / 2 == 2 and n_tiles / 4 == 1) {
                             var a0: u32 = undefined;
                             var a1: u32 = undefined;
                             var b0: u32 = undefined;
-                            var b1: u32 = undefined;
-                            const bits: u32 = @bitCast(anchor);
                             asm volatile (
                                 \\{
                                 \\  .reg .u32 %z;
@@ -501,19 +576,39 @@ pub fn Gemm(comptime tile: Tile, comptime epilogue: Epilogue) type {
                                 \\  setp.eq.u32 %p, %z, 0;
                                 \\  @%p ld.global.v2.u32 {%[a0], %[a1]}, [%[pa]];
                                 \\  @%p ld.global.u32 %[b0], [%[pb]];
-                                \\  @%p ld.global.u32 %[b1], [%[pbh]];
                                 \\}
                                 : [a0] "=r" (a0),
                                   [a1] "=r" (a1),
+                                  [b0] "=r" (b0),
+                                : [bits] "r" (bits),
+                                  [mask] "r" (zero_mask),
+                                  [pa] "l" (self.a),
+                                  [pb] "l" (self.b),
+                            );
+                            return .{ .a = .{ a0, a1 }, .b = .{b0} };
+                        }
+                        if (comptime m_tiles / 2 == 1 and n_tiles / 4 == 2) {
+                            var a0: u32 = undefined;
+                            var b0: u32 = undefined;
+                            var b1: u32 = undefined;
+                            asm volatile (
+                                \\{
+                                \\  .reg .u32 %z;
+                                \\  .reg .pred %p;
+                                \\  and.b32 %z, %[bits], %[mask];
+                                \\  setp.eq.u32 %p, %z, 0;
+                                \\  @%p ld.global.u32 %[a0], [%[pa]];
+                                \\  @%p ld.global.v2.u32 {%[b0], %[b1]}, [%[pb]];
+                                \\}
+                                : [a0] "=r" (a0),
                                   [b0] "=r" (b0),
                                   [b1] "=r" (b1),
                                 : [bits] "r" (bits),
                                   [mask] "r" (zero_mask),
                                   [pa] "l" (self.a),
                                   [pb] "l" (self.b),
-                                  [pbh] "l" (self.b_hi),
                             );
-                            return .{ .a = .{ a0, a1 }, .b = .{ b0, b1 } };
+                            return .{ .a = .{a0}, .b = .{ b0, b1 } };
                         }
                         return self.load(undefined, 0, 0, 0, 0);
                     }
@@ -823,60 +918,41 @@ pub fn Gemm(comptime tile: Tile, comptime epilogue: Epilogue) type {
                     addrs: StageAddrs,
                     comptime next_stage: u32,
                 ) Fragments {
-                    comptime std.debug.assert((m_tiles + n_tiles / 2 - 1) * 3 < m_tiles * n_tiles);
-                    const stage_chunks = next_stage * (stage_bytes / 16);
-                    const a_ptr = addrs.a[0];
-                    const b_ptr = addrs.b[0];
-                    var next_frags0: Fragments = undefined;
-                    inline for (0..m_tiles) |i| {
-                        inline for (0..n_tiles) |j| {
-                            const ord = i * n_tiles + j;
-                            if (comptime ord % 3 == 0) {
-                                const slot = ord / 3;
-                                if (comptime slot < m_tiles) {
-                                    next_frags0.a[slot] = nvptx.ldmatrix(.x4, false, &a_ptr[stage_chunks + slot * 16 * row_chunks]);
-                                } else if (comptime slot < m_tiles + n_tiles / 2) {
-                                    const bp = loadBPair(b_ptr, stage_chunks, slot - m_tiles);
-                                    next_frags0.b[(slot - m_tiles) * 2] = bp[0];
-                                    next_frags0.b[(slot - m_tiles) * 2 + 1] = bp[1];
-                                }
-                            }
-                            sums[i][j] = mmaOp(s, i, j, frags.a[i], frags.b[j], sums[i][j], scales);
-                        }
-                    }
-                    return next_frags0;
+                    return mmaStepWithPrefetchStep(s, frags, scales, sums, addrs, next_stage, 0);
                 }
 
-                inline fn mmaStepWithPrefetchAt(
+                inline fn mmaStepWithPrefetchStep(
                     comptime s: u32,
                     frags: Fragments,
                     scales: BlockScales,
                     sums: *Accumulators,
-                    next_a_base: u32,
-                    next_b_base: u32,
+                    addrs: StageAddrs,
+                    comptime next_stage: u32,
+                    comptime next_s: u32,
                 ) Fragments {
                     const stride: u32 = if (m_tiles * n_tiles >= 32) 3 else 2;
                     comptime std.debug.assert((m_tiles + n_tiles / 2 - 1) * stride < m_tiles * n_tiles);
-                    const a_p = swizzlePtr(next_a_base, 0);
-                    const b_p = swizzlePtr(next_b_base, 0);
-                    var next_frags0: Fragments = undefined;
+                    const stage_chunks = next_stage * (stage_bytes / 16);
+                    const a_ptr = addrs.a[next_s];
+                    const b_ptr = addrs.b[next_s];
+                    var next_frags: Fragments = undefined;
                     inline for (0..m_tiles) |i| {
                         inline for (0..n_tiles) |j| {
                             const ord = i * n_tiles + j;
                             if (comptime ord % stride == 0) {
                                 const slot = ord / stride;
                                 if (comptime slot < m_tiles) {
-                                    next_frags0.a[slot] = nvptx.ldmatrix(.x4, false, &a_p[slot * 16 * row_chunks]);
+                                    next_frags.a[slot] = nvptx.ldmatrix(.x4, false, &a_ptr[stage_chunks + slot * 16 * row_chunks]);
                                 } else if (comptime slot < m_tiles + n_tiles / 2) {
-                                    const bp = loadBPair(b_p, 0, slot - m_tiles);
-                                    next_frags0.b[(slot - m_tiles) * 2] = bp[0];
-                                    next_frags0.b[(slot - m_tiles) * 2 + 1] = bp[1];
+                                    const bp = loadBPair(b_ptr, stage_chunks, slot - m_tiles);
+                                    next_frags.b[(slot - m_tiles) * 2] = bp[0];
+                                    next_frags.b[(slot - m_tiles) * 2 + 1] = bp[1];
                                 }
                             }
                             sums[i][j] = mmaOp(s, i, j, frags.a[i], frags.b[j], sums[i][j], scales);
                         }
                     }
-                    return next_frags0;
+                    return next_frags;
                 }
 
                 const StageStepResult = struct {
@@ -900,12 +976,45 @@ pub fn Gemm(comptime tile: Tile, comptime epilogue: Epilogue) type {
                     next_phase: u32,
                 ) StageStepResult {
                     @setEvalBranchQuota(100_000);
-                    // On stage 1, scalar 32-bit/8-bit scale loads (`mxfp8` GLU or `block128_e8m0`)
-                    // have no basic-block boundary between stage 0's `s = 3` and stage 1's `s = 0`,
-                    // so ptxas can hoist a freed-register scale `LDG` before stage 1's `W5` drain.
-                    // Predicating stage 1's loads on `(@bitCast(sums[0][0][0]) & zero_mask) == 0`
-                    // (1 `LOP3.LUT`) anchors them right after `mmaStep(0)` with >1360c hiding.
-                    const anchor_scale_load = comptime (stage_idx == 1 and ((recipe == .mxfp8 and glu) or recipe == .fp8_block128_e8m0));
+                    // On stage 1 (2-stage wide) or any unrolled stage (3-stage square), scalar
+                    // scale loads have no basic-block boundary separating adjacent stages, so
+                    // ptxas can hoist a freed-register scale `LDG` before the current stage's `W`
+                    // drain. Predicating on `(@bitCast(sums[0][0][0]) & zero_mask) == 0` anchors
+                    // them right after `mmaStep(0)` with >500c..1360c hiding.
+                    const anchor_scale_load = comptime if (tile.stages == 3)
+                        (recipe == .mxfp8 or recipe == .fp8_block128_e8m0)
+                    else
+                        (stage_idx == 1 and ((recipe == .mxfp8 and glu) or recipe == .fp8_block128_e8m0));
+                    if (comptime tile.stages == 3) {
+                        const frags1 = mmaStepWithPrefetchStep(0, frags0, scales, sums, addrs, stage_idx, 1);
+                        var next_scales: BlockScales = undefined;
+                        if (comptime has_next) {
+                            scale_loader.advance();
+                            next_scales = if (comptime anchor_scale_load)
+                                scale_loader.loadAfter(p, block + 1, row0, column0, lane, sums[0][0][0], p.zero_mask)
+                            else
+                                scale_loader.load(p, block + 1, row0, column0, lane);
+                        }
+                        const frags2 = mmaStepWithPrefetchStep(1, frags1, scales, sums, addrs, stage_idx, 2);
+                        const frags3 = mmaStepWithPrefetchStep(2, frags2, scales, sums, addrs, stage_idx, 3);
+                        nvptx.barWarpSync(.all);
+                        if (lane == 0) _ = ring.empty[stage_idx].arrive();
+                        if (comptime has_next) {
+                            const next_stage = (stage_idx + 1) % tile.stages;
+                            mbarrier.waitPhaseBounded(
+                                &ring.full[next_stage],
+                                next_phase,
+                                null,
+                                configurations.wait_limit_ns,
+                            );
+                            return .{
+                                .frags = mmaStepWithPrefetchStep(3, frags3, scales, sums, addrs, next_stage, 0),
+                                .next_scales = next_scales,
+                            };
+                        }
+                        mmaStep(3, frags3, scales, sums);
+                        return .{ .frags = undefined, .next_scales = undefined };
+                    }
                     mmaStep(0, frags0, scales, sums);
                     var next_scales: BlockScales = undefined;
                     if (comptime has_next) {
@@ -923,7 +1032,7 @@ pub fn Gemm(comptime tile: Tile, comptime epilogue: Epilogue) type {
                     nvptx.barWarpSync(.all);
                     if (lane == 0) _ = ring.empty[stage_idx].arrive();
                     if (comptime has_next) {
-                        const next_stage = stage_idx ^ 1;
+                        const next_stage = (stage_idx + 1) % tile.stages;
                         mbarrier.waitPhaseBounded(
                             &ring.full[next_stage],
                             next_phase,
@@ -1265,60 +1374,34 @@ pub fn Gemm(comptime tile: Tile, comptime epilogue: Epilogue) type {
                                 _ = stepStage(0, p, block, row0, column0, lane, addrs, frags0, scales, &scale_loader, &sums, false, 0);
                             }
                         }
-                    } else if (comptime tile.producer_warp and recipe != .fp8_block128_f32) {
+                    } else if (comptime tile.stages == 3 and tile.producer_warp and recipe != .fp8_block128_f32) {
                         if (p.k_blocks > 0) {
-                            var slot: Ring.Slot = .{};
-                            mbarrier.waitPhaseBounded(
-                                ring.fullBarrier(slot),
-                                slot.phase,
-                                null,
-                                configurations.wait_limit_ns,
-                            );
-                            var stage_addr = base + slot.index * stage_bytes;
-                            var frags0 = Fragments.loadAt(stage_addr + a_lane * 16, stage_addr + a_bytes + b_lane * 16, 0);
+                            const addrs: StageAddrs = .init(base, a_lane, b_lane);
+                            mbarrier.waitPhaseBounded(&ring.full[0], 0, null, configurations.wait_limit_ns);
+                            var frags0 = Fragments.load(addrs, 0, 0);
+
                             var block: u32 = 0;
-                            while (block + 1 < p.k_blocks) : (block += 1) {
-                                const a_base = stage_addr + a_lane * 16;
-                                const b_base = stage_addr + a_bytes + b_lane * 16;
-                                mmaStep(0, frags0, scales, &sums);
-                                scale_loader.advance();
-                                const next_scales = scale_loader.load(p, block + 1, row0, column0, lane);
-                                const frags1 = Fragments.loadAt(a_base, b_base, 1);
-                                mmaStep(1, frags1, scales, &sums);
-                                const frags2 = Fragments.loadAt(a_base, b_base, 2);
-                                mmaStep(2, frags2, scales, &sums);
-                                const frags3 = Fragments.loadAt(a_base, b_base, 3);
-                                nvptx.barWarpSync(.all);
-                                if (lane == 0) ring.consumerRelease(slot);
-                                slot = slot.next();
-                                mbarrier.waitPhaseBounded(
-                                    ring.fullBarrier(slot),
-                                    slot.phase,
-                                    null,
-                                    configurations.wait_limit_ns,
-                                );
-                                stage_addr = base + slot.index * stage_bytes;
-                                frags0 = mmaStepWithPrefetchAt(
-                                    3,
-                                    frags3,
-                                    scales,
-                                    &sums,
-                                    stage_addr + a_lane * 16,
-                                    stage_addr + a_bytes + b_lane * 16,
-                                );
-                                scales = next_scales;
+                            var phase: u32 = 0;
+                            while (block + 3 < p.k_blocks) : (block += 3) {
+                                const r0 = stepStage(0, p, block, row0, column0, lane, addrs, frags0, scales, &scale_loader, &sums, true, phase);
+                                const r1 = stepStage(1, p, block + 1, row0, column0, lane, addrs, r0.frags, r0.next_scales, &scale_loader, &sums, true, phase);
+                                const next_phase = phase ^ 1;
+                                const r2 = stepStage(2, p, block + 2, row0, column0, lane, addrs, r1.frags, r1.next_scales, &scale_loader, &sums, true, next_phase);
+                                frags0 = r2.frags;
+                                scales = r2.next_scales;
+                                phase = next_phase;
                             }
-                            const a_base = stage_addr + a_lane * 16;
-                            const b_base = stage_addr + a_bytes + b_lane * 16;
-                            mmaStep(0, frags0, scales, &sums);
-                            const frags1 = Fragments.loadAt(a_base, b_base, 1);
-                            mmaStep(1, frags1, scales, &sums);
-                            const frags2 = Fragments.loadAt(a_base, b_base, 2);
-                            mmaStep(2, frags2, scales, &sums);
-                            const frags3 = Fragments.loadAt(a_base, b_base, 3);
-                            nvptx.barWarpSync(.all);
-                            if (lane == 0) ring.consumerRelease(slot);
-                            mmaStep(3, frags3, scales, &sums);
+                            if (block + 1 == p.k_blocks) {
+                                _ = stepStage(0, p, block, row0, column0, lane, addrs, frags0, scales, &scale_loader, &sums, false, 0);
+                            } else {
+                                const r0 = stepStage(0, p, block, row0, column0, lane, addrs, frags0, scales, &scale_loader, &sums, true, phase);
+                                if (block + 2 == p.k_blocks) {
+                                    _ = stepStage(1, p, block + 1, row0, column0, lane, addrs, r0.frags, r0.next_scales, &scale_loader, &sums, false, 0);
+                                } else {
+                                    const r1 = stepStage(1, p, block + 1, row0, column0, lane, addrs, r0.frags, r0.next_scales, &scale_loader, &sums, true, phase);
+                                    _ = stepStage(2, p, block + 2, row0, column0, lane, addrs, r1.frags, r1.next_scales, &scale_loader, &sums, false, 0);
+                                }
+                            }
                         }
                     } else {
                         var slot: Ring.Slot = .{};
@@ -2219,7 +2302,8 @@ pub fn Gemm(comptime tile: Tile, comptime epilogue: Epilogue) type {
                         .tiles_m = (m + tile_m - 1) / tile_m,
                         .tiles_n = (col_extent + col_step - 1) / col_step,
                         .panel = panel,
-                        .by_columns = by_columns != 0,
+                        .by_columns = (by_columns & 1) != 0,
+                        .skip_acqbulk = if (comptime tile.n == 128) (by_columns & 2) != 0 else false,
                     };
                 }
 
@@ -2283,7 +2367,7 @@ pub fn Gemm(comptime tile: Tile, comptime epilogue: Epilogue) type {
                     const pos: Position = if (partial)
                         .{ .row_tile = split_band, .column_tile = tail_idx % tiles_n }
                     else
-                        rasterPosition(panel, by_columns != 0, cta_id, split_band, tiles_n);
+                        rasterPosition(panel, (by_columns & 1) != 0, cta_id, split_band, tiles_n);
                     const k_first = if (partial) split * k_total / splits else 0;
                     const k_end = if (partial) (split + 1) * k_total / splits else k_total;
                     run(map_a, map_b, map_b, .{
@@ -2303,7 +2387,7 @@ pub fn Gemm(comptime tile: Tile, comptime epilogue: Epilogue) type {
                         .k_first = k_first,
                         .k_total = k_total,
                         .zero_mask = n & 1,
-                    }, pos);
+                    }, pos, false);
                 }
 
                 pub fn kernelLowRank(args_wire: anytype) void {
@@ -2476,7 +2560,7 @@ pub fn Gemm(comptime tile: Tile, comptime epilogue: Epilogue) type {
                         grid.tiles_m,
                         grid.tiles_n,
                     );
-                    run(map_a, map_b, map_b_hi, p, pos);
+                    run(map_a, map_b, map_b_hi, p, pos, grid.skip_acqbulk);
                 }
 
                 inline fn run(
@@ -2485,6 +2569,7 @@ pub fn Gemm(comptime tile: Tile, comptime epilogue: Epilogue) type {
                     map_b_hi: *const tma.TensorMap,
                     p: Problem,
                     pos: Position,
+                    skip_acqbulk: bool,
                 ) void {
                     const thread = @workItemId(0);
                     const warp = thread / 32;
@@ -2501,8 +2586,17 @@ pub fn Gemm(comptime tile: Tile, comptime epilogue: Epilogue) type {
                         ring.init(1, configurations.consumer_warps);
                     }
                     nvptx.barrierSyncAligned(.work_group, null);
-                    nvptx.griddepcontrol(.wait);
-                    nvptx.griddepcontrol(.launch_dependents);
+                    if (comptime tile.n == 128) {
+                        if (!skip_acqbulk) {
+                            nvptx.griddepcontrol(.wait);
+                            nvptx.griddepcontrol(.launch_dependents);
+                        } else {
+                            nvptx.fence(.acq_rel, .gpu);
+                        }
+                    } else {
+                        nvptx.griddepcontrol(.wait);
+                        nvptx.griddepcontrol(.launch_dependents);
+                    }
                     const tile_row = pos.row_tile * tile_m;
                     const tile_column = pos.column_tile * if (glu) glu_columns else tile_n;
                     const loader: Loader = .{
