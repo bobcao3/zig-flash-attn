@@ -1929,13 +1929,13 @@ pub fn selectGemmGluQuantizeEx(
         }
     }
 
-    if (full and !two_view) {
+    if (full) {
         const kern: ?ProjectionKernel = switch (gen) {
-            .sm90 => if (dev.isSm90a() and (recipe == .fp8_block128_e8m0 or recipe == .fp8_block128_f32))
+            .sm90 => if (!two_view and dev.isSm90a() and (recipe == .fp8_block128_e8m0 or recipe == .fp8_block128_f32))
                 .{ .sm90_glu = gemmFp8Sm90GluKernel(recipe, act) }
             else
                 null,
-            .sm100 => if (recipe != .mxfp8) null else .{ .sm100_glu = if (act == .swiglu)
+            .sm100 => if (two_view or recipe != .mxfp8) null else .{ .sm100_glu = if (act == .swiglu)
                 dt.slot(configs.gemm.gemm_fp8_sm100.Key(.mxfp8, .gemm_glu_quantize_swiglu))
             else
                 dt.slot(configs.gemm.gemm_fp8_sm100.Key(.mxfp8, .gemm_glu_quantize_geglu_tanh)) },

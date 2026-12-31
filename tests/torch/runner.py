@@ -443,10 +443,10 @@ def _build_visibility_bits(shape: tuple[int, ...], dev: torch.device, init: dict
 def _build_window_sizes(shape: tuple[int, ...], dev: torch.device, init: dict[str, Any]) -> Tensor:
     left = int(init.get("left", -1))
     right = int(init.get("right", -1))
-    num_seq = shape[0]
-    out = torch.empty((num_seq, 2), dtype=torch.int32, device=dev)
-    out[:, 0] = left
-    out[:, 1] = right
+    num_seq = shape[1] if len(shape) == 2 else shape[0] // 2
+    out = torch.empty((2, num_seq), dtype=torch.int32, device=dev)
+    out[0, :] = left
+    out[1, :] = right
     return out.reshape(shape)
 
 

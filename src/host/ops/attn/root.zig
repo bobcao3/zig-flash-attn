@@ -118,7 +118,7 @@ pub fn validateWindowSizes(dev_id: i32, dl: *const host.DLTensor, num_seq: u64) 
     if (dl.ndim == 2) {
         const d0 = try dl.checkedDim(0);
         const d1 = try dl.checkedDim(1);
-        if (!((d0 == 2 and d1 == num_seq) or (d0 == num_seq and d1 == 2))) return error.ShapeMismatch;
+        if (d0 != 2 or d1 != num_seq) return error.ShapeMismatch;
     }
     const base = try dl.checkedAddr();
     if (expected > 0) {

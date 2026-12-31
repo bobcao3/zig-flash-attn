@@ -2100,13 +2100,21 @@ test "gemm_fp8.plan, attn_fwd.plan, and scale validation enforce alignment, TMA,
         .cu_visible_q = .{ .dl = &cu1_dl },
     }));
 
-    // inter_seq_attn_fwd validates window_sizes length and rejects short window tensors.
+    // inter_seq_attn_fwd validates window_sizes length and rejects short or transposed [num_seq, 2] window tensors.
     var vis1_sh = [_]i64{ 1, 1 };
     var win_ok_sh = [_]i64{ 2, 1 };
     var win_short_sh = [_]i64{1};
+    var cu4_sh = [_]i64{4};
+    var vis3_sh = [_]i64{ 3, 1 };
+    var win_2x3_sh = [_]i64{ 2, 3 };
+    var win_3x2_sh = [_]i64{ 3, 2 };
     const vis1_dl = makeDL(0x64000, .i32, &vis1_sh, null, tl.kDLCUDA, 0, 0);
     const win_ok_dl = makeDL(0x65000, .i32, &win_ok_sh, null, tl.kDLCUDA, 0, 0);
     const win_short_dl = makeDL(0x66000, .i32, &win_short_sh, null, tl.kDLCUDA, 0, 0);
+    const cu4_dl = makeDL(0x67000, .i32, &cu4_sh, null, tl.kDLCUDA, 0, 0);
+    const vis3_dl = makeDL(0x68000, .i32, &vis3_sh, null, tl.kDLCUDA, 0, 0);
+    const win_2x3_dl = makeDL(0x69000, .i32, &win_2x3_sh, null, tl.kDLCUDA, 0, 0);
+    const win_3x2_dl = makeDL(0x6a000, .i32, &win_3x2_sh, null, tl.kDLCUDA, 0, 0);
     var is_ws_sh = [_]i64{16 * 1024 * 1024};
     const is_ws_dl = makeDL(0x100000, .u8, &is_ws_sh, null, tl.kDLCUDA, 0, 0);
     const is_env: host.runtime.context.PlanEnv = .{ .dev = dev89, .workspace = .{ .ptr = 0x100000, .bytes = 16 * 1024 * 1024 } };
@@ -2135,6 +2143,38 @@ test "gemm_fp8.plan, attn_fwd.plan, and scale validation enforce alignment, TMA,
         .visibility_bits = .{ .dl = &vis1_dl },
         .cu_visible_k = .{ .dl = &cu2_dl },
         .window_sizes = .{ .dl = &win_short_dl },
+        .softmax_scale = 0.088388,
+        .window_left = -1,
+        .window_right = -1,
+        .out = .{ .dl = &q3_dl },
+        .lse = .{ .dl = &lse2_dl },
+        .workspace = .{ .dl = &is_ws_dl },
+    }));
+    try std.testing.expect((try host.ops.attn.inter_seq_attn_fwd.plan(is_env, .{
+        .q = .{ .dl = &q3_dl },
+        .k = .{ .dl = &q3_dl },
+        .v = .{ .dl = &q3_dl },
+        .cu_seqlens_q = .{ .dl = &cu4_dl },
+        .cu_seqlens_k = .{ .dl = &cu4_dl },
+        .visibility_bits = .{ .dl = &vis3_dl },
+        .cu_visible_k = .{ .dl = &cu4_dl },
+        .window_sizes = .{ .dl = &win_2x3_dl },
+        .softmax_scale = 0.088388,
+        .window_left = -1,
+        .window_right = -1,
+        .out = .{ .dl = &q3_dl },
+        .lse = .{ .dl = &lse2_dl },
+        .workspace = .{ .dl = &is_ws_dl },
+    })) != null);
+    try std.testing.expectError(error.ShapeMismatch, host.ops.attn.inter_seq_attn_fwd.plan(is_env, .{
+        .q = .{ .dl = &q3_dl },
+        .k = .{ .dl = &q3_dl },
+        .v = .{ .dl = &q3_dl },
+        .cu_seqlens_q = .{ .dl = &cu4_dl },
+        .cu_seqlens_k = .{ .dl = &cu4_dl },
+        .visibility_bits = .{ .dl = &vis3_dl },
+        .cu_visible_k = .{ .dl = &cu4_dl },
+        .window_sizes = .{ .dl = &win_3x2_dl },
         .softmax_scale = 0.088388,
         .window_left = -1,
         .window_right = -1,

@@ -1615,12 +1615,20 @@ test "K=128 scale disambiguation, rowwise E8M0 rejection, and two-view GLU fallb
     try std.testing.expect(p89.fused and p89.sm89_plan != null);
     const p89_tail = try gemm.selectGemmGluQuantizeEx(dev89, .mxfp8, .swiglu, 256, 512, 384, 512, false, false, true, unlimited_ws);
     try std.testing.expect(!p89_tail.fused and p89_tail.z_bytes == 256 * 1024 * 2);
-    for ([_]u32{ 90, 100, 120 }) |arch| {
+    for ([_]u32{ 90, 100 }) |arch| {
         const dev = DeviceInfo.synthetic(arch, 132);
         const rec: gemm.Fp8Format = if (arch == 90) .fp8_block128_e8m0 else .mxfp8;
         const p_tv = try gemm.selectGemmGluQuantizeEx(dev, rec, .swiglu, 256, 512, 512, 512, false, false, true, unlimited_ws);
         try std.testing.expect(!p_tv.fused);
         try std.testing.expectEqual(@as(u64, 256 * 1024 * 2), p_tv.z_bytes);
         try std.testing.expectError(error.UnsupportedOptions, gemm.selectGemmGluQuantizeEx(dev, rec, .swiglu, 256, 512, 512, 512, true, false, true, 0));
+    }
+    const dev120 = DeviceInfo.synthetic(120, 188);
+    for ([_]gemm.Fp8Format{ .mxfp8, .fp8_block128_e8m0, .fp8_block128_f32, .fp8_rowwise }) |rec| {
+        const budget: u64 = if (rec == .fp8_rowwise) 256 * 512 * 2 else 0;
+        const p_tv = try gemm.selectGemmGluQuantizeEx(dev120, rec, .swiglu, 256, 512, 512, 512, false, false, true, budget);
+        try std.testing.expect(p_tv.fused and p_tv.kernel == .sm120_glu);
+        try std.testing.expectEqual(budget, p_tv.total_workspace_bytes);
+        try std.testing.expectError(error.UnsupportedOptions, gemm.selectGemmGluQuantizeEx(dev120, rec, .swiglu, 256, 512, 512, 512, true, false, true, 0));
     }
 }

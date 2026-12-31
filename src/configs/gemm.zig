@@ -512,11 +512,13 @@ pub fn Sm120Glu(comptime recipe: gemm_fp8_sm120.Recipe) type {
     return struct {
         a_map: kernel_abi.TensorMap,
         b_map: kernel_abi.TensorMap,
+        b_hi_map: kernel_abi.TensorMap,
         codes: Codes,
         h_scales: [*]HScale,
         z: [*]allowzero u32,
         scale_a: [*]const Scale,
         scale_b: [*]const Scale,
+        scale_b_hi: [*]const Scale,
         m: u32,
         half: u32,
         hidden: u32,

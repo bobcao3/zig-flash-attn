@@ -35,6 +35,7 @@ const Problem = struct {
     residual: u64,
     scale_a: u64,
     scale_b: u64,
+    scale_b_hi: u64 = 0,
     m: u32,
     n: u32,
     padded_n: u32,
@@ -127,10 +128,10 @@ pub fn Gemm(comptime tile: Tile, comptime epilogue: Epilogue) type {
         const Loader = struct {
             map_a: *const tma.TensorMap,
             map_b: *const tma.TensorMap,
+            map_b_hi: *const tma.TensorMap,
             base: u32,
             tile_row: u32,
             tile_column: u32,
-            half: u32,
             k_first: u32 = 0,
 
             fn load(loader: Loader, slot: Ring.Slot, block: u32) void {
@@ -148,10 +149,10 @@ pub fn Gemm(comptime tile: Tile, comptime epilogue: Epilogue) type {
                 tma.load(2, stage, loader.map_a, .{ k, @intCast(loader.tile_row) }, full, null);
                 if (glu) {
                     inline for (0..tile_n / glu_box) |box| {
-                        const hi = (box % 2) * loader.half;
-                        const row: i32 = @intCast(hi + loader.tile_column + box / 2 * glu_box);
+                        const map = if (box % 2 == 0) loader.map_b else loader.map_b_hi;
+                        const row: i32 = @intCast(loader.tile_column + box / 2 * glu_box);
                         const target = stage + a_bytes + @as(u32, box) * glu_box * tile_k;
-                        tma.load(2, target, loader.map_b, .{ k, row }, full, null);
+                        tma.load(2, target, map, .{ k, row }, full, null);
                     }
                 } else {
                     const column: i32 = @intCast(loader.tile_column);
@@ -221,36 +222,39 @@ pub fn Gemm(comptime tile: Tile, comptime epilogue: Epilogue) type {
                     const k_blocks = if (split_k) p.k_total else p.k_blocks;
                     const span = (k_blocks + 3) / 4;
                     const weight_index = column0 / 128 * (4 * span) + block;
-                    const hi_index = (p.half + column0) / 128 * (4 * span) + block;
                     switch (recipe) {
                         .mxfp8 => {
                             const words_a: [*]addrspace(.global) const u32 = @ptrFromInt(p.scale_a);
                             const words_b: [*]addrspace(.global) const u32 = @ptrFromInt(p.scale_b);
+                            const words_b_hi: [*]addrspace(.global) const u32 = @ptrFromInt(p.scale_b_hi);
                             var scales: BlockScales = undefined;
                             inline for (&scales.a, 0..) |*word, pair| {
                                 const row = scaleRow(row0, pair, lane);
                                 word.* = words_a[fp8_swizzled.atomIndex(row, block * 4, k_blocks) / 4];
                             }
-                            inline for (&scales.b, 0..) |*word, quad| {
-                                const quad_column = if (glu)
-                                    @as(u32, quad) * p.half + (lane % 4) * 8
-                                else
-                                    @as(u32, quad) * 32 + (lane % 4) * 8;
-                                const column = column0 + quad_column + lane / 4;
-                                word.* = words_b[fp8_swizzled.atomIndex(column, block * 4, k_blocks) / 4];
+                            if (glu) {
+                                const column = column0 + (lane % 4) * 8 + lane / 4;
+                                const idx = fp8_swizzled.atomIndex(column, block * 4, k_blocks) / 4;
+                                scales.b = .{ words_b[idx], words_b_hi[idx] };
+                            } else {
+                                inline for (&scales.b, 0..) |*word, quad| {
+                                    const column = column0 + @as(u32, quad) * 32 + (lane % 4) * 8 + lane / 4;
+                                    word.* = words_b[fp8_swizzled.atomIndex(column, block * 4, k_blocks) / 4];
+                                }
                             }
                             return scales;
                         },
                         .fp8_block128_e8m0 => {
                             const bytes_a: [*]addrspace(.global) const u8 = @ptrFromInt(p.scale_a);
                             const bytes_b: [*]addrspace(.global) const u8 = @ptrFromInt(p.scale_b);
+                            const bytes_b_hi: [*]addrspace(.global) const u8 = @ptrFromInt(p.scale_b_hi);
                             var scales: BlockScales = undefined;
                             inline for (&scales.a, 0..) |*word, pair| {
                                 const row = scaleRow(row0, pair, lane);
                                 word.* = bytes_a[fp8_swizzled.atomIndex(row, block, span)];
                             }
                             scales.b = if (glu)
-                                .{ bytes_b[weight_index], bytes_b[hi_index] }
+                                .{ bytes_b[weight_index], bytes_b_hi[weight_index] }
                             else
                                 @splat(bytes_b[weight_index]);
                             return scales;
@@ -259,6 +263,7 @@ pub fn Gemm(comptime tile: Tile, comptime epilogue: Epilogue) type {
                             const Factors = [*]addrspace(.global) const f32;
                             const factors_a: Factors = @ptrFromInt(p.scale_a);
                             const factors_b: Factors = @ptrFromInt(p.scale_b);
+                            const factors_b_hi: Factors = @ptrFromInt(p.scale_b_hi);
                             var scales: BlockScales = undefined;
                             const quad_lane = lane % 4;
                             inline for (&scales.a, 0..) |*pair, g| {
@@ -271,7 +276,7 @@ pub fn Gemm(comptime tile: Tile, comptime epilogue: Epilogue) type {
                                 }
                             }
                             scales.b = if (glu)
-                                .{ factors_b[weight_index], factors_b[hi_index] }
+                                .{ factors_b[weight_index], factors_b_hi[weight_index] }
                             else
                                 factors_b[weight_index];
                             return scales;
@@ -511,15 +516,16 @@ pub fn Gemm(comptime tile: Tile, comptime epilogue: Epilogue) type {
                     if (recipe != .fp8_rowwise) return {};
                     const row_scales: [*]addrspace(.global) const f32 = @ptrFromInt(p.scale_a);
                     const column_scales: [*]addrspace(.global) const f32 = @ptrFromInt(p.scale_b);
+                    const column_scales_hi: [*]addrspace(.global) const f32 = @ptrFromInt(p.scale_b_hi);
                     var factors: GluFactors = undefined;
                     inline for (&factors.rows, 0..) |*factor, r| {
                         const row = fragmentRow(row0, r / 2, r % 2, lane);
                         factor.* = @splat(if (row < p.m) row_scales[row] else 1);
                     }
                     inline for (&factors.columns, 0..) |*factor, j| {
-                        const hi = j / (n_tiles / 2) * p.half;
-                        const column = hi + column0 + (j % (n_tiles / 2)) * 8 + (lane % 4) * 2;
-                        factor.* = .{ column_scales[column], column_scales[column + 1] };
+                        const src = if (j < n_tiles / 2) column_scales else column_scales_hi;
+                        const column = column0 + (j % (n_tiles / 2)) * 8 + (lane % 4) * 2;
+                        factor.* = .{ src[column], src[column + 1] };
                     }
                     return factors;
                 }
@@ -919,7 +925,7 @@ pub fn Gemm(comptime tile: Tile, comptime epilogue: Epilogue) type {
                     const panel = args_wire.panel;
                     const by_columns = args_wire.by_columns;
 
-                    run(map_a, map_b, .{
+                    run(map_a, map_b, map_b, .{
                         .out = @intFromPtr(out),
                         .bias = @intFromPtr(bias),
                         .residual = @intFromPtr(residual),
@@ -966,7 +972,7 @@ pub fn Gemm(comptime tile: Tile, comptime epilogue: Epilogue) type {
                         rasterPosition(panel, by_columns != 0, cta_id, split_band, tiles_n);
                     const k_first = if (partial) split * k_total / splits else 0;
                     const k_end = if (partial) (split + 1) * k_total / splits else k_total;
-                    run(map_a, map_b, .{
+                    run(map_a, map_b, map_b, .{
                         .out = @intFromPtr(out),
                         .bias = @intFromPtr(bias),
                         .residual = @intFromPtr(residual),
@@ -1003,7 +1009,7 @@ pub fn Gemm(comptime tile: Tile, comptime epilogue: Epilogue) type {
                     const panel = args_wire.panel;
                     const by_columns = args_wire.by_columns;
 
-                    run(map_a, map_b, .{
+                    run(map_a, map_b, map_b, .{
                         .out = @intFromPtr(out),
                         .bias = @intFromPtr(bias),
                         .residual = @intFromPtr(residual),
@@ -1022,11 +1028,13 @@ pub fn Gemm(comptime tile: Tile, comptime epilogue: Epilogue) type {
                 pub fn kernelGlu(args_wire: anytype) void {
                     const map_a = args_wire.a_map;
                     const map_b = args_wire.b_map;
+                    const map_b_hi = args_wire.b_hi_map;
                     const codes = args_wire.codes;
                     const h_scales = args_wire.h_scales;
                     const z = args_wire.z;
                     const scale_a = args_wire.scale_a;
                     const scale_b = args_wire.scale_b;
+                    const scale_b_hi = args_wire.scale_b_hi;
                     const m = args_wire.m;
                     const half = args_wire.half;
                     const hidden = args_wire.hidden;
@@ -1036,12 +1044,13 @@ pub fn Gemm(comptime tile: Tile, comptime epilogue: Epilogue) type {
                     const panel = args_wire.panel;
                     const by_columns = args_wire.by_columns;
 
-                    run(map_a, map_b, .{
+                    run(map_a, map_b, map_b_hi, .{
                         .out = @intFromPtr(codes),
                         .bias = 0,
                         .residual = 0,
                         .scale_a = @intFromPtr(scale_a),
                         .scale_b = @intFromPtr(scale_b),
+                        .scale_b_hi = @intFromPtr(scale_b_hi),
                         .m = m,
                         .n = 2 * half,
                         .padded_n = 2 * half,
@@ -1074,7 +1083,7 @@ pub fn Gemm(comptime tile: Tile, comptime epilogue: Epilogue) type {
                     const panel = args_wire.panel;
                     const by_columns = args_wire.by_columns;
 
-                    run(map_a, map_b, .{
+                    run(map_a, map_b, map_b, .{
                         .out = 0,
                         .bias = 0,
                         .residual = 0,
@@ -1099,6 +1108,7 @@ pub fn Gemm(comptime tile: Tile, comptime epilogue: Epilogue) type {
                 inline fn run(
                     map_a: *const tma.TensorMap,
                     map_b: *const tma.TensorMap,
+                    map_b_hi: *const tma.TensorMap,
                     p: Problem,
                     pos: Position,
                 ) void {
@@ -1113,6 +1123,7 @@ pub fn Gemm(comptime tile: Tile, comptime epilogue: Epilogue) type {
                     if (thread == 0) {
                         nvptx.cache.prefetchTensormap(map_a);
                         nvptx.cache.prefetchTensormap(map_b);
+                        if (glu) nvptx.cache.prefetchTensormap(map_b_hi);
                         ring.init(1, configurations.consumer_warps);
                     }
                     nvptx.barrierSyncAligned(.work_group, null);
@@ -1123,10 +1134,10 @@ pub fn Gemm(comptime tile: Tile, comptime epilogue: Epilogue) type {
                     const loader: Loader = .{
                         .map_a = map_a,
                         .map_b = map_b,
+                        .map_b_hi = map_b_hi,
                         .base = base,
                         .tile_row = tile_row,
                         .tile_column = tile_column,
-                        .half = p.half,
                         .k_first = p.k_first,
                     };
                     if (tile.producer_warp and warp == configurations.consumer_warps) {

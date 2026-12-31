@@ -285,7 +285,7 @@ pub const inter_seq_attn_fwd = struct {
                 var actual_win: u64 = 1;
                 for (0..ws_desc.ndim) |i| actual_win = try host.layout.checkedMulU64(actual_win, ws_desc.shape[i]);
                 if (actual_win != expected_win) return error.ShapeMismatch;
-                if (ws_desc.ndim == 2 and !((ws_desc.shape[0] == 2 and ws_desc.shape[1] == num_seq) or (ws_desc.shape[0] == num_seq and ws_desc.shape[1] == 2))) {
+                if (ws_desc.ndim == 2 and (ws_desc.shape[0] != 2 or ws_desc.shape[1] != num_seq)) {
                     return error.ShapeMismatch;
                 }
             }
@@ -788,7 +788,7 @@ pub const inter_seq_attn_bwd = struct {
                 var actual_win: u64 = 1;
                 for (0..ws_desc.ndim) |i| actual_win = try host.layout.checkedMulU64(actual_win, ws_desc.shape[i]);
                 if (actual_win != expected_win) return error.ShapeMismatch;
-                if (ws_desc.ndim == 2 and !((ws_desc.shape[0] == 2 and ws_desc.shape[1] == num_seq) or (ws_desc.shape[0] == num_seq and ws_desc.shape[1] == 2))) {
+                if (ws_desc.ndim == 2 and (ws_desc.shape[0] != 2 or ws_desc.shape[1] != num_seq)) {
                     return error.ShapeMismatch;
                 }
             }

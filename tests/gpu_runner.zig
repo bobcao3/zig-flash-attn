@@ -778,12 +778,9 @@ fn fillHostRule(
             }
         },
         .window_sizes => |ws| {
-            var i: usize = 0;
-            while (i + 1 < n) : (i += 2) {
-                writeIntElem(et, buf, i, ws.left);
-                writeIntElem(et, buf, i + 1, ws.right);
-            }
-            if (i < n) writeIntElem(et, buf, i, ws.left);
+            const half = n / 2;
+            for (0..half) |i| writeIntElem(et, buf, i, ws.left);
+            for (half..n) |i| writeIntElem(et, buf, i, ws.right);
         },
         .adversarial => |pat| {
             switch (pat) {

@@ -336,6 +336,15 @@ fn GluProjection(comptime views: bool) type {
                 if (views and !dt.isAligned(try p.up_scale.dl.checkedAddr(), b_align)) return error.AlignmentRequired;
             }
             const ka = configs.kernel_abi;
+            if (choice.kernel == .sm120_glu and p.format == .mxfp8) {
+                const s_align = ka.pointerAlign(configs.gemm.Sm120Glu(.mxfp8), "scale_b");
+                if (!dt.isAligned(try p.a_scale.dl.checkedAddr(), s_align) or
+                    !dt.isAligned(try p.w1_scale.dl.checkedAddr(), s_align) or
+                    (views and !dt.isAligned(try p.up_scale.dl.checkedAddr(), s_align)))
+                {
+                    return error.AlignmentRequired;
+                }
+            }
             const h_out_align: u64 = if (choice.h_bytes != 0)
                 ka.pointerAlign(configs.quantize.QuantizeRow, "codes")
             else switch (choice.kernel) {
@@ -596,15 +605,29 @@ fn GluProjection(comptime views: bool) type {
                 .sm120_glu => |kern| {
                     const gen = dev.smGen() orelse return error.UnsupportedOnArch;
                     const a_map = try fp8Map(ctx, a, m, k, a_stride, 128);
-                    const b_map = try fp8Map(ctx, b, 2 * half, k, b_stride, gen.resources().glu_b_map_rows);
+                    const b_rows = gen.resources().glu_b_map_rows;
+                    const b_hi = if (views) p.w_up.dl.addr() else b + @as(u64, half) * b_stride;
+                    const b_hi_stride = if (views) try checkedFlattenedRowStride(p.w_up.dl) else b_stride;
+                    const sb_hi = if (views)
+                        p.up_scale.dl.addr()
+                    else switch (p.format) {
+                        .mxfp8 => sb + @as(u64, half / 128) * dt.ceilDiv(k, 128) * 512,
+                        .fp8_block128_e8m0 => sb + @as(u64, half / 128) * (4 * dt.ceilDiv(k, 512)),
+                        .fp8_block128_f32 => sb + @as(u64, half / 128) * (4 * dt.ceilDiv(k, 512)) * 4,
+                        .fp8_rowwise => sb + @as(u64, half) * 4,
+                    };
+                    const b_map = try fp8Map(ctx, b, half, k, b_stride, b_rows);
+                    const b_hi_map = try fp8Map(ctx, b_hi, half, k, b_hi_stride, b_rows);
                     try ctx.launch(kern, choice.launch, .{
                         .a_map = a_map,
                         .b_map = b_map,
+                        .b_hi_map = b_hi_map,
                         .codes = codes,
                         .h_scales = scales,
                         .z = z,
                         .scale_a = sa,
                         .scale_b = sb,
+                        .scale_b_hi = sb_hi,
                         .m = m,
                         .half = half,
                         .hidden = hidden,
