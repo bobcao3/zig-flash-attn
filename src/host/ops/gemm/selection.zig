@@ -238,9 +238,14 @@ pub const GemmFp8Plan = struct {
 pub const ProjectionPlan = struct {
     fused: bool,
     kernel: ProjectionKernel,
+    tail_kernel: ?ProjectionKernel = null,
+    tail_bands: u32 = 0,
     panel: u32 = 1,
     by_columns: u32 = 0,
+    tail_panel: u32 = 1,
+    tail_by_columns: u32 = 0,
     launch: dt.LaunchConfig,
+    tail_launch: dt.LaunchConfig = .{ .grid = .{ 1, 1, 1 }, .block = .{ 1, 1, 1 } },
     sm89_plan: ?GemmFp8Sm89Plan = null,
     mm_plan: ?GemmFp8Plan = null,
     z_bytes: u64 = 0,
@@ -1842,6 +1847,24 @@ fn gemmFp8Sm120GluKernel(recipe: Fp8Format, act: GluActivation) dt.Slots(configs
     };
 }
 
+fn gemmFp8Sm120SquareGluKernel(recipe: Fp8Format, act: GluActivation) ?dt.Slots(configs.gemm.Sm120GluHost) {
+    const cfg = configs.gemm.gemm_fp8_sm120;
+    const ep: cfg.Epilogue = if (act == .swiglu) .swiglu else .geglu_tanh;
+    return switch (recipe) {
+        .mxfp8 => switch (ep) {
+            .swiglu => dt.slot(cfg.gluKernelKey(.mxfp8, .swiglu, cfg.square_proj)),
+            .geglu_tanh => dt.slot(cfg.gluKernelKey(.mxfp8, .geglu_tanh, cfg.square_proj)),
+            else => unreachable,
+        },
+        .fp8_rowwise => switch (ep) {
+            .swiglu => dt.slot(cfg.gluKernelKey(.fp8_rowwise, .swiglu, cfg.square_proj)),
+            .geglu_tanh => dt.slot(cfg.gluKernelKey(.fp8_rowwise, .geglu_tanh, cfg.square_proj)),
+            else => unreachable,
+        },
+        .fp8_block128_e8m0, .fp8_block128_f32 => null,
+    };
+}
+
 /// GLU and QKV both schedule the full projection. Hopper's tile_m is per
 /// CTA, SM100's is per cluster and SM120 uses one CTA per tile.
 fn fusedProjection(dev: dt.DeviceInfo, gen: dt.SmGen, kern: ProjectionKernel, m: u32, cols: u32, k: u32, h_bytes: u64) !ProjectionPlan {
@@ -1870,6 +1893,83 @@ fn fusedProjection(dev: dt.DeviceInfo, gen: dt.SmGen, kern: ProjectionKernel, m:
         .h_bytes = h_bytes,
         .total_workspace_bytes = h_bytes,
     };
+}
+
+/// Zero-workspace SM120 wave-tail planner for fused QKV and GLU projections.
+/// Peels `tail_bands` 128-row bands onto `square_proj` (`128x128x128`) whenever `sm120TailCost`
+/// improves over an all-wide launch, or launches `square_proj` alone when all square tiles fit
+/// in a single wave (doubling active SMs on small grids).
+fn fusedProjectionSm120(
+    dev: dt.DeviceInfo,
+    wide_kern: ProjectionKernel,
+    sq_kern: ?ProjectionKernel,
+    m: u32,
+    cols: u32,
+    k: u32,
+    h_bytes: u64,
+) !ProjectionPlan {
+    const gen = dt.SmGen.sm120;
+    const sms = @max(@as(u32, 1), dev.sm_count);
+    const has_pdl = gen.resources().has_pdl;
+    const wkl = wide_kern.launchMeta();
+    const bands = dt.ceilDiv(m, wkl.tile_m);
+    const wide_cols = dt.ceilDiv(cols, wkl.tile_n);
+    const total_wide_tiles = try dt.toGridDim(@as(u64, bands) * wide_cols);
+
+    if (sq_kern) |sk| {
+        const skl = sk.launchMeta();
+        const sq_cols = dt.ceilDiv(cols, skl.tile_n);
+        if (total_wide_tiles <= sms and @as(u64, bands) * sq_cols <= sms) {
+            return fusedProjection(dev, gen, sk, m, cols, k, h_bytes);
+        }
+        if (total_wide_tiles > sms and bands > 1) {
+            var best_tail: u32 = 0;
+            var best_cost = sm120TailCost(bands, wide_cols, sq_cols, sms, 0);
+            var t: u32 = 1;
+            while (t < bands) : (t += 1) {
+                _ = dt.toGridDim(@as(u64, t) * sq_cols) catch continue;
+                const c = sm120TailCost(bands, wide_cols, sq_cols, sms, t);
+                if (c < best_cost) {
+                    best_cost = c;
+                    best_tail = t;
+                }
+            }
+            if (best_tail > 0) {
+                const wide_bands = bands - best_tail;
+                const wide_grid = try dt.toGridDim(@as(u64, wide_bands) * wide_cols);
+                const tail_grid = try dt.toGridDim(@as(u64, best_tail) * sq_cols);
+                const raster = chooseRaster(dev.l2_cache_bytes, sms, wide_bands, wide_cols, wkl.tile_m, wkl.tile_n, k, 1, 3, 4, 128);
+                const tail_raster = chooseRaster(dev.l2_cache_bytes, sms, best_tail, sq_cols, skl.tile_m, skl.tile_n, k, 1, 3, 4, 128);
+                return .{
+                    .fused = true,
+                    .kernel = wide_kern,
+                    .tail_kernel = sk,
+                    .tail_bands = best_tail,
+                    .panel = raster.panel,
+                    .by_columns = raster.by_columns,
+                    .tail_panel = tail_raster.panel,
+                    .tail_by_columns = tail_raster.by_columns,
+                    .launch = .{
+                        .grid = .{ wide_grid, 1, 1 },
+                        .block = .{ wkl.threads, 1, 1 },
+                        .cluster = .{ 1, 1, 1 },
+                        .shared_bytes = wkl.shared_bytes,
+                        .pdl = has_pdl,
+                    },
+                    .tail_launch = .{
+                        .grid = .{ tail_grid, 1, 1 },
+                        .block = .{ skl.threads, 1, 1 },
+                        .cluster = .{ 1, 1, 1 },
+                        .shared_bytes = skl.shared_bytes,
+                        .pdl = has_pdl,
+                    },
+                    .h_bytes = h_bytes,
+                    .total_workspace_bytes = h_bytes,
+                };
+            }
+        }
+    }
+    return fusedProjection(dev, gen, wide_kern, m, cols, k, h_bytes);
 }
 
 pub fn selectGemmGluQuantize(
@@ -1940,6 +2040,17 @@ pub fn selectGemmGluQuantizeEx(
     }
 
     if (full) {
+        if (gen == .sm120 and !(recipe == .fp8_rowwise and has_z_out)) {
+            if (h_scratch > max_workspace_bytes) {
+                return if (max_workspace_bytes == 0) error.WorkspaceRequired else error.WorkspaceTooSmall;
+            }
+            const wide_glu: ProjectionKernel = .{ .sm120_glu = gemmFp8Sm120GluKernel(recipe, act) };
+            const sq_glu: ?ProjectionKernel = if (gemmFp8Sm120SquareGluKernel(recipe, act)) |sk|
+                .{ .sm120_glu = sk }
+            else
+                null;
+            return fusedProjectionSm120(dev, wide_glu, sq_glu, m, 2 * half, k, h_scratch);
+        }
         const kern: ?ProjectionKernel = switch (gen) {
             .sm90 => if (!two_view and dev.isSm90a() and (recipe == .fp8_block128_e8m0 or recipe == .fp8_block128_f32))
                 .{ .sm90_glu = gemmFp8Sm90GluKernel(recipe, act) }
@@ -1949,8 +2060,7 @@ pub fn selectGemmGluQuantizeEx(
                 dt.slot(configs.gemm.gemm_fp8_sm100.Key(.mxfp8, .gemm_glu_quantize_swiglu))
             else
                 dt.slot(configs.gemm.gemm_fp8_sm100.Key(.mxfp8, .gemm_glu_quantize_geglu_tanh)) },
-            .sm120 => if (recipe == .fp8_rowwise and has_z_out) null else .{ .sm120_glu = gemmFp8Sm120GluKernel(recipe, act) },
-            .sm80, .sm86, .sm89 => null,
+            .sm80, .sm86, .sm89, .sm120 => null,
         };
         if (kern) |chosen| {
             if (h_scratch > max_workspace_bytes) {
@@ -2007,8 +2117,17 @@ pub fn selectGemmMxfp8QkRmsNormRope(
             },
             .sm100 => if (attn_dim % 128 == 0)
                 return fusedProjection(dev, gen, .{ .sm100_qkv = dt.slot(configs.gemm.gemm_fp8_sm100.Key(.mxfp8, .gemm_qk_rms_norm_rope)) }, m, 3 * attn_dim, k, 0),
-            .sm120 => if (attn_dim % 256 == 0)
-                return fusedProjection(dev, gen, .{ .sm120_qkv = dt.slot(configs.gemm.gemm_fp8_sm120.qkRmsNormRopeKernelKey(configs.gemm.gemm_fp8_sm120.wideTile(.mxfp8))) }, m, 3 * attn_dim, k, 0),
+            .sm120 => {
+                const cfg = configs.gemm.gemm_fp8_sm120;
+                const sq_qkv: ProjectionKernel = .{ .sm120_qkv = dt.slot(cfg.qkRmsNormRopeKernelKey(cfg.square_proj)) };
+                if (attn_dim % 256 == 0) {
+                    const wide_qkv: ProjectionKernel = .{ .sm120_qkv = dt.slot(cfg.qkRmsNormRopeKernelKey(cfg.wideTile(.mxfp8))) };
+                    return fusedProjectionSm120(dev, wide_qkv, sq_qkv, m, 3 * attn_dim, k, 0);
+                }
+                if (attn_dim % 128 == 0) {
+                    return fusedProjection(dev, gen, sq_qkv, m, 3 * attn_dim, k, 0);
+                }
+            },
             .sm80, .sm86, .sm90 => {},
         }
     }

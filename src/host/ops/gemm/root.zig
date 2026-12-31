@@ -1632,3 +1632,146 @@ test "K=128 scale disambiguation, rowwise E8M0 rejection, and two-view GLU fallb
         try std.testing.expectError(error.UnsupportedOptions, gemm.selectGemmGluQuantizeEx(dev120, rec, .swiglu, 256, 512, 512, 512, true, false, true, 0));
     }
 }
+
+test "SM120 fused QKV and GLU wave-tail dispatch selects square_proj tail bands and odd-head QKV" {
+    const gemm = selection;
+    const dev120 = DeviceInfo.synthetic(120, 188);
+
+    // QKV 1024x12288x4096 (attn_dim=4096): 8x48 wide -> 7x48=336 wide + 1x96=96 square_proj.
+    for ([_]bool{ false, true }) |has_z| {
+        const qkv1024 = try gemm.selectGemmMxfp8QkRmsNormRope(dev120, 1024, 4096, 4096, 128, has_z, false, 0);
+        try std.testing.expect(qkv1024.fused and qkv1024.kernel == .sm120_qkv);
+        try std.testing.expectEqual(@as(u64, 0), qkv1024.total_workspace_bytes);
+        try std.testing.expectEqual(@as(u32, 1), qkv1024.tail_bands);
+        try std.testing.expect(qkv1024.tail_kernel != null and qkv1024.tail_kernel.? == .sm120_qkv);
+        try std.testing.expectEqual(@as(u32, 256), qkv1024.kernel.launchMeta().tile_n);
+        try std.testing.expectEqual(@as(u32, 128), qkv1024.tail_kernel.?.launchMeta().tile_n);
+        try std.testing.expectEqual(@as(u32, 336), qkv1024.launch.grid[0]);
+        try std.testing.expectEqual(@as(u32, 96), qkv1024.tail_launch.grid[0]);
+        try std.testing.expectEqual(@as(u32, 384), qkv1024.launch.block[0]);
+        try std.testing.expectEqual(@as(u32, 288), qkv1024.tail_launch.block[0]);
+        try std.testing.expect(qkv1024.launch.pdl and qkv1024.tail_launch.pdl);
+    }
+
+    // QKV 4096x12288x4096 (attn_dim=4096): 32x48 wide -> 31x48=1488 wide + 1x96=96 square_proj.
+    const qkv4096 = try gemm.selectGemmMxfp8QkRmsNormRope(dev120, 4096, 4096, 4096, 128, false, false, 0);
+    try std.testing.expect(qkv4096.fused and qkv4096.kernel == .sm120_qkv);
+    try std.testing.expectEqual(@as(u32, 1), qkv4096.tail_bands);
+    try std.testing.expectEqual(@as(u32, 1488), qkv4096.launch.grid[0]);
+    try std.testing.expectEqual(@as(u32, 96), qkv4096.tail_launch.grid[0]);
+
+    // QKV single-wave small grid (128x12288x4096) and odd-head attn_dim=384 (%128==0, %256!=0)
+    // both fuse directly on square_proj with zero workspace.
+    const qkv128 = try gemm.selectGemmMxfp8QkRmsNormRope(dev120, 128, 4096, 4096, 128, false, false, 0);
+    try std.testing.expect(qkv128.fused and qkv128.kernel == .sm120_qkv);
+    try std.testing.expectEqual(@as(u32, 0), qkv128.tail_bands);
+    try std.testing.expectEqual(@as(u32, 128), qkv128.kernel.launchMeta().tile_n);
+    try std.testing.expectEqual(@as(u32, 96), qkv128.launch.grid[0]);
+
+    const qkv_odd = try gemm.selectGemmMxfp8QkRmsNormRope(dev120, 1024, 384, 4096, 128, true, false, 0);
+    try std.testing.expect(qkv_odd.fused and qkv_odd.kernel == .sm120_qkv);
+    try std.testing.expectEqual(@as(u64, 0), qkv_odd.total_workspace_bytes);
+    try std.testing.expectEqual(@as(u32, 0), qkv_odd.tail_bands);
+    try std.testing.expect(qkv_odd.tail_kernel == null);
+    try std.testing.expectEqual(@as(u32, 128), qkv_odd.kernel.launchMeta().tile_n);
+    try std.testing.expectEqual(@as(u32, 8 * 9), qkv_odd.launch.grid[0]);
+    try std.testing.expectEqual(@as(u32, 288), qkv_odd.launch.block[0]);
+
+    // GLU 1124x16384x6144 (half=8192): 9x64 wide -> 8x64=512 wide + 1x128=128 square_proj.
+    for ([_]gemm.GluActivation{ .swiglu, .geglu_tanh }) |act| {
+        for ([_]bool{ false, true }) |two_view| {
+            const has_z_cases: []const bool = if (two_view) &.{false} else &.{ false, true };
+            for (has_z_cases) |has_z| {
+                const glu1124 = try gemm.selectGemmGluQuantizeEx(dev120, .mxfp8, act, 1124, 8192, 8192, 6144, has_z, false, two_view, 0);
+                try std.testing.expect(glu1124.fused and glu1124.kernel == .sm120_glu);
+                try std.testing.expectEqual(@as(u64, 0), glu1124.total_workspace_bytes);
+                try std.testing.expectEqual(@as(u32, 1), glu1124.tail_bands);
+                try std.testing.expect(glu1124.tail_kernel != null and glu1124.tail_kernel.? == .sm120_glu);
+                try std.testing.expectEqual(@as(u32, 256), glu1124.kernel.launchMeta().tile_n);
+                try std.testing.expectEqual(@as(u32, 128), glu1124.tail_kernel.?.launchMeta().tile_n);
+                try std.testing.expectEqual(@as(u32, 512), glu1124.launch.grid[0]);
+                try std.testing.expectEqual(@as(u32, 128), glu1124.tail_launch.grid[0]);
+                try std.testing.expectEqual(@as(u32, 384), glu1124.launch.block[0]);
+                try std.testing.expectEqual(@as(u32, 288), glu1124.tail_launch.block[0]);
+            }
+        }
+    }
+
+    // GLU 4196x16384x6144 (half=8192): 33x64 wide -> 32x64=2048 wide + 1x128=128 square_proj.
+    const glu4196 = try gemm.selectGemmGluQuantize(dev120, .mxfp8, .swiglu, 4196, 8192, 8192, 6144, false, false, 0);
+    try std.testing.expect(glu4196.fused and glu4196.kernel == .sm120_glu);
+    try std.testing.expectEqual(@as(u32, 1), glu4196.tail_bands);
+    try std.testing.expectEqual(@as(u32, 2048), glu4196.launch.grid[0]);
+    try std.testing.expectEqual(@as(u32, 128), glu4196.tail_launch.grid[0]);
+
+    // Rowwise GLU also uses square_proj tail bands; block-128 GLU stays wide-only (128-col amax).
+    const rw1124 = try gemm.selectGemmGluQuantize(dev120, .fp8_rowwise, .swiglu, 1124, 8192, 8192, 6144, false, false, unlimited_ws);
+    try std.testing.expect(rw1124.fused and rw1124.tail_bands == 1 and rw1124.tail_kernel != null);
+    try std.testing.expectEqual(@as(u64, 1124 * 8192 * 2), rw1124.total_workspace_bytes);
+
+    for ([_]gemm.Fp8Format{ .fp8_block128_e8m0, .fp8_block128_f32 }) |b128| {
+        const p = try gemm.selectGemmGluQuantize(dev120, b128, .swiglu, 1124, 8192, 8192, 6144, false, false, 0);
+        try std.testing.expect(p.fused and p.tail_bands == 0 and p.tail_kernel == null);
+        try std.testing.expectEqual(@as(u32, 256), p.kernel.launchMeta().tile_n);
+        try std.testing.expectEqual(@as(u32, 9 * 64), p.launch.grid[0]);
+    }
+
+    // Verify QKV plan() accepts rope_width=64/128 and saved z_out on SM120 tail-band & odd-head plans.
+    const env120: host.PlanEnv = .{ .dev = dev120, .workspace = .{ .ptr = 0, .bytes = 0 } };
+    const tl = host.layout;
+    const mk = struct {
+        fn dl(addr: usize, dtype: tl.DLDataType, shape: []i64) host.DLTensor {
+            return .{
+                .data = @ptrFromInt(addr),
+                .device = .{ .device_type = tl.kDLCUDA, .device_id = 0 },
+                .ndim = @intCast(shape.len),
+                .dtype = dtype,
+                .shape = shape.ptr,
+                .strides = null,
+                .byte_offset = 0,
+            };
+        }
+    }.dl;
+    const fp8_dt: tl.DLDataType = .{ .code = tl.kDLFloat8_e4m3fn, .bits = 8, .lanes = 1 };
+    const e8m0_dt: tl.DLDataType = .{ .code = tl.kDLUInt, .bits = 8, .lanes = 1 };
+    const bf16_dt: tl.DLDataType = .{ .code = tl.kDLBfloat, .bits = 16, .lanes = 1 };
+    const f32_dt: tl.DLDataType = .{ .code = tl.kDLFloat, .bits = 32, .lanes = 1 };
+    for ([_]u32{ 64, 128 }) |rope_w| {
+        var a_sh = [_]i64{ 1024, 4096 };
+        var b_sh = [_]i64{ 12288, 4096 };
+        var sa_sh = [_]i64{ 8, 32, 32, 16 };
+        var sb_sh = [_]i64{ 96, 32, 32, 16 };
+        var qks_sh = [_]i64{32};
+        var rope_sh = [_]i64{ 1024, rope_w };
+        var q_sh = [_]i64{ 1024, 4096 };
+        var kv_sh = [_]i64{ 1024, 8192 };
+        var z_sh = [_]i64{ 1024, 12288 };
+        const a_dl = mk(0x100000, fp8_dt, &a_sh);
+        const b_dl = mk(0x2000000, fp8_dt, &b_sh);
+        const sa_dl = mk(0x8000000, e8m0_dt, &sa_sh);
+        const sb_dl = mk(0x9000000, e8m0_dt, &sb_sh);
+        const qks_dl = mk(0xa000000, bf16_dt, &qks_sh);
+        const rope_dl = mk(0xb000000, f32_dt, &rope_sh);
+        const q_dl = mk(0xc000000, bf16_dt, &q_sh);
+        const kv_dl = mk(0xd000000, bf16_dt, &kv_sh);
+        const z_dl = mk(0xf000000, bf16_dt, &z_sh);
+        const exec = (try gemm_mxfp8_qk_rms_norm_rope.plan(env120, .{
+            .a = .{ .dl = &a_dl },
+            .b = .{ .dl = &b_dl },
+            .a_scale = .{ .dl = &sa_dl },
+            .b_scale = .{ .dl = &sb_dl },
+            .qk_scales = .{ .dl = &qks_dl },
+            .rope = .{ .dl = &rope_dl },
+            .eps = 1e-6,
+            .head_dim = 128,
+            .fast_accum = false,
+            .q_out = .{ .dl = &q_dl },
+            .kv_out = .{ .dl = &kv_dl },
+            .z_out = .{ .dl = &z_dl },
+            .workspace = null,
+        })).?;
+        try std.testing.expectEqual(rope_w, exec.width);
+        try std.testing.expectEqual(@as(u32, 1), exec.choice.tail_bands);
+        try std.testing.expectEqual(@as(u64, 7 * 32 * 512), sm120TailScaleAOffset(.mxfp8, &sa_dl, 7 * 128));
+    }
+}

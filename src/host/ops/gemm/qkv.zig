@@ -7,6 +7,8 @@ const gemmFp8PlanIsSplitK = @import("root.zig").gemmFp8PlanIsSplitK;
 const ScaleDescriptor = @import("root.zig").ScaleDescriptor;
 const validateScaleShapes = @import("root.zig").validateScaleShapes;
 const validateRuntimeScale = @import("root.zig").validateRuntimeScale;
+const sm120TailScaleAOffset = @import("root.zig").sm120TailScaleAOffset;
+const offset = @import("root.zig").offset;
 const optMutAddr = @import("root.zig").optMutAddr;
 const requireWorkspaceSlice = @import("root.zig").requireWorkspaceSlice;
 const prodLeadingDims = @import("root.zig").prodLeadingDims;
@@ -343,21 +345,28 @@ pub const gemm_mxfp8_qk_rms_norm_rope = struct {
                 });
             },
             .sm120_qkv => |kern| {
-                const gen = dev.smGen() orelse return error.UnsupportedOnArch;
-                const a_map = try fp8Map(ctx, p.a.dl.addr(), m, k, a_stride, 128);
-                const b_map = try fp8Map(ctx, p.b.dl.addr(), 3 * dim, k, b_stride, gen.resources().qkv_b_map_rows);
-                return ctx.launch(kern, choice.launch, .{
+                const kl = dt.metadata(kern).launch;
+                const bands = dt.ceilDiv(m, 128);
+                const split_row = (bands - choice.tail_bands) * 128;
+                const main_m = @min(m, split_row);
+                const a_addr = p.a.dl.addr();
+                const b_addr = p.b.dl.addr();
+                const sa = p.a_scale.dl.addr();
+                const sb = p.b_scale.dl.addr();
+                const a_map = try fp8Map(ctx, a_addr, main_m, k, a_stride, 128);
+                const b_map = try fp8Map(ctx, b_addr, 3 * dim, k, b_stride, kl.tile_n);
+                try ctx.launch(kern, choice.launch, .{
                     .a_map = a_map,
                     .b_map = b_map,
                     .q = q,
                     .kv = kv,
                     .z = z,
-                    .scale_a = p.a_scale.dl.addr(),
-                    .scale_b = p.b_scale.dl.addr(),
+                    .scale_a = sa,
+                    .scale_b = sb,
                     .qk_scales = scales,
                     .rope = rope,
                     .scales_bf16 = bf16,
-                    .m = m,
+                    .m = main_m,
                     .attn_dim = dim,
                     .k = k,
                     .rope_width = width,
@@ -365,6 +374,38 @@ pub const gemm_mxfp8_qk_rms_norm_rope = struct {
                     .panel = choice.panel,
                     .by_columns = choice.by_columns,
                 });
+                if (choice.tail_kernel) |tail_proj| {
+                    const tail_kern = tail_proj.sm120_qkv;
+                    const tail_kl = dt.metadata(tail_kern).launch;
+                    const rows = m - split_row;
+                    const sa_offset = sm120TailScaleAOffset(.mxfp8, p.a_scale.dl, split_row);
+                    const q_bytes = @as(u64, split_row) * dim * 2;
+                    const kv_bytes = @as(u64, split_row) * (2 * dim) * 2;
+                    const z_bytes = @as(u64, split_row) * (3 * dim) * 2;
+                    const rope_bytes = @as(u64, split_row) * width * @sizeOf(f32);
+                    const tail_a = try fp8Map(ctx, a_addr + @as(u64, split_row) * a_stride, rows, k, a_stride, 128);
+                    const tail_b = try fp8Map(ctx, b_addr, 3 * dim, k, b_stride, tail_kl.tile_n);
+                    try ctx.launch(tail_kern, choice.tail_launch, .{
+                        .a_map = tail_a,
+                        .b_map = tail_b,
+                        .q = q + q_bytes,
+                        .kv = kv + kv_bytes,
+                        .z = offset(z, z_bytes),
+                        .scale_a = sa + sa_offset,
+                        .scale_b = sb,
+                        .qk_scales = scales,
+                        .rope = rope + rope_bytes,
+                        .scales_bf16 = bf16,
+                        .m = rows,
+                        .attn_dim = dim,
+                        .k = k,
+                        .rope_width = width,
+                        .eps = eps,
+                        .panel = choice.tail_panel,
+                        .by_columns = choice.tail_by_columns,
+                    });
+                }
+                return;
             },
             .composed, .sm89_glu, .sm90_glu, .sm100_glu, .sm120_glu => unreachable,
         }

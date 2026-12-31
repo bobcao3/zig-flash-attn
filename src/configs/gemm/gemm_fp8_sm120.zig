@@ -62,6 +62,14 @@ pub const Tile = struct {
 };
 
 pub const square: Tile = .{ .m = 128, .n = 128, .stages = 3 };
+pub const square_proj: Tile = .{
+    .m = 128,
+    .n = 128,
+    .stages = 3,
+    .warps_m = 4,
+    .warps_n = 2,
+    .producer_warp = true,
+};
 pub const wide: Tile = .{ .m = 128, .n = 256, .stages = 2, .producer_warp = false };
 pub const dense_wide: Tile = .{
     .m = 128,
@@ -160,6 +168,17 @@ pub fn hasGlu(comptime tile: Tile) bool {
     return tile.n / tile.warps_n == 64;
 }
 
+/// Block-128 GLU recipes need all 128 columns of a scale block inside one CTA for the
+/// shared-memory amax reduction; MXFP8 (32-column warp blocks) and rowwise (BF16 output)
+/// also run on `square_proj` (`128x128x128`, `64` output columns per CTA).
+pub fn hasGluForRecipe(comptime recipe: Recipe, comptime tile: Tile) bool {
+    if (!hasGlu(tile)) return false;
+    return switch (recipe) {
+        .mxfp8, .fp8_rowwise => true,
+        .fp8_block128_e8m0, .fp8_block128_f32 => tile.n == 256,
+    };
+}
+
 pub fn qkRmsNormRopeKernelKey(comptime tile: Tile) type {
     return struct {
         pub const symbol = qkRmsNormRopeKernelName(tile);
@@ -247,6 +266,9 @@ fn recipeKernels(comptime recipe: Recipe) []const ops.KernelSpec {
                 .launch = tile.launch(),
             }};
         }
+    }
+    for ([_]Tile{ square_proj, wideTile(recipe) }) |tile| {
+        const max_registers = tile.entryMaxRegisters();
         if (recipe == .mxfp8 and hasGlu(tile)) {
             list = list ++ .{ops.KernelSpec{
                 .Key = qkRmsNormRopeKernelKey(tile),
@@ -256,7 +278,7 @@ fn recipeKernels(comptime recipe: Recipe) []const ops.KernelSpec {
                 .launch = tile.launch(),
             }};
         }
-        if (hasGlu(tile)) {
+        if (hasGluForRecipe(recipe, tile)) {
             for ([_]Epilogue{ .swiglu, .geglu_tanh }) |activation| {
                 list = list ++ .{ops.KernelSpec{
                     .Key = gluKernelKey(recipe, activation, tile),

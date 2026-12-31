@@ -6,6 +6,8 @@ const selection = @import("root.zig").selection;
 const gemmFp8PlanIsSplitK = @import("root.zig").gemmFp8PlanIsSplitK;
 const validateRuntimeScale = @import("root.zig").validateRuntimeScale;
 const requiredBScaleAlign = @import("root.zig").requiredBScaleAlign;
+const sm120TailScaleAOffset = @import("root.zig").sm120TailScaleAOffset;
+const offset = @import("root.zig").offset;
 const optMutAddr = @import("root.zig").optMutAddr;
 const requireWorkspaceSlice = @import("root.zig").requireWorkspaceSlice;
 const prodLeadingDims = @import("root.zig").prodLeadingDims;
@@ -603,8 +605,12 @@ fn GluProjection(comptime views: bool) type {
                     });
                 },
                 .sm120_glu => |kern| {
-                    const a_map = try fp8Map(ctx, a, m, k, a_stride, 128);
-                    const b_rows = configs.gemm.gemm_fp8_sm120.dense_glu_box_rows;
+                    const kl = dt.metadata(kern).launch;
+                    const b_rows = kl.tile_n / 2;
+                    const bands = dt.ceilDiv(m, 128);
+                    const split_row = (bands - choice.tail_bands) * 128;
+                    const main_m = @min(m, split_row);
+                    const a_map = try fp8Map(ctx, a, main_m, k, a_stride, 128);
                     const b_hi = if (views) p.w_up.dl.addr() else b + @as(u64, half) * b_stride;
                     const b_hi_stride = if (views) try checkedFlattenedRowStride(p.w_up.dl) else b_stride;
                     const sb_hi = if (views)
@@ -627,7 +633,7 @@ fn GluProjection(comptime views: bool) type {
                         .scale_a = sa,
                         .scale_b = sb,
                         .scale_b_hi = sb_hi,
-                        .m = m,
+                        .m = main_m,
                         .half = half,
                         .hidden = hidden,
                         .k = k,
@@ -636,6 +642,44 @@ fn GluProjection(comptime views: bool) type {
                         .panel = choice.panel,
                         .by_columns = choice.by_columns,
                     });
+                    if (choice.tail_kernel) |tail_proj| {
+                        const tail_kern = tail_proj.sm120_glu;
+                        const tail_kl = dt.metadata(tail_kern).launch;
+                        const tail_b_rows = tail_kl.tile_n / 2;
+                        const rows = m - split_row;
+                        const sa_offset = sm120TailScaleAOffset(p.format, p.a_scale.dl, split_row);
+                        const codes_offset: u64 = if (p.format == .fp8_rowwise)
+                            @as(u64, split_row) * hidden * 2
+                        else
+                            @as(u64, split_row) * half;
+                        const h_scales_offset: u64 = if (p.format == .fp8_rowwise)
+                            0
+                        else
+                            @as(u64, split_row / 128) * (half / 128) * 512;
+                        const z_bytes = @as(u64, split_row) * (2 * half) * 2;
+                        const tail_a_map = try fp8Map(ctx, a + @as(u64, split_row) * a_stride, rows, k, a_stride, 128);
+                        const tail_b_map = try fp8Map(ctx, b, half, k, b_stride, tail_b_rows);
+                        const tail_b_hi_map = try fp8Map(ctx, b_hi, half, k, b_hi_stride, tail_b_rows);
+                        try ctx.launch(tail_kern, choice.tail_launch, .{
+                            .a_map = tail_a_map,
+                            .b_map = tail_b_map,
+                            .b_hi_map = tail_b_hi_map,
+                            .codes = codes + codes_offset,
+                            .h_scales = scales + h_scales_offset,
+                            .z = offset(z, z_bytes),
+                            .scale_a = sa + sa_offset,
+                            .scale_b = sb,
+                            .scale_b_hi = sb_hi,
+                            .m = rows,
+                            .half = half,
+                            .hidden = hidden,
+                            .k = k,
+                            .gate_first = gate,
+                            .limit = limit,
+                            .panel = choice.tail_panel,
+                            .by_columns = choice.tail_by_columns,
+                        });
+                    }
                 },
                 .composed, .sm89_qkv, .sm100_qkv, .sm120_qkv => unreachable,
             }
