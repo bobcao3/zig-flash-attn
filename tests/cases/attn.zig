@@ -334,10 +334,47 @@ fn interSeqFwdCase(
     };
 }
 
+fn interSeqImoegenFwdCase(
+    comptime id: []const u8,
+    comptime seq_len: u32,
+    comptime hq: u64,
+    comptime hkv: u64,
+    comptime d: u64,
+) kc.KernelCase(attn.inter_seq_attn_fwd.Params) {
+    const lens = [_]u32{ seq_len, seq_len };
+    const vis = [_]u32{ seq_len, seq_len };
+    const total: u64 = @as(u64, seq_len) * 2;
+    return .{
+        .id = id,
+        .benchmark = true,
+        .min_sm_arch = 80,
+        .inputs = .{
+            .q = ib.gaussian(.{ Axis.fixed(total), Axis.fixed(hq), Axis.fixed(d) }, .bf16, 0.5),
+            .k = ib.gaussian(.{ Axis.fixed(total), Axis.fixed(hkv), Axis.fixed(d) }, .bf16, 0.5),
+            .v = ib.gaussian(.{ Axis.fixed(total), Axis.fixed(hkv), Axis.fixed(d) }, .bf16, 0.5),
+            .cu_seqlens_q = ib.varlenSeqlens(&lens),
+            .cu_seqlens_k = ib.varlenSeqlens(&lens),
+            .visibility_bits = ib.visibilityBits(lens.len, .diagonal),
+            .cu_visible_k = ib.varlenSeqlens(&vis),
+            .window_sizes = null,
+            .softmax_scale = invSqrtF64(d),
+            .window_left = -1,
+            .window_right = -1,
+        },
+        .tolerances = .{
+            .out = attn_out_tol,
+            .lse = attn_lse_tol,
+        },
+    };
+}
+
 pub const inter_seq_attn_fwd_cases = [_]kc.KernelCase(attn.inter_seq_attn_fwd.Params){
     interSeqFwdCase("inter_seq_attn_fwd_mha_hd128_384", 8, 8, 128, -1, -1, false),
     interSeqFwdCase("inter_seq_attn_fwd_gqa_hd128_384", 8, 2, 128, -1, -1, false),
     interSeqFwdCase("inter_seq_attn_fwd_causal_hd128_384", 8, 8, 128, -1, 0, true),
+    interSeqImoegenFwdCase("inter_seq_attn_fwd_imoegen_1024px_hd128", 1024, 20, 20, 128),
+    interSeqImoegenFwdCase("inter_seq_attn_fwd_imoegen_1536px_hd128", 2304, 20, 20, 128),
+    interSeqImoegenFwdCase("inter_seq_attn_fwd_imoegen_2048px_hd128", 4096, 20, 20, 128),
 };
 
 fn interSeqBwdCase(
