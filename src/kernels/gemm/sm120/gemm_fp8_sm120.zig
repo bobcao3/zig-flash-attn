@@ -79,7 +79,6 @@ const GridRaster = struct {
     tiles_n: u32,
     panel: u32,
     by_columns: bool,
-    skip_acqbulk: bool = false,
 };
 
 /// Returns the tile of C of work group `tile`. Work groups visit tiles in serpentine panels of
@@ -2289,8 +2288,7 @@ pub fn Gemm(comptime tile: Tile, comptime epilogue: Epilogue) type {
                         .tiles_m = (m + tile_m - 1) / tile_m,
                         .tiles_n = (col_extent + col_step - 1) / col_step,
                         .panel = panel,
-                        .by_columns = (by_columns & 1) != 0,
-                        .skip_acqbulk = if (comptime tile.n == 128) (by_columns & 2) != 0 else false,
+                        .by_columns = by_columns != 0,
                     };
                 }
 
@@ -2354,7 +2352,7 @@ pub fn Gemm(comptime tile: Tile, comptime epilogue: Epilogue) type {
                     const pos: Position = if (partial)
                         .{ .row_tile = split_band, .column_tile = tail_idx % tiles_n }
                     else
-                        rasterPosition(panel, (by_columns & 1) != 0, cta_id, split_band, tiles_n);
+                        rasterPosition(panel, by_columns != 0, cta_id, split_band, tiles_n);
                     const k_first = if (partial) split * k_total / splits else 0;
                     const k_end = if (partial) (split + 1) * k_total / splits else k_total;
                     run(map_a, map_b, map_b, .{
@@ -2374,7 +2372,7 @@ pub fn Gemm(comptime tile: Tile, comptime epilogue: Epilogue) type {
                         .k_first = k_first,
                         .k_total = k_total,
                         .zero_mask = n & 1,
-                    }, pos, false);
+                    }, pos);
                 }
 
                 pub fn kernelLowRank(args_wire: anytype) void {
@@ -2547,7 +2545,7 @@ pub fn Gemm(comptime tile: Tile, comptime epilogue: Epilogue) type {
                         grid.tiles_m,
                         grid.tiles_n,
                     );
-                    run(map_a, map_b, map_b_hi, p, pos, grid.skip_acqbulk);
+                    run(map_a, map_b, map_b_hi, p, pos);
                 }
 
                 inline fn run(
@@ -2556,7 +2554,6 @@ pub fn Gemm(comptime tile: Tile, comptime epilogue: Epilogue) type {
                     map_b_hi: *const tma.TensorMap,
                     p: Problem,
                     pos: Position,
-                    skip_acqbulk: bool,
                 ) void {
                     const thread = @workItemId(0);
                     const warp = thread / 32;
@@ -2573,17 +2570,8 @@ pub fn Gemm(comptime tile: Tile, comptime epilogue: Epilogue) type {
                         ring.init(1, configurations.consumer_warps);
                     }
                     nvptx.barrierSyncAligned(.work_group, null);
-                    if (comptime tile.n == 128) {
-                        if (!skip_acqbulk) {
-                            nvptx.griddepcontrol(.wait);
-                            nvptx.griddepcontrol(.launch_dependents);
-                        } else {
-                            nvptx.fence(.acq_rel, .gpu);
-                        }
-                    } else {
-                        nvptx.griddepcontrol(.wait);
-                        nvptx.griddepcontrol(.launch_dependents);
-                    }
+                    nvptx.griddepcontrol(.wait);
+                    nvptx.griddepcontrol(.launch_dependents);
                     const tile_row = pos.row_tile * tile_m;
                     const tile_column = pos.column_tile * if (glu) glu_columns else tile_n;
                     const loader: Loader = .{

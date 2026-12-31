@@ -22,11 +22,6 @@ pub const GluActivation = ops.GluActivation;
 
 pub const ReduceEpilogue = configs.gemm.gemm_decode_reduce.Epilogue;
 
-/// Bit 1 of `by_columns` signals a disjoint SM120 two-launch tail kernel (`tile.n == 128`)
-/// to skip PDL `ACQBULK`/`PREEXIT` and emit `fence.acq_rel.gpu` instead so free SMs can run
-/// Launch 2 concurrently with Launch 1.
-pub const sm120_skip_acqbulk_flag: u32 = 2;
-
 pub const ArchPath = enum(u8) {
     sm89_tiled = 0,
     sm90_decode = 1,
@@ -1850,7 +1845,7 @@ pub fn selectGemmFp8(
                 .panel = raster.panel,
                 .by_columns = raster.by_columns,
                 .tail_panel = tail_raster.panel,
-                .tail_by_columns = if (best_tail > 0) tail_raster.by_columns | sm120_skip_acqbulk_flag else tail_raster.by_columns,
+                .tail_by_columns = tail_raster.by_columns,
                 .has_low_rank = has_low_rank,
                 .launch = .{
                     .grid = .{ wide_bands * wide_cols, 1, 1 },
@@ -1989,7 +1984,7 @@ fn fusedProjectionSm120(
                     .panel = raster.panel,
                     .by_columns = raster.by_columns,
                     .tail_panel = tail_raster.panel,
-                    .tail_by_columns = tail_raster.by_columns | sm120_skip_acqbulk_flag,
+                    .tail_by_columns = tail_raster.by_columns,
                     .launch = .{
                         .grid = .{ wide_grid, 1, 1 },
                         .block = .{ wkl.threads, 1, 1 },
