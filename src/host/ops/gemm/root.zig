@@ -1697,12 +1697,25 @@ test "SM120 fused QKV and GLU wave-tail dispatch selects square_proj tail bands 
         }
     }
 
-    // GLU 4196x16384x6144 (half=8192): 33x64 wide -> 32x64=2048 wide + 1x128=128 square_proj.
-    const glu4196 = try gemm.selectGemmGluQuantize(dev120, .mxfp8, .swiglu, 4196, 8192, 8192, 6144, false, false, 0);
-    try std.testing.expect(glu4196.fused and glu4196.kernel == .sm120_glu);
-    try std.testing.expectEqual(@as(u32, 1), glu4196.tail_bands);
-    try std.testing.expectEqual(@as(u32, 2048), glu4196.launch.grid[0]);
-    try std.testing.expectEqual(@as(u32, 128), glu4196.tail_launch.grid[0]);
+    // GLU 4196x16384x6144 (half=8192): 33x64=2112 wide stays single-launch CLC wide (tail=0)
+    // on both default 96 MiB synthetic L2 and 128 MiB RTX Pro 6000 L2, while QKV 1024/4096 and
+    // GLU 1124 keep their 1-band square_proj tail on both L2 sizes.
+    var dev120_128m = dev120;
+    dev120_128m.l2_cache_bytes = 128 * 1024 * 1024;
+    for ([_]DeviceInfo{ dev120, dev120_128m }) |d| {
+        const q1024 = try gemm.selectGemmMxfp8QkRmsNormRope(d, 1024, 4096, 4096, 128, false, false, 0);
+        try std.testing.expectEqual(@as(u32, 1), q1024.tail_bands);
+        const q4096 = try gemm.selectGemmMxfp8QkRmsNormRope(d, 4096, 4096, 4096, 128, false, false, 0);
+        try std.testing.expectEqual(@as(u32, 1), q4096.tail_bands);
+        const g1124 = try gemm.selectGemmGluQuantize(d, .mxfp8, .swiglu, 1124, 8192, 8192, 6144, false, false, 0);
+        try std.testing.expectEqual(@as(u32, 1), g1124.tail_bands);
+        const g4196 = try gemm.selectGemmGluQuantize(d, .mxfp8, .swiglu, 4196, 8192, 8192, 6144, false, false, 0);
+        try std.testing.expect(g4196.fused and g4196.kernel == .sm120_glu);
+        try std.testing.expectEqual(@as(u32, 0), g4196.tail_bands);
+        try std.testing.expect(g4196.tail_kernel == null);
+        try std.testing.expectEqual(@as(u32, 33 * 64), g4196.launch.grid[0]);
+        try std.testing.expectEqual(@as(u32, 384), g4196.launch.block[0]);
+    }
 
     // Rowwise GLU also uses square_proj tail bands; block-128 GLU stays wide-only (128-col amax).
     const rw1124 = try gemm.selectGemmGluQuantize(dev120, .fp8_rowwise, .swiglu, 1124, 8192, 8192, 6144, false, false, unlimited_ws);

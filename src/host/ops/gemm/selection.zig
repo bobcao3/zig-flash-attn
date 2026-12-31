@@ -1395,6 +1395,51 @@ fn sm120TailCost(bands: u32, wide_cols: u32, sq_cols: u32, sms: u32, tail: u32) 
     return @as(f64, @floatFromInt(w_waves)) + 0.56 * @as(f64, @floatFromInt(s_waves)) + if (tail > 0) @as(f64, 0.1) else 0.0;
 }
 
+fn sm120WideWaveCost(tiles: u32, sms: u32) f64 {
+    if (tiles == 0) return 0.0;
+    const full = tiles / sms;
+    const rem = tiles % sms;
+    if (rem == 0) return @floatFromInt(full);
+    const avg = @as(f64, @floatFromInt(tiles)) / @as(f64, @floatFromInt(sms));
+    const quant = @as(f64, @floatFromInt(sms - rem)) / @as(f64, @floatFromInt(sms));
+    // CLC dynamic work-stealing smooths final-wave quantization across preceding full waves.
+    const decay = 1.0 / (1.0 + 0.05 * @as(f64, @floatFromInt(full)));
+    return avg + quant * decay;
+}
+
+/// Wave-tail cost model for SM120 fused QKV / GLU projections (`dense_wide` CLC main launch
+/// plus optional `square_proj` 128x128 tail launch). Accounts for CLC tail smoothing on the
+/// wide grid, actual SM occupancy of the `square_proj` tail wave, second-launch sync overhead,
+/// and cold weight re-read traffic when the main launch exceeds 3/4 of L2.
+fn sm120ProjTailCost(
+    bands: u32,
+    wide_cols: u32,
+    sq_cols: u32,
+    sms: u32,
+    l2_bytes: u32,
+    cols: u32,
+    k: u32,
+    tail: u32,
+) f64 {
+    const w_tiles = (bands - tail) * wide_cols;
+    const w_cost = sm120WideWaveCost(w_tiles, sms);
+    if (tail == 0) return w_cost;
+    const sq_tiles = tail * sq_cols;
+    const s_waves = dt.ceilDiv(sq_tiles, sms);
+    const sq_occ = @as(f64, @floatFromInt(sq_tiles)) /
+        @as(f64, @floatFromInt(@as(u64, s_waves) * sms));
+    const sq_cost = @as(f64, @floatFromInt(s_waves)) * (0.48 + 0.28 * sq_occ) + 0.10;
+    const a_main: f64 = @floatFromInt(@as(u64, bands - tail) * 128 * k);
+    const b_bytes: f64 = @floatFromInt(@as(u64, cols) * k);
+    const l2: f64 = @floatFromInt(@max(@as(u32, 1), l2_bytes));
+    const ws_ratio = (a_main + b_bytes) / l2;
+    const cold_pen: f64 = if (ws_ratio > 0.75)
+        0.35 * @min(1.0, ws_ratio - 0.75) * @min(1.0, b_bytes / l2)
+    else
+        0.0;
+    return w_cost + sq_cost + cold_pen;
+}
+
 pub fn fromSm89(s89: GemmFp8Sm89Plan, recipe: Fp8Format, has_low_rank: bool) GemmFp8Plan {
     const kern: GemmFp8Kernel = if (has_low_rank)
         .{ .sm89_low_rank = s89.low_rank_kernel.? }
@@ -1896,7 +1941,7 @@ fn fusedProjection(dev: dt.DeviceInfo, gen: dt.SmGen, kern: ProjectionKernel, m:
 }
 
 /// Zero-workspace SM120 wave-tail planner for fused QKV and GLU projections.
-/// Peels `tail_bands` 128-row bands onto `square_proj` (`128x128x128`) whenever `sm120TailCost`
+/// Peels `tail_bands` 128-row bands onto `square_proj` (`128x128x128`) whenever `sm120ProjTailCost`
 /// improves over an all-wide launch, or launches `square_proj` alone when all square tiles fit
 /// in a single wave (doubling active SMs on small grids).
 fn fusedProjectionSm120(
@@ -1924,11 +1969,11 @@ fn fusedProjectionSm120(
         }
         if (total_wide_tiles > sms and bands > 1) {
             var best_tail: u32 = 0;
-            var best_cost = sm120TailCost(bands, wide_cols, sq_cols, sms, 0);
+            var best_cost = sm120ProjTailCost(bands, wide_cols, sq_cols, sms, dev.l2_cache_bytes, cols, k, 0);
             var t: u32 = 1;
             while (t < bands) : (t += 1) {
                 _ = dt.toGridDim(@as(u64, t) * sq_cols) catch continue;
-                const c = sm120TailCost(bands, wide_cols, sq_cols, sms, t);
+                const c = sm120ProjTailCost(bands, wide_cols, sq_cols, sms, dev.l2_cache_bytes, cols, k, t);
                 if (c < best_cost) {
                     best_cost = c;
                     best_tail = t;

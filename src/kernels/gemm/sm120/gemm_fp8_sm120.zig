@@ -10,6 +10,7 @@ const hw_async = @import("hw_async");
 const mma = @import("hw_mma_sm120");
 const configurations = configs.gemm_fp8_sm120;
 const raster = configs.tile_order;
+const cluster = hw_async.cluster;
 const tma = hw_async.tma_nd;
 const pipeline = hw_async.pipeline;
 const mbarrier = hw_async.mbarrier;
@@ -62,11 +63,22 @@ const Problem = struct {
     split_band: u32 = 0,
     k_first: u32 = 0,
     k_total: u32 = 0,
+    /// Runtime zero (`n & 1`, `half & 1`, or `attn_dim & 1`, always 0 on valid SM120 launches)
+    /// used to form a 1-instruction RAW dependency from `mmaStep(0)` to scalar scale `LDG`s
+    /// so `ptxas` cannot hoist `next_scales` above the current stage's `W`-barrier wait.
+    zero_mask: u32 = 0,
 };
 
 pub const Position = struct {
     row_tile: u32,
     column_tile: u32,
+};
+
+const GridRaster = struct {
+    tiles_m: u32,
+    tiles_n: u32,
+    panel: u32,
+    by_columns: bool,
 };
 
 /// Returns the tile of C of work group `tile`. Work groups visit tiles in serpentine panels of
@@ -111,9 +123,23 @@ pub fn Gemm(comptime tile: Tile, comptime epilogue: Epilogue) type {
         const n_tiles = warp_n / 8;
         const k_steps = tile_k / 32;
         const a_bytes = tile_m * tile_k;
+        const use_clc = tile.stages == 2 and tile.producer_warp and epilogue != .split;
+        const no_tile = std.math.maxInt(u32);
         const Accumulators = [m_tiles][n_tiles]mma.Accumulator;
 
+        const WorkItem = extern struct {
+            tile_row: u32,
+            tile_column: u32,
+            valid: u32,
+            _pad: u32 = 0,
+        };
+
         var ring: Ring addrspace(.shared) = undefined;
+        var work_full: if (use_clc) nvptx.Mbarrier else [0]u8 addrspace(.shared) = undefined;
+        var work_empty: if (use_clc) nvptx.Mbarrier else [0]u8 addrspace(.shared) = undefined;
+        var work_item: if (use_clc) WorkItem else [0]u32 align(16) addrspace(.shared) = undefined;
+        var cancel_response: if (use_clc) cluster.CancelResponse else [0]u32 align(16) addrspace(.shared) = undefined;
+        var cancel_full: if (use_clc) nvptx.Mbarrier else [0]u8 addrspace(.shared) = undefined;
         var qkv_partials: if (epilogue == .qk_rms_norm_rope) [4][32]f32 else [0]f32 align(16) addrspace(.shared) = undefined;
 
         comptime {
@@ -208,6 +234,95 @@ pub fn Gemm(comptime tile: Tile, comptime epilogue: Epilogue) type {
             }
         };
 
+        fn requestCancel(requests: *u32) void {
+            if (requests.* > 0) nvptx.fenceProxyAsync(.shared);
+            _ = cancel_full.arriveExpectTx(@sizeOf(cluster.CancelResponse));
+            cluster.tryCancel(&cancel_response, &cancel_full, false);
+            requests.* += 1;
+        }
+
+        fn publishWork(work_phase: *u32, item: WorkItem) void {
+            mbarrier.waitPhaseBounded(&work_empty, work_phase.* ^ 1, null, configurations.wait_limit_ns);
+            work_item = item;
+            _ = work_full.arrive();
+            work_phase.* ^= 1;
+        }
+
+        fn produceClc(
+            map_a: *const tma.TensorMap,
+            map_b: *const tma.TensorMap,
+            map_b_hi: *const tma.TensorMap,
+            base: u32,
+            grid: GridRaster,
+            k_blocks: u32,
+        ) void {
+            var work_phase: u32 = 0;
+            var requests: u32 = 0;
+            var ring_phase: u32 = 0;
+            const col_step: u32 = if (glu) glu_columns else tile_n;
+            while (true) {
+                const cta_id: u32 = if (requests == 0)
+                    @workGroupId(0)
+                else blk: {
+                    mbarrier.waitPhaseBounded(
+                        &cancel_full,
+                        requests - 1,
+                        null,
+                        configurations.wait_limit_ns,
+                    );
+                    break :blk cluster.firstCtaid(&cancel_response, 0);
+                };
+                if (cta_id == no_tile) {
+                    publishWork(&work_phase, .{
+                        .tile_row = 0,
+                        .tile_column = 0,
+                        .valid = 0,
+                    });
+                    return;
+                }
+                const pos = rasterPosition(
+                    grid.panel,
+                    grid.by_columns,
+                    cta_id,
+                    grid.tiles_m,
+                    grid.tiles_n,
+                );
+                const tile_row = pos.row_tile * tile_m;
+                const tile_column = pos.column_tile * col_step;
+                publishWork(&work_phase, .{
+                    .tile_row = tile_row,
+                    .tile_column = tile_column,
+                    .valid = 1,
+                });
+                const loader: Loader = .{
+                    .map_a = map_a,
+                    .map_b = map_b,
+                    .map_b_hi = map_b_hi,
+                    .base = base,
+                    .tile_row = tile_row,
+                    .tile_column = tile_column,
+                };
+                var block: u32 = 0;
+                while (block + 2 <= k_blocks) : (block += 2) {
+                    loader.loadStage(0, block, true, ring_phase ^ 1);
+                    loader.loadStage(1, block + 1, true, ring_phase ^ 1);
+                    ring_phase ^= 1;
+                }
+                if (block < k_blocks) {
+                    loader.loadStage(0, block, true, ring_phase ^ 1);
+                    mbarrier.waitPhaseBounded(
+                        &ring.empty[1],
+                        ring_phase ^ 1,
+                        null,
+                        configurations.wait_limit_ns,
+                    );
+                    _ = ring.full[1].arrive();
+                    ring_phase ^= 1;
+                }
+                requestCancel(&requests);
+            }
+        }
+
         fn produce(loader: Loader, first: u32, k_blocks: u32) void {
             if (comptime tile.stages == 2 and tile.producer_warp) {
                 std.debug.assert(first == 0);
@@ -240,6 +355,11 @@ pub fn Gemm(comptime tile: Tile, comptime epilogue: Epilogue) type {
             return struct {
                 const scaled_rows = recipe == .fp8_block128_f32 or recipe == .fp8_rowwise;
                 const WeightFactor = if (glu) [2]f32 else f32;
+
+                var glu_partials: if (use_clc and glu and recipe == .fp8_block128_e8m0)
+                    [configurations.consumer_warps][16]f32
+                else
+                    [0]f32 align(16) addrspace(.shared) = undefined;
 
                 /// Work item `lane` holds rows `lane / 4` and `lane / 4 + 8` of each accumulator
                 /// fragment (PTX ISA 9.7.16.5.10).
@@ -352,6 +472,51 @@ pub fn Gemm(comptime tile: Tile, comptime epilogue: Epilogue) type {
                         }
                         return scales;
                     }
+
+                    /// Predicates scalar GLU scale loads on `(bitCast(anchor) & zero_mask) == 0`
+                    /// (always true since `zero_mask == 0`) so `ptxas` cannot hoist any `LDG` above
+                    /// the `QMMA.SF` that produced `anchor` and retired the current stage's `W`-barrier.
+                    inline fn loadAfter(
+                        self: @This(),
+                        _: Problem,
+                        _: u32,
+                        _: u32,
+                        _: u32,
+                        _: u32,
+                        anchor: f32,
+                        zero_mask: u32,
+                    ) BlockScales {
+                        if (comptime glu) {
+                            comptime std.debug.assert(m_tiles / 2 == 2);
+                            var a0: u32 = undefined;
+                            var a1: u32 = undefined;
+                            var b0: u32 = undefined;
+                            var b1: u32 = undefined;
+                            const bits: u32 = @bitCast(anchor);
+                            asm volatile (
+                                \\{
+                                \\  .reg .u32 %z;
+                                \\  .reg .pred %p;
+                                \\  and.b32 %z, %[bits], %[mask];
+                                \\  setp.eq.u32 %p, %z, 0;
+                                \\  @%p ld.global.v2.u32 {%[a0], %[a1]}, [%[pa]];
+                                \\  @%p ld.global.u32 %[b0], [%[pb]];
+                                \\  @%p ld.global.u32 %[b1], [%[pbh]];
+                                \\}
+                                : [a0] "=r" (a0),
+                                  [a1] "=r" (a1),
+                                  [b0] "=r" (b0),
+                                  [b1] "=r" (b1),
+                                : [bits] "r" (bits),
+                                  [mask] "r" (zero_mask),
+                                  [pa] "l" (self.a),
+                                  [pb] "l" (self.b),
+                                  [pbh] "l" (self.b_hi),
+                            );
+                            return .{ .a = .{ a0, a1 }, .b = .{ b0, b1 } };
+                        }
+                        return self.load(undefined, 0, 0, 0, 0);
+                    }
                 } else struct {
                     inline fn init(_: Problem, _: u32, _: u32, _: u32) @This() {
                         return .{};
@@ -370,7 +535,110 @@ pub fn Gemm(comptime tile: Tile, comptime epilogue: Epilogue) type {
                         const first = if (split_k) p.k_first else 0;
                         return blockScales(p, first + rel_block, row0, tile_column0, lane);
                     }
+
+                    inline fn loadAfter(
+                        _: @This(),
+                        p: Problem,
+                        rel_block: u32,
+                        row0: u32,
+                        tile_column0: u32,
+                        lane: u32,
+                        anchor: f32,
+                        zero_mask: u32,
+                    ) BlockScales {
+                        const first = if (split_k) p.k_first else 0;
+                        if (comptime recipe == .fp8_block128_e8m0 and m_tiles / 2 == 2) {
+                            return blockScalesE8m0After(
+                                p,
+                                first + rel_block,
+                                row0,
+                                tile_column0,
+                                lane,
+                                anchor,
+                                zero_mask,
+                            );
+                        }
+                        return blockScales(p, first + rel_block, row0, tile_column0, lane);
+                    }
                 };
+
+                inline fn blockScalesE8m0After(
+                    p: Problem,
+                    block: u32,
+                    row0: u32,
+                    tile_column0: u32,
+                    lane: u32,
+                    anchor: f32,
+                    zero_mask: u32,
+                ) BlockScales {
+                    comptime std.debug.assert(recipe == .fp8_block128_e8m0 and m_tiles / 2 == 2);
+                    const last_column0 = (p.n -| 1) / 128 * 128 + 128 - warp_n;
+                    const column0 = if (tile_n > 128 and !glu)
+                        @min(tile_column0, last_column0)
+                    else
+                        tile_column0;
+                    const k_blocks = if (split_k) p.k_total else p.k_blocks;
+                    const span = (k_blocks + 3) / 4;
+                    const weight_index = column0 / 128 * (4 * span) + block +
+                        if (comptime use_clc and recipe == .fp8_block128_e8m0) (lane & p.zero_mask) else 0;
+                    const bytes_a: [*]addrspace(.global) const u8 = @ptrFromInt(p.scale_a);
+                    const bytes_b: [*]addrspace(.global) const u8 = @ptrFromInt(p.scale_b);
+                    const pa0 = &bytes_a[fp8_swizzled.atomIndex(scaleRow(row0, 0, lane), block, span)];
+                    const pa1 = &bytes_a[fp8_swizzled.atomIndex(scaleRow(row0, 1, lane), block, span)];
+                    const pb = &bytes_b[weight_index];
+                    const bits: u32 = @bitCast(anchor);
+                    var a0: u32 = undefined;
+                    var a1: u32 = undefined;
+                    var b0: u32 = undefined;
+                    if (comptime glu) {
+                        const bytes_b_hi: [*]addrspace(.global) const u8 = @ptrFromInt(p.scale_b_hi);
+                        const pbh = &bytes_b_hi[weight_index];
+                        var b1: u32 = undefined;
+                        asm volatile (
+                            \\{
+                            \\  .reg .u32 %z;
+                            \\  .reg .pred %p;
+                            \\  and.b32 %z, %[bits], %[mask];
+                            \\  setp.eq.u32 %p, %z, 0;
+                            \\  @%p ld.global.u8 %[a0], [%[pa0]];
+                            \\  @%p ld.global.u8 %[a1], [%[pa1]];
+                            \\  @%p ld.global.u8 %[b0], [%[pb]];
+                            \\  @%p ld.global.u8 %[b1], [%[pbh]];
+                            \\}
+                            : [a0] "=r" (a0),
+                              [a1] "=r" (a1),
+                              [b0] "=r" (b0),
+                              [b1] "=r" (b1),
+                            : [bits] "r" (bits),
+                              [mask] "r" (zero_mask),
+                              [pa0] "l" (pa0),
+                              [pa1] "l" (pa1),
+                              [pb] "l" (pb),
+                              [pbh] "l" (pbh),
+                        );
+                        return .{ .a = .{ a0, a1 }, .b = .{ b0, b1 } };
+                    }
+                    asm volatile (
+                        \\{
+                        \\  .reg .u32 %z;
+                        \\  .reg .pred %p;
+                        \\  and.b32 %z, %[bits], %[mask];
+                        \\  setp.eq.u32 %p, %z, 0;
+                        \\  @%p ld.global.u8 %[a0], [%[pa0]];
+                        \\  @%p ld.global.u8 %[a1], [%[pa1]];
+                        \\  @%p ld.global.u8 %[b0], [%[pb]];
+                        \\}
+                        : [a0] "=r" (a0),
+                          [a1] "=r" (a1),
+                          [b0] "=r" (b0),
+                        : [bits] "r" (bits),
+                          [mask] "r" (zero_mask),
+                          [pa0] "l" (pa0),
+                          [pa1] "l" (pa1),
+                          [pb] "l" (pb),
+                    );
+                    return .{ .a = .{ a0, a1 }, .b = @splat(b0) };
+                }
 
                 /// With the thread selectors `i % 2` for fragment `i` of `A` and `j % 4` for
                 /// fragment `j` of `B`, the block-scaled MMA takes the byte of row `r` of
@@ -390,7 +658,8 @@ pub fn Gemm(comptime tile: Tile, comptime epilogue: Epilogue) type {
                         tile_column0;
                     const k_blocks = if (split_k) p.k_total else p.k_blocks;
                     const span = (k_blocks + 3) / 4;
-                    const weight_index = column0 / 128 * (4 * span) + block;
+                    const weight_index = column0 / 128 * (4 * span) + block +
+                        if (comptime use_clc and recipe == .fp8_block128_e8m0) (lane & p.zero_mask) else 0;
                     switch (recipe) {
                         .mxfp8 => comptime unreachable,
                         .fp8_block128_e8m0 => {
@@ -631,17 +900,20 @@ pub fn Gemm(comptime tile: Tile, comptime epilogue: Epilogue) type {
                     next_phase: u32,
                 ) StageStepResult {
                     @setEvalBranchQuota(100_000);
-                    // On stage 1, recipes with scalar 32-bit scale loads (`glu` or `block128_e8m0`)
+                    // On stage 1, scalar 32-bit/8-bit scale loads (`mxfp8` GLU or `block128_e8m0`)
                     // have no basic-block boundary between stage 0's `s = 3` and stage 1's `s = 0`,
                     // so ptxas can hoist a freed-register scale `LDG` before stage 1's `W5` drain.
-                    // Issuing stage 1's next-scale load after `waitPhaseBounded` anchors it behind
-                    // the TRYWAIT branch while still hiding >350 cycles across `s = 3`'s 32 QMMAs.
-                    const defer_scale_load = comptime (stage_idx == 1 and (glu or recipe == .fp8_block128_e8m0));
+                    // Predicating stage 1's loads on `(@bitCast(sums[0][0][0]) & zero_mask) == 0`
+                    // (1 `LOP3.LUT`) anchors them right after `mmaStep(0)` with >1360c hiding.
+                    const anchor_scale_load = comptime (stage_idx == 1 and ((recipe == .mxfp8 and glu) or recipe == .fp8_block128_e8m0));
                     mmaStep(0, frags0, scales, sums);
                     var next_scales: BlockScales = undefined;
-                    if (comptime has_next and !defer_scale_load) {
+                    if (comptime has_next) {
                         scale_loader.advance();
-                        next_scales = scale_loader.load(p, block + 1, row0, column0, lane);
+                        next_scales = if (comptime anchor_scale_load)
+                            scale_loader.loadAfter(p, block + 1, row0, column0, lane, sums[0][0][0], p.zero_mask)
+                        else
+                            scale_loader.load(p, block + 1, row0, column0, lane);
                     }
                     const frags1 = Fragments.load(addrs, stage_idx, 1);
                     mmaStep(1, frags1, scales, sums);
@@ -658,10 +930,6 @@ pub fn Gemm(comptime tile: Tile, comptime epilogue: Epilogue) type {
                             null,
                             configurations.wait_limit_ns,
                         );
-                        if (comptime defer_scale_load) {
-                            scale_loader.advance();
-                            next_scales = scale_loader.load(p, block + 1, row0, column0, lane);
-                        }
                         return .{
                             .frags = mmaStepWithPrefetch(3, frags3, scales, sums, addrs, next_stage),
                             .next_scales = next_scales,
@@ -824,6 +1092,127 @@ pub fn Gemm(comptime tile: Tile, comptime epilogue: Epilogue) type {
                                 sums[i][j] = nvptx.matrix.mmaSync(bf16_mma, a[i], b, sums[i][j]);
                             }
                         }
+                    }
+                }
+
+                fn consumeClc(
+                    p: Problem,
+                    base: u32,
+                    warp: u32,
+                    lane: u32,
+                ) void {
+                    @setEvalBranchQuota(100_000);
+                    const warp_row = warp / tile.warps_n * warp_m;
+                    const warp_column = (warp % tile.warps_n) * warp_n;
+                    const a_lane = tma.swizzle128(warp_row + lane % 16, lane / 16);
+                    const warp_b_column = if (glu) warp_column / 2 else warp_column;
+                    const b_lane = tma.swizzle128(
+                        warp_b_column + lane % 8 + lane / 16 * 8,
+                        (lane / 8) % 2,
+                    );
+                    const addrs: StageAddrs = .init(base, a_lane, b_lane);
+                    var work_phase: u32 = 0;
+                    var ring_phase: u32 = 0;
+
+                    mbarrier.waitPhaseBounded(&work_full, work_phase, null, configurations.wait_limit_ns);
+                    var tile_row = work_item.tile_row;
+                    var tile_column = work_item.tile_column;
+                    const init_valid = work_item.valid;
+                    nvptx.barWarpSync(.all);
+                    if (lane == 0) _ = work_empty.arrive();
+                    work_phase ^= 1;
+                    if (init_valid == 0) return;
+
+                    var row0 = tile_row + warp_row;
+                    var column0 = tile_column + warp_b_column;
+                    var scale_loader: ScaleLoader = .init(p, row0, column0, lane);
+                    var scales: BlockScales = if (p.k_blocks > 0)
+                        scale_loader.load(p, 0, row0, column0, lane)
+                    else
+                        undefined;
+
+                    while (true) {
+                        var sums: Accumulators = @splat(@splat(zero));
+                        if (p.k_blocks > 0) {
+                            var phase = ring_phase;
+                            mbarrier.waitPhaseBounded(
+                                &ring.full[0],
+                                phase,
+                                null,
+                                configurations.wait_limit_ns,
+                            );
+                            var frags0 = Fragments.load(addrs, 0, 0);
+
+                            var block: u32 = 0;
+                            while (block + 2 < p.k_blocks) : (block += 2) {
+                                const r0 = stepStage(0, p, block, row0, column0, lane, addrs, frags0, scales, &scale_loader, &sums, true, phase);
+                                const next_phase = phase ^ 1;
+                                const r1 = stepStage(1, p, block + 1, row0, column0, lane, addrs, r0.frags, r0.next_scales, &scale_loader, &sums, true, next_phase);
+                                frags0 = r1.frags;
+                                scales = r1.next_scales;
+                                phase = next_phase;
+                            }
+                            if (block + 2 == p.k_blocks) {
+                                const r0 = stepStage(0, p, block, row0, column0, lane, addrs, frags0, scales, &scale_loader, &sums, true, phase);
+                                _ = stepStage(1, p, block + 1, row0, column0, lane, addrs, r0.frags, r0.next_scales, &scale_loader, &sums, false, 0);
+                                phase ^= 1;
+                            } else {
+                                _ = stepStage(0, p, block, row0, column0, lane, addrs, frags0, scales, &scale_loader, &sums, false, 0);
+                                mbarrier.waitPhaseBounded(
+                                    &ring.full[1],
+                                    phase,
+                                    null,
+                                    configurations.wait_limit_ns,
+                                );
+                                nvptx.barWarpSync(.all);
+                                if (lane == 0) _ = ring.empty[1].arrive();
+                                phase ^= 1;
+                            }
+                            ring_phase = phase;
+                        }
+
+                        // Pop the next tile and issue its block-0 scale loads before the epilogue
+                        // so both TMA loads (blocks 0..1) and cold scale LDGs overlap the epilogue.
+                        mbarrier.waitPhaseBounded(
+                            &work_full,
+                            work_phase,
+                            null,
+                            configurations.wait_limit_ns,
+                        );
+                        const next_tile_row = work_item.tile_row;
+                        const next_tile_column = work_item.tile_column;
+                        const next_valid = work_item.valid;
+                        nvptx.barWarpSync(.all);
+                        if (lane == 0) _ = work_empty.arrive();
+                        work_phase ^= 1;
+
+                        const next_row0 = next_tile_row + warp_row;
+                        const next_column0 = next_tile_column + warp_b_column;
+                        var next_scales: BlockScales = undefined;
+                        if (next_valid != 0 and p.k_blocks > 0) {
+                            const init_loader: ScaleLoader = .init(p, next_row0, next_column0, lane);
+                            next_scales = init_loader.load(p, 0, next_row0, next_column0, lane);
+                        }
+
+                        if (epilogue == .low_rank) addLowRank(p, row0, column0, lane, &sums);
+                        if (glu) {
+                            storeGlu(p, base, row0, column0, warp, lane, &sums);
+                        } else if (epilogue == .qk_rms_norm_rope) {
+                            storeQkv(p, tile_row, row0, column0, warp, lane, &sums);
+                        } else {
+                            store(p, row0, column0, lane, &sums);
+                        }
+                        // Reconverge lanes before the persistent loop back-edge so ptxas preserves
+                        // uniform control flow across the K-loop (ptxas elides this to zero WARPSYNCs).
+                        nvptx.barWarpSync(.all);
+
+                        if (next_valid == 0) break;
+                        tile_row = next_tile_row;
+                        tile_column = next_tile_column;
+                        row0 = next_row0;
+                        column0 = next_column0;
+                        scale_loader = .init(p, row0, column0, lane);
+                        scales = next_scales;
                     }
                 }
 
@@ -1541,6 +1930,54 @@ pub fn Gemm(comptime tile: Tile, comptime epilogue: Epilogue) type {
                                 if (recipe == .fp8_block128_e8m0) .e8m0 else .f32;
                             const Scale = fp8.Scale(format);
                             const scales: [*]addrspace(.global) Scale = @ptrFromInt(p.h_scales);
+                            const consumer_barrier: nvptx.NamedBarrier = @fromBackingInt(1);
+                            const consumer_threads = configurations.consumer_warps * 32;
+                            const first_warp = warp / tile.warps_n * tile.warps_n;
+                            const block = column0 / 128;
+                            const atoms_per_row = (p.half + 511) / 512;
+                            if (comptime use_clc and recipe == .fp8_block128_e8m0) {
+                                // Use dedicated 512-byte `glu_partials` across four 2-row passes
+                                // so `storeGlu` never collides with the next CLC tile's TMA stage 0.
+                                inline for (0..m_tiles) |pass| {
+                                    var rows: [2]Chunk = undefined;
+                                    var amaxes: [2]f32 = undefined;
+                                    inline for (0..2) |rl| {
+                                        const r = pass * 2 + rl;
+                                        rows[rl] = gluRow(p, r, row0, column0, lane, sums, factors);
+                                        amaxes[rl] = fp8.maxNanOverLanes(fp8.amaxOfBf16(rows[rl]), 4);
+                                    }
+                                    nvptx.barrierSyncAligned(consumer_barrier, consumer_threads);
+                                    if (quad == 0) {
+                                        inline for (0..2) |rl| {
+                                            glu_partials[warp][rl * 8 + lane / 4] = amaxes[rl];
+                                        }
+                                    }
+                                    nvptx.barrierSyncAligned(consumer_barrier, consumer_threads);
+                                    inline for (0..2) |rl| {
+                                        const r = pass * 2 + rl;
+                                        const row = fragmentRow(row0, r / 2, r % 2, lane);
+                                        const slot = rl * 8 + lane / 4;
+                                        var amax = glu_partials[first_warp][slot];
+                                        inline for (1..tile.warps_n) |w| {
+                                            amax = fp8.maxNan(amax, glu_partials[first_warp + w][slot]);
+                                        }
+                                        const scaling: fp8_swizzled.Scaling(.e8m0) = .init(amax);
+                                        storeCodes(.e8m0, p, row, column0, quad, rows[rl], scaling);
+                                        if (quad == 0) fp8_swizzled.writeBlock128ScaleAndPad(
+                                            .e8m0,
+                                            scales,
+                                            row,
+                                            p.m,
+                                            block,
+                                            p.half / 128,
+                                            atoms_per_row,
+                                            warp % tile.warps_n,
+                                            scaling.scale,
+                                        );
+                                    }
+                                }
+                                return;
+                            }
                             const partials: [*]addrspace(.shared) f32 = @ptrFromInt(base);
                             var rows: [m_tiles * 2]Chunk = undefined;
                             var amaxes: [m_tiles * 2]f32 = undefined;
@@ -1548,8 +1985,6 @@ pub fn Gemm(comptime tile: Tile, comptime epilogue: Epilogue) type {
                                 chunk.* = gluRow(p, r, row0, column0, lane, sums, factors);
                                 amax_val.* = fp8.maxNanOverLanes(fp8.amaxOfBf16(chunk.*), 4);
                             }
-                            const consumer_barrier: nvptx.NamedBarrier = @fromBackingInt(1);
-                            const consumer_threads = configurations.consumer_warps * 32;
                             if (comptime tile.producer_warp) {
                                 nvptx.barrierSyncAligned(consumer_barrier, consumer_threads);
                             } else {
@@ -1565,9 +2000,6 @@ pub fn Gemm(comptime tile: Tile, comptime epilogue: Epilogue) type {
                             } else {
                                 nvptx.barrierSyncAligned(.work_group, null);
                             }
-                            const first_warp = warp / tile.warps_n * tile.warps_n;
-                            const block = column0 / 128;
-                            const atoms_per_row = (p.half + 511) / 512;
                             inline for (rows, 0..) |chunk, r| {
                                 const row = fragmentRow(row0, r / 2, r % 2, lane);
                                 const slot = r * 8 + lane / 4;
@@ -1776,16 +2208,19 @@ pub fn Gemm(comptime tile: Tile, comptime epilogue: Epilogue) type {
 
         pub fn Kernel(comptime recipe: Recipe) type {
             return struct {
-                inline fn tilePosition(
+                inline fn gridRaster(
                     m: u32,
                     col_extent: u32,
                     panel: u32,
                     by_columns: u32,
-                ) Position {
+                ) GridRaster {
                     const col_step: u32 = if (glu) glu_columns else tile_n;
-                    const tiles_m = (m + tile_m - 1) / tile_m;
-                    const tiles_n = (col_extent + col_step - 1) / col_step;
-                    return rasterPosition(panel, by_columns != 0, @workGroupId(0), tiles_m, tiles_n);
+                    return .{
+                        .tiles_m = (m + tile_m - 1) / tile_m,
+                        .tiles_n = (col_extent + col_step - 1) / col_step,
+                        .panel = panel,
+                        .by_columns = by_columns != 0,
+                    };
                 }
 
                 pub fn kernel(args_wire: anytype) void {
@@ -1803,7 +2238,7 @@ pub fn Gemm(comptime tile: Tile, comptime epilogue: Epilogue) type {
                     const panel = args_wire.panel;
                     const by_columns = args_wire.by_columns;
 
-                    run(map_a, map_b, map_b, .{
+                    runGrid(map_a, map_b, map_b, .{
                         .out = @intFromPtr(out),
                         .bias = @intFromPtr(bias),
                         .residual = @intFromPtr(residual),
@@ -1813,7 +2248,8 @@ pub fn Gemm(comptime tile: Tile, comptime epilogue: Epilogue) type {
                         .n = n,
                         .padded_n = padded_n,
                         .k_blocks = (k + tile_k - 1) / tile_k,
-                    }, tilePosition(m, n, panel, by_columns));
+                        .zero_mask = n & 1,
+                    }, gridRaster(m, n, panel, by_columns));
                 }
 
                 /// Work groups `[0, split_band * tiles_n)` compute whole row bands with serpentine
@@ -1866,6 +2302,7 @@ pub fn Gemm(comptime tile: Tile, comptime epilogue: Epilogue) type {
                         .split_band = split_band,
                         .k_first = k_first,
                         .k_total = k_total,
+                        .zero_mask = n & 1,
                     }, pos);
                 }
 
@@ -1887,7 +2324,7 @@ pub fn Gemm(comptime tile: Tile, comptime epilogue: Epilogue) type {
                     const panel = args_wire.panel;
                     const by_columns = args_wire.by_columns;
 
-                    run(map_a, map_b, map_b, .{
+                    runGrid(map_a, map_b, map_b, .{
                         .out = @intFromPtr(out),
                         .bias = @intFromPtr(bias),
                         .residual = @intFromPtr(residual),
@@ -1900,7 +2337,8 @@ pub fn Gemm(comptime tile: Tile, comptime epilogue: Epilogue) type {
                         .low = @intFromPtr(low),
                         .up = @intFromPtr(up),
                         .rank = rank,
-                    }, tilePosition(m, n, panel, by_columns));
+                        .zero_mask = n & 1,
+                    }, gridRaster(m, n, panel, by_columns));
                 }
 
                 pub fn kernelGlu(args_wire: anytype) void {
@@ -1922,7 +2360,7 @@ pub fn Gemm(comptime tile: Tile, comptime epilogue: Epilogue) type {
                     const panel = args_wire.panel;
                     const by_columns = args_wire.by_columns;
 
-                    run(map_a, map_b, map_b_hi, .{
+                    runGrid(map_a, map_b, map_b_hi, .{
                         .out = @intFromPtr(codes),
                         .bias = 0,
                         .residual = 0,
@@ -1939,7 +2377,8 @@ pub fn Gemm(comptime tile: Tile, comptime epilogue: Epilogue) type {
                         .hidden = hidden,
                         .gate_first = gate_first != 0,
                         .limit = limit,
-                    }, tilePosition(m, half, panel, by_columns));
+                        .zero_mask = half & 1,
+                    }, gridRaster(m, half, panel, by_columns));
                 }
 
                 pub fn kernelQkv(args_wire: anytype) void {
@@ -1961,7 +2400,7 @@ pub fn Gemm(comptime tile: Tile, comptime epilogue: Epilogue) type {
                     const panel = args_wire.panel;
                     const by_columns = args_wire.by_columns;
 
-                    run(map_a, map_b, map_b, .{
+                    runGrid(map_a, map_b, map_b, .{
                         .out = 0,
                         .bias = 0,
                         .residual = 0,
@@ -1980,7 +2419,64 @@ pub fn Gemm(comptime tile: Tile, comptime epilogue: Epilogue) type {
                         .attn_dim = attn_dim,
                         .rope_width = rope_width,
                         .eps = eps,
-                    }, tilePosition(m, 3 * attn_dim, panel, by_columns));
+                        .zero_mask = attn_dim & 1,
+                    }, gridRaster(m, 3 * attn_dim, panel, by_columns));
+                }
+
+                inline fn runGrid(
+                    map_a: *const tma.TensorMap,
+                    map_b: *const tma.TensorMap,
+                    map_b_hi: *const tma.TensorMap,
+                    p: Problem,
+                    grid: GridRaster,
+                ) void {
+                    if (comptime use_clc) {
+                        const thread = @workItemId(0);
+                        const warp = thread / 32;
+                        const lane = thread % 32;
+                        const base = std.mem.alignForward(
+                            u32,
+                            tma.sharedAddress(&storage),
+                            configurations.swizzle_alignment,
+                        );
+                        if (thread == 0) {
+                            nvptx.cache.prefetchTensormap(map_a);
+                            nvptx.cache.prefetchTensormap(map_b);
+                            if (glu) nvptx.cache.prefetchTensormap(map_b_hi);
+                            work_full.init(1);
+                            work_empty.init(configurations.consumer_warps);
+                            cancel_full.init(1);
+                            ring.init(1, configurations.consumer_warps);
+                        }
+                        nvptx.barrierSyncAligned(.work_group, null);
+                        nvptx.griddepcontrol(.wait);
+                        nvptx.griddepcontrol(.launch_dependents);
+                        if (warp >= configurations.consumer_warps) {
+                            if (comptime tile.producer_registers != 0) {
+                                cluster.setMaxRegisters(.dec, tile.producer_registers);
+                            }
+                            if (warp == configurations.consumer_warps) {
+                                if (nvptx.electSync(.all)) {
+                                    produceClc(map_a, map_b, map_b_hi, base, grid, p.k_blocks);
+                                }
+                            }
+                            return;
+                        }
+                        if (comptime tile.consumer_registers != 0) {
+                            cluster.setMaxRegisters(.inc, tile.consumer_registers);
+                        }
+                        const consumer = Consumer(recipe);
+                        consumer.consumeClc(p, base, warp, lane);
+                        return;
+                    }
+                    const pos = rasterPosition(
+                        grid.panel,
+                        grid.by_columns,
+                        @workGroupId(0),
+                        grid.tiles_m,
+                        grid.tiles_n,
+                    );
+                    run(map_a, map_b, map_b_hi, p, pos);
                 }
 
                 inline fn run(
