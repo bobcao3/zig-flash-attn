@@ -10,6 +10,8 @@ const kit = @import("kit");
 const tui = kit.tui;
 const ref_compare = @import("ref_compare.zig");
 const sol_bench = @import("sol_bench.zig");
+const bench_clock = @import("bench_clock.zig");
+const ClockSummary = bench_clock.Summary;
 
 pub const Rgb = [3]u8;
 
@@ -124,6 +126,7 @@ pub const RunMeta = struct {
     timing_backend: []const u8 = "event",
     l2_mode: []const u8 = "cold",
     cubin_hashes: []const CubinHash = &.{},
+    sm_clock: ?ClockSummary = null,
 };
 
 pub const BenchCaseReport = struct {
@@ -136,6 +139,7 @@ pub const BenchCaseReport = struct {
     median_us: f64,
     p95_us: f64,
     trials_us: []const f64,
+    sm_clock: ?ClockSummary = null,
     achieved_str: []const u8,
     achieved_tflops: f64,
     achieved_gbps: f64,
@@ -1186,6 +1190,62 @@ pub const BenchProgress = struct {
 // 3. Benchmark Report (`zig build bench`, Scrollback + Plots + Fullscreen)
 // ============================================================================
 
+fn formatClockHeader(
+    a: std.mem.Allocator,
+    clock: ClockSummary,
+    rows: []const BenchCaseReport,
+) ![]const u8 {
+    var thr_buf: [64]u8 = undefined;
+    const thr_tags = bench_clock.formatThrottleReasons(&thr_buf, clock.throttle_reasons orelse 0);
+    const flagged = clock.drifted or thr_tags.len > 0;
+    var drifted_cases: usize = 0;
+    var throttled_cases: usize = 0;
+    for (rows) |r| {
+        const c = r.sm_clock orelse continue;
+        if (c.drifted) drifted_cases += 1;
+        if (c.throttled()) throttled_cases += 1;
+    }
+    var aw: std.Io.Writer.Allocating = .init(a);
+    const w = &aw.writer;
+    if (flagged) try w.writeAll("! ");
+    try w.print("SM clock {d}–{d} MHz (med {d:.0}) · {d:.1}% drift", .{
+        clock.min_mhz,
+        clock.max_mhz,
+        clock.median_mhz,
+        clock.drift_pct,
+    });
+    if (clock.baseline_mhz) |base| {
+        try w.print(" · base {d} MHz", .{base});
+    }
+    if (drifted_cases > 0) {
+        try w.print(" · {d}/{d} drifted", .{ drifted_cases, rows.len });
+    }
+    if (thr_tags.len > 0) {
+        if (throttled_cases > 0) {
+            try w.print(" · {d}/{d} thr[{s}]", .{ throttled_cases, rows.len, thr_tags });
+        } else {
+            try w.print(" · thr[{s}]", .{thr_tags});
+        }
+    }
+    return aw.written();
+}
+
+fn formatCaseLabel(a: std.mem.Allocator, row: BenchCaseReport) ![]const u8 {
+    const clock = row.sm_clock orelse return row.case_id;
+    var thr_buf: [64]u8 = undefined;
+    const thr_tags = bench_clock.formatThrottleReasons(&thr_buf, clock.throttle_reasons orelse 0);
+    if (clock.drifted and thr_tags.len > 0) {
+        return std.fmt.allocPrint(a, "!SM {d:.1}%,THR[{s}]  {s}", .{ clock.drift_pct, thr_tags, row.case_id });
+    }
+    if (clock.drifted) {
+        return std.fmt.allocPrint(a, "!SM {d:.1}%  {s}", .{ clock.drift_pct, row.case_id });
+    }
+    if (thr_tags.len > 0) {
+        return std.fmt.allocPrint(a, "!THR[{s}]  {s}", .{ thr_tags, row.case_id });
+    }
+    return row.case_id;
+}
+
 pub fn renderBenchReport(
     gpa: std.mem.Allocator,
     io: std.Io,
@@ -1265,6 +1325,12 @@ pub fn renderBenchReport(
             .bytes = dev_line,
             .style = .{ .foreground = .{ .rgb = pal.ink }, .bold = true },
         } });
+        if (opts.run_meta.sm_clock) |clock| {
+            try session.append(.{ .text = .{
+                .bytes = try formatClockHeader(a, clock, rows),
+                .style = .{ .foreground = .{ .rgb = if (clock.drifted or clock.throttled()) pal.warning else pal.muted } },
+            } });
+        }
         try session.append(.{ .text = .{
             .bytes = sol_line,
             .style = .{ .foreground = .{ .rgb = pal.muted } },
@@ -1341,7 +1407,7 @@ pub fn renderBenchReport(
             const delta_s = try formatDeltaCell(a, effectiveDeltaPct(r, baselines), pal, session.color);
 
             const cells = try a.dupe([]const u8, &.{
-                r.case_id,
+                try formatCaseLabel(a, r),
                 med_s,
                 p95_s,
                 spark_s,
@@ -1575,10 +1641,14 @@ fn runFullscreenExplorer(
         const dev_name = if (sol.deviceName().len > 0) sol.deviceName() else "CUDA Device";
         const top_bar = try std.fmt.allocPrint(
             a,
-            " {s} (sm_{d}) · spec mem {d:.0} GB/s · bf16 {d:.0} / fp8 {d:.0} TF · sort: {s} ({s})",
+            " {s} (sm_{d}) · {s}spec mem {d:.0} GB/s · bf16 {d:.0} / fp8 {d:.0} TF · sort: {s} ({s})",
             .{
                 dev_name,
                 sol.sm_arch,
+                if (opts.run_meta.sm_clock) |clock|
+                    try std.fmt.allocPrint(a, "{s} · ", .{try formatClockHeader(a, clock, rows)})
+                else
+                    "",
                 sol.spec_bw_gbps,
                 sol.spec_bf16_tflops,
                 sol.spec_fp8_tflops,
@@ -1601,7 +1671,7 @@ fn runFullscreenExplorer(
             const delta_s = try formatDeltaCell(a, effectiveDeltaPct(r, baselines), pal, session.color);
             const cells = try a.dupe([]const u8, &.{
                 r.family,
-                r.case_id,
+                try formatCaseLabel(a, r),
                 med_s,
                 p95_s,
                 spark_raw,
@@ -1851,6 +1921,30 @@ fn buildDetailNodes(
         .style = muted_style,
     } });
 
+    if (r.sm_clock) |clock| {
+        var thr_buf: [64]u8 = undefined;
+        const thr_tags = bench_clock.formatThrottleReasons(&thr_buf, clock.throttle_reasons orelse 0);
+        const clk_line = if (thr_tags.len > 0)
+            try std.fmt.allocPrint(
+                a,
+                "SM clock: {d}–{d} MHz (med {d:.0})  |  {d:.1}% drift  |  thr[{s}]",
+                .{ clock.min_mhz, clock.max_mhz, clock.median_mhz, clock.drift_pct, thr_tags },
+            )
+        else
+            try std.fmt.allocPrint(
+                a,
+                "SM clock: {d}–{d} MHz (med {d:.0})  |  {d:.1}% drift",
+                .{ clock.min_mhz, clock.max_mhz, clock.median_mhz, clock.drift_pct },
+            );
+        try nodes.append(a, .{ .text = .{
+            .bytes = clk_line,
+            .style = if (clock.drifted or clock.throttled())
+                .{ .foreground = .{ .rgb = pal.warning }, .bold = true }
+            else
+                muted_style,
+        } });
+    }
+
     if (effectiveDeltaPct(r, baselines)) |d| {
         try nodes.append(a, .{ .text = .{
             .bytes = try std.fmt.allocPrint(a, "vs baseline: {s}{d:.2}%", .{ if (d >= 0.0) "+" else "", d }),
@@ -1951,6 +2045,7 @@ pub fn writeBenchJsonlWithMeta(
     try writeJsonString(w, meta.timing_backend);
     try w.writeAll(",\"l2_mode\":");
     try writeJsonString(w, meta.l2_mode);
+    try ClockSummary.writeField(w, meta.sm_clock);
     try w.writeAll(",\"cubin_hashes\":{");
     for (meta.cubin_hashes, 0..) |ch, idx| {
         if (idx > 0) try w.writeByte(',');
@@ -2017,6 +2112,7 @@ pub fn writeBenchJsonlWithMeta(
             },
         );
         try writeJsonString(w, r.compute_unit);
+        try ClockSummary.writeField(w, r.sm_clock);
         try w.print(
             ",\"t_mem_us\":{d:.4},\"t_compute_us\":{d:.4},\"t_sol_us\":{d:.4}",
             .{
@@ -2204,6 +2300,152 @@ pub fn writeChromeTrace(
 // Unit tests
 // ============================================================================
 
+test "clock headers and labels flag drift and active throttling without cluttering stable rows" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const base_row: BenchCaseReport = .{
+        .op_name = "axpby",
+        .family = "elementwise",
+        .case_id = "axpby_f32_250000",
+        .shape_str = "250000",
+        .median_us = 20.0,
+        .p95_us = 21.0,
+        .trials_us = &.{ 20.0, 21.0 },
+        .achieved_str = "50 GB/s",
+        .achieved_tflops = 0.0,
+        .achieved_gbps = 50.0,
+        .arithmetic_intensity = 0.0,
+        .regime = .read_bw,
+        .pct_sol = 50.0,
+        .suspect = false,
+    };
+
+    try std.testing.expectEqualStrings("axpby_f32_250000", try formatCaseLabel(a, base_row));
+
+    var stable = base_row;
+    stable.sm_clock = .{
+        .min_mhz = 2505,
+        .max_mhz = 2520,
+        .median_mhz = 2505.0,
+        .sample_count = 3,
+        .drift_pct = 0.6,
+        .drifted = false,
+        .throttle_reasons = bench_clock.ThrottleReasons.gpu_idle | bench_clock.ThrottleReasons.app_clocks,
+    };
+    try std.testing.expectEqualStrings("axpby_f32_250000", try formatCaseLabel(a, stable));
+
+    var drifted_only = base_row;
+    drifted_only.sm_clock = .{
+        .min_mhz = 2600,
+        .max_mhz = 2800,
+        .median_mhz = 2600.0,
+        .sample_count = 3,
+        .drift_pct = 7.1,
+        .drifted = true,
+        .throttle_reasons = bench_clock.ThrottleReasons.gpu_idle,
+    };
+    try std.testing.expectEqualStrings("!SM 7.1%  axpby_f32_250000", try formatCaseLabel(a, drifted_only));
+
+    var thr_only = base_row;
+    thr_only.sm_clock = .{
+        .min_mhz = 2400,
+        .max_mhz = 2400,
+        .median_mhz = 2400.0,
+        .sample_count = 3,
+        .drift_pct = 0.0,
+        .drifted = false,
+        .throttle_reasons = bench_clock.ThrottleReasons.hw_thermal_slowdown,
+    };
+    try std.testing.expectEqualStrings("!THR[hw_therm]  axpby_f32_250000", try formatCaseLabel(a, thr_only));
+
+    var both = base_row;
+    both.sm_clock = .{
+        .min_mhz = 2300,
+        .max_mhz = 2500,
+        .median_mhz = 2400.0,
+        .sample_count = 3,
+        .drift_pct = 8.0,
+        .drifted = true,
+        .throttle_reasons = bench_clock.ThrottleReasons.sw_power_cap | bench_clock.ThrottleReasons.hw_thermal_slowdown,
+    };
+    try std.testing.expectEqualStrings("!SM 8.0%,THR[sw_pwr,hw_therm]  axpby_f32_250000", try formatCaseLabel(a, both));
+
+    const hdr_stable = try formatClockHeader(a, stable.sm_clock.?, &.{stable});
+    try std.testing.expect(!std.mem.startsWith(u8, hdr_stable, "! "));
+    try std.testing.expect(std.mem.indexOf(u8, hdr_stable, "thr[") == null);
+
+    var run_both = both.sm_clock.?;
+    run_both.baseline_mhz = 300;
+    const hdr_both = try formatClockHeader(a, run_both, &.{ stable, both });
+    try std.testing.expect(std.mem.startsWith(u8, hdr_both, "! "));
+    try std.testing.expect(std.mem.indexOf(u8, hdr_both, "base 300 MHz") != null);
+    try std.testing.expect(std.mem.indexOf(u8, hdr_both, "1/2 drifted") != null);
+    try std.testing.expect(std.mem.indexOf(u8, hdr_both, "1/2 thr[sw_pwr,hw_therm]") != null);
+}
+
+test "clock data survives JSONL and device aggregation while recomputing median-based SoL" {
+    const report = @import("report_gen_core.zig");
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fs.path.join(a, &.{ try tmp.dir.realPathFileAlloc(io, ".", a), "bench.jsonl" });
+    var sol: sol_bench.SolCalibration = .{ .sm_arch = 80, .spec_bw_gbps = 100 };
+    const name = "Synthetic Device";
+    @memcpy(sol.device_name[0..name.len], name);
+    sol.device_name_len = name.len;
+    const clock: ClockSummary = .{
+        .min_mhz = 1800,
+        .max_mhz = 2000,
+        .median_mhz = 1990.0,
+        .sample_count = 3,
+        .drift_pct = 10.0,
+        .drifted = true,
+        .throttle_reasons = bench_clock.ThrottleReasons.sw_power_cap | bench_clock.ThrottleReasons.hw_thermal_slowdown,
+    };
+    var run_clock = clock;
+    run_clock.baseline_mhz = 300;
+    const row: BenchCaseReport = .{
+        .op_name = "axpby",
+        .family = "elementwise",
+        .case_id = "axpby_f32_250000",
+        .shape_str = "250000",
+        .median_us = 20.0,
+        .p95_us = 40.0,
+        .trials_us = &.{ 10.0, 20.0, 42.0 },
+        .achieved_str = "50 GB/s",
+        .achieved_tflops = 0.0,
+        .achieved_gbps = 50.0,
+        .arithmetic_intensity = 0.0,
+        .regime = .read_bw,
+        .read_bytes = 1_000_000,
+        // Intentionally bogus stored pct_sol must be ignored in favor of median_us recomputation.
+        .pct_sol = 99.9,
+        .suspect = false,
+        .sm_clock = clock,
+    };
+    try writeBenchJsonlWithMeta(io, path, .{ .sm_clock = run_clock }, sol, &.{row});
+    const bytes = try tmp.dir.readFileAlloc(io, "bench.jsonl", a, .unlimited);
+    const run = try report.parseJsonlContent(a, bytes);
+    try std.testing.expectEqualDeep(run_clock, run.sm_clock.?);
+    try std.testing.expectEqualDeep(clock, run.cases.items[0].sm_clock.?);
+    const aggregated = try report.aggregateRuns(a, &.{&.{run}}, &.{}, &.empty, 0);
+    var out: std.Io.Writer.Allocating = .init(a);
+    try report.writeReportJson(&out.writer, aggregated, &.{});
+    const root = (try std.json.parseFromSliceLeaky(std.json.Value, a, out.written(), .{})).object;
+    const device = root.get("devices").?.array.items[0].object;
+    const results = root.get("cases").?.array.items[0].object.get("results").?.object;
+    const cell = results.get(device.get("id").?.string).?.object;
+    try std.testing.expectEqual(@as(i64, 300), device.get("sm_clock").?.object.get("baseline_mhz").?.integer);
+    try std.testing.expectEqualDeep(clock, try std.json.parseFromValueLeaky(ClockSummary, a, cell.get("sm_clock").?, .{}));
+    // Moving 1 MB at 100 GB/s takes 10 us: median 20 us yields 50%, p95 40 us would yield 25%.
+    try std.testing.expectEqual(@as(f64, 50.0), jsonFloat(cell.get("pct_sol").?).?);
+}
+
 test "JSONL round-trip, Chrome trace parsing, and RGB plot rasterization" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
@@ -2285,6 +2527,7 @@ test "JSONL round-trip, Chrome trace parsing, and RGB plot rasterization" {
     try std.testing.expectEqualStrings("run_meta", parsed_meta.value.object.get("kind").?.string);
     try std.testing.expectEqualStrings("cupti+graph", parsed_meta.value.object.get("timing_backend").?.string);
     try std.testing.expectEqualStrings("cold", parsed_meta.value.object.get("l2_mode").?.string);
+    try std.testing.expect(!parsed_meta.value.object.contains("sm_clock"));
 
     const loaded = try loadCompareJsonl(gpa, io, jsonl_path);
     defer freeBaselines(gpa, loaded);

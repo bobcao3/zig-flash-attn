@@ -1,13 +1,15 @@
 //! Pure cross-device benchmark aggregator and static Platinum report compiler core.
 //!
-//! Imports ONLY `std`, `layout`, `hash_keys.zig`, and `sol_bench.zig` -- zero
-//! `configs`, `host`, or `cases_index` dependencies. Coverage metadata is passed
-//! as a plain runtime slice `[]const OpCoverage` from `tests/report_gen.zig`.
+//! Imports ONLY `std`, `layout`, `hash_keys.zig`, `sol_bench.zig`, and
+//! `bench_clock.zig` -- zero `configs`, `host`, or `cases_index` dependencies.
+//! Coverage metadata is passed as a plain runtime slice `[]const OpCoverage`
+//! from `tests/report_gen.zig`.
 
 const std = @import("std");
 const tl = @import("layout");
 const hash_keys = @import("hash_keys.zig");
 const sol_bench = @import("sol_bench.zig");
+const ClockSummary = @import("bench_clock.zig").Summary;
 
 const Allocator = std.mem.Allocator;
 
@@ -56,6 +58,7 @@ pub const DeviceRecord = struct {
     meas_bf16_tflops: f64,
     meas_fp8_tflops: f64,
     sol_cal: sol_bench.SolCalibration,
+    sm_clock: ?ClockSummary = null,
 };
 
 pub const CellMetric = struct {
@@ -72,6 +75,7 @@ pub const CellMetric = struct {
     git_rev: []const u8,
     delta_pct: ?f64 = null,
     priority: usize = 0,
+    sm_clock: ?ClockSummary = null,
 };
 
 pub const CaseRecord = struct {
@@ -97,6 +101,7 @@ pub const ParsedRun = struct {
     timestamp_unix_s: i64 = 0,
     cubin_hashes: std.StringHashMapUnmanaged([]const u8) = .empty,
     has_run_meta: bool = false,
+    sm_clock: ?ClockSummary = null,
     has_sol: bool = false,
     device_name: []const u8 = "",
     sm_arch: u32 = 0,
@@ -132,6 +137,7 @@ pub const RawBenchCase = struct {
     read_bytes: ?u64,
     write_bytes: ?u64,
     compute_unit: ?[]const u8,
+    sm_clock: ?ClockSummary = null,
 };
 
 pub fn writeJsonString(w: *std.Io.Writer, s: []const u8) !void {
@@ -186,6 +192,20 @@ fn jsonI64(val: std.json.Value) ?i64 {
 fn jsonStr(obj: std.json.ObjectMap, key: []const u8) ?[]const u8 {
     const v = obj.get(key) orelse return null;
     return if (v == .string) v.string else null;
+}
+
+fn parseClock(arena: Allocator, obj: std.json.ObjectMap) !?ClockSummary {
+    const field = obj.get("sm_clock") orelse return null;
+    const clock = std.json.parseFromValueLeaky(ClockSummary, arena, field, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
+    if (clock.sample_count == 0 or clock.min_mhz == 0) return null;
+    if (!std.math.isFinite(clock.median_mhz) or !std.math.isFinite(clock.drift_pct)) return null;
+    if (clock.median_mhz < @as(f64, @floatFromInt(clock.min_mhz)) or
+        clock.median_mhz > @as(f64, @floatFromInt(clock.max_mhz))) return null;
+    if (clock.drift_pct < 0.0 or clock.drift_pct > 100.0) return null;
+    return clock;
 }
 
 fn normalizeFamily(op_name: []const u8, raw_family: []const u8) []const u8 {
@@ -337,6 +357,7 @@ pub fn parseJsonlContent(arena: Allocator, content: []const u8) !ParsedRun {
 
         if (std.mem.eql(u8, kind, "run_meta")) {
             run.has_run_meta = true;
+            run.sm_clock = try parseClock(arena, obj);
             if (jsonStr(obj, "git_rev")) |s| run.git_rev = try arena.dupe(u8, s);
             if (jsonStr(obj, "env")) |s| run.env = try arena.dupe(u8, s);
             if (obj.get("timestamp_unix_s")) |v| {
@@ -422,6 +443,7 @@ pub fn parseJsonlContent(arena: Allocator, content: []const u8) !ParsedRun {
                 .dynamic_extent = dyn_ext,
                 .median_us = median_us,
                 .p95_us = p95_us,
+                .sm_clock = try parseClock(arena, obj),
                 .achieved_tflops = tflops,
                 .achieved_gbps = gbps,
                 .arithmetic_intensity = ai,
@@ -702,6 +724,7 @@ fn buildDeviceRecord(arena: Allocator, run: ParsedRun) !DeviceRecord {
         .meas_bf16_tflops = run.meas_bf16_tflops,
         .meas_fp8_tflops = run.meas_fp8_tflops,
         .sol_cal = sol,
+        .sm_clock = run.sm_clock,
     };
 }
 
@@ -941,6 +964,7 @@ pub fn aggregateRuns(
                 try gop.value_ptr.results.put(arena, drec.id, .{
                     .us = rc.median_us,
                     .p95_us = rc.p95_us,
+                    .sm_clock = rc.sm_clock,
                     .tflops = roof.achieved_tflops,
                     .gbps = roof.achieved_gbps,
                     .pct_sol = roof.pct_sol,
@@ -1014,6 +1038,7 @@ pub fn writeReportJson(w: *std.Io.Writer, report: AggregatedReport, coverage: []
         try writeJsonString(w, d.env);
         try w.writeAll(",\"git_rev\":");
         try writeJsonString(w, d.git_rev);
+        try ClockSummary.writeField(w, d.sm_clock);
         try w.print(
             ",\"timestamp_unix_s\":{d},\"bw\":{d:.2},\"bf16\":{d:.2},\"fp8\":{d:.2},\"mxfp8\":{d:.2},\"meas_bw\":",
             .{
@@ -1071,6 +1096,7 @@ pub fn writeReportJson(w: *std.Io.Writer, report: AggregatedReport, coverage: []
             try writeJsonString(w, m.freshness.label());
             try w.writeAll(",\"git_rev\":");
             try writeJsonString(w, m.git_rev);
+            try ClockSummary.writeField(w, m.sm_clock);
             try w.writeAll(",\"delta\":");
             if (m.delta_pct) |dp| try w.print("{d:.2}", .{dp}) else try w.writeAll("null");
             try w.writeByte('}');
@@ -1279,6 +1305,8 @@ test "report_gen merges priority runs, computes baseline delta, and checks cubin
     const r0 = try parseJsonlContent(a, prio0_jsonl);
     const r1 = try parseJsonlContent(a, prio1_jsonl);
     const rb = try parseJsonlContent(a, base_jsonl);
+    try std.testing.expectEqual(@as(?ClockSummary, null), rb.sm_clock);
+    try std.testing.expectEqual(@as(?ClockSummary, null), rb.cases.items[0].sm_clock);
 
     var cur_hashes: std.StringHashMapUnmanaged([]const u8) = .empty;
     try cur_hashes.put(a, "gemm_bf16_sm80", "aaaa1111");
@@ -1303,6 +1331,8 @@ test "report_gen merges priority runs, computes baseline delta, and checks cubin
     try std.testing.expectEqualStrings("randn_bf16_4096x4096", randn_case.case_id);
     const m_randn = randn_case.results.get(report.devices[0].id).?;
     try std.testing.expectEqual(Freshness.unchanged_sass, m_randn.freshness);
+    try std.testing.expectEqual(@as(?ClockSummary, null), report.devices[0].sm_clock);
+    try std.testing.expectEqual(@as(?ClockSummary, null), m_randn.sm_clock);
 
     // Verify JSON serialization structurally with std.json so formatting changes survive, plus HTML script-tag escaping.
     const synthetic_coverage = [_]OpCoverage{
@@ -1442,6 +1472,56 @@ test "report_gen flags stale cubin hash only for affected arch and op" {
     try std.testing.expectEqual(@as(?u64, null), parsed_ovf.cases.items[0].flop_count);
     try std.testing.expectEqual(@as(?u64, null), parsed_ovf.cases.items[0].read_bytes);
     try std.testing.expectEqual(@as(?u64, null), parsed_ovf.cases.items[0].write_bytes);
+}
+
+test "report_gen preserves winning clock provenance across priority runs and rejects malformed clocks" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // Priority 0 is a legacy run (no clock fields) winning `case_shared`;
+    // Priority 1 has clocks on both `case_shared` (must not overwrite priority 0)
+    // and `case_only_p1` (must retain its own cell clock).
+    const p0_legacy =
+        \\{"kind":"run_meta","schema_version":2,"git_rev":"aaa11111","env":"local","timestamp_unix_s":200,"cubin_hashes":{}}
+        \\{"kind":"sol_calibration","device_name":"NVIDIA B200","sm_arch":100,"sm_count":148,"l2_cache_bytes":96000000,"spec_bw_gbps":8000.0,"spec_bf16_tflops":2250.0}
+        \\{"kind":"bench_case","op_name":"randn","family":"elementwise","case_id":"case_shared","shape":"4096","median_us":10.0,"p95_us":11.0,"read_bytes":0,"write_bytes":8000000,"compute_unit":"none"}
+    ;
+    const p1_clocked =
+        \\{"kind":"run_meta","schema_version":2,"git_rev":"bbb22222","env":"local","timestamp_unix_s":100,"sm_clock":{"min_mhz":2600,"max_mhz":2800,"median_mhz":2700.0,"sample_count":15,"drift_pct":7.14,"drifted":true},"cubin_hashes":{}}
+        \\{"kind":"sol_calibration","device_name":"NVIDIA B200","sm_arch":100,"sm_count":148,"l2_cache_bytes":96000000,"spec_bw_gbps":8000.0,"spec_bf16_tflops":2250.0}
+        \\{"kind":"bench_case","op_name":"randn","family":"elementwise","case_id":"case_shared","shape":"4096","median_us":20.0,"p95_us":21.0,"read_bytes":0,"write_bytes":8000000,"compute_unit":"none","sm_clock":{"min_mhz":2500,"max_mhz":2500,"median_mhz":2500.0,"sample_count":15,"drift_pct":0.0,"drifted":false}}
+        \\{"kind":"bench_case","op_name":"randn","family":"elementwise","case_id":"case_only_p1","shape":"4096","median_us":12.0,"p95_us":13.0,"read_bytes":0,"write_bytes":8000000,"compute_unit":"none","sm_clock":{"min_mhz":2600,"max_mhz":2800,"median_mhz":2700.0,"sample_count":15,"drift_pct":7.14,"drifted":true}}
+    ;
+    const malformed =
+        \\{"kind":"run_meta","schema_version":2,"sm_clock":{"min_mhz":2800,"max_mhz":2600,"median_mhz":2700.0,"sample_count":5,"drift_pct":7.14,"drifted":true}}
+        \\{"kind":"bench_case","op_name":"randn","family":"elementwise","case_id":"bad_clk","shape":"4096","median_us":10.0,"sm_clock":{"min_mhz":2500,"max_mhz":2600,"median_mhz":2550.0,"sample_count":0,"drift_pct":150.0,"drifted":true}}
+    ;
+
+    const r0 = try parseJsonlContent(a, p0_legacy);
+    const r1 = try parseJsonlContent(a, p1_clocked);
+    const bad = try parseJsonlContent(a, malformed);
+    try std.testing.expectEqual(@as(?ClockSummary, null), bad.sm_clock);
+    try std.testing.expectEqual(@as(?ClockSummary, null), bad.cases.items[0].sm_clock);
+
+    const p0_slice = [_]ParsedRun{r0};
+    const p1_slice = [_]ParsedRun{r1};
+    const prios = [_][]const ParsedRun{ &p0_slice, &p1_slice };
+    const merged = try aggregateRuns(a, &prios, &.{}, &.empty, 300);
+    try std.testing.expectEqual(@as(usize, 1), merged.devices.len);
+    try std.testing.expectEqual(@as(?ClockSummary, null), merged.devices[0].sm_clock);
+
+    const dev_id = merged.devices[0].id;
+    var shared_cell: ?CellMetric = null;
+    var p1_cell: ?CellMetric = null;
+    for (merged.cases) |c| {
+        if (std.mem.eql(u8, c.case_id, "case_shared")) shared_cell = c.results.get(dev_id);
+        if (std.mem.eql(u8, c.case_id, "case_only_p1")) p1_cell = c.results.get(dev_id);
+    }
+    try std.testing.expectEqual(@as(f64, 10.0), shared_cell.?.us);
+    try std.testing.expectEqual(@as(?ClockSummary, null), shared_cell.?.sm_clock);
+    try std.testing.expectEqual(@as(u32, 2600), p1_cell.?.sm_clock.?.min_mhz);
+    try std.testing.expect(p1_cell.?.sm_clock.?.drifted);
 }
 
 test "hashCubinDir filters managed cubin directories by manifests and preserves unmanaged staging dirs" {

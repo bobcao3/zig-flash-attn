@@ -13,6 +13,7 @@ const kc = @import("cases_index").kc;
 const hash_keys = @import("hash_keys.zig");
 const ref_compare = @import("ref_compare.zig");
 const sol_bench = @import("sol_bench.zig");
+const bench_clock = @import("bench_clock.zig");
 const cupti_timer = @import("cupti_timer.zig");
 const tui_report = @import("tui_report.zig");
 const cases = @import("cases_index");
@@ -153,6 +154,7 @@ fn loadSym(comptime T: type, lib: ?*anyopaque, name: [*:0]const u8) ?T {
 
 const CudaRuntime = struct {
     lib: *anyopaque,
+    device: CUdevice,
     ctx: CUcontext,
     cuInit: FnCuInit,
     cuDeviceGet: FnCuDeviceGet,
@@ -193,6 +195,7 @@ const CudaRuntime = struct {
 
         var rt: CudaRuntime = .{
             .lib = lib,
+            .device = 0,
             .ctx = null,
             .cuInit = loadSym(FnCuInit, lib, "cuInit") orelse return error.CudaDriverSymbolMissing,
             .cuDeviceGet = loadSym(FnCuDeviceGet, lib, "cuDeviceGet") orelse return error.CudaDriverSymbolMissing,
@@ -238,9 +241,8 @@ const CudaRuntime = struct {
         };
 
         if (rt.cuInit(0) != CUDA_SUCCESS) return error.CudaInitFailed;
-        var dev: CUdevice = 0;
-        if (rt.cuDeviceGet(&dev, device_id) != CUDA_SUCCESS) return error.CudaDeviceNotFound;
-        if (rt.cuDevicePrimaryCtxRetain(&rt.ctx, dev) != CUDA_SUCCESS) return error.CudaContextFailed;
+        if (rt.cuDeviceGet(&rt.device, device_id) != CUDA_SUCCESS) return error.CudaDeviceNotFound;
+        if (rt.cuDevicePrimaryCtxRetain(&rt.ctx, rt.device) != CUDA_SUCCESS) return error.CudaContextFailed;
         if (rt.cuCtxPushCurrent(rt.ctx) != CUDA_SUCCESS) return error.CudaContextFailed;
         return rt;
     }
@@ -765,13 +767,7 @@ fn fillHostRule(
                     for (0..32) |bit| {
                         const k = w * 32 + bit;
                         if (k >= num_seq) break;
-                        const vis = switch (v.pattern) {
-                            .all_visible => true,
-                            .causal_block => k <= q,
-                            .diagonal => k == q,
-                            .checkerboard => ((q + k) % 2) == 0,
-                        };
-                        if (vis) word |= (@as(u32, 1) << @intCast(bit));
+                        if (v.pattern.visible(q, k)) word |= (@as(u32, 1) << @intCast(bit));
                     }
                     writeIntElem(et, buf, q * num_words + w, @bitCast(word));
                 }
@@ -2394,6 +2390,7 @@ fn benchOneCase(
     flusher: ?*const L2Flusher,
     timing: ResolvedTimingBackend,
     cupti: ?*const cupti_timer.CuptiTimer,
+    clocks: *bench_clock.Recorder,
     bench_stream: CUstream,
     start_ev: CUevent,
     stop_ev: CUevent,
@@ -2469,6 +2466,7 @@ fn benchOneCase(
             slot.* = @as(f64, @floatFromInt(summary.span_ns)) / 1000.0;
             kernel_sum_samples[ti] = @as(f64, @floatFromInt(summary.kernel_sum_ns)) / 1000.0;
             if (summary.kernel_count > 0) kernel_count = summary.kernel_count;
+            clocks.record();
         }
         std.mem.sort(f64, &kernel_sum_samples, {}, std.sort.asc(f64));
         kernel_sum_opt = quantileSorted(&kernel_sum_samples, 0.50);
@@ -2500,6 +2498,7 @@ fn benchOneCase(
                 var elapsed_ms: f32 = 0.0;
                 if (cuda.cuEventElapsedTime(&elapsed_ms, start_ev, stop_ev) != CUDA_SUCCESS) return error.CudaEventFailed;
                 slot.* = (@as(f64, @floatCast(elapsed_ms)) * 1000.0) / denom;
+                clocks.record();
             }
         } else {
             graph_fallbacks.* += 1;
@@ -2515,6 +2514,7 @@ fn benchOneCase(
                 var elapsed_ms: f32 = 0.0;
                 if (cuda.cuEventElapsedTime(&elapsed_ms, start_ev, stop_ev) != CUDA_SUCCESS) return error.CudaEventFailed;
                 slot.* = @as(f64, @floatCast(elapsed_ms)) * 1000.0;
+                clocks.record();
             }
         }
     } else {
@@ -2530,6 +2530,7 @@ fn benchOneCase(
             var elapsed_ms: f32 = 0.0;
             if (cuda.cuEventElapsedTime(&elapsed_ms, start_ev, stop_ev) != CUDA_SUCCESS) return error.CudaEventFailed;
             slot.* = @as(f64, @floatCast(elapsed_ms)) * 1000.0;
+            clocks.record();
         }
     }
 
@@ -2559,6 +2560,7 @@ fn benchOneCase(
         .median_us = median_us,
         .p95_us = p95_us,
         .trials_us = trials_us,
+        .sm_clock = clocks.finishCase(),
         .achieved_str = achieved_str,
         .achieved_tflops = roof.achieved_tflops,
         .achieved_gbps = roof.achieved_gbps,
@@ -2735,6 +2737,8 @@ fn runBench(init: std.process.Init, args: []const []const u8) !u8 {
 
     var rows: std.ArrayList(tui_report.BenchCaseReport) = .empty;
     defer rows.deinit(gpa);
+    var clocks = try bench_clock.Recorder.init(gpa, cuda.lib, cuda.device, @intCast(total_cases * bench_timed_trials));
+    defer clocks.deinit(gpa);
 
     {
         var progress = try tui_report.BenchProgress.init(gpa, io, init.environ_map, total_cases, opts.light);
@@ -2763,6 +2767,7 @@ fn runBench(init: std.process.Init, args: []const []const u8) !u8 {
                         if (warm_l2) null else &flusher,
                         resolved_timing,
                         if (cupti_opt) |*ct| ct else null,
+                        &clocks,
                         bench_stream,
                         start_ev,
                         stop_ev,
@@ -2789,6 +2794,8 @@ fn runBench(init: std.process.Init, args: []const []const u8) !u8 {
             std.debug.print("note: skipped {d} unsupported benchmark case(s) on sm_{d}\n", .{ skipped_unsupported, dev.sm_arch });
         }
     }
+
+    opts.run_meta.sm_clock = clocks.runSummary();
 
     const baselines: []tui_report.BaselineEntry = if (opts.compare_path) |cp|
         try tui_report.loadCompareJsonl(gpa, io, cp)

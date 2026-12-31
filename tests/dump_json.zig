@@ -441,7 +441,7 @@ fn descriptor(input: kc.TensorInput) tl.HostLayoutEvaluator.TensorDescriptor {
     return .init(dims[0..input.axes.len], input.element_type);
 }
 
-pub fn resolveCaseLayouts(comptime Op: type, case: kc.KernelCase(Op.Params)) !tl.OutputLayouts(tl.HostLayoutEvaluator, Op.Params) {
+pub fn caseLayoutArgs(comptime Op: type, case: kc.KernelCase(Op.Params)) tl.OutputLayoutArgs(tl.HostLayoutEvaluator, Op.Params) {
     var args: tl.OutputLayoutArgs(tl.HostLayoutEvaluator, Op.Params) = undefined;
     const info = @typeInfo(Op.Params).@"struct";
     inline for (info.field_names, info.field_types) |name, T| {
@@ -453,7 +453,11 @@ pub fn resolveCaseLayouts(comptime Op: type, case: kc.KernelCase(Op.Params)) !tl
             else => @field(case.inputs, name),
         };
     }
-    return host.bind.resolveHostOutputLayouts(Op, .synthetic(case.min_sm_arch, 128), args);
+    return args;
+}
+
+pub fn resolveCaseLayouts(comptime Op: type, case: kc.KernelCase(Op.Params)) !tl.OutputLayouts(tl.HostLayoutEvaluator, Op.Params) {
+    return host.bind.resolveHostOutputLayouts(Op, .synthetic(case.min_sm_arch, 128), caseLayoutArgs(Op, case));
 }
 
 pub fn isReferenceOutput(name: []const u8, buffer: tl.HostLayoutEvaluator.OutputBuffer) bool {

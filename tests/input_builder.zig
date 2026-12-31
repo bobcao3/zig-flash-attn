@@ -366,3 +366,19 @@ pub fn visibilityBits(comptime num_seq: u64, comptime pattern: kc.VisibilityPatt
         .init = .{ .visibility_bits = .{ .pattern = pattern } },
     };
 }
+
+/// Builds cumulative visible token counts (`cu_visible_k` in forward, `cu_visible_q`
+/// in backward) derived from the stored visibility bitmask row orientation.
+pub fn visibleSeqlens(comptime lengths: []const u32, comptime pattern: kc.VisibilityPattern) TensorInput {
+    const counts = comptime blk: {
+        @setEvalBranchQuota(20_000);
+        var totals: [lengths.len]u32 = @splat(0);
+        for (&totals, 0..) |*total, row| {
+            for (lengths, 0..) |len, col| {
+                if (pattern.visible(row, col)) total.* += len;
+            }
+        }
+        break :blk totals;
+    };
+    return varlenSeqlens(&counts);
+}

@@ -1019,6 +1019,19 @@ fn buildTestHost(
     const run_cupti_tests = b.addRunArtifact(cupti_timer_tests);
     if (force) run_cupti_tests.has_side_effects = true;
     step.dependOn(&run_cupti_tests.step);
+
+    const bench_clock_tests = b.addTest(.{
+        .name = "bench_clock_tests",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/bench_clock.zig"),
+            .target = host_target,
+            .optimize = test_optimize,
+            .link_libc = true,
+        }),
+    });
+    const run_bench_clock_tests = b.addRunArtifact(bench_clock_tests);
+    if (force) run_bench_clock_tests.has_side_effects = true;
+    step.dependOn(&run_bench_clock_tests.step);
 }
 
 /// Mixed-architecture bundles include a separate ELF image for each target.

@@ -1321,3 +1321,131 @@ pub const inter_seq_attn_bwd = struct {
         }
     }
 };
+
+test "inter_seq_attn_fwd plan enforces workspace budget, zero-query no-op, contiguity, and alignment" {
+    const FakeBuf = struct {
+        shape: [3]i64 = .{ 0, 0, 0 },
+        strides: [3]i64 = .{ 0, 0, 0 },
+        dl: host.DLTensor = undefined,
+
+        fn init(self: *@This(), addr: usize, et: host.layout.ElementType, dims: []const u64) void {
+            var st: i64 = 1;
+            var i = dims.len;
+            while (i > 0) {
+                i -= 1;
+                self.shape[i] = @intCast(dims[i]);
+                self.strides[i] = st;
+                st *= @max(self.shape[i], 1);
+            }
+            self.dl = .{
+                .data = @ptrFromInt(addr),
+                .device = .{ .device_type = host.layout.kDLCUDA, .device_id = 0 },
+                .ndim = @intCast(dims.len),
+                .dtype = et.toDL(),
+                .shape = &self.shape,
+                .strides = &self.strides,
+                .byte_offset = 0,
+            };
+        }
+    };
+
+    const dev = dt.DeviceInfo.synthetic(120, 128);
+    const num_seq: u64 = 33;
+    const tq: u64 = 389;
+    const tk: u64 = 463;
+    const hq: u64 = 8;
+    const hkv: u64 = 2;
+    const d: u64 = 64;
+    const exact = try inter_seq_attn_fwd.Workspace.exactBytes(dev, .{
+        .num_seq = num_seq,
+        .tq = tq,
+        .tk = tk,
+        .hq = hq,
+        .hkv = hkv,
+        .d = d,
+    });
+    try std.testing.expect(exact > 0);
+
+    var q_b: FakeBuf = .{};
+    var k_b: FakeBuf = .{};
+    var v_b: FakeBuf = .{};
+    var o_b: FakeBuf = .{};
+    var lse_b: FakeBuf = .{};
+    var cuq_b: FakeBuf = .{};
+    var cuk_b: FakeBuf = .{};
+    var vis_b: FakeBuf = .{};
+    var cvk_b: FakeBuf = .{};
+    var win_b: FakeBuf = .{};
+    var ws_b: FakeBuf = .{};
+    q_b.init(0x20_0000, .bf16, &.{ tq, hq, d });
+    k_b.init(0x40_0000, .bf16, &.{ tk, hkv, d });
+    v_b.init(0x60_0000, .bf16, &.{ tk, hkv, d });
+    o_b.init(0x80_0000, .bf16, &.{ tq, hq, d });
+    lse_b.init(0xa0_0000, .f32, &.{ hq, tq });
+    cuq_b.init(0xc0_0000, .i32, &.{num_seq + 1});
+    cuk_b.init(0xc1_0000, .i32, &.{num_seq + 1});
+    vis_b.init(0xc2_0000, .i32, &.{ num_seq, 2 });
+    cvk_b.init(0xc3_0000, .i32, &.{num_seq + 1});
+    win_b.init(0xc4_0000, .i32, &.{ 2, num_seq });
+    ws_b.init(0x100_0000, .u8, &.{exact});
+
+    const params: InterSeqAttnFwdParams = .{
+        .q = .{ .dl = &q_b.dl },
+        .k = .{ .dl = &k_b.dl },
+        .v = .{ .dl = &v_b.dl },
+        .cu_seqlens_q = .{ .dl = &cuq_b.dl },
+        .cu_seqlens_k = .{ .dl = &cuk_b.dl },
+        .visibility_bits = .{ .dl = &vis_b.dl },
+        .cu_visible_k = .{ .dl = &cvk_b.dl },
+        .window_sizes = .{ .dl = &win_b.dl },
+        .softmax_scale = 0.125,
+        .window_left = -1,
+        .window_right = -1,
+        .out = .{ .dl = &o_b.dl },
+        .lse = .{ .dl = &lse_b.dl },
+        .workspace = .{ .dl = &ws_b.dl },
+    };
+
+    const ok_env: host.PlanEnv = .{ .dev = dev, .workspace = .{ .ptr = 0x100_0000, .bytes = exact } };
+    const exec = (try inter_seq_attn_fwd.plan(ok_env, params)).?;
+    try std.testing.expectEqual(@as(u32, num_seq), exec.num_seq);
+    try std.testing.expectEqual(exact, exec.ws.total_bytes);
+
+    // Budget below the unsplit metadata floor (block tables + sequence records) must fail.
+    const floor_exec = (try inter_seq_attn_fwd.plan(.{ .dev = dev, .workspace = .{ .ptr = 0x100_0000, .bytes = exact - 1 } }, params)).?;
+    try std.testing.expectEqual(@as(u32, 0), floor_exec.ws.o_accum_splits);
+    try std.testing.expect(floor_exec.ws.total_bytes > 0 and floor_exec.ws.total_bytes < exact);
+    const short_env: host.PlanEnv = .{ .dev = dev, .workspace = .{ .ptr = 0x100_0000, .bytes = floor_exec.ws.total_bytes - 1 } };
+    try std.testing.expectError(error.WorkspaceTooSmall, inter_seq_attn_fwd.plan(short_env, params));
+
+    // Non-contiguous window_sizes must be rejected at plan time.
+    var bad_win = win_b;
+    bad_win.dl.shape = &bad_win.shape;
+    bad_win.dl.strides = &bad_win.strides;
+    bad_win.strides[0] = @intCast(num_seq + 4);
+    var p_bad_win = params;
+    p_bad_win.window_sizes = .{ .dl = &bad_win.dl };
+    try std.testing.expectError(error.ExpectedContiguous, inter_seq_attn_fwd.plan(ok_env, p_bad_win));
+
+    // Misaligned TMA tensor (not 16-byte aligned on SM120) must be rejected.
+    var unaligned_q = q_b;
+    unaligned_q.dl.shape = &unaligned_q.shape;
+    unaligned_q.dl.strides = &unaligned_q.strides;
+    unaligned_q.dl.data = @ptrFromInt(0x20_0002);
+    var p_unaligned = params;
+    p_unaligned.q = .{ .dl = &unaligned_q.dl };
+    try std.testing.expectError(error.AlignmentRequired, inter_seq_attn_fwd.plan(ok_env, p_unaligned));
+
+    // Zero total queries with non-zero keys is a valid no-op plan (returns null).
+    var zq: FakeBuf = .{};
+    var zo: FakeBuf = .{};
+    var zlse: FakeBuf = .{};
+    zq.init(0x20_0000, .bf16, &.{ 0, hq, d });
+    zo.init(0x80_0000, .bf16, &.{ 0, hq, d });
+    zlse.init(0xa0_0000, .f32, &.{ hq, 0 });
+    var p_zero_q = params;
+    p_zero_q.q = .{ .dl = &zq.dl };
+    p_zero_q.out = .{ .dl = &zo.dl };
+    p_zero_q.lse = .{ .dl = &zlse.dl };
+    try std.testing.expectEqual(@as(?inter_seq_attn_fwd.Exec, null), try inter_seq_attn_fwd.plan(ok_env, p_zero_q));
+}

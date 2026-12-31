@@ -47,6 +47,15 @@ pub const VisibilityPattern = enum {
     causal_block,
     diagonal,
     checkerboard,
+
+    pub fn visible(pattern: VisibilityPattern, row: usize, col: usize) bool {
+        return switch (pattern) {
+            .all_visible => true,
+            .causal_block => col <= row,
+            .diagonal => col == row,
+            .checkerboard => (row + col) % 2 == 0,
+        };
+    }
 };
 
 pub const AdversarialPattern = enum {

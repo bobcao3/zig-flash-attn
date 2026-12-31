@@ -117,6 +117,101 @@ test "all registered ops have valid cases, tolerances, unique IDs, and filter ro
     }
 }
 
+test "inter-sequence output shapes and workspace bounds follow packed lengths on every architecture" {
+    const dump = @import("dump_json.zig");
+    inline for (.{ "inter_seq_attn_fwd", "inter_seq_attn_bwd" }) |name| {
+        const Op = @field(host.ops.attn, name);
+        for (cases.casesForOp(name)) |case| {
+            const args = dump.caseLayoutArgs(Op, case);
+            const q = case.inputs.cu_seqlens_q.init.varlen_seqlens.lengths;
+            const k = case.inputs.cu_seqlens_k.init.varlen_seqlens.lengths;
+            var tq: u64 = 0;
+            var tk: u64 = 0;
+            for (q, k) |nq, nk| {
+                tq += nq;
+                tk += nk;
+            }
+            const hq = args.q.shape[1];
+            const hkv = args.k.shape[1];
+            const d = args.q.shape[2];
+            const shape = .{ .num_seq = q.len, .tq = tq, .tk = tk, .hq = hq, .hkv = hkv, .d = d };
+            for (test_arches) |arch| {
+                const dev = DeviceInfo.synthetic(arch, 128);
+                const eval: HostEval = .{ .device = dev };
+                const out = try bind.resolveHostOutputLayouts(Op, dev, args);
+                if (Op == host.ops.attn.inter_seq_attn_fwd) {
+                    try std.testing.expectEqualSlices(u64, &.{ tq, hq, d }, out.out.dims());
+                    try std.testing.expectEqualSlices(u64, &.{ hq, tq }, out.lse.dims());
+                } else {
+                    try std.testing.expectEqualSlices(u64, &.{ tq, hq, d }, out.dq.dims());
+                    try std.testing.expectEqualSlices(u64, &.{ tk, hkv, d }, out.dk.dims());
+                    try std.testing.expectEqualSlices(u64, &.{ tk, hkv, d }, out.dv.dims());
+                }
+                const exact = try Op.Workspace.exactBytes(dev, shape);
+                // Unsupported dispatch returns zero and would trivially satisfy exact <= bound.
+                try std.testing.expect(exact != 0);
+                try std.testing.expectEqual(exact, try out.workspace.nbytes());
+                try std.testing.expect(exact <= Op.Workspace.boundBytes(&eval, shape));
+            }
+        }
+    }
+}
+
+test "inter-sequence layouts reject mismatched prefixes, mask words, zero-seq batches, and malformed windows" {
+    const tensor = HostEval.TensorDescriptor.init;
+    const dev = DeviceInfo.synthetic(120, 128);
+    inline for (.{ "prepare_inter_seq_meta", "inter_seq_attn_fwd", "inter_seq_attn_bwd" }) |name| {
+        const Op = @field(host.ops.attn, name);
+        const mask = if (Op == host.ops.attn.inter_seq_attn_bwd) "visibility_bits_t" else "visibility_bits";
+        for (cases.casesForOp(name)) |case| {
+            const valid = @import("dump_json.zig").caseLayoutArgs(Op, case);
+            const n = valid.cu_seqlens_q.shape[0] - 1;
+
+            var bad = valid;
+            bad.cu_seqlens_k = tensor(&.{n}, .i32);
+            try std.testing.expectError(error.ShapeMismatch, bind.resolveHostOutputLayouts(Op, dev, bad));
+
+            bad = valid;
+            @field(bad, mask) = tensor(&.{ n, if (n <= 32) 2 else 1 }, .i32);
+            try std.testing.expectError(error.ShapeMismatch, bind.resolveHostOutputLayouts(Op, dev, bad));
+
+            if (Op == host.ops.attn.inter_seq_attn_fwd) {
+                bad = valid;
+                bad.cu_visible_k = tensor(&.{n}, .i32);
+                try std.testing.expectError(error.ShapeMismatch, bind.resolveHostOutputLayouts(Op, dev, bad));
+            }
+            if (Op == host.ops.attn.inter_seq_attn_bwd) {
+                bad = valid;
+                bad.cu_visible_q = tensor(&.{n}, .i32);
+                try std.testing.expectError(error.ShapeMismatch, bind.resolveHostOutputLayouts(Op, dev, bad));
+            }
+            if (@hasField(Op.Params, "window_sizes")) {
+                bad = valid;
+                bad.window_sizes = tensor(&.{ 2, n, 1 }, .i32);
+                try std.testing.expectError(error.InvalidRank, bind.resolveHostOutputLayouts(Op, dev, bad));
+                bad.window_sizes = tensor(&.{ 2, n }, .f32);
+                try std.testing.expectError(error.InvalidDtype, bind.resolveHostOutputLayouts(Op, dev, bad));
+                bad.window_sizes = tensor(&.{2 * n + 1}, .i32);
+                try std.testing.expectError(error.ShapeMismatch, bind.resolveHostOutputLayouts(Op, dev, bad));
+                bad.window_sizes = tensor(&.{ 1, 2 * n }, .i32);
+                try std.testing.expectError(error.ShapeMismatch, bind.resolveHostOutputLayouts(Op, dev, bad));
+                bad.window_sizes = tensor(&.{ n, 2 }, .i32);
+                if (n != 2) try std.testing.expectError(error.ShapeMismatch, bind.resolveHostOutputLayouts(Op, dev, bad));
+
+                // Zero sequences with non-zero tokens must fail with InvalidBatch.
+                var zero_seq = valid;
+                zero_seq.cu_seqlens_q = tensor(&.{1}, .i32);
+                zero_seq.cu_seqlens_k = tensor(&.{1}, .i32);
+                @field(zero_seq, mask) = tensor(&.{ 0, 0 }, .i32);
+                if (@hasField(Op.Params, "cu_visible_k")) zero_seq.cu_visible_k = tensor(&.{1}, .i32);
+                if (@hasField(Op.Params, "cu_visible_q")) zero_seq.cu_visible_q = tensor(&.{1}, .i32);
+                zero_seq.window_sizes = null;
+                try std.testing.expectError(error.InvalidBatch, bind.resolveHostOutputLayouts(Op, dev, zero_seq));
+            }
+        }
+    }
+}
+
 test "hash_keys deterministic length-prefixed SHA-256" {
     const k1 = hash_keys.randnKey("gemm_fp8", "case_a", "a", 0);
     const k2 = hash_keys.randnKey("gemm_fp8", "case_a", "a", 0);
