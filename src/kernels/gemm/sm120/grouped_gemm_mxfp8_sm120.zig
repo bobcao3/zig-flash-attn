@@ -104,9 +104,56 @@ pub fn GroupedStore(comptime tile: Tile) type {
                     null,
                 );
             }
+
+            fn loadStage(
+                loader: Loader,
+                comptime stage_idx: u32,
+                block: u32,
+                comptime wait_empty: bool,
+                empty_phase: u32,
+            ) void {
+                if (comptime wait_empty) {
+                    mbarrier.waitPhaseBounded(
+                        &ring.empty[stage_idx],
+                        empty_phase,
+                        null,
+                        configurations.wait_limit_ns,
+                    );
+                }
+                const full = &ring.full[stage_idx];
+                _ = full.arriveExpectTx(stage_bytes);
+                const stage = loader.base + stage_idx * stage_bytes;
+                const k: i32 = @intCast(block * tile_k);
+                tma.load(2, stage, loader.map_a, .{ k, @intCast(loader.tile_row) }, full, null);
+                tma.load(
+                    3,
+                    stage + a_bytes,
+                    loader.map_b,
+                    .{ k, @intCast(loader.tile_column), @intCast(loader.expert) },
+                    full,
+                    null,
+                );
+            }
         };
 
         fn produce(loader: Loader, k_blocks: u32) void {
+            if (comptime tile.stages == 2) {
+                if (k_blocks == 0) return;
+                loader.loadStage(0, 0, false, 0);
+                if (k_blocks == 1) return;
+                loader.loadStage(1, 1, false, 0);
+                var block: u32 = 2;
+                var empty_phase: u32 = 0;
+                while (block + 2 <= k_blocks) : (block += 2) {
+                    loader.loadStage(0, block, true, empty_phase);
+                    loader.loadStage(1, block + 1, true, empty_phase);
+                    empty_phase ^= 1;
+                }
+                if (block < k_blocks) {
+                    loader.loadStage(0, block, true, empty_phase);
+                }
+                return;
+            }
             var slot: Ring.Slot = .{};
             var block: u32 = 0;
             while (block < k_blocks) : (block += 1) {
@@ -174,6 +221,145 @@ pub fn GroupedStore(comptime tile: Tile) type {
                 return scales;
             }
         };
+
+        const StageAddrs = struct {
+            a: [k_steps][*]addrspace(.shared) Chunk,
+            b: [k_steps][*]addrspace(.shared) Chunk,
+
+            inline fn init(base: u32, a_lane: u32, b_lane: u32) StageAddrs {
+                var addrs: StageAddrs = undefined;
+                inline for (0..k_steps) |s| {
+                    addrs.a[s] = @ptrFromInt(base + (a_lane ^ (s * 2)) * 16);
+                    addrs.b[s] = @ptrFromInt(base + a_bytes + (b_lane ^ (s * 2)) * 16);
+                }
+                return addrs;
+            }
+        };
+
+        const Fragments = struct {
+            a: [m_tiles]mma.A,
+            b: [n_tiles]mma.B,
+
+            inline fn load(addrs: StageAddrs, comptime stage_idx: u32, comptime s: u32) Fragments {
+                const stage_chunks = stage_idx * (stage_bytes / 16);
+                const a_ptr = addrs.a[s] + stage_chunks;
+                const b_ptr = addrs.b[s] + stage_chunks;
+                var a: [m_tiles]mma.A = undefined;
+                inline for (&a, 0..) |*fragment, i| {
+                    fragment.* = nvptx.ldmatrix(.x4, false, &a_ptr[i * 16 * 8]);
+                }
+                var b: [n_tiles]mma.B = undefined;
+                inline for (0..n_tiles / 2) |pair| {
+                    const words = nvptx.ldmatrix(.x4, false, &b_ptr[pair * 16 * 8]);
+                    b[pair * 2] = .{ words[0], words[1] };
+                    b[pair * 2 + 1] = .{ words[2], words[3] };
+                }
+                return .{ .a = a, .b = b };
+            }
+        };
+
+        inline fn mmaStep(
+            comptime s: u32,
+            frags: Fragments,
+            scales: BlockScales,
+            sums: *Accumulators,
+        ) void {
+            inline for (0..m_tiles) |i| {
+                inline for (0..n_tiles) |j| {
+                    sums[i][j] = mma.mmaBlockScaled(
+                        .{
+                            .a_byte = s,
+                            .a_thread = i % 2,
+                            .b_byte = s,
+                            .b_thread = j % 4,
+                        },
+                        frags.a[i],
+                        frags.b[j],
+                        sums[i][j],
+                        scales.a[i / 2],
+                        scales.b[j / 4],
+                    );
+                }
+            }
+        }
+
+        inline fn mmaStepWithPrefetch(
+            comptime s: u32,
+            frags: Fragments,
+            scales: BlockScales,
+            sums: *Accumulators,
+            addrs: StageAddrs,
+            comptime next_stage: u32,
+        ) Fragments {
+            comptime std.debug.assert((m_tiles + n_tiles / 2 - 1) * 3 < m_tiles * n_tiles);
+            const stage_chunks = next_stage * (stage_bytes / 16);
+            const a_ptr = addrs.a[0] + stage_chunks;
+            const b_ptr = addrs.b[0] + stage_chunks;
+            var next_frags0: Fragments = undefined;
+            inline for (0..m_tiles) |i| {
+                inline for (0..n_tiles) |j| {
+                    const ord = i * n_tiles + j;
+                    if (comptime ord % 3 == 0) {
+                        const slot = ord / 3;
+                        if (comptime slot < m_tiles) {
+                            next_frags0.a[slot] = nvptx.ldmatrix(.x4, false, &a_ptr[slot * 16 * 8]);
+                        } else if (comptime slot < m_tiles + n_tiles / 2) {
+                            const bp = slot - m_tiles;
+                            const words = nvptx.ldmatrix(.x4, false, &b_ptr[bp * 16 * 8]);
+                            next_frags0.b[bp * 2] = .{ words[0], words[1] };
+                            next_frags0.b[bp * 2 + 1] = .{ words[2], words[3] };
+                        }
+                    }
+                    sums[i][j] = mma.mmaBlockScaled(
+                        .{
+                            .a_byte = s,
+                            .a_thread = i % 2,
+                            .b_byte = s,
+                            .b_thread = j % 4,
+                        },
+                        frags.a[i],
+                        frags.b[j],
+                        sums[i][j],
+                        scales.a[i / 2],
+                        scales.b[j / 4],
+                    );
+                }
+            }
+            return next_frags0;
+        }
+
+        inline fn stepStage(
+            comptime stage_idx: u32,
+            addrs: StageAddrs,
+            frags0: Fragments,
+            scales: BlockScales,
+            sums: *Accumulators,
+            lane: u32,
+            comptime has_next: bool,
+            next_phase: u32,
+        ) Fragments {
+            @setEvalBranchQuota(100_000);
+            mmaStep(0, frags0, scales, sums);
+            const frags1 = Fragments.load(addrs, stage_idx, 1);
+            mmaStep(1, frags1, scales, sums);
+            const frags2 = Fragments.load(addrs, stage_idx, 2);
+            mmaStep(2, frags2, scales, sums);
+            const frags3 = Fragments.load(addrs, stage_idx, 3);
+            nvptx.barWarpSync(.all);
+            if (lane == 0) _ = ring.empty[stage_idx].arrive();
+            if (comptime has_next) {
+                const next_stage = stage_idx ^ 1;
+                mbarrier.waitPhaseBounded(
+                    &ring.full[next_stage],
+                    next_phase,
+                    null,
+                    configurations.wait_limit_ns,
+                );
+                return mmaStepWithPrefetch(3, frags3, scales, sums, addrs, next_stage);
+            }
+            mmaStep(3, frags3, scales, sums);
+            return undefined;
+        }
 
         inline fn multiply(
             stage: [*]addrspace(.shared) Chunk,
@@ -297,6 +483,7 @@ pub fn GroupedStore(comptime tile: Tile) type {
             warp: u32,
             lane: u32,
         ) void {
+            @setEvalBranchQuota(100_000);
             const warp_row = warp / tile.warps_n * warp_m;
             const warp_column = (warp % tile.warps_n) * warp_n;
             const a_lane = tma.swizzle128(warp_row + lane % 16, lane / 16);
@@ -307,9 +494,42 @@ pub fn GroupedStore(comptime tile: Tile) type {
             const row0 = tile_row + warp_row;
             const column0 = tile_column + warp_column;
             var sums: Accumulators = @splat(@splat(zero));
-            var slot: Ring.Slot = .{};
             var scale_ptrs: ScalePtrs = .init(p, row0, column0, lane);
+            if (comptime tile.stages == 2) {
+                if (p.k_blocks > 0) {
+                    const addrs: StageAddrs = .init(base, a_lane, b_lane);
+                    var scales = scale_ptrs.load();
+                    mbarrier.waitPhaseBounded(&ring.full[0], 0, null, configurations.wait_limit_ns);
+                    var frags0 = Fragments.load(addrs, 0, 0);
+
+                    var block: u32 = 0;
+                    var phase: u32 = 0;
+                    while (block + 2 < p.k_blocks) : (block += 2) {
+                        scale_ptrs.advance();
+                        const scales1 = scale_ptrs.load();
+                        const frags1 = stepStage(0, addrs, frags0, scales, &sums, lane, true, phase);
+
+                        const next_phase = phase ^ 1;
+                        scale_ptrs.advance();
+                        scales = scale_ptrs.load();
+                        frags0 = stepStage(1, addrs, frags1, scales1, &sums, lane, true, next_phase);
+
+                        phase = next_phase;
+                    }
+                    if (block + 2 == p.k_blocks) {
+                        scale_ptrs.advance();
+                        const scales1 = scale_ptrs.load();
+                        const frags1 = stepStage(0, addrs, frags0, scales, &sums, lane, true, phase);
+                        _ = stepStage(1, addrs, frags1, scales1, &sums, lane, false, 0);
+                    } else {
+                        _ = stepStage(0, addrs, frags0, scales, &sums, lane, false, 0);
+                    }
+                }
+                storeBf16(p, row0, column0, lane, &sums);
+                return;
+            }
             var scales = scale_ptrs.load();
+            var slot: Ring.Slot = .{};
             var block: u32 = 0;
             while (block < p.k_blocks) : (block += 1) {
                 var next_scales: BlockScales = undefined;

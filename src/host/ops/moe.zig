@@ -128,6 +128,34 @@ pub const selection = struct {
         return @min(tiles_m, @min(l2_max, @min(target, 8)));
     }
 
+    /// Chooses an expert-aligned row-band serpentine panel height for SM120 grouped store.
+    /// Padded MoE capacity `rows` includes up to `experts` alignment tiles, so `tiles_m / experts`
+    /// tracks live M-tiles per expert; aligning panels to a divisor of that band count within L2
+    /// and single-wave SM concurrency keeps each expert's `B[e]` resident across its M-tiles.
+    pub fn groupedStorePanel(
+        l2_bytes: u32,
+        sm_count: u32,
+        tiles_m: u32,
+        tiles_n: u32,
+        experts: u32,
+        b_rows_per_tile: u32,
+        k: u32,
+    ) u32 {
+        if (tiles_m <= 1 or tiles_n <= 1) return 1;
+        const budget: u64 = (@as(u64, l2_bytes) * 3) / 4;
+        const row_bytes_a: u64 = 128 * @max(@as(u64, 1), k);
+        const tile_bytes_b: u64 = @as(u64, b_rows_per_tile) * @max(@as(u64, 1), k);
+        const l2_max: u32 = if (budget > tile_bytes_b)
+            @intCast(@max(@as(u64, 1), (budget - tile_bytes_b) / row_bytes_a))
+        else
+            1;
+        const wave_max: u32 = @max(@as(u32, 1), @max(@as(u32, 1), sm_count) / tiles_n);
+        const cap: u32 = @min(tiles_m, @min(l2_max, wave_max));
+        const bands: u32 = @max(@as(u32, 1), tiles_m / @max(@as(u32, 1), experts));
+        const splits: u32 = @intCast(dt.ceilDiv(bands, cap));
+        return @max(@as(u32, 1), @min(cap, bands / splits));
+    }
+
     pub fn selectGroupedMxfp8Sm120(dev: dt.DeviceInfo, rows: u64, columns: u64, k: u64, experts: u64) !Sm120StorePlan {
         const gen = dev.smGen() orelse return error.UnsupportedArch;
         if (gen != .sm120) return error.UnsupportedArch;
@@ -151,7 +179,15 @@ pub const selection = struct {
         if (l.shared_bytes + ring_bytes > dev.max_shared_mem_optin) return error.InsufficientSharedMemory;
         const tiles_n = dt.ceilDiv(columns, l.tile_n);
         const gx = try dt.toGridDim(tiles_m * tiles_n);
-        const panel = groupedPanel(dev.l2_cache_bytes, @intCast(tiles_m), @intCast(tiles_n), @intCast(experts), l.tile_n, @intCast(k));
+        const panel = groupedStorePanel(
+            dev.l2_cache_bytes,
+            dev.sm_count,
+            @intCast(tiles_m),
+            @intCast(tiles_n),
+            @intCast(experts),
+            l.tile_n,
+            @intCast(k),
+        );
         return .{
             .kernel = kern,
             .launch = .{
@@ -1405,7 +1441,20 @@ test "sm120 grouped_gemm_mxfp8 and grouped_gemm_mxfp8_glu_quantize dispatch, rin
     try std.testing.expectEqual(@as(u32, 384), wide_moe.launch.block[0]);
     try std.testing.expectEqual(@as(u32, 161 * 10), wide_moe.launch.grid[0]);
     try std.testing.expect(wide_moe.launch.pdl);
-    try std.testing.expectEqual(@as(u32, 6), wide_moe.panel);
+    try std.testing.expectEqual(@as(u32, 5), wide_moe.panel);
+
+    const wide_moe_small = try selection.selectGroupedMxfp8Sm120(dev120, 4344, 2560, 1280, 32);
+    try std.testing.expectEqual(@as(u32, 256), wide_moe_small.tile_n);
+    try std.testing.expectEqual(@as(u32, 1), wide_moe_small.panel);
+
+    const wide_moe_mid = try selection.selectGroupedMxfp8Sm120(dev120, 40992, 2560, 1280, 32);
+    try std.testing.expectEqual(@as(u32, 10), wide_moe_mid.panel);
+
+    const wide_moe_large = try selection.selectGroupedMxfp8Sm120(dev120, 69664, 2560, 1280, 32);
+    try std.testing.expectEqual(@as(u32, 17), wide_moe_large.panel);
+
+    try std.testing.expectEqual(@as(u32, 10), selection.groupedStorePanel(dev120.l2_cache_bytes, 188, 640, 10, 32, 256, 1280));
+    try std.testing.expectEqual(@as(u32, 1), selection.groupedStorePanel(128 * 1024, 188, 161, 10, 32, 256, 1280));
 
     var a_sh = [_]i64{ 391, 128 };
     var b_sh = [_]i64{ 3, 256, 128 };
