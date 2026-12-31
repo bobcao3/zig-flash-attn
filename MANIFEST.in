@@ -1,2 +1,4 @@
 include build.zig build.zig.zon VERSION LICENSE README.md
+include tests/sol_kernels.zig
 recursive-include src *.zig
+graft zig-pkg
