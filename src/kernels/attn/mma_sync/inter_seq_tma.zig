@@ -58,6 +58,7 @@ pub fn Kernel(comptime head_dim: u32, comptime packs: bool, comptime scheduling:
     const Cursor = forward.NBlockCursor(block_n);
     const Rows64 = forward.QueryRows(packs, &tile_scheduler);
     const PairRing = Ring(slots / 2);
+    const pairs = slots / 2;
     const work_slots = layout.workSlots(head_dim);
     const WorkRing = Ring(work_slots);
 
@@ -94,17 +95,12 @@ pub fn Kernel(comptime head_dim: u32, comptime packs: bool, comptime scheduling:
             n_block_max: u32,
         };
 
-        const WarpState = struct {
-            works: WorkRing,
-            cursor: SavedCursor,
-        };
-
-        var full: [slots]Mbarrier addrspace(.shared) = undefined;
-        var empty: [slots]Mbarrier addrspace(.shared) = undefined;
+        var full: [pairs]Mbarrier addrspace(.shared) = undefined;
+        var empty: [pairs]Mbarrier addrspace(.shared) = undefined;
         var work_full: [work_slots]Mbarrier addrspace(.shared) = undefined;
         var work_empty: [work_slots]Mbarrier addrspace(.shared) = undefined;
         var published: [work_slots]Published addrspace(.shared) = undefined;
-        var warp_state: [if (layout.overlapsScores(head_dim)) 0 else consumer_warps]WarpState addrspace(.shared) = undefined;
+        var warp_cursor: [if (layout.overlapsScores(head_dim)) 0 else consumer_warps]SavedCursor addrspace(.shared) = undefined;
 
         fn slot(index: u32) *addrspace(.shared) Slot {
             const tiles: [*]addrspace(.shared) Slot = @ptrCast(@alignCast(&shared_storage));
@@ -157,10 +153,21 @@ pub fn Kernel(comptime head_dim: u32, comptime packs: bool, comptime scheduling:
             if (!clc and thread.id() == 0) forward.TileCountSemaphore.finishCta(params);
         }
 
-        fn issueSlot(index: u32, phase: u32, map: *const tma.TensorMap, head: u32, row: u32) void {
-            mbarrier.wait(.cta, &empty[index], phase ^ 1);
-            _ = full[index].arriveExpectTx(slot_bytes);
-            Rows.copyTile(slot(index), map, &full[index], head, row, 0);
+        fn issuePair(
+            ring: *PairRing,
+            map0: *const tma.TensorMap,
+            head0: u32,
+            row0: u32,
+            map1: *const tma.TensorMap,
+            head1: u32,
+            row1: u32,
+        ) void {
+            const pair = ring.*;
+            mbarrier.wait(.cta, &empty[pair.index], pair.phase ^ 1);
+            _ = full[pair.index].arriveExpectTx(2 * slot_bytes);
+            Rows.copyTile(slot(pair.index * 2), map0, &full[pair.index], head0, row0, 0);
+            Rows.copyTile(slot(pair.index * 2 + 1), map1, &full[pair.index], head1, row1, 0);
+            ring.advance();
         }
 
         fn publish(works: *WorkRing, located: ?Work) void {
@@ -191,9 +198,7 @@ pub fn Kernel(comptime head_dim: u32, comptime packs: bool, comptime scheduling:
                 const rows: Rows64 = .init(work, block_m);
                 const kv_head = scheduler.qhead_per_kvhead.divide(rows.head);
                 const q_token = rows.first_query + rows.token(0);
-                issueSlot(ring.index * 2, ring.phase, args.q, rows.head, q_token);
-                issueSlot(ring.index * 2 + 1, ring.phase, args.q, rows.head, q_token + q_half_tokens);
-                ring.advance();
+                issuePair(&ring, args.q, rows.head, q_token, args.q, rows.head, q_token + q_half_tokens);
                 var cursor: Cursor = .init(params, work, rows.token(0), rows.tokenCount());
                 if (work.num_splits > 1) {
                     const first_n_block, const n_blocks = work.splitNBlocks(block_m, block_n);
@@ -202,9 +207,7 @@ pub fn Kernel(comptime head_dim: u32, comptime packs: bool, comptime scheduling:
                 }
                 while (cursor.valid()) {
                     const first_key = cursor.firstKey();
-                    issueSlot(ring.index * 2, ring.phase, args.k, kv_head, first_key);
-                    issueSlot(ring.index * 2 + 1, ring.phase, args.v, kv_head, first_key);
-                    ring.advance();
+                    issuePair(&ring, args.k, kv_head, first_key, args.v, kv_head, first_key);
                     cursor.advance(params);
                 }
                 tiles.finishTile();
@@ -256,14 +259,13 @@ pub fn Kernel(comptime head_dim: u32, comptime packs: bool, comptime scheduling:
             }
         };
 
-        fn releaseSlot(index: u32) void {
-            if (thread.lane() == 0) _ = empty[index].arrive();
+        fn releasePair(pair_index: u32) void {
+            if (thread.lane() == 0) _ = empty[pair_index].arrive();
         }
 
         fn consume(params: Params, trace: *Trace) void {
             var position: PairRing = .{};
             var works: WorkRing = .{};
-            const warp = thread.warp();
             while (true) {
                 trace.begin(.get_next_work);
                 mbarrier.wait(.cta, &work_full[works.index], works.phase);
@@ -272,17 +274,19 @@ pub fn Kernel(comptime head_dim: u32, comptime packs: bool, comptime scheduling:
                     nvptx.barWarpSync(.all);
                     if (thread.lane() == 0) _ = work_empty[works.index].arrive();
                     works.advance();
-                } else {
-                    if (thread.lane() == 0) warp_state[warp].works = works;
-                    nvptx.barWarpSync(.all);
                 }
                 trace.end(.get_next_work);
-                if (!entry.valid) break;
+                if (!entry.valid) {
+                    if (comptime !layout.overlapsScores(head_dim)) {
+                        nvptx.barWarpSync(.all);
+                        if (thread.lane() == 0) _ = work_empty[works.index].arrive();
+                    }
+                    break;
+                }
                 trace.begin(.tile);
-                process(params, entry.work, &position, trace);
+                process(params, entry.work, works.index, &position, trace);
                 trace.end(.tile);
                 if (comptime !layout.overlapsScores(head_dim)) {
-                    works = warp_state[warp].works;
                     nvptx.barWarpSync(.all);
                     if (thread.lane() == 0) _ = work_empty[works.index].arrive();
                     works.advance();
@@ -421,8 +425,7 @@ pub fn Kernel(comptime head_dim: u32, comptime packs: bool, comptime scheduling:
                 lanes: Lanes,
                 has_rows: bool,
             ) Scored {
-                const k_index = pair.index * 2;
-                mbarrier.wait(.cta, &full[k_index], pair.phase);
+                mbarrier.wait(.cta, &full[pair.index], pair.phase);
                 const masked = cursor.needsMask();
                 var scored: Scored = .{
                     .scores = undefined,
@@ -431,8 +434,7 @@ pub fn Kernel(comptime head_dim: u32, comptime packs: bool, comptime scheduling:
                     .block_info = cursor.block_info,
                     .first_column = cursor.n_block * block_n,
                 };
-                if (scored.computes) scored.scores = qkScores(query, slot(k_index), lanes.k);
-                releaseSlot(k_index);
+                if (scored.computes) scored.scores = qkScores(query, slot(pair.index * 2), lanes.k);
                 return scored;
             }
         };
@@ -452,15 +454,17 @@ pub fn Kernel(comptime head_dim: u32, comptime packs: bool, comptime scheduling:
         }
 
         inline fn blockMax(row_max: fragments.RowPair, scores: Online.Scores) fragments.RowPair {
-            var m0 = row_max;
-            var m1 = row_max;
-            inline for (0..block_n / 16) |pair| {
+            const s0 = scores[0];
+            const s1 = scores[1];
+            var m0 = @max(fragments.RowPair{ s0[0], s0[2] }, fragments.RowPair{ s0[1], s0[3] });
+            var m1 = @max(fragments.RowPair{ s1[0], s1[2] }, fragments.RowPair{ s1[1], s1[3] });
+            inline for (1..block_n / 16) |pair| {
                 const a = scores[2 * pair];
                 const b = scores[2 * pair + 1];
                 m0 = @max(m0, @max(fragments.RowPair{ a[0], a[2] }, fragments.RowPair{ a[1], a[3] }));
                 m1 = @max(m1, @max(fragments.RowPair{ b[0], b[2] }, fragments.RowPair{ b[1], b[3] }));
             }
-            return fragments.quadAllreduce(.max, @max(m0, m1));
+            return fragments.quadAllreduce(.max, @max(row_max, @max(m0, m1)));
         }
 
         inline fn expPack(
@@ -529,7 +533,7 @@ pub fn Kernel(comptime head_dim: u32, comptime packs: bool, comptime scheduling:
             const v_index = k_index + 1;
             trace.begin(.scores);
             trace.begin(.wait_k);
-            mbarrier.wait(.cta, &full[k_index], pair.phase);
+            mbarrier.wait(.cta, &full[pair.index], pair.phase);
             trace.end(.wait_k);
             if (seesBlock(block_info, n_block, rows)) {
                 trace.begin(.qk_mma);
@@ -538,28 +542,58 @@ pub fn Kernel(comptime head_dim: u32, comptime packs: bool, comptime scheduling:
                 const first_column = n_block * block_n;
                 const row = thread.warp() * 16 + thread.lane() / 4;
                 forward.maskScores(&scores, block_info, first_column, rows, row);
-                releaseSlot(k_index);
                 trace.end(.scores);
                 trace.begin(.softmax);
-                const step = softmax.orderedStep(.in_branch, scores, params.softmax_scale_log2);
+                const step = Online.step(softmax, scores, params.softmax_scale_log2);
                 trace.end(.softmax);
                 trace.begin(.output);
-                trace.begin(.wait_v);
-                mbarrier.wait(.cta, &full[v_index], pair.phase);
-                trace.end(.wait_v);
                 trace.begin(.pv_mma);
                 accumulateOutput(output, step, slot(v_index), lanes.v);
                 trace.end(.pv_mma);
                 trace.end(.output);
             } else {
-                releaseSlot(k_index);
                 trace.end(.scores);
-                trace.begin(.wait_v);
-                mbarrier.wait(.cta, &full[v_index], pair.phase);
-                trace.end(.wait_v);
             }
-            releaseSlot(v_index);
+            releasePair(pair.index);
             position.advance();
+        }
+
+        inline fn qkScoresPrefetched(
+            query: Query,
+            k_tile: *addrspace(.shared) Slot,
+            k_addresses: XorAddresses,
+            b0: @Vector(4, u32),
+            b1: @Vector(4, u32),
+        ) Online.Scores {
+            @setEvalBranchQuota(100_000);
+            var scores: Online.Scores = @splat(@splat(0));
+            inline for (query, 0..) |fragment, k_step| {
+                inline for (0..block_n / 16) |j| {
+                    const b = if (k_step == 0 and j == 0)
+                        b0
+                    else if (k_step == 0 and j == 1)
+                        b1
+                    else
+                        nvptx.ldmatrix(
+                            .x4,
+                            false,
+                            k_addresses.chunk(k_tile, j * 16, k_step * 2),
+                        );
+                    scores[2 * j] = nvptx.mmaSync(
+                        fragments.mma_m16n8k16,
+                        fragment,
+                        @Vector(2, u32){ b[0], b[1] },
+                        scores[2 * j],
+                    );
+                    scores[2 * j + 1] = nvptx.mmaSync(
+                        fragments.mma_m16n8k16,
+                        fragment,
+                        @Vector(2, u32){ b[2], b[3] },
+                        scores[2 * j + 1],
+                    );
+                }
+            }
+            return scores;
         }
 
         fn runUnmasked(
@@ -580,73 +614,63 @@ pub fn Kernel(comptime head_dim: u32, comptime packs: bool, comptime scheduling:
             const minus_inf: fragments.RowPair = @splat(-std.math.inf(f32));
             const threshold: fragments.RowPair = @splat(-fragments.rescale_threshold);
             const half_pairs = row_chunks / 4;
+            const pre_pairs = half_pairs;
+            const tail_pairs = half_pairs + 2;
+            const is_lane0 = thread.lane() == 0;
 
-            // Prologue: score and softmax the first unmasked block; defer its PV into the loop.
+            // Prologue: score and softmax the first unmasked block; rescale prior output eagerly.
             var prev_v = position.*;
             position.advance();
             var prev_probs: Online.Probabilities = undefined;
-            var prev_scale: fragments.RowPair = undefined;
-            var prev_rescale: bool = false;
             {
-                const k0 = prev_v.index * 2;
                 trace.begin(.scores);
                 trace.begin(.wait_k);
-                mbarrier.wait(.cta, &full[k0], prev_v.phase);
+                mbarrier.wait(.cta, &full[prev_v.index], prev_v.phase);
                 trace.end(.wait_k);
                 trace.begin(.qk_mma);
-                const s0 = qkScores(query, slot(k0), lanes.k);
+                const s0 = qkScores(query, slot(prev_v.index * 2), lanes.k);
                 trace.end(.qk_mma);
-                releaseSlot(k0);
                 trace.end(.scores);
                 trace.begin(.softmax);
-                const step0 = softmax.orderedStep(.in_branch, s0, scale_log2);
+                const step0 = Online.step(softmax, s0, scale_log2);
                 trace.end(.softmax);
+                if (step0.should_rescale) {
+                    inline for (output) |*fragment| fragment.* *= step0.row_scale;
+                }
                 prev_probs = step0.probabilities;
-                prev_scale = .{ step0.row_scale[0], step0.row_scale[2] };
-                prev_rescale = step0.should_rescale;
             }
 
-            // Steady-state loop: QK_i then PV_{i-1} overlapped with Softmax_i.
+            // Steady-state loop: QK_i + PV_{i-1} overlapped with Softmax_i.
+            // Each pair shares one mbarrier for K+V, so waiting once on pair_i guarantees both
+            // K_i and V_i are resident (zero wait_v and zero release_k in the hot loop).
             var rem = count - 1;
-            while (rem > 0) : (rem -= 1) {
+            var k_b0: @Vector(4, u32) = undefined;
+            var k_b1: @Vector(4, u32) = undefined;
+            if (rem > 0) {
+                const cur0 = position.*;
+                mbarrier.wait(.cta, &full[cur0.index], cur0.phase);
+                const k1_tile = slot(cur0.index * 2);
+                k_b0 = nvptx.ldmatrix(.x4, false, lanes.k.chunk(k1_tile, 0, 0));
+                k_b1 = nvptx.ldmatrix(.x4, false, lanes.k.chunk(k1_tile, 16, 0));
+            }
+            while (rem > 0) {
                 const cur = position.*;
                 const k_index = cur.index * 2;
+                const v_index = prev_v.index * 2 + 1;
                 trace.begin(.scores);
-                trace.begin(.wait_k);
-                mbarrier.wait(.cta, &full[k_index], cur.phase);
-                trace.end(.wait_k);
                 trace.begin(.qk_mma);
-                const scores = qkScores(query, slot(k_index), lanes.k);
+                const scores = qkScoresPrefetched(query, slot(k_index), lanes.k, k_b0, k_b1);
                 trace.end(.qk_mma);
-                releaseSlot(k_index);
                 trace.end(.scores);
 
-                const v_index = prev_v.index * 2 + 1;
                 trace.begin(.output);
-                trace.begin(.wait_v);
-                mbarrier.wait(.cta, &full[v_index], prev_v.phase);
-                trace.end(.wait_v);
                 trace.begin(.pv_mma);
                 const v_tile = slot(v_index);
-                if (prev_rescale) {
-                    const row_scale: Accumulator = .{
-                        prev_scale[0], prev_scale[0], prev_scale[1], prev_scale[1],
-                    };
-                    inline for (output) |*fragment| fragment.* *= row_scale;
-                }
 
-                // k_step = 0 of PV_{i-1} interleaved with blockMax + raise of S_i.
-                accumulateKStepRange(output, prev_probs[0], v_tile, lanes.v, 0, 0, half_pairs);
+                // Overlap k_step=0 pairs 0..pre_pairs with blockMax; leave raise + VOTE.ANY
+                // HMMA-free so the HMMA pipeline drains naturally before the single hot-loop branch.
+                accumulateKStepRange(output, prev_probs[0], v_tile, lanes.v, 0, 0, pre_pairs);
                 const max = blockMax(softmax.row_max, scores);
-                accumulateKStepRange(
-                    output,
-                    prev_probs[0],
-                    v_tile,
-                    lanes.v,
-                    0,
-                    half_pairs,
-                    row_chunks / 2,
-                );
 
                 const scaled_max =
                     @select(f32, max != minus_inf, max * scale, @as(fragments.RowPair, @splat(0)));
@@ -654,144 +678,250 @@ pub fn Kernel(comptime head_dim: u32, comptime packs: bool, comptime scheduling:
                 const exponent = previous_scaled_max - scaled_max;
                 const raise_max = exponent < threshold;
                 const new_max = raise_max & (max != minus_inf);
-                const raised = nvptx.voteSync(.any, @reduce(.Or, new_max), .all);
-                const offset = @select(f32, raise_max, scaled_max, previous_scaled_max);
 
-                if (raised) {
-                    inline for (1..block_n / 16) |k_step| {
+                // Probe K_{i+1}+V_{i+1} inside the same single branch as `raised`: after full QK_i
+                // + pre_pairs of k_step=0 + blockMax (~1.0 us since empty.arrive), TMA is already
+                // ready on the steady-state fast path, eliminating the second branch inside k_step=3.
+                const more = rem > 1;
+                const next = position.next();
+                const pf_pair = if (more) next.index else cur.index;
+                const pf_phase = if (more) next.phase else cur.phase;
+                var pf_parity = mbarrier.phaseParity(pf_phase);
+                asm volatile (""
+                    : [p] "+r" (pf_parity),
+                    : [dep] "f" (max[0]),
+                );
+                const next_ready = full[pf_pair].tryWaitPhase(pf_parity, null, null);
+                const slow = nvptx.voteSync(.any, @reduce(.Or, new_max) or !next_ready, .all);
+
+                // Prefetch k_step=0 pairs pre_pairs..pre_pairs+2 before the branch so the fast
+                // path issues HMMA immediately with zero LDSM warmup stall.
+                const tail_b0 = nvptx.ldmatrix(
+                    .x4,
+                    true,
+                    lanes.v.chunk(v_tile, 0, pre_pairs * 2),
+                );
+                const tail_b1 = nvptx.ldmatrix(
+                    .x4,
+                    true,
+                    lanes.v.chunk(v_tile, 0, (pre_pairs + 1) * 2),
+                );
+
+                if (slow) {
+                    if (nvptx.voteSync(.any, @reduce(.Or, new_max), .all)) {
+                        output[2 * pre_pairs] = nvptx.mmaSync(
+                            fragments.mma_m16n8k16,
+                            prev_probs[0],
+                            @Vector(2, u32){ tail_b0[0], tail_b0[1] },
+                            output[2 * pre_pairs],
+                        );
+                        output[2 * pre_pairs + 1] = nvptx.mmaSync(
+                            fragments.mma_m16n8k16,
+                            prev_probs[0],
+                            @Vector(2, u32){ tail_b0[2], tail_b0[3] },
+                            output[2 * pre_pairs + 1],
+                        );
+                        output[2 * (pre_pairs + 1)] = nvptx.mmaSync(
+                            fragments.mma_m16n8k16,
+                            prev_probs[0],
+                            @Vector(2, u32){ tail_b1[0], tail_b1[1] },
+                            output[2 * (pre_pairs + 1)],
+                        );
+                        output[2 * (pre_pairs + 1) + 1] = nvptx.mmaSync(
+                            fragments.mma_m16n8k16,
+                            prev_probs[0],
+                            @Vector(2, u32){ tail_b1[2], tail_b1[3] },
+                            output[2 * (pre_pairs + 1) + 1],
+                        );
                         accumulateKStepRange(
                             output,
-                            prev_probs[k_step],
+                            prev_probs[0],
                             v_tile,
                             lanes.v,
-                            k_step,
                             0,
+                            pre_pairs + 2,
                             row_chunks / 2,
                         );
+                        inline for (1..block_n / 16) |k_step| {
+                            accumulateKStepRange(
+                                output,
+                                prev_probs[k_step],
+                                v_tile,
+                                lanes.v,
+                                k_step,
+                                0,
+                                row_chunks / 2,
+                            );
+                        }
+                        if (is_lane0) _ = empty[prev_v.index].arrive();
+                        const offset = @select(f32, raise_max, scaled_max, previous_scaled_max);
+                        const row_max = @select(f32, raise_max, max, softmax.row_max);
+                        const row_scale = @select(
+                            f32,
+                            raise_max,
+                            fragments.exp2(exponent),
+                            @as(fragments.RowPair, @splat(1)),
+                        );
+                        const should_rescale = nvptx.voteSync(.any, @reduce(
+                            .Or,
+                            raise_max & (softmax.row_max != minus_inf),
+                        ), .all);
+                        const decision: Online.Raise = .{
+                            .row_max = row_max,
+                            .row_scale = row_scale,
+                            .offset = offset,
+                            .should_rescale = should_rescale,
+                            .raised = true,
+                        };
+                        const exponentiated = Online.exponentialsAfter(
+                            softmax,
+                            true,
+                            decision,
+                            scores,
+                            scale_log2,
+                        );
+                        prev_probs = Online.pack(exponentiated.values);
+                        if (exponentiated.should_rescale) {
+                            inline for (output) |*fragment| fragment.* *= exponentiated.row_scale;
+                        }
+                        if (more) {
+                            mbarrier.wait(.cta, &full[pf_pair], pf_phase);
+                            const next_k_tile = slot(pf_pair * 2);
+                            k_b0 = nvptx.ldmatrix(.x4, false, lanes.k.chunk(next_k_tile, 0, 0));
+                            k_b1 = nvptx.ldmatrix(.x4, false, lanes.k.chunk(next_k_tile, 16, 0));
+                        }
+                        trace.end(.pv_mma);
+                        trace.end(.output);
+                        prev_v = cur;
+                        position.advance();
+                        rem -= 1;
+                        continue;
                     }
-                    releaseSlot(v_index);
-                    const row_max = @select(f32, raise_max, max, softmax.row_max);
-                    const row_scale = @select(
-                        f32,
-                        raise_max,
-                        fragments.exp2(exponent),
-                        @as(fragments.RowPair, @splat(1)),
-                    );
-                    const should_rescale = nvptx.voteSync(.any, @reduce(
-                        .Or,
-                        raise_max & (softmax.row_max != minus_inf),
-                    ), .all);
-                    const decision: Online.Raise = .{
-                        .row_max = row_max,
-                        .row_scale = row_scale,
-                        .offset = offset,
-                        .should_rescale = should_rescale,
-                        .raised = true,
-                    };
-                    const exponentiated = Online.exponentialsAfter(
-                        softmax,
-                        true,
-                        decision,
-                        scores,
-                        scale_log2,
-                    );
-                    prev_probs = Online.pack(exponentiated.values);
-                    prev_scale = .{ exponentiated.row_scale[0], exponentiated.row_scale[2] };
-                    prev_rescale = exponentiated.should_rescale;
-                } else {
-                    const offsets: Accumulator = .{ offset[0], offset[0], offset[1], offset[1] };
-                    var block_sum: fragments.RowPair = @splat(0);
-                    var next_probs: Online.Probabilities = undefined;
-
-                    // k_step = 1 of PV_{i-1} hides expPack for S_i[0..4].
-                    accumulateKStepRange(output, prev_probs[1], v_tile, lanes.v, 1, 0, half_pairs);
-                    next_probs[0] = expPack(scores[0], scores[1], scale4, offsets, &block_sum);
-                    accumulateKStepRange(
-                        output,
-                        prev_probs[1],
-                        v_tile,
-                        lanes.v,
-                        1,
-                        half_pairs,
-                        half_pairs + 2,
-                    );
-                    next_probs[1] = expPack(scores[2], scores[3], scale4, offsets, &block_sum);
-                    accumulateKStepRange(
-                        output,
-                        prev_probs[1],
-                        v_tile,
-                        lanes.v,
-                        1,
-                        half_pairs + 2,
-                        row_chunks / 2,
-                    );
-
-                    // k_step = 2 of PV_{i-1} hides expPack for S_i[4..8].
-                    accumulateKStepRange(output, prev_probs[2], v_tile, lanes.v, 2, 0, half_pairs);
-                    next_probs[2] = expPack(scores[4], scores[5], scale4, offsets, &block_sum);
-                    accumulateKStepRange(
-                        output,
-                        prev_probs[2],
-                        v_tile,
-                        lanes.v,
-                        2,
-                        half_pairs,
-                        half_pairs + 2,
-                    );
-                    next_probs[3] = expPack(scores[6], scores[7], scale4, offsets, &block_sum);
-                    accumulateKStepRange(
-                        output,
-                        prev_probs[2],
-                        v_tile,
-                        lanes.v,
-                        2,
-                        half_pairs + 2,
-                        row_chunks / 2,
-                    );
-
-                    // k_step = 3 of PV_{i-1}: pure HMMA/LDSM absorbs any remaining MUFU/F2FP tail.
-                    accumulateKStepRange(
-                        output,
-                        prev_probs[3],
-                        v_tile,
-                        lanes.v,
-                        3,
-                        0,
-                        row_chunks / 2,
-                    );
-
-                    releaseSlot(v_index);
-                    softmax.rest_sum += block_sum;
-                    prev_probs = next_probs;
-                    prev_rescale = false;
+                    mbarrier.wait(.cta, &full[pf_pair], pf_phase);
                 }
+
+                const offsets: Accumulator = .{
+                    previous_scaled_max[0], previous_scaled_max[0],
+                    previous_scaled_max[1], previous_scaled_max[1],
+                };
+                var rest_sum = softmax.rest_sum;
+
+                // Single straight-line fast path: zero internal branches from k_step=0 tail through
+                // loop latch, letting ptxas overlap all remaining HMMAs with expPack and K_{i+1} prefetch.
+                output[2 * pre_pairs] = nvptx.mmaSync(
+                    fragments.mma_m16n8k16,
+                    prev_probs[0],
+                    @Vector(2, u32){ tail_b0[0], tail_b0[1] },
+                    output[2 * pre_pairs],
+                );
+                output[2 * pre_pairs + 1] = nvptx.mmaSync(
+                    fragments.mma_m16n8k16,
+                    prev_probs[0],
+                    @Vector(2, u32){ tail_b0[2], tail_b0[3] },
+                    output[2 * pre_pairs + 1],
+                );
+                output[2 * (pre_pairs + 1)] = nvptx.mmaSync(
+                    fragments.mma_m16n8k16,
+                    prev_probs[0],
+                    @Vector(2, u32){ tail_b1[0], tail_b1[1] },
+                    output[2 * (pre_pairs + 1)],
+                );
+                output[2 * (pre_pairs + 1) + 1] = nvptx.mmaSync(
+                    fragments.mma_m16n8k16,
+                    prev_probs[0],
+                    @Vector(2, u32){ tail_b1[2], tail_b1[3] },
+                    output[2 * (pre_pairs + 1) + 1],
+                );
+                accumulateKStepRange(
+                    output,
+                    prev_probs[0],
+                    v_tile,
+                    lanes.v,
+                    0,
+                    pre_pairs + 2,
+                    row_chunks / 2,
+                );
+
+                // k_step = 1 hides expPack(0..2) -> overwrites dead prev_probs[0].
+                prev_probs[0] = expPack(scores[0], scores[1], scale4, offsets, &rest_sum);
+                accumulateKStepRange(output, prev_probs[1], v_tile, lanes.v, 1, 0, half_pairs);
+                const next_probs1 = expPack(scores[2], scores[3], scale4, offsets, &rest_sum);
+                accumulateKStepRange(
+                    output,
+                    prev_probs[1],
+                    v_tile,
+                    lanes.v,
+                    1,
+                    half_pairs,
+                    row_chunks / 2,
+                );
+                prev_probs[1] = next_probs1;
+
+                // k_step = 2 hides expPack(4..7).
+                accumulateKStepRange(output, prev_probs[2], v_tile, lanes.v, 2, 0, half_pairs);
+                const next_probs2 = expPack(scores[4], scores[5], scale4, offsets, &rest_sum);
+                accumulateKStepRange(
+                    output,
+                    prev_probs[2],
+                    v_tile,
+                    lanes.v,
+                    2,
+                    half_pairs,
+                    tail_pairs,
+                );
+                const next_probs3 = expPack(scores[6], scores[7], scale4, offsets, &rest_sum);
+                accumulateKStepRange(
+                    output,
+                    prev_probs[2],
+                    v_tile,
+                    lanes.v,
+                    2,
+                    tail_pairs,
+                    row_chunks / 2,
+                );
+                prev_probs[2] = next_probs2;
+
+                // k_step = 3: pair_{i+1} is already acquired; finish V_{i-1}, release prev_v, and
+                // prefetch K_{i+1} behind the final HMMAs.
+                accumulateKStepRange(output, prev_probs[3], v_tile, lanes.v, 3, 0, row_chunks / 2);
+                if (is_lane0) _ = empty[prev_v.index].arrive();
+                const next_k_tile = slot(pf_pair * 2);
+                k_b0 = nvptx.ldmatrix(.x4, false, lanes.k.chunk(next_k_tile, 0, 0));
+                k_b1 = nvptx.ldmatrix(.x4, false, lanes.k.chunk(next_k_tile, 16, 0));
+
+                softmax.rest_sum = rest_sum;
+                prev_probs[3] = next_probs3;
                 trace.end(.pv_mma);
                 trace.end(.output);
                 prev_v = cur;
                 position.advance();
+                rem -= 1;
             }
 
-            // Epilogue: finish PV for the final unmasked block.
-            const last_v = prev_v.index * 2 + 1;
+            // Epilogue: V for the final unmasked block is already resident from its pair wait.
+            const last_v_tile = slot(prev_v.index * 2 + 1);
             trace.begin(.output);
-            trace.begin(.wait_v);
-            mbarrier.wait(.cta, &full[last_v], prev_v.phase);
-            trace.end(.wait_v);
             trace.begin(.pv_mma);
-            const last_step: Online.Step = .{
-                .row_scale = .{ prev_scale[0], prev_scale[0], prev_scale[1], prev_scale[1] },
-                .should_rescale = prev_rescale,
-                .probabilities = prev_probs,
-            };
-            accumulateOutput(output, last_step, slot(last_v), lanes.v);
+            inline for (0..block_n / 16) |k_step| {
+                accumulateKStepRange(
+                    output,
+                    prev_probs[k_step],
+                    last_v_tile,
+                    lanes.v,
+                    k_step,
+                    0,
+                    row_chunks / 2,
+                );
+            }
             trace.end(.pv_mma);
-            releaseSlot(last_v);
+            if (is_lane0) _ = empty[prev_v.index].arrive();
             trace.end(.output);
         }
 
         fn process(
             params: Params,
             work: Work,
+            work_index: u32,
             position: *PairRing,
             trace: *Trace,
         ) void {
@@ -806,18 +936,14 @@ pub fn Kernel(comptime head_dim: u32, comptime packs: bool, comptime scheduling:
             const has_rows = warp * 16 < init_rows.count;
             trace.begin(.load_q);
             const q_pair = position.*;
-            const q0_index = q_pair.index * 2;
-            const q1_index = q0_index + 1;
-            mbarrier.wait(.cta, &full[q0_index], q_pair.phase);
-            mbarrier.wait(.cta, &full[q1_index], q_pair.phase);
-            const q_slot = if (warp < consumer_warps / 2) q0_index else q1_index;
+            mbarrier.wait(.cta, &full[q_pair.index], q_pair.phase);
+            const q_slot = q_pair.index * 2 + @intFromBool(warp >= consumer_warps / 2);
             const query: Query = if (has_rows and cursor.valid()) loadQuery(
                 slot(q_slot),
                 (warp % (consumer_warps / 2)) * 16,
             ) else undefined;
             nvptx.barWarpSync(.all);
-            releaseSlot(q0_index);
-            releaseSlot(q1_index);
+            releasePair(q_pair.index);
             position.advance();
             trace.end(.load_q);
             const lanes: Lanes = .init();
@@ -835,7 +961,6 @@ pub fn Kernel(comptime head_dim: u32, comptime packs: bool, comptime scheduling:
                             .init(&cursor, init_rows, query, position.*, lanes, has_rows)
                         else
                             undefined;
-                        const v_index = v_pair.index * 2 + 1;
                         if (current.computes) {
                             if (current.masked) {
                                 const row = warp * 16 + thread.lane() / 4;
@@ -848,27 +973,24 @@ pub fn Kernel(comptime head_dim: u32, comptime packs: bool, comptime scheduling:
                                 );
                             }
                             const step = Online.step(&softmax, current.scores, params.softmax_scale_log2);
-                            mbarrier.wait(.cta, &full[v_index], v_pair.phase);
-                            accumulateOutput(&output, step, slot(v_index), lanes.v);
-                        } else mbarrier.wait(.cta, &full[v_index], v_pair.phase);
-                        releaseSlot(v_index);
+                            accumulateOutput(&output, step, slot(v_pair.index * 2 + 1), lanes.v);
+                        }
+                        releasePair(v_pair.index);
                         if (!has_next) break;
                         current = upcoming;
                     }
                 }
             } else {
-                while (cursor.valid()) {
+                var done = false;
+                while (!done and cursor.valid()) {
                     const n_start = cursor.n_block;
                     const n_end = cursor.n_block_max;
                     if (!has_rows) {
                         var rem = n_end - n_start;
                         while (rem > 0) : (rem -= 1) {
                             const pair = position.*;
-                            const k_index = pair.index * 2;
-                            mbarrier.wait(.cta, &full[k_index], pair.phase);
-                            releaseSlot(k_index);
-                            mbarrier.wait(.cta, &full[k_index + 1], pair.phase);
-                            releaseSlot(k_index + 1);
+                            mbarrier.wait(.cta, &full[pair.index], pair.phase);
+                            releasePair(pair.index);
                             position.advance();
                         }
                     } else {
@@ -882,7 +1004,7 @@ pub fn Kernel(comptime head_dim: u32, comptime packs: bool, comptime scheduling:
                         while (true) {
                             while (n < mask_end) : (n += 1) {
                                 const run_rows: Rows64 = .init(
-                                    published[warp_state[warp].works.index].work,
+                                    published[work_index].work,
                                     block_m,
                                 );
                                 stepMasked(
@@ -899,20 +1021,35 @@ pub fn Kernel(comptime head_dim: u32, comptime packs: bool, comptime scheduling:
                                 );
                             }
                             if (unmasked_count == 0) break;
-                            nvptx.barWarpSync(.all);
-                            if (thread.lane() == 0) {
-                                warp_state[warp].cursor = .{
-                                    .next_run = cursor.next_run,
-                                    .search_from = cursor.search_from,
-                                    .n_block_budget = cursor.n_block_budget,
-                                    .seqlen_k = cursor.block_info.seqlen_k,
-                                    .window_size_left = cursor.block_info.window_size_left,
-                                    .window_size_right = cursor.block_info.window_size_right,
-                                    .mid_end = mid_end,
-                                    .n_block_max = n_end,
-                                };
+                            const no_more_runs = cursor.n_block_budget == 0 or blk: {
+                                const record = attn.inter_seq_table.SequenceRecord.at(
+                                    params.sequence_records,
+                                    cursor.sequence,
+                                );
+                                if (cursor.next_run < record.key_run_count) break :blk false;
+                                const search_from = if (cursor.next_run == record.key_run_count)
+                                    record.resume_from
+                                else
+                                    cursor.search_from;
+                                break :blk search_from >= params.num_sequences;
+                            };
+                            const has_more = (mid_end < n_end) or !no_more_runs;
+                            if (has_more) {
+                                nvptx.barWarpSync(.all);
+                                if (thread.lane() == 0) {
+                                    warp_cursor[warp] = .{
+                                        .next_run = cursor.next_run,
+                                        .search_from = cursor.search_from,
+                                        .n_block_budget = cursor.n_block_budget,
+                                        .seqlen_k = cursor.block_info.seqlen_k,
+                                        .window_size_left = cursor.block_info.window_size_left,
+                                        .window_size_right = cursor.block_info.window_size_right,
+                                        .mid_end = mid_end,
+                                        .n_block_max = n_end,
+                                    };
+                                }
+                                nvptx.barWarpSync(.all);
                             }
-                            nvptx.barWarpSync(.all);
                             runUnmasked(
                                 params,
                                 unmasked_count,
@@ -923,8 +1060,12 @@ pub fn Kernel(comptime head_dim: u32, comptime packs: bool, comptime scheduling:
                                 position,
                                 trace,
                             );
-                            const saved = warp_state[warp].cursor;
-                            const saved_work = published[warp_state[warp].works.index].work;
+                            if (!has_more) {
+                                done = true;
+                                break;
+                            }
+                            const saved = warp_cursor[warp];
+                            const saved_work = published[work_index].work;
                             const saved_rows: Rows64 = .init(saved_work, block_m);
                             cursor = .{
                                 .sequence = saved_work.tile.batch,
@@ -948,13 +1089,14 @@ pub fn Kernel(comptime head_dim: u32, comptime packs: bool, comptime scheduling:
                             mask_end = saved.n_block_max;
                             unmasked_count = 0;
                         }
+                        if (done) break;
                     }
                     cursor.n_block = cursor.n_block_max - 1;
                     cursor.advance(params);
                 }
             }
             const out_work = if (comptime !layout.overlapsScores(head_dim))
-                published[warp_state[warp].works.index].work
+                published[work_index].work
             else
                 work;
             const out_rows: Rows64 = if (comptime !layout.overlapsScores(head_dim))
