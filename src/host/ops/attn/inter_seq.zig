@@ -495,6 +495,7 @@ pub const inter_seq_attn_fwd = struct {
             wl,
             wr,
             choice.packing,
+            info.pdl != 0,
             ctx,
         );
 

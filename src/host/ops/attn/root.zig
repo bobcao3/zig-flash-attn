@@ -454,14 +454,15 @@ pub fn launchInterSeqBlockTable(
     wl: i32,
     wr: i32,
     packing: u32,
+    pdl: bool,
     ctx: host.Context,
 ) !void {
-    const record_ctas: u32 = if (seq_records_ptr != 0) dt.ceilDiv(num_seq, 256) else 0;
+    const record_ctas: u32 = if (seq_records_ptr != 0 and num_seq > 32) dt.ceilDiv(num_seq, 256) else 0;
 
     try submit(ctx, table_mod_idx, .inter_seq_block_table, .{
         .grid = .{ 1 + record_ctas, 1, 1 },
         .block = .{ 256, 1, 1 },
-        .pdl = false,
+        .pdl = pdl,
     }, .{
         .cu_seqlens_q = cu_q_ptr,
         .cu_seqlens_k = cu_k_ptr,

@@ -128,6 +128,7 @@ pub fn Kernel(comptime head_dim: u32, comptime packs: bool, comptime scheduling:
             }
             nvptx.barWarpSync(.all);
             nvptx.griddepcontrol(.wait);
+            nvptx.griddepcontrol(.launch_dependents);
             if (thread.warp() == producer_warp) {
                 const ctas = if (clc) params.num_sm else nvptx.nctaid(0);
                 const scheduler: TileScheduler = .initForCtas(params, packs, block_m, false, ctas);
@@ -141,7 +142,7 @@ pub fn Kernel(comptime head_dim: u32, comptime packs: bool, comptime scheduling:
                         .{layout.producer_registers},
                     ));
                 if (thread.warp() == producer_warp and thread.lane() == 0) produce(params, args);
-                nvptx.barWarpSync(.all);
+                if (!clc) nvptx.barWarpSync(.all);
             } else {
                 asm volatile (std.fmt.comptimePrint(
                         "setmaxnreg.inc.sync.aligned.u32 {d};",
@@ -149,8 +150,10 @@ pub fn Kernel(comptime head_dim: u32, comptime packs: bool, comptime scheduling:
                     ));
                 consume(params, &trace);
             }
-            nvptx.barrierSyncAligned(.work_group, null);
-            if (!clc and thread.id() == 0) forward.TileCountSemaphore.finishCta(params);
+            if (!clc) {
+                nvptx.barrierSyncAligned(.work_group, null);
+                if (thread.id() == 0) forward.TileCountSemaphore.finishCta(params);
+            }
         }
 
         fn issuePair(

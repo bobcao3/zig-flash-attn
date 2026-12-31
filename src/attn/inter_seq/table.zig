@@ -123,14 +123,8 @@ pub const SequenceRecord = extern struct {
         const cu_seqlens_q = sequences.cu_seqlens_q;
         const cu_seqlens_k = sequences.cu_seqlens_k;
         const first_query: u32 = @intCast(cu_seqlens_q[sequence]);
-        var record: SequenceRecord = .{
-            .first_query = first_query,
-            .rows = @as(u32, @intCast(cu_seqlens_q[sequence + 1])) - first_query,
-            .window = sequenceWindow(windows.sizes, sequences.count, sequence, windows.scalar),
-            .key_run_count = 0,
-            .resume_from = sequences.count,
-            .key_runs = @splat(.{ .first_key = 0, .keys = 0, .banded = false }),
-        };
+        const rows: u32 = @as(u32, @intCast(cu_seqlens_q[sequence + 1])) - first_query;
+        const window = sequenceWindow(windows.sizes, sequences.count, sequence, windows.scalar);
         const runs: SequenceRuns = .init(
             sequences.visibility_bits,
             windows.sizes,
@@ -140,22 +134,69 @@ pub const SequenceRecord = extern struct {
             sequences.count,
             sequence,
         );
+        var key_run_count: u32 = 0;
+        var resume_from: u32 = sequences.count;
+        var key_runs: [max_key_runs]KeyRun = @splat(.{ .first_key = 0, .keys = 0, .banded = false });
         var from: u32 = 0;
-        while (runs.next(from)) |run| : (from = run.end) {
-            if (record.key_run_count == max_key_runs) {
-                record.resume_from = run.first;
-                break;
+        var active = true;
+        inline for (0..max_key_runs) |i| {
+            if (active) {
+                if (runs.next(from)) |run| {
+                    const first_key: u32 = @intCast(cu_seqlens_k[run.first]);
+                    const end_key: u32 = @intCast(cu_seqlens_k[run.end]);
+                    key_runs[i] = .{
+                        .first_key = first_key,
+                        .keys = @intCast(end_key - first_key),
+                        .banded = run.banded,
+                    };
+                    key_run_count = i + 1;
+                    from = run.end;
+                } else {
+                    active = false;
+                }
             }
-            const first_key: u32 = @intCast(cu_seqlens_k[run.first]);
-            const end_key: u32 = @intCast(cu_seqlens_k[run.end]);
-            record.key_runs[record.key_run_count] = .{
-                .first_key = first_key,
-                .keys = @intCast(end_key - first_key),
-                .banded = run.banded,
-            };
-            record.key_run_count += 1;
         }
-        return record;
+        if (active) {
+            if (runs.next(from)) |run| {
+                resume_from = run.first;
+            }
+        }
+        return .{
+            .first_query = first_query,
+            .rows = rows,
+            .window = window,
+            .key_run_count = key_run_count,
+            .resume_from = resume_from,
+            .key_runs = key_runs,
+        };
+    }
+
+    fn store(record: SequenceRecord, target: *addrspace(.global) SequenceRecord) void {
+        comptime {
+            std.debug.assert(@sizeOf(SequenceRecord) == 64);
+            std.debug.assert(@offsetOf(SequenceRecord, "first_query") == 0);
+            std.debug.assert(@offsetOf(SequenceRecord, "rows") == 4);
+            std.debug.assert(@offsetOf(SequenceRecord, "window") == 8);
+            std.debug.assert(@offsetOf(SequenceRecord, "key_run_count") == 16);
+            std.debug.assert(@offsetOf(SequenceRecord, "resume_from") == 20);
+            std.debug.assert(@offsetOf(SequenceRecord, "key_runs") == 24);
+            std.debug.assert(max_key_runs == 5);
+        }
+        const r0: u64 = @backingInt(record.key_runs[0]);
+        const r1: u64 = @backingInt(record.key_runs[1]);
+        const r2: u64 = @backingInt(record.key_runs[2]);
+        const r3: u64 = @backingInt(record.key_runs[3]);
+        const r4: u64 = @backingInt(record.key_runs[4]);
+        const chunks: [4]@Vector(4, u32) = .{
+            .{ record.first_query, record.rows, @bitCast(record.window.left), @bitCast(record.window.right) },
+            .{ record.key_run_count, record.resume_from, @truncate(r0), @truncate(r0 >> 32) },
+            .{ @truncate(r1), @truncate(r1 >> 32), @truncate(r2), @truncate(r2 >> 32) },
+            .{ @truncate(r3), @truncate(r3 >> 32), @truncate(r4), @truncate(r4 >> 32) },
+        };
+        const targets: *addrspace(.global) [4]@Vector(4, u32) = @ptrCast(@alignCast(target));
+        inline for (targets, chunks) |*slot, chunk| {
+            nvptx.cache.store(.{ .operator = .write_back }, slot, chunk);
+        }
     }
 };
 
@@ -321,301 +362,436 @@ const Sequences = struct {
 
 const table_threads = 256;
 
-const TableBuilder = struct {
-    const threads = table_threads;
-    const warps = threads / nvptx.warp_size;
-    const classes_per_thread = (order_classes + threads - 1) / threads;
-    const tables = BlockTable.block_rows.len;
+fn TableBuilder(comptime tables: usize) type {
+    return struct {
+        const threads = table_threads;
+        const warps = threads / nvptx.warp_size;
+        const classes_per_thread = (order_classes + threads - 1) / threads;
 
-    const SortedSequence = struct {
-        sequence: u32,
-        rows: u32,
-        keys: u32,
-        class: u32,
-        first_query: u32 = 0,
+        const SortedSequence = struct {
+            sequence: u32,
+            rows: u32,
+            keys: u32,
+            class: u32,
+            first_query: u32 = 0,
 
-        const absent: SortedSequence = .{
-            .sequence = 0,
-            .rows = 0,
-            .keys = 0,
-            .class = order_classes,
+            const absent: SortedSequence = .{
+                .sequence = 0,
+                .rows = 0,
+                .keys = 0,
+                .class = order_classes,
+            };
+
+            fn load(sequences: Sequences, sequence: u32, comptime summarize: bool) SortedSequence {
+                if (sequence >= sequences.count) return .absent;
+                const cu_seqlens_q = sequences.cu_seqlens_q;
+                const cu_visible_k = sequences.cu_visible_k;
+                const rows: u32 = @intCast(cu_seqlens_q[sequence + 1] - cu_seqlens_q[sequence]);
+                const keys: u32 = @intCast(cu_visible_k[sequence + 1] - cu_visible_k[sequence]);
+                const group: BlockTable.SortGroup = group: {
+                    const block_rows = BlockTable.block_rows;
+                    if (!sequences.sorts_by_group) break :group .m128;
+                    if (rows <= BlockTable.short_max_rows) break :group .short;
+                    if (rows <= block_rows[0]) break :group .m64;
+                    const last_block_rows = rows % block_rows[1];
+                    const fills = last_block_rows == 0 or last_block_rows > block_rows[0];
+                    break :group if (fills or rows >= BlockTable.m64_max_rows) .m128 else .m64;
+                };
+                const last_group_class = (@backingInt(group) + 1) * length_classes - 1;
+                var sorted: SortedSequence = .{
+                    .sequence = sequence,
+                    .rows = rows,
+                    .keys = keys,
+                    .class = last_group_class - prepare_scheduler.lengthClass(keys),
+                };
+                if (summarize) sorted.first_query = @intCast(cu_seqlens_q[sequence]);
+                return sorted;
+            }
         };
 
-        fn load(sequences: Sequences, sequence: u32, comptime summarize: bool) SortedSequence {
-            if (sequence >= sequences.count) return .absent;
-            const cu_seqlens_q = sequences.cu_seqlens_q;
-            const cu_visible_k = sequences.cu_visible_k;
-            const rows: u32 = @intCast(cu_seqlens_q[sequence + 1] - cu_seqlens_q[sequence]);
-            const keys: u32 = @intCast(cu_visible_k[sequence + 1] - cu_visible_k[sequence]);
-            const group: BlockTable.SortGroup = group: {
-                const block_rows = BlockTable.block_rows;
-                if (!sequences.sorts_by_group) break :group .m128;
-                if (rows <= BlockTable.short_max_rows) break :group .short;
-                if (rows <= block_rows[0]) break :group .m64;
-                const last_block_rows = rows % block_rows[1];
-                const fills = last_block_rows == 0 or last_block_rows > block_rows[0];
-                break :group if (fills or rows >= BlockTable.m64_max_rows) .m128 else .m64;
-            };
-            const last_group_class = (@backingInt(group) + 1) * length_classes - 1;
-            var sorted: SortedSequence = .{
-                .sequence = sequence,
-                .rows = rows,
-                .keys = keys,
-                .class = last_group_class - prepare_scheduler.lengthClass(keys),
-            };
-            if (summarize) sorted.first_query = @intCast(cu_seqlens_q[sequence]);
-            return sorted;
+        const SortedSequences = struct {
+            sequence: [threads]u32,
+            rows: [threads]u32,
+            keys: [threads]u32,
+            first_query: [threads]u32,
+            first_blocks: [tables][threads]u32,
+            work_before: [tables][threads]u64,
+
+            fn put(
+                sorted: *addrspace(.shared) SortedSequences,
+                index: u32,
+                sequence: SortedSequence,
+            ) void {
+                sorted.sequence[index] = sequence.sequence;
+                sorted.rows[index] = sequence.rows;
+                sorted.keys[index] = sequence.keys;
+                sorted.first_query[index] = sequence.first_query;
+            }
+        };
+
+        const Shared = struct {
+            class_ends: [order_classes]u32,
+            warp_classes: [warps][order_classes]u16 align(4),
+            warp_totals: [2 * tables][warps]u32,
+            fast_spans: [tables]BlockSpan,
+            sorted: SortedSequences,
+        };
+
+        fn sequenceAt(sequences: Sequences, own: SortedSequence, first: u32) SortedSequence {
+            if (first == 0) return own;
+            return .load(sequences, first + thread.id(), false);
         }
-    };
 
-    const SortedSequences = struct {
-        sequence: [threads]u32,
-        rows: [threads]u32,
-        keys: [threads]u32,
-        first_query: [threads]u32,
-        first_blocks: [tables][threads]u32,
-        work_before: [tables][threads]u64,
-
-        fn put(
-            sorted: *addrspace(.shared) SortedSequences,
-            index: u32,
-            sequence: SortedSequence,
+        fn clearSplitCounters(
+            split_counters: [*]allowzero addrspace(.global) u32,
+            split_counter_count: u32,
+            lane_id: u32,
+            stride: u32,
         ) void {
-            sorted.sequence[index] = sequence.sequence;
-            sorted.rows[index] = sequence.rows;
-            sorted.keys[index] = sequence.keys;
-            sorted.first_query[index] = sequence.first_query;
-        }
-    };
-
-    const Shared = struct {
-        class_ends: [order_classes]u32,
-        warp_classes: [warps][order_classes]u16 align(4),
-        warp_totals: [2 * tables][warps]u32,
-        sorted: SortedSequences,
-    };
-
-    fn sequenceAt(sequences: Sequences, own: SortedSequence, first: u32) SortedSequence {
-        if (first == 0) return own;
-        return .load(sequences, first + thread.id(), false);
-    }
-
-    fn countClasses(
-        shared: *addrspace(.shared) Shared,
-        sequences: Sequences,
-        own: SortedSequence,
-    ) void {
-        var class = thread.id();
-        while (class < order_classes) : (class += threads) shared.class_ends[class] = 0;
-        const words: *addrspace(.shared) [warps * order_classes / 2]u32 =
-            @ptrCast(&shared.warp_classes);
-        var word = thread.id();
-        while (word < words.len) : (word += threads) words[word] = 0;
-        nvptx.barrierSyncAligned(.work_group, null);
-        var first: u32 = 0;
-        while (first < sequences.count) : (first += threads) {
-            const sequence = sequenceAt(sequences, own, first);
-            if (sequence.class < order_classes) {
-                _ = nvptx.atom(.cta, .monotonic, .add, &shared.class_ends[sequence.class], 1);
-            }
-        }
-        nvptx.barrierSyncAligned(.work_group, null);
-        const first_class = thread.id() * classes_per_thread;
-        var counts: [classes_per_thread]u32 = @splat(0);
-        var thread_count: u32 = 0;
-        inline for (&counts, 0..) |*count, offset| {
-            if (first_class + offset < order_classes) {
-                count.* = shared.class_ends[first_class + offset];
-            }
-            thread_count += count.*;
-        }
-        const sums = ctaSums(threads, 1, .{thread_count}, shared.warp_totals[0..1]);
-        var start = sums.inclusive[0] - thread_count;
-        inline for (counts, 0..) |count, offset| {
-            if (first_class + offset < order_classes) {
-                shared.class_ends[first_class + offset] = start;
-            }
-            start += count;
-        }
-        nvptx.barrierSyncAligned(.work_group, null);
-    }
-
-    fn orderSequences(
-        shared: *addrspace(.shared) Shared,
-        sequences: Sequences,
-        own: SortedSequence,
-        order: [*]addrspace(.global) u32,
-    ) void {
-        const warp = thread.warp();
-        var first: u32 = 0;
-        while (first < sequences.count) : (first += threads) {
-            const sequence = first + thread.id();
-            const present = sequence < sequences.count;
-            const class = sequenceAt(sequences, own, first).class;
-            const peers = nvptx.matchAnySync(u32, class, .all);
-            const earlier_peers: u32 = @popCount(peers & nvptx.lanemaskLt());
-            const leads = present and earlier_peers == 0;
-            if (leads) shared.warp_classes[warp][class] = @popCount(peers);
-            nvptx.barrierSyncAligned(.work_group, null);
-            var position: u32 = 0;
-            var closes = false;
-            if (present) {
-                var before: u32 = 0;
-                var after: u32 = 0;
-                for (&shared.warp_classes, 0..) |*counts, other| {
-                    if (other < warp) before += counts[class];
-                    if (other > warp) after += counts[class];
+            if (split_counter_count == 0) return;
+            const addr = @intFromPtr(split_counters);
+            if ((addr & 15) == 0) {
+                const vec_count = split_counter_count / 4;
+                const vecs: [*]addrspace(.global) @Vector(4, u32) = @ptrFromInt(addr);
+                const zero: @Vector(4, u32) = @splat(0);
+                var i = lane_id;
+                while (i < vec_count) : (i += stride) {
+                    nvptx.cache.store(.{ .operator = .write_back }, &vecs[i], zero);
                 }
-                position = shared.class_ends[class] + before + earlier_peers;
-                if (sequences.count <= threads) {
-                    shared.sorted.put(position, own);
-                } else order[position] = sequence;
-                closes = after == 0 and peers & nvptx.lanemaskGt() == 0;
-            }
-            nvptx.barrierSyncAligned(.work_group, null);
-            if (closes) shared.class_ends[class] = position + 1;
-            if (leads) shared.warp_classes[warp][class] = 0;
-            nvptx.barrierSyncAligned(.work_group, null);
-        }
-    }
-
-    fn placeBlocks(
-        shared: *addrspace(.shared) Shared,
-        sequences: Sequences,
-        order: [*]addrspace(.global) const u32,
-        workspace: u64,
-        capacity: u32,
-        comptime block_rows: []const u32,
-        comptime summarize: bool,
-    ) void {
-        const sorted = &shared.sorted;
-        const single = sequences.count <= threads;
-        var carried_blocks: [block_rows.len]u32 = @splat(0);
-        var carried_work: [block_rows.len]u64 = @splat(0);
-        var first: u32 = 0;
-        while (first < sequences.count) : (first += threads) {
-            const position = first + thread.id();
-            var placed: SortedSequence = .absent;
-            if (position < sequences.count) {
-                placed = if (single) .{
-                    .sequence = sorted.sequence[position],
-                    .rows = sorted.rows[position],
-                    .keys = sorted.keys[position],
-                    .class = 0,
-                    .first_query = sorted.first_query[position],
-                } else .load(sequences, order[position], summarize);
-            }
-            const tables_used = block_rows.len;
-            var values: [tables_used * @as(u32, if (summarize) 2 else 1)]u32 = undefined;
-            inline for (block_rows, 0..) |block_m, table| {
-                const blocks = (placed.rows * sequences.packing + block_m - 1) / block_m;
-                values[table] = blocks;
-                if (summarize) {
-                    const work = blocks *| BlockTable.blockWork(block_m, placed.keys);
-                    values[tables_used + table] = work;
+                const tail = vec_count * 4 + lane_id;
+                if (tail < split_counter_count) split_counters[tail] = 0;
+            } else {
+                var counter = lane_id;
+                while (counter < split_counter_count) : (counter += stride) {
+                    split_counters[counter] = 0;
                 }
             }
-            const totals = shared.warp_totals[0..values.len];
-            const sums = ctaSums(threads, values.len, values, totals);
-            if (!single) sorted.put(thread.id(), placed);
-            inline for (0..tables_used) |table| {
-                const block_sum = sums.inclusive[table] - values[table];
-                sorted.first_blocks[table][thread.id()] = carried_blocks[table] + block_sum;
-                if (summarize) {
-                    const work = tables_used + table;
-                    const work_sum = sums.inclusive[work] - values[work];
-                    sorted.work_before[table][thread.id()] = carried_work[table] + work_sum;
-                    carried_work[table] += sums.total[work];
-                }
-            }
-            nvptx.barrierSyncAligned(.work_group, null);
-            var spans: [tables_used]BlockSpan = undefined;
-            inline for (&spans, &carried_blocks, 0..) |*span, *carried, table| {
-                const end = carried.* + sums.total[table];
-                span.* = .{ .first = carried.*, .end = @min(end, capacity) };
-                carried.* = end;
-            }
-            const count = @min(threads, sequences.count - first);
-            fill(sorted, count, workspace, capacity, block_rows, summarize, spans);
-            nvptx.barrierSyncAligned(.work_group, null);
         }
-        inline for (block_rows, 0..) |block_m, table| {
-            if (thread.id() == table) {
-                BlockTable.at(Workspace.table(workspace, capacity, block_m)).* = .{
-                    .blocks = @min(carried_blocks[table], capacity),
-                    .tile_count_semaphore = 0,
-                };
-            }
-        }
-    }
 
-    const BlockSpan = struct { first: u32, end: u32 };
+        fn buildWarpLocal(
+            shared: *addrspace(.shared) Shared,
+            sequences: Sequences,
+            windows: Windows,
+            sequence_records: [*]allowzero align(16) addrspace(.global) u8,
+            split_counters: [*]allowzero addrspace(.global) u32,
+            split_counter_count: u32,
+            workspace: u64,
+            capacity: u32,
+            comptime block_rows: []const u32,
+            comptime summarize: bool,
+        ) void {
+            const warp = thread.warp();
+            const lane = thread.lane();
+            const count = sequences.count;
 
-    fn fill(
-        sorted: *addrspace(.shared) const SortedSequences,
-        count: u32,
-        workspace: u64,
-        capacity: u32,
-        comptime block_rows: []const u32,
-        comptime summarize: bool,
-        spans: [block_rows.len]BlockSpan,
-    ) void {
-        var total: u32 = 0;
-        for (spans) |span| total += span.end -| span.first;
-        var flat_block = thread.id();
-        while (flat_block < total) : (flat_block += threads) {
-            var rest = flat_block;
-            inline for (block_rows, spans, 0..) |block_m, span, table| {
-                const blocks = span.end -| span.first;
-                if (rest < blocks) {
-                    const block = span.first + rest;
-                    const address = Workspace.table(workspace, capacity, block_m);
-                    const first_blocks = &sorted.first_blocks[table];
-                    var low: u32 = 0;
-                    var high = count;
-                    while (low < high) {
-                        const middle = (low + high) / 2;
-                        if (first_blocks[middle] <= block) low = middle + 1 else high = middle;
+            if (warp == 0) {
+                const idx = comptime nvptx.ShuffleClamp.fromWidth(.idx, 32);
+                const own: SortedSequence = .load(sequences, lane, summarize);
+                var rank: u32 = 0;
+                var j: u32 = 0;
+                while (j < count) : (j += 1) {
+                    const other_class = nvptx.shflSync(.idx, u32, own.class, j, idx, .all);
+                    if (other_class < own.class or (other_class == own.class and j < lane)) {
+                        rank += 1;
                     }
-                    const index = low - 1;
-                    const first_block = first_blocks[index];
-                    storeWords(BlockTable.Entry, &BlockTable.entries(address)[block], .{
-                        .sequence = sorted.sequence[index],
-                        .first_block = first_block,
-                    });
+                }
+                var mask: u32 = nvptx.voteBallotSync(lane < count, .all);
+                inline for (0..5) |bit| {
+                    const has_bit = nvptx.voteBallotSync(((rank >> bit) & 1) != 0, .all);
+                    mask &= if (((lane >> bit) & 1) != 0) has_bit else ~has_bit;
+                }
+                const src_lane: u32 = if (lane < count) @as(u32, @ctz(mask)) else lane;
+                const seq = nvptx.shflSync(.idx, u32, own.sequence, src_lane, idx, .all);
+                const rows = nvptx.shflSync(.idx, u32, own.rows, src_lane, idx, .all);
+                const keys = nvptx.shflSync(.idx, u32, own.keys, src_lane, idx, .all);
+                const first_query = if (summarize)
+                    nvptx.shflSync(.idx, u32, own.first_query, src_lane, idx, .all)
+                else
+                    0;
+
+                const tables_used = block_rows.len;
+                var values: [tables_used * @as(u32, if (summarize) 2 else 1)]u32 = undefined;
+                inline for (block_rows, 0..) |block_m, table| {
+                    const blocks = (rows * sequences.packing + block_m - 1) / block_m;
+                    values[table] = blocks;
                     if (summarize) {
-                        const block_work = BlockTable.blockWork(block_m, sorted.keys[index]);
-                        const summaries = BlockTable.summaries(address, capacity);
-                        storeWords(BlockTable.Summary, &summaries[block], .{
-                            .work_before = sorted.work_before[table][index] +
-                                @as(u64, block - first_block) * block_work,
-                            .first_query = sorted.first_query[index],
-                            .rows = sorted.rows[index],
-                            .block_work = block_work,
-                        });
+                        values[tables_used + table] = blocks *| BlockTable.blockWork(block_m, keys);
                     }
-                    break;
                 }
-                rest -= blocks;
+                const inclusive = warpInclusiveSums(values.len, values);
+                if (lane < count) {
+                    shared.sorted.sequence[lane] = seq;
+                    if (summarize) {
+                        shared.sorted.rows[lane] = rows;
+                        shared.sorted.keys[lane] = keys;
+                        shared.sorted.first_query[lane] = first_query;
+                    }
+                    inline for (0..tables_used) |table| {
+                        shared.sorted.first_blocks[table][lane] = inclusive[table] - values[table];
+                        if (summarize) {
+                            const work = tables_used + table;
+                            shared.sorted.work_before[table][lane] =
+                                @as(u64, inclusive[work] - values[work]);
+                        }
+                    }
+                }
+                if (lane == nvptx.warp_size - 1) {
+                    inline for (block_rows, 0..) |block_m, table| {
+                        const total_blocks = @min(inclusive[table], capacity);
+                        shared.fast_spans[table] = .{ .first = 0, .end = total_blocks };
+                        BlockTable.at(Workspace.table(workspace, capacity, block_m)).* = .{
+                            .blocks = total_blocks,
+                            .tile_count_semaphore = 0,
+                        };
+                    }
+                }
+            } else if (warp == 1) {
+                if (@intFromPtr(sequence_records) != 0 and lane < count) {
+                    const targets: [*]addrspace(.global) SequenceRecord =
+                        @ptrCast(@alignCast(sequence_records));
+                    const record: SequenceRecord = .init(sequences, windows, lane);
+                    record.store(&targets[lane]);
+                }
+            } else {
+                clearSplitCounters(
+                    split_counters,
+                    split_counter_count,
+                    thread.id() - 2 * nvptx.warp_size,
+                    threads - 2 * nvptx.warp_size,
+                );
+            }
+
+            nvptx.barrierSyncAligned(.work_group, null);
+            if (count > 0) {
+                const spans = shared.fast_spans;
+                fill(&shared.sorted, count, workspace, capacity, block_rows, summarize, spans);
             }
         }
-    }
 
-    fn storeWords(comptime T: type, target: *addrspace(.global) T, value: T) void {
-        const Words = @Vector(if (@sizeOf(T) % 16 == 0) 4 else 2, u32);
-        comptime std.debug.assert(@sizeOf(T) % @sizeOf(Words) == 0);
-        const count = @sizeOf(T) / @sizeOf(Words);
-        const words: *const [count]Words = @ptrCast(@alignCast(&value));
-        const targets: *addrspace(.global) [count]Words = @ptrCast(@alignCast(target));
-        inline for (targets, words) |*slot, word| {
-            nvptx.cache.store(.{ .operator = .write_back }, slot, word);
+        fn countClasses(
+            shared: *addrspace(.shared) Shared,
+            sequences: Sequences,
+            own: SortedSequence,
+        ) void {
+            var class = thread.id();
+            while (class < order_classes) : (class += threads) shared.class_ends[class] = 0;
+            const words: *addrspace(.shared) [warps * order_classes / 2]u32 =
+                @ptrCast(&shared.warp_classes);
+            var word = thread.id();
+            while (word < words.len) : (word += threads) words[word] = 0;
+            nvptx.barrierSyncAligned(.work_group, null);
+            var first: u32 = 0;
+            while (first < sequences.count) : (first += threads) {
+                const sequence = sequenceAt(sequences, own, first);
+                if (sequence.class < order_classes) {
+                    _ = nvptx.atom(.cta, .monotonic, .add, &shared.class_ends[sequence.class], 1);
+                }
+            }
+            nvptx.barrierSyncAligned(.work_group, null);
+            const first_class = thread.id() * classes_per_thread;
+            var counts: [classes_per_thread]u32 = @splat(0);
+            var thread_count: u32 = 0;
+            inline for (&counts, 0..) |*count, offset| {
+                if (first_class + offset < order_classes) {
+                    count.* = shared.class_ends[first_class + offset];
+                }
+                thread_count += count.*;
+            }
+            const sums = ctaSums(threads, 1, .{thread_count}, shared.warp_totals[0..1]);
+            var start = sums.inclusive[0] - thread_count;
+            inline for (counts, 0..) |count, offset| {
+                if (first_class + offset < order_classes) {
+                    shared.class_ends[first_class + offset] = start;
+                }
+                start += count;
+            }
+            nvptx.barrierSyncAligned(.work_group, null);
         }
-    }
-};
+
+        fn orderSequences(
+            shared: *addrspace(.shared) Shared,
+            sequences: Sequences,
+            own: SortedSequence,
+            order: [*]addrspace(.global) u32,
+        ) void {
+            const warp = thread.warp();
+            var first: u32 = 0;
+            while (first < sequences.count) : (first += threads) {
+                const sequence = first + thread.id();
+                const present = sequence < sequences.count;
+                const class = sequenceAt(sequences, own, first).class;
+                const peers = nvptx.matchAnySync(u32, class, .all);
+                const earlier_peers: u32 = @popCount(peers & nvptx.lanemaskLt());
+                const leads = present and earlier_peers == 0;
+                if (leads) shared.warp_classes[warp][class] = @popCount(peers);
+                nvptx.barrierSyncAligned(.work_group, null);
+                var position: u32 = 0;
+                var closes = false;
+                if (present) {
+                    var before: u32 = 0;
+                    var after: u32 = 0;
+                    for (&shared.warp_classes, 0..) |*counts, other| {
+                        if (other < warp) before += counts[class];
+                        if (other > warp) after += counts[class];
+                    }
+                    position = shared.class_ends[class] + before + earlier_peers;
+                    if (sequences.count <= threads) {
+                        shared.sorted.put(position, own);
+                    } else order[position] = sequence;
+                    closes = after == 0 and peers & nvptx.lanemaskGt() == 0;
+                }
+                nvptx.barrierSyncAligned(.work_group, null);
+                if (closes) shared.class_ends[class] = position + 1;
+                if (leads) shared.warp_classes[warp][class] = 0;
+                nvptx.barrierSyncAligned(.work_group, null);
+            }
+        }
+
+        fn placeBlocks(
+            shared: *addrspace(.shared) Shared,
+            sequences: Sequences,
+            order: [*]addrspace(.global) const u32,
+            workspace: u64,
+            capacity: u32,
+            comptime block_rows: []const u32,
+            comptime summarize: bool,
+        ) void {
+            const sorted = &shared.sorted;
+            const single = sequences.count <= threads;
+            var carried_blocks: [block_rows.len]u32 = @splat(0);
+            var carried_work: [block_rows.len]u64 = @splat(0);
+            var first: u32 = 0;
+            while (first < sequences.count) : (first += threads) {
+                const position = first + thread.id();
+                var placed: SortedSequence = .absent;
+                if (position < sequences.count) {
+                    placed = if (single) .{
+                        .sequence = sorted.sequence[position],
+                        .rows = sorted.rows[position],
+                        .keys = sorted.keys[position],
+                        .class = 0,
+                        .first_query = sorted.first_query[position],
+                    } else .load(sequences, order[position], summarize);
+                }
+                const tables_used = block_rows.len;
+                var values: [tables_used * @as(u32, if (summarize) 2 else 1)]u32 = undefined;
+                inline for (block_rows, 0..) |block_m, table| {
+                    const blocks = (placed.rows * sequences.packing + block_m - 1) / block_m;
+                    values[table] = blocks;
+                    if (summarize) {
+                        const work = blocks *| BlockTable.blockWork(block_m, placed.keys);
+                        values[tables_used + table] = work;
+                    }
+                }
+                const totals = shared.warp_totals[0..values.len];
+                const sums = ctaSums(threads, values.len, values, totals);
+                if (!single) sorted.put(thread.id(), placed);
+                inline for (0..tables_used) |table| {
+                    const block_sum = sums.inclusive[table] - values[table];
+                    sorted.first_blocks[table][thread.id()] = carried_blocks[table] + block_sum;
+                    if (summarize) {
+                        const work = tables_used + table;
+                        const work_sum = sums.inclusive[work] - values[work];
+                        sorted.work_before[table][thread.id()] = carried_work[table] + work_sum;
+                        carried_work[table] += sums.total[work];
+                    }
+                }
+                nvptx.barrierSyncAligned(.work_group, null);
+                var spans: [tables_used]BlockSpan = undefined;
+                inline for (&spans, &carried_blocks, 0..) |*span, *carried, table| {
+                    const end = carried.* + sums.total[table];
+                    span.* = .{ .first = carried.*, .end = @min(end, capacity) };
+                    carried.* = end;
+                }
+                const count = @min(threads, sequences.count - first);
+                fill(sorted, count, workspace, capacity, block_rows, summarize, spans);
+                nvptx.barrierSyncAligned(.work_group, null);
+            }
+            inline for (block_rows, 0..) |block_m, table| {
+                if (thread.id() == table) {
+                    BlockTable.at(Workspace.table(workspace, capacity, block_m)).* = .{
+                        .blocks = @min(carried_blocks[table], capacity),
+                        .tile_count_semaphore = 0,
+                    };
+                }
+            }
+        }
+
+        const BlockSpan = struct { first: u32, end: u32 };
+
+        fn fill(
+            sorted: *addrspace(.shared) const SortedSequences,
+            count: u32,
+            workspace: u64,
+            capacity: u32,
+            comptime block_rows: []const u32,
+            comptime summarize: bool,
+            spans: [block_rows.len]BlockSpan,
+        ) void {
+            var total: u32 = 0;
+            for (spans) |span| total += span.end -| span.first;
+            var flat_block = thread.id();
+            while (flat_block < total) : (flat_block += threads) {
+                var rest = flat_block;
+                inline for (block_rows, spans, 0..) |block_m, span, table| {
+                    const blocks = span.end -| span.first;
+                    if (rest < blocks) {
+                        const block = span.first + rest;
+                        const address = Workspace.table(workspace, capacity, block_m);
+                        const first_blocks = &sorted.first_blocks[table];
+                        var low: u32 = 0;
+                        var high = count;
+                        while (low < high) {
+                            const middle = (low + high) / 2;
+                            if (first_blocks[middle] <= block) low = middle + 1 else high = middle;
+                        }
+                        const index = low - 1;
+                        const first_block = first_blocks[index];
+                        storeWords(BlockTable.Entry, &BlockTable.entries(address)[block], .{
+                            .sequence = sorted.sequence[index],
+                            .first_block = first_block,
+                        });
+                        if (summarize) {
+                            const block_work = BlockTable.blockWork(block_m, sorted.keys[index]);
+                            const summaries = BlockTable.summaries(address, capacity);
+                            storeWords(BlockTable.Summary, &summaries[block], .{
+                                .work_before = sorted.work_before[table][index] +
+                                    @as(u64, block - first_block) * block_work,
+                                .first_query = sorted.first_query[index],
+                                .rows = sorted.rows[index],
+                                .block_work = block_work,
+                            });
+                        }
+                        break;
+                    }
+                    rest -= blocks;
+                }
+            }
+        }
+
+        fn storeWords(comptime T: type, target: *addrspace(.global) T, value: T) void {
+            const Words = @Vector(if (@sizeOf(T) % 16 == 0) 4 else 2, u32);
+            comptime std.debug.assert(@sizeOf(T) % @sizeOf(Words) == 0);
+            const count = @sizeOf(T) / @sizeOf(Words);
+            const words: *const [count]Words = @ptrCast(@alignCast(&value));
+            const targets: *addrspace(.global) [count]Words = @ptrCast(@alignCast(target));
+            inline for (targets, words) |*slot, word| {
+                nvptx.cache.store(.{ .operator = .write_back }, slot, word);
+            }
+        }
+    };
+}
 
 pub fn TableKernel(comptime block_rows: []const u32, comptime summarize: bool) type {
+    const active_block_rows: []const u32 =
+        if (comptime hw_base.arch.sm == 120 and block_rows.len == BlockTable.block_rows.len)
+            &.{128}
+        else
+            block_rows;
+    const Builder = TableBuilder(active_block_rows.len);
+
     return struct {
-        var shared: TableBuilder.Shared addrspace(.shared) = undefined;
+        var shared: Builder.Shared addrspace(.shared) = undefined;
 
         pub fn build(args_wire: anytype) void {
             const cu_seqlens_q = args_wire.cu_seqlens_q;
@@ -633,7 +809,10 @@ pub fn TableKernel(comptime block_rows: []const u32, comptime summarize: bool) t
             const window_size_right = args_wire.window_size_right;
             const packing = args_wire.packing;
 
-            if (comptime hw_base.arch.has_pdl) nvptx.griddepcontrol(.launch_dependents);
+            if (comptime hw_base.arch.has_pdl) {
+                nvptx.griddepcontrol(.wait);
+                nvptx.griddepcontrol(.launch_dependents);
+            }
             const workspace_addr = @intFromPtr(workspace);
             const sequences: Sequences = .{
                 .cu_seqlens_q = cu_seqlens_q,
@@ -644,36 +823,46 @@ pub fn TableKernel(comptime block_rows: []const u32, comptime summarize: bool) t
                 .packing = packing,
                 .sorts_by_group = block_rows.len == 1,
             };
+            const windows: Windows = .{
+                .sizes = @intFromPtr(window_sizes),
+                .scalar = .{ .left = window_size_left, .right = window_size_right },
+            };
             if (@workGroupId(0) > 0) {
                 const sequence = (@workGroupId(0) - 1) * table_threads + thread.id();
                 if (sequence >= count) return;
-                const windows: Windows = .{
-                    .sizes = @intFromPtr(window_sizes),
-                    .scalar = .{ .left = window_size_left, .right = window_size_right },
-                };
-                const targets: [*]addrspace(.global) SequenceRecord = @ptrCast(@alignCast(sequence_records));
+                const targets: [*]addrspace(.global) SequenceRecord =
+                    @ptrCast(@alignCast(sequence_records));
                 const record: SequenceRecord = .init(sequences, windows, sequence);
-                TableBuilder.storeWords(SequenceRecord, &targets[sequence], record);
+                record.store(&targets[sequence]);
                 return;
             }
-            if (split_counter_count > 0) {
-                const counters = split_counters;
-                var counter = thread.id();
-                while (counter < split_counter_count) : (counter += table_threads) {
-                    counters[counter] = 0;
-                }
+            if (count <= nvptx.warp_size) {
+                Builder.buildWarpLocal(
+                    &shared,
+                    sequences,
+                    windows,
+                    sequence_records,
+                    split_counters,
+                    split_counter_count,
+                    workspace_addr,
+                    capacity,
+                    active_block_rows,
+                    summarize,
+                );
+                return;
             }
-            const own: TableBuilder.SortedSequence = .load(sequences, thread.id(), summarize);
+            Builder.clearSplitCounters(split_counters, split_counter_count, thread.id(), table_threads);
+            const own: Builder.SortedSequence = .load(sequences, thread.id(), summarize);
             const order = Workspace.order(workspace_addr, capacity);
-            TableBuilder.countClasses(&shared, sequences, own);
-            TableBuilder.orderSequences(&shared, sequences, own, order);
-            TableBuilder.placeBlocks(
+            Builder.countClasses(&shared, sequences, own);
+            Builder.orderSequences(&shared, sequences, own, order);
+            Builder.placeBlocks(
                 &shared,
                 sequences,
                 order,
                 workspace_addr,
                 capacity,
-                block_rows,
+                active_block_rows,
                 summarize,
             );
         }
