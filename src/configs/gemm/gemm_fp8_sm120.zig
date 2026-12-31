@@ -28,7 +28,11 @@ pub const Tile = struct {
         return tile.stages * tile.stageBytes() + swizzle_alignment;
     }
 
-    fn launch(tile: Tile) ops.LaunchMeta {
+    pub fn ringBytes(tile: Tile) u32 {
+        return tile.stages * 2 * @sizeOf(std.nvptx.Mbarrier);
+    }
+
+    pub fn launch(tile: Tile) ops.LaunchMeta {
         return .{
             .threads = tile.threads(),
             .shared_bytes = tile.sharedBytes(),
@@ -46,6 +50,7 @@ pub const square: Tile = .{ .m = 128, .n = 128, .stages = 3 };
 pub const wide: Tile = .{ .m = 128, .n = 256, .stages = 2, .producer_warp = false };
 
 pub const consumer_warps = 8;
+pub const glu_box_rows = 32;
 pub const swizzle_alignment = 1024;
 pub const wait_limit_ns = 1_000_000_000;
 

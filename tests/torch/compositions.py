@@ -187,6 +187,68 @@ def _replay(z, routing, mx):
             assert (y_mx[used:] == -3).all()
 
 
+def _grouped_mxfp8_replay(z):
+    rows, k, hidden = 391, 512, 137
+    x = torch.ones(rows, k, device="cuda", dtype=torch.bfloat16)
+    a, sa = z.quantize_mxfp8(x)
+
+    def padded(q):
+        storage = q.new_zeros((*q.shape[:-1], k + 16))
+        return storage[..., :k].copy_(q)
+
+    a = padded(a)
+    eye = torch.eye(k, device=x.device, dtype=x.dtype)[128:].flip(0)
+
+    def weights(tags, planes):
+        w = x.new_zeros((3, planes * 384, k))
+        w[:, -384:] = tags[:, None, None] * eye
+        q, s = z.quantize_mxfp8(w)
+        return padded(q)[:, -384:], s[:, -3:]
+
+    gate_vals = x.new_tensor([1.5, 2, 4])
+    up_vals = x.new_tensor([4, 1.25, 0.75])
+    gate, sg = weights(gate_vals, 2)
+    up, su = weights(up_vals, 3)
+    offsets = torch.zeros(4, device=x.device, dtype=torch.int32)
+    y = x.new_empty((rows, 141))
+    h = a.new_empty((rows, 256))
+    hs = sa.new_empty((4, 2, 32, 16))
+
+    def run():
+        z.grouped_gemm_mxfp8(a, gate, sa, sg, offsets, out=y[:, :hidden])
+        torch.ops.zfa.zfa_grouped_gemm_mxfp8_glu_quantize.default(
+            a, gate, up, sa, sg, su, offsets, 0, 2.0, hidden, h, hs
+        )
+
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        run()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            run()
+    torch.cuda.current_stream().wait_stream(stream)
+    for bounds in ([0, 128, 128, 384], [0, 0, 0, 0], [0, 0, 256, 256]):
+        offsets.copy_(offsets.new_tensor(bounds))
+        y.fill_(-3)
+        h.view(torch.uint8).fill_(173)
+        hs.view(torch.uint8).fill_(173)
+        graph.replay()
+        used = bounds[-1]
+        assert (y[used:] == -3).all() and (y[:, hidden:] == -3).all()
+        assert (h.view(torch.uint8)[used:] == 173).all()
+        assert (hs.view(torch.uint8)[used // 128 :] == 173).all()
+        for e, (start, end) in enumerate(zip(bounds, bounds[1:])):
+            if start == end:
+                continue
+            assert (y[start:end, :hidden] == gate_vals[e]).all()
+            value = F.silu(gate_vals[e].clamp_max(2)) * up_vals[e].clamp_max(2)
+            _bytes(
+                (h[start:end], hs[start // 128 : end // 128]),
+                _quantize_mxfp8_row(value.expand(end - start, hidden)),
+            )
+
+
 def _dense_views(z, x):
     for mx in (True, False):
         quant = z.quantize_mxfp8 if mx else z.quantize_fp8
@@ -275,6 +337,7 @@ def check_moe(z, routing, mx):
     )
     if not mx:
         return
+    _grouped_mxfp8_replay(z)
     _dense_views(z, x)
     q, s = z.quantize_mxfp8(eye)
     b = q.repeat(3, 1, 1)

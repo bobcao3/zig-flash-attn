@@ -64,6 +64,135 @@ pub const selection = struct {
         return error.UnsupportedActivation;
     }
 
+    pub const Sm120TmaCheck = struct {
+        a_addr: u64,
+        gate_addr: u64,
+        up_addr: u64,
+        a_stride: u32,
+        b_stride: u32,
+        gate_stride: u64,
+        up_stride: u64,
+        m: u64,
+        n: u64,
+        weight_n: u64,
+        k: u64,
+        experts: u64,
+    };
+
+    pub const Sm120StorePlan = struct {
+        kernel: dt.Slots(configs.moe.GroupedMxfp8Sm120),
+        launch: dt.LaunchConfig,
+        tile_n: u32,
+        panel: u32,
+    };
+
+    pub const Sm120GluPlan = struct {
+        kernel: dt.Slots(configs.moe.GroupedMxfp8GluSm120),
+        launch: dt.LaunchConfig,
+        panel: u32,
+    };
+
+    pub fn canUseSm120Tma(dev: dt.DeviceInfo, check: Sm120TmaCheck) bool {
+        if (dev.smGen() != .sm120 or !dev.has_tma) return false;
+        const wide_tile = configs.moe.gemm_fp8_sm120.wide;
+        if (wide_tile.sharedBytes() + wide_tile.ringBytes() > dev.max_shared_mem_optin) return false;
+        if (check.m == 0 or check.n == 0 or check.weight_n == 0 or check.k == 0 or check.experts == 0) return false;
+        if (check.m > std.math.maxInt(i32) or check.n > std.math.maxInt(i32) or
+            check.weight_n > std.math.maxInt(i32) or check.k > std.math.maxInt(i32) or
+            check.experts > std.math.maxInt(i32)) return false;
+        if (!dt.isAligned(check.a_addr, 16) or !dt.isAligned(check.gate_addr, 16) or !dt.isAligned(check.up_addr, 16)) return false;
+        const max_stride = host.tma.max_global_stride_bytes;
+        if (check.a_stride % 16 != 0 or check.b_stride % 16 != 0 or
+            check.gate_stride % 16 != 0 or check.up_stride % 16 != 0) return false;
+        if (check.a_stride < check.k or check.b_stride < check.k) return false;
+        const min_expert_stride = std.math.mul(u64, check.weight_n, check.b_stride) catch return false;
+        if (check.gate_stride < min_expert_stride or check.up_stride < min_expert_stride) return false;
+        if (check.a_stride > max_stride or check.b_stride > max_stride or
+            check.gate_stride > max_stride or check.up_stride > max_stride) return false;
+        return true;
+    }
+
+    /// Chooses row-band serpentine panel height matching expected bands per expert while keeping
+    /// panel activations and a tile of expert weights within L2.
+    pub fn groupedPanel(l2_bytes: u32, tiles_m: u32, tiles_n: u32, experts: u32, b_rows_per_tile: u32, k: u32) u32 {
+        if (tiles_m <= 1 or tiles_n <= 1) return 1;
+        const budget: u64 = (@as(u64, l2_bytes) * 3) / 4;
+        const row_bytes_a: u64 = 128 * @max(@as(u64, 1), k);
+        const tile_bytes_b: u64 = @as(u64, b_rows_per_tile) * @max(@as(u64, 1), k);
+        const l2_max: u32 = if (budget > tile_bytes_b)
+            @intCast(@max(@as(u64, 1), (budget - tile_bytes_b) / row_bytes_a))
+        else
+            1;
+        const avg_bands: u32 = @intCast(dt.ceilDiv(tiles_m, @max(@as(u32, 1), experts)));
+        const target: u32 = @max(@as(u32, 2), avg_bands);
+        return @min(tiles_m, @min(l2_max, @min(target, 8)));
+    }
+
+    pub fn selectGroupedMxfp8Sm120(dev: dt.DeviceInfo, rows: u64, columns: u64, k: u64, experts: u64) !Sm120StorePlan {
+        const gen = dev.smGen() orelse return error.UnsupportedArch;
+        if (gen != .sm120) return error.UnsupportedArch;
+        if (rows > std.math.maxInt(i32) or columns > std.math.maxInt(i32) or
+            experts > std.math.maxInt(i32) or k > std.math.maxInt(i32)) return error.ShapeOverflow;
+        const tiles_m = dt.ceilDiv(rows, 128);
+        const wide_tiles_n = dt.ceilDiv(columns, 256);
+        const sq_tiles_n = dt.ceilDiv(columns, 128);
+        const sms: u64 = @max(@as(u32, 1), dev.sm_count);
+        const use_wide = columns > 128 and
+            (tiles_m * wide_tiles_n >= sms) and
+            (wide_tiles_n * 256 * 4 <= sq_tiles_n * 128 * 5);
+        const wide_tile = configs.moe.gemm_fp8_sm120.wide;
+        const sq_tile = configs.moe.gemm_fp8_sm120.square;
+        const ring_bytes = if (use_wide) wide_tile.ringBytes() else sq_tile.ringBytes();
+        const kern = if (use_wide)
+            dt.slot(configs.moe.sm120.StoreKey(wide_tile))
+        else
+            dt.slot(configs.moe.sm120.StoreKey(sq_tile));
+        const l = dt.metadata(kern).launch;
+        if (l.shared_bytes + ring_bytes > dev.max_shared_mem_optin) return error.InsufficientSharedMemory;
+        const tiles_n = dt.ceilDiv(columns, l.tile_n);
+        const gx = try dt.toGridDim(tiles_m * tiles_n);
+        const panel = groupedPanel(dev.l2_cache_bytes, @intCast(tiles_m), @intCast(tiles_n), @intCast(experts), l.tile_n, @intCast(k));
+        return .{
+            .kernel = kern,
+            .launch = .{
+                .grid = .{ gx, 1, 1 },
+                .block = .{ l.threads, 1, 1 },
+                .shared_bytes = l.shared_bytes,
+                .pdl = gen.resources().has_pdl,
+            },
+            .tile_n = l.tile_n,
+            .panel = panel,
+        };
+    }
+
+    pub fn selectGroupedMxfp8GluSm120(dev: dt.DeviceInfo, act: ops.GluActivation, rows: u64, columns: u64, k: u64, experts: u64) !Sm120GluPlan {
+        const gen = dev.smGen() orelse return error.UnsupportedArch;
+        if (gen != .sm120) return error.UnsupportedArch;
+        if (rows > std.math.maxInt(i32) or columns > std.math.maxInt(i32) or
+            experts > std.math.maxInt(i32) or k > std.math.maxInt(i32)) return error.ShapeOverflow;
+        const glu_tile = configs.moe.sm120.glu_tile;
+        const kern = switch (act) {
+            .swiglu => dt.slot(configs.moe.sm120.GluKey(.swiglu)),
+            .geglu_tanh => dt.slot(configs.moe.sm120.GluKey(.geglu_tanh)),
+        };
+        const l = dt.metadata(kern).launch;
+        if (l.shared_bytes + glu_tile.ringBytes() > dev.max_shared_mem_optin) return error.InsufficientSharedMemory;
+        const tiles_m = dt.ceilDiv(rows, 128);
+        const tiles_n = dt.ceilDiv(columns, l.tile_n);
+        const gx = try dt.toGridDim(tiles_m * tiles_n);
+        const panel = groupedPanel(dev.l2_cache_bytes, @intCast(tiles_m), @intCast(tiles_n), @intCast(experts), glu_tile.n, @intCast(k));
+        return .{
+            .kernel = kern,
+            .launch = .{
+                .grid = .{ gx, 1, 1 },
+                .block = .{ l.threads, 1, 1 },
+                .shared_bytes = l.shared_bytes,
+                .pdl = gen.resources().has_pdl,
+            },
+            .panel = panel,
+        };
+    }
+
     fn RouterPlan(comptime Slot: type) type {
         return struct {
             kernel: Slot,
@@ -423,7 +552,63 @@ fn Grouped(comptime mx: bool, comptime gated: bool) type {
             const flops = try cm(try cm(try p.out.dl.checkedNumel(), try p.a.dl.checkedDim(1)), if (gated) @as(u64, 4) else 2);
             return counts(p, flops, if (mx) .mxfp8_tensor_core else .bf16_tensor_core);
         }
-        pub const Exec = host.Launch(if (mx) configs.moe.GroupedMxfp8Host else configs.moe.GroupedBf16);
+        const Sm120StoreExec = struct {
+            slot: dt.Slots(configs.moe.GroupedMxfp8Sm120),
+            config: dt.LaunchConfig,
+            fallback: host.Launch(configs.moe.GroupedMxfp8Host),
+            a_addr: u64,
+            b_addr: u64,
+            a_stride: u32,
+            b_stride: u32,
+            b_expert_stride: u64,
+            tile_n: u32,
+            offsets: u64,
+            out: u64,
+            scale_a: u64,
+            scale_b: u64,
+            scale_b_stride: u64,
+            out_stride: u32,
+            experts: u32,
+            m: u32,
+            n: u32,
+            weight_n: u32,
+            k: u32,
+            panel: u32,
+        };
+
+        const Sm120GluExec = struct {
+            slot: dt.Slots(configs.moe.GroupedMxfp8GluSm120),
+            config: dt.LaunchConfig,
+            fallback: host.Launch(configs.moe.GroupedMxfp8Host),
+            a_addr: u64,
+            gate_addr: u64,
+            up_addr: u64,
+            a_stride: u32,
+            b_stride: u32,
+            gate_stride: u64,
+            up_stride: u64,
+            offsets: u64,
+            out: u64,
+            scales_out: u64,
+            scale_a: u64,
+            scale_gate: u64,
+            scale_up: u64,
+            scale_gate_stride: u64,
+            scale_up_stride: u64,
+            experts: u32,
+            m: u32,
+            n: u32,
+            weight_n: u32,
+            hidden: u32,
+            k: u32,
+            limit: f32,
+            panel: u32,
+        };
+
+        pub const Exec = if (mx) union(enum) {
+            sm89: host.Launch(configs.moe.GroupedMxfp8Host),
+            sm120: if (gated) Sm120GluExec else Sm120StoreExec,
+        } else host.Launch(configs.moe.GroupedBf16);
         pub fn plan(env: host.PlanEnv, p: Params) !?Exec {
             if (!p.a.dl.isCuda()) return error.ExpectedCudaTensor;
             const dev = env.dev;
@@ -457,9 +642,12 @@ fn Grouped(comptime mx: bool, comptime gated: bool) type {
             const choice = try selection.select(dev, kind, act, m, n, e);
             if (m == 0 or n == 0) return null;
             if (mx) {
+                const weight_n = gate.dl.dim(1);
                 const sg = if (gated) p.gate_scale else p.b_scale;
                 const su = if (gated) p.up_scale else sg;
-                return .{ .slot = choice.kernel, .config = choice.launch, .args = .{
+                const gate_stride = weightExpertStride(gate);
+                const up_stride = weightExpertStride(up);
+                const fallback: host.Launch(configs.moe.GroupedMxfp8Host) = .{ .slot = choice.kernel, .config = choice.launch, .args = .{
                     .a = p.a.dl.addr(),
                     .gate = gate.dl.addr(),
                     .up = up.dl.addr(),
@@ -469,8 +657,8 @@ fn Grouped(comptime mx: bool, comptime gated: bool) type {
                     .sg = sg.dl.addr(),
                     .su = su.dl.addr(),
                     .scales = if (gated) p.scales_out.dl.addr() else 0,
-                    .gate_stride = weightExpertStride(gate),
-                    .up_stride = weightExpertStride(up),
+                    .gate_stride = gate_stride,
+                    .up_stride = up_stride,
                     .sg_stride = scaleExpertStride(sg),
                     .su_stride = scaleExpertStride(su),
                     .a_stride = a_stride,
@@ -483,6 +671,85 @@ fn Grouped(comptime mx: bool, comptime gated: bool) type {
                     .hidden = if (gated) @intCast(@backingInt(p.hidden)) else 0,
                     .limit = @floatCast(limit),
                 } };
+                const use_sm120 = selection.canUseSm120Tma(dev, .{
+                    .a_addr = p.a.dl.addr(),
+                    .gate_addr = gate.dl.addr(),
+                    .up_addr = up.dl.addr(),
+                    .a_stride = a_stride,
+                    .b_stride = b_stride,
+                    .gate_stride = gate_stride,
+                    .up_stride = up_stride,
+                    .m = m,
+                    .n = n,
+                    .weight_n = weight_n,
+                    .k = k,
+                    .experts = e,
+                });
+                if (use_sm120) {
+                    if (gated) {
+                        if (selection.selectGroupedMxfp8GluSm120(dev, act, m, n, k, e)) |sm120_choice| {
+                            return .{ .sm120 = .{
+                                .slot = sm120_choice.kernel,
+                                .config = sm120_choice.launch,
+                                .fallback = fallback,
+                                .a_addr = p.a.dl.addr(),
+                                .gate_addr = gate.dl.addr(),
+                                .up_addr = up.dl.addr(),
+                                .a_stride = a_stride,
+                                .b_stride = b_stride,
+                                .gate_stride = gate_stride,
+                                .up_stride = up_stride,
+                                .offsets = p.offsets.dl.addr(),
+                                .out = p.out.dl.addr(),
+                                .scales_out = p.scales_out.dl.addr(),
+                                .scale_a = p.a_scale.dl.addr(),
+                                .scale_gate = sg.dl.addr(),
+                                .scale_up = su.dl.addr(),
+                                .scale_gate_stride = scaleExpertStride(sg),
+                                .scale_up_stride = scaleExpertStride(su),
+                                .experts = @intCast(e),
+                                .m = @intCast(m),
+                                .n = @intCast(n),
+                                .weight_n = @intCast(weight_n),
+                                .hidden = @intCast(@backingInt(p.hidden)),
+                                .k = @intCast(k),
+                                .limit = @floatCast(limit),
+                                .panel = sm120_choice.panel,
+                            } };
+                        } else |err| switch (err) {
+                            error.InsufficientSharedMemory => {},
+                            else => return err,
+                        }
+                    } else if (selection.selectGroupedMxfp8Sm120(dev, m, n, k, e)) |sm120_choice| {
+                        return .{ .sm120 = .{
+                            .slot = sm120_choice.kernel,
+                            .config = sm120_choice.launch,
+                            .fallback = fallback,
+                            .a_addr = p.a.dl.addr(),
+                            .b_addr = gate.dl.addr(),
+                            .a_stride = a_stride,
+                            .b_stride = b_stride,
+                            .b_expert_stride = gate_stride,
+                            .tile_n = sm120_choice.tile_n,
+                            .offsets = p.offsets.dl.addr(),
+                            .out = p.out.dl.addr(),
+                            .scale_a = p.a_scale.dl.addr(),
+                            .scale_b = sg.dl.addr(),
+                            .scale_b_stride = scaleExpertStride(sg),
+                            .out_stride = out_stride,
+                            .experts = @intCast(e),
+                            .m = @intCast(m),
+                            .n = @intCast(n),
+                            .weight_n = @intCast(weight_n),
+                            .k = @intCast(k),
+                            .panel = sm120_choice.panel,
+                        } };
+                    } else |err| switch (err) {
+                        error.InsufficientSharedMemory => {},
+                        else => return err,
+                    }
+                }
+                return .{ .sm89 = fallback };
             } else return .{ .slot = choice.kernel, .config = choice.launch, .args = .{
                 .a = p.a.dl.addr(),
                 .gate = gate.dl.addr(),
@@ -501,7 +768,113 @@ fn Grouped(comptime mx: bool, comptime gated: bool) type {
             } };
         }
         pub fn run(ctx: host.Context, _: Params, exec: Exec) !void {
-            try exec.submit(ctx);
+            if (!mx) return exec.submit(ctx);
+            switch (exec) {
+                .sm89 => |launch| try launch.submit(ctx),
+                .sm120 => |s| {
+                    const a_map = ctx.encodeTma2D(
+                        host.tma.DATA_TYPE_UINT8,
+                        s.a_addr,
+                        s.m,
+                        s.k,
+                        s.a_stride,
+                        128,
+                        128,
+                        host.tma.SWIZZLE_128B,
+                    ) catch |err| switch (err) {
+                        error.TmaUnavailable, error.TmaEncodeFailed => return s.fallback.submit(ctx),
+                        else => return err,
+                    };
+                    if (gated) {
+                        const box_rows = configs.moe.gemm_fp8_sm120.glu_box_rows;
+                        const gate_map = ctx.encodeTma3D(
+                            host.tma.DATA_TYPE_UINT8,
+                            s.gate_addr,
+                            s.experts,
+                            s.weight_n,
+                            s.k,
+                            s.gate_stride,
+                            s.b_stride,
+                            1,
+                            box_rows,
+                            128,
+                            host.tma.SWIZZLE_128B,
+                        ) catch |err| switch (err) {
+                            error.TmaUnavailable, error.TmaEncodeFailed => return s.fallback.submit(ctx),
+                            else => return err,
+                        };
+                        const up_map = ctx.encodeTma3D(
+                            host.tma.DATA_TYPE_UINT8,
+                            s.up_addr,
+                            s.experts,
+                            s.weight_n,
+                            s.k,
+                            s.up_stride,
+                            s.b_stride,
+                            1,
+                            box_rows,
+                            128,
+                            host.tma.SWIZZLE_128B,
+                        ) catch |err| switch (err) {
+                            error.TmaUnavailable, error.TmaEncodeFailed => return s.fallback.submit(ctx),
+                            else => return err,
+                        };
+                        try ctx.launch(s.slot, s.config, .{
+                            .a_map = a_map,
+                            .gate_map = gate_map,
+                            .up_map = up_map,
+                            .offsets = s.offsets,
+                            .out = s.out,
+                            .scales_out = s.scales_out,
+                            .scale_a = s.scale_a,
+                            .scale_gate = s.scale_gate,
+                            .scale_up = s.scale_up,
+                            .scale_gate_stride = s.scale_gate_stride,
+                            .scale_up_stride = s.scale_up_stride,
+                            .experts = s.experts,
+                            .m = s.m,
+                            .n = s.n,
+                            .hidden = s.hidden,
+                            .k = s.k,
+                            .limit = s.limit,
+                            .panel = s.panel,
+                        });
+                    } else {
+                        const b_map = ctx.encodeTma3D(
+                            host.tma.DATA_TYPE_UINT8,
+                            s.b_addr,
+                            s.experts,
+                            s.weight_n,
+                            s.k,
+                            s.b_expert_stride,
+                            s.b_stride,
+                            1,
+                            s.tile_n,
+                            128,
+                            host.tma.SWIZZLE_128B,
+                        ) catch |err| switch (err) {
+                            error.TmaUnavailable, error.TmaEncodeFailed => return s.fallback.submit(ctx),
+                            else => return err,
+                        };
+                        try ctx.launch(s.slot, s.config, .{
+                            .a_map = a_map,
+                            .b_map = b_map,
+                            .offsets = s.offsets,
+                            .out = s.out,
+                            .scale_a = s.scale_a,
+                            .scale_b = s.scale_b,
+                            .scale_b_stride = s.scale_b_stride,
+                            .out_stride = s.out_stride,
+                            .experts = s.experts,
+                            .m = s.m,
+                            .n = s.n,
+                            .weight_n = s.weight_n,
+                            .k = s.k,
+                            .panel = s.panel,
+                        });
+                    }
+                },
+            }
         }
     };
 }
@@ -991,4 +1364,239 @@ test "sort_routing.plan requires explicit workspace whenever layouts request one
     ok_params.workspace = .{ .dl = &ok_ws_dl };
     try host.validateOutputBuffers(sort_routing, dev89, ok_params);
     try std.testing.expect((try sort_routing.plan(.{ .dev = dev89 }, ok_params)) != null);
+}
+
+test "sm120 grouped_gemm_mxfp8 and grouped_gemm_mxfp8_glu_quantize dispatch, ring bounds, fallbacks, strides, and PDL" {
+    const mk = struct {
+        fn dl(addr: u64, et: host.ElementType, sh: []i64, st: ?[]i64) host.DLTensor {
+            return .{
+                .data = @ptrFromInt(addr),
+                .device = .{ .device_type = host.layout.kDLCUDA, .device_id = 0 },
+                .ndim = @intCast(sh.len),
+                .dtype = et.toDL(),
+                .shape = sh.ptr,
+                .strides = if (st) |s| s.ptr else null,
+                .byte_offset = 0,
+            };
+        }
+    }.dl;
+
+    const dev80 = DeviceInfo.synthetic(80, 108);
+    const dev89 = DeviceInfo.synthetic(89, 142);
+    const dev90 = DeviceInfo.synthetic(90, 132);
+    const dev100 = DeviceInfo.synthetic(100, 148);
+    const dev120 = DeviceInfo.synthetic(120, 188);
+
+    const sq_narrow = try selection.selectGroupedMxfp8Sm120(dev120, 4344, 128, 1280, 32);
+    try std.testing.expectEqual(@as(u32, 128), sq_narrow.tile_n);
+    try std.testing.expectEqual(@as(u32, 288), sq_narrow.launch.block[0]);
+    try std.testing.expectEqual(@as(u32, 34), sq_narrow.launch.grid[0]);
+    try std.testing.expect(sq_narrow.launch.pdl);
+
+    const sq_small_m = try selection.selectGroupedMxfp8Sm120(dev120, 391, 137, 128, 3);
+    try std.testing.expectEqual(@as(u32, 128), sq_small_m.tile_n);
+    try std.testing.expectEqual(@as(u32, 8), sq_small_m.launch.grid[0]);
+
+    const sq_odd384 = try selection.selectGroupedMxfp8Sm120(dev120, 8192, 384, 1280, 32);
+    try std.testing.expectEqual(@as(u32, 128), sq_odd384.tile_n);
+
+    const wide_moe = try selection.selectGroupedMxfp8Sm120(dev120, 20512, 2560, 1280, 32);
+    try std.testing.expectEqual(@as(u32, 256), wide_moe.tile_n);
+    try std.testing.expectEqual(@as(u32, 256), wide_moe.launch.block[0]);
+    try std.testing.expectEqual(@as(u32, 161 * 10), wide_moe.launch.grid[0]);
+    try std.testing.expect(wide_moe.launch.pdl);
+    try std.testing.expectEqual(@as(u32, 6), wide_moe.panel);
+
+    var a_sh = [_]i64{ 391, 128 };
+    var b_sh = [_]i64{ 3, 256, 128 };
+    var b_gap_st = [_]i64{ 3 * 256 * 128, 128, 1 };
+    var as_sh = [_]i64{ 4, 1, 32, 16 };
+    var bs_sh = [_]i64{ 3, 2, 1, 32, 16 };
+    var bs_gap_st = [_]i64{ 3 * 2 * 512, 512, 512, 16, 1 };
+    var off_sh = [_]i64{4};
+    var out_odd_sh = [_]i64{ 391, 137 };
+    var out_odd_st = [_]i64{ 141, 1 };
+    const a_dl = mk(0x10000, .fp8_e4m3, &a_sh, null);
+    const b_dl = mk(0x20000, .fp8_e4m3, &b_sh, &b_gap_st);
+    const as_dl = mk(0x30000, .e8m0, &as_sh, null);
+    const bs_dl = mk(0x40000, .e8m0, &bs_sh, &bs_gap_st);
+    const off_dl = mk(0x50000, .i32, &off_sh, null);
+    const out_odd_dl = mk(0x60000, .bf16, &out_odd_sh, &out_odd_st);
+    const store_params: grouped_gemm_mxfp8.Params = .{
+        .a = .{ .dl = &a_dl },
+        .b = .{ .dl = &b_dl },
+        .a_scale = .{ .dl = &as_dl },
+        .b_scale = .{ .dl = &bs_dl },
+        .offsets = .{ .dl = &off_dl },
+        .out = .{ .dl = &out_odd_dl },
+    };
+
+    try std.testing.expectError(error.UnsupportedArch, grouped_gemm_mxfp8.plan(.{ .dev = dev80 }, store_params));
+    for ([_]DeviceInfo{ dev89, dev90, dev100 }) |dev| {
+        const exec = (try grouped_gemm_mxfp8.plan(.{ .dev = dev }, store_params)).?;
+        try std.testing.expect(exec == .sm89);
+        try std.testing.expectEqual(dev.sm_arch >= 90, exec.sm89.config.pdl);
+    }
+    const exec120 = (try grouped_gemm_mxfp8.plan(.{ .dev = dev120 }, store_params)).?;
+    try std.testing.expect(exec120 == .sm120);
+    try std.testing.expect(exec120.sm120.config.pdl);
+    try std.testing.expect(exec120.sm120.fallback.config.pdl);
+    try std.testing.expectEqual(@as(u32, 137), exec120.sm120.n);
+    try std.testing.expectEqual(@as(u32, 141), exec120.sm120.out_stride);
+    try std.testing.expectEqual(@as(u32, 256), exec120.sm120.weight_n);
+    try std.testing.expectEqual(@as(u64, 3 * 256 * 128), exec120.sm120.b_expert_stride);
+    try std.testing.expectEqual(@as(u64, 3 * 2 * 512), exec120.sm120.scale_b_stride);
+
+    var no_tma = dev120;
+    no_tma.has_tma = false;
+    const fb_no_tma = (try grouped_gemm_mxfp8.plan(.{ .dev = no_tma }, store_params)).?;
+    try std.testing.expect(fb_no_tma == .sm89 and fb_no_tma.sm89.config.pdl);
+
+    // Exact static ringBytes() boundaries: square needs 99,328 + 48 = 99,376 B; wide/GLU needs 99,328 + 32 = 99,360 B.
+    var sq_below = dev120;
+    sq_below.max_shared_mem_optin = 99_375;
+    try std.testing.expect((try grouped_gemm_mxfp8.plan(.{ .dev = sq_below }, store_params)).? == .sm89);
+    var sq_exact = dev120;
+    sq_exact.max_shared_mem_optin = 99_376;
+    try std.testing.expect((try grouped_gemm_mxfp8.plan(.{ .dev = sq_exact }, store_params)).? == .sm120);
+
+    var low_smem = dev120;
+    low_smem.max_shared_mem_optin = 80 * 1024;
+    try std.testing.expectError(error.InsufficientSharedMemory, grouped_gemm_mxfp8.plan(.{ .dev = low_smem }, store_params));
+
+    // Exact 40-bit TMA global stride boundary.
+    var max_ok_st = [_]i64{ @intCast(host.tma.max_global_stride_bytes), 128, 1 };
+    const max_ok_dl = mk(0x20000, .fp8_e4m3, &b_sh, &max_ok_st);
+    var max_ok_params = store_params;
+    max_ok_params.b = .{ .dl = &max_ok_dl };
+    try std.testing.expect((try grouped_gemm_mxfp8.plan(.{ .dev = dev120 }, max_ok_params)).? == .sm120);
+
+    var huge_b_st = [_]i64{ @intCast(host.tma.max_global_stride_bytes + 16), 128, 1 };
+    const huge_b_dl = mk(0x20000, .fp8_e4m3, &b_sh, &huge_b_st);
+    var huge_store_params = store_params;
+    huge_store_params.b = .{ .dl = &huge_b_dl };
+    try std.testing.expect((try grouped_gemm_mxfp8.plan(.{ .dev = dev120 }, huge_store_params)).? == .sm89);
+
+    // K exceeding signed i32 TMA coordinates falls back cleanly to SM89.
+    var big_k_a_sh = [_]i64{ 128, 1 << 31 };
+    var big_k_b_sh = [_]i64{ 1, 128, 1 << 31 };
+    var big_k_as_sh = [_]i64{ 1, (1 << 31) / 128, 32, 16 };
+    var big_k_bs_sh = [_]i64{ 1, 1, (1 << 31) / 128, 32, 16 };
+    var big_k_off_sh = [_]i64{2};
+    var big_k_out_sh = [_]i64{ 128, 128 };
+    const big_k_a_dl = mk(0x10000, .fp8_e4m3, &big_k_a_sh, null);
+    const big_k_b_dl = mk(0x20000, .fp8_e4m3, &big_k_b_sh, null);
+    const big_k_as_dl = mk(0x30000, .e8m0, &big_k_as_sh, null);
+    const big_k_bs_dl = mk(0x40000, .e8m0, &big_k_bs_sh, null);
+    const big_k_off_dl = mk(0x50000, .i32, &big_k_off_sh, null);
+    const big_k_out_dl = mk(0x60000, .bf16, &big_k_out_sh, null);
+    const big_k_exec = (try grouped_gemm_mxfp8.plan(.{ .dev = dev120 }, .{
+        .a = .{ .dl = &big_k_a_dl },
+        .b = .{ .dl = &big_k_b_dl },
+        .a_scale = .{ .dl = &big_k_as_dl },
+        .b_scale = .{ .dl = &big_k_bs_dl },
+        .offsets = .{ .dl = &big_k_off_dl },
+        .out = .{ .dl = &big_k_out_dl },
+    })).?;
+    try std.testing.expect(big_k_exec == .sm89 and big_k_exec.sm89.config.pdl);
+
+    // GLU: swiglu + geglu_tanh, independent expert strides, tail hidden=137, wide ringBytes() boundary.
+    var up_gap_st = [_]i64{ 2 * 256 * 128, 128, 1 };
+    var su_gap_st = [_]i64{ 2 * 2 * 512, 512, 512, 16, 1 };
+    var h_sh = [_]i64{ 391, 256 };
+    var hs_sh = [_]i64{ 4, 2, 32, 16 };
+    const up_dl = mk(0x70000, .fp8_e4m3, &b_sh, &up_gap_st);
+    const su_dl = mk(0x80000, .e8m0, &bs_sh, &su_gap_st);
+    const h_dl = mk(0x90000, .fp8_e4m3, &h_sh, null);
+    const hs_dl = mk(0xa0000, .e8m0, &hs_sh, null);
+    for ([_]selection.GluActivation{ .swiglu, .geglu_tanh }) |glu_act| {
+        const glu_params: grouped_gemm_mxfp8_glu_quantize.Params = .{
+            .a = .{ .dl = &a_dl },
+            .w_gate = .{ .dl = &b_dl },
+            .w_up = .{ .dl = &up_dl },
+            .a_scale = .{ .dl = &as_dl },
+            .gate_scale = .{ .dl = &bs_dl },
+            .up_scale = .{ .dl = &su_dl },
+            .offsets = .{ .dl = &off_dl },
+            .activation = glu_act,
+            .clamp_limit = if (glu_act == .swiglu) 0.25 else std.math.inf(f64),
+            .hidden = @fromBackingInt(137),
+            .out = .{ .dl = &h_dl },
+            .scales_out = .{ .dl = &hs_dl },
+        };
+        const g120 = (try grouped_gemm_mxfp8_glu_quantize.plan(.{ .dev = dev120 }, glu_params)).?;
+        try std.testing.expect(g120 == .sm120 and g120.sm120.config.pdl and g120.sm120.fallback.config.pdl);
+        try std.testing.expectEqual(@as(u32, 256), g120.sm120.config.block[0]);
+        try std.testing.expectEqual(@as(u32, 8), g120.sm120.config.grid[0]);
+        try std.testing.expectEqual(@as(u64, 3 * 256 * 128), g120.sm120.gate_stride);
+        try std.testing.expectEqual(@as(u64, 2 * 256 * 128), g120.sm120.up_stride);
+
+        var glu_below = dev120;
+        glu_below.max_shared_mem_optin = 99_359;
+        try std.testing.expect((try grouped_gemm_mxfp8_glu_quantize.plan(.{ .dev = glu_below }, glu_params)).? == .sm89);
+        var glu_exact = dev120;
+        glu_exact.max_shared_mem_optin = 99_360;
+        try std.testing.expect((try grouped_gemm_mxfp8_glu_quantize.plan(.{ .dev = glu_exact }, glu_params)).? == .sm120);
+    }
+}
+
+test "sm120 grouped MXFP8 64-bit scale pointer offsets match reference swizzled atom indexing" {
+    const atomIndex = struct {
+        fn calc(row: u32, block: u32, atoms_per_row: u32) u64 {
+            const atom = @as(u64, row / 128) * atoms_per_row + block / 4;
+            return atom * 512 + (row % 32) * 16 + (row % 128) / 32 * 4 + block % 4;
+        }
+    }.calc;
+
+    const k_blocks: u32 = 5;
+    for ([_]u32{ 0, 128, 384 }) |tile_row| {
+        for (0..8) |warp_usize| {
+            const warp: u32 = @intCast(warp_usize);
+            const row0 = tile_row + (warp / 4) * 64;
+            for (0..32) |lane_usize| {
+                const lane: u32 = @intCast(lane_usize);
+                const r0 = row0 + ((lane / 2) % 2) * 16 + lane / 4 + (lane % 2) * 8;
+                const base_a = atomIndex(r0, 0, k_blocks);
+                try std.testing.expectEqual(@as(u64, 0), base_a % 8);
+                for (0..k_blocks) |b_usize| {
+                    const b: u32 = @intCast(b_usize);
+                    for (0..2) |pair_usize| {
+                        const pair: u32 = @intCast(pair_usize);
+                        const ref_row = row0 + (pair * 2 + (lane / 2) % 2) * 16 + lane / 4 + (lane % 2) * 8;
+                        const ref_off = atomIndex(ref_row, b * 4, k_blocks);
+                        const fast_off = base_a + @as(u64, b) * 512 + @as(u64, pair) * 4;
+                        try std.testing.expectEqual(ref_off, fast_off);
+                    }
+                }
+            }
+        }
+    }
+
+    for ([_]u32{ 128, 256, 384 }) |weight_n| {
+        var tile_col: u32 = 0;
+        while (tile_col < weight_n) : (tile_col += 256) {
+            for (0..8) |warp_usize| {
+                const warp: u32 = @intCast(warp_usize);
+                const raw_col0 = tile_col + (warp % 4) * 64;
+                const col0 = @min(raw_col0, weight_n - 64);
+                for (0..32) |lane_usize| {
+                    const lane: u32 = @intCast(lane_usize);
+                    const c0 = col0 + (lane % 4) * 8 + lane / 4;
+                    const base_b = atomIndex(c0, 0, k_blocks);
+                    try std.testing.expectEqual(@as(u64, 0), base_b % 8);
+                    for (0..k_blocks) |b_usize| {
+                        const b: u32 = @intCast(b_usize);
+                        for (0..2) |quad_usize| {
+                            const quad: u32 = @intCast(quad_usize);
+                            const ref_col = col0 + quad * 32 + (lane % 4) * 8 + lane / 4;
+                            try std.testing.expect(ref_col < weight_n);
+                            const ref_off = atomIndex(ref_col, b * 4, k_blocks);
+                            const fast_off = base_b + @as(u64, b) * 512 + @as(u64, quad) * 4;
+                            try std.testing.expectEqual(ref_off, fast_off);
+                        }
+                    }
+                }
+            }
+        }
+    }
 }

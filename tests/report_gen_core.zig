@@ -480,8 +480,16 @@ fn isSm89Mxfp8PlainStore(cubin_stem: []const u8) bool {
 
 pub fn cubinMatchesOpForArch(op_name: []const u8, sm_arch: u32, cubin_stem: []const u8) bool {
     if (std.mem.eql(u8, op_name, "rms_norm_varlen")) return std.mem.startsWith(u8, cubin_stem, "rms_norm_varlen_");
-    if (std.mem.eql(u8, op_name, "grouped_gemm_mxfp8_glu_quantize")) return std.mem.startsWith(u8, cubin_stem, "grouped_gemm_mxfp8_glu_");
-    if (std.mem.eql(u8, op_name, "grouped_gemm_mxfp8")) return std.mem.eql(u8, cubin_stem, "grouped_gemm_mxfp8_sm89");
+    if (std.mem.eql(u8, op_name, "grouped_gemm_mxfp8_glu_quantize")) {
+        if (sm_arch < 89) return false;
+        if (std.mem.eql(u8, cubin_stem, "grouped_gemm_mxfp8_glu_quantize_sm120")) return sm_arch >= 120;
+        return std.mem.startsWith(u8, cubin_stem, "grouped_gemm_mxfp8_glu_") and cubinMatchesArchSuffix(cubin_stem, 89);
+    }
+    if (std.mem.eql(u8, op_name, "grouped_gemm_mxfp8")) {
+        if (sm_arch < 89) return false;
+        if (std.mem.eql(u8, cubin_stem, "grouped_gemm_mxfp8_sm120")) return sm_arch >= 120;
+        return std.mem.eql(u8, cubin_stem, "grouped_gemm_mxfp8_sm89");
+    }
     if (std.mem.eql(u8, op_name, "grouped_gemm_bf16")) return std.mem.eql(u8, cubin_stem, "grouped_gemm_bf16_sm80");
     if (std.mem.startsWith(u8, op_name, "dispatch_tokens_") or std.mem.eql(u8, op_name, "grouped_gemm_bf16_gated") or std.mem.eql(u8, op_name, "combine_tokens_bf16") or std.mem.eql(u8, op_name, "select_experts") or std.mem.eql(u8, op_name, "sort_routing")) return std.mem.startsWith(u8, cubin_stem, op_name);
     if (std.mem.eql(u8, op_name, "axpby")) return std.mem.eql(u8, cubin_stem, "axpby_sm80");
@@ -1399,6 +1407,16 @@ test "report_gen flags stale cubin hash only for affected arch and op" {
     try std.testing.expect(cubinMatchesOpForArch("gemm_mxfp8_qk_rms_norm_rope", 89, "gemm_mxfp8_qk_rms_norm_rope_sm89"));
     try std.testing.expect(!cubinMatchesOpForArch("gemm_mxfp8_qk_rms_norm_rope", 89, "gemm_fp8_rowwise_sm89"));
     try std.testing.expect(!cubinMatchesOpForArch("gemm_mxfp8_qk_rms_norm_rope", 120, "gemm_fp8_rowwise_sm120"));
+    try std.testing.expect(cubinMatchesOpForArch("grouped_gemm_mxfp8", 89, "grouped_gemm_mxfp8_sm89"));
+    try std.testing.expect(!cubinMatchesOpForArch("grouped_gemm_mxfp8", 89, "grouped_gemm_mxfp8_sm120"));
+    try std.testing.expect(cubinMatchesOpForArch("grouped_gemm_mxfp8", 120, "grouped_gemm_mxfp8_sm120"));
+    try std.testing.expect(cubinMatchesOpForArch("grouped_gemm_mxfp8", 120, "grouped_gemm_mxfp8_sm89"));
+    try std.testing.expect(!cubinMatchesOpForArch("grouped_gemm_mxfp8", 120, "grouped_gemm_mxfp8_glu_quantize_sm120"));
+    try std.testing.expect(cubinMatchesOpForArch("grouped_gemm_mxfp8_glu_quantize", 89, "grouped_gemm_mxfp8_glu_silu_quantize_sm89"));
+    try std.testing.expect(!cubinMatchesOpForArch("grouped_gemm_mxfp8_glu_quantize", 89, "grouped_gemm_mxfp8_glu_quantize_sm120"));
+    try std.testing.expect(cubinMatchesOpForArch("grouped_gemm_mxfp8_glu_quantize", 120, "grouped_gemm_mxfp8_glu_quantize_sm120"));
+    try std.testing.expect(cubinMatchesOpForArch("grouped_gemm_mxfp8_glu_quantize", 120, "grouped_gemm_mxfp8_glu_silu_quantize_sm89"));
+    try std.testing.expect(!cubinMatchesOpForArch("grouped_gemm_mxfp8_glu_quantize", 120, "grouped_gemm_mxfp8_sm120"));
     // prepare_inter_seq_meta tracks inter-sequence metadata cubin changes and ignores unrelated ops.
     try std.testing.expectEqual(Freshness.unchanged_sass, classifyFreshness("prepare_inter_seq_meta", 89, &run_h, &cur_h, 1));
     try cur_h.put(a, "flash_fwd_persistent_sm89_hd64", "new_meta");

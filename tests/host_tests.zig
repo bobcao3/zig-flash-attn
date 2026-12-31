@@ -500,6 +500,24 @@ test "pdl host parity across all op selectors" {
             try std.testing.expectEqual(expect_pdl, qkv_comp.launch.pdl);
             if (qkv_comp.mm_plan) |mp| try std.testing.expectEqual(expect_pdl, mp.launch.pdl);
         }
+
+        const moe_sel = host.ops.moe.selection;
+        const g_mx_fb = try moe_sel.select(dev, .grouped_gemm_mxfp8, .swiglu, 4344, 2560, 32);
+        try std.testing.expectEqual(expect_pdl, g_mx_fb.launch.pdl);
+        for ([_]moe_sel.GluActivation{ .swiglu, .geglu_tanh }) |glu_act| {
+            const g_glu_fb = try moe_sel.select(dev, .grouped_gemm_mxfp8_glu_quantize, glu_act, 4344, 1280, 32);
+            try std.testing.expectEqual(expect_pdl, g_glu_fb.launch.pdl);
+        }
+        if (arch == 120) {
+            const g_mx_sq = try moe_sel.selectGroupedMxfp8Sm120(dev, 384, 128, 1280, 3);
+            try std.testing.expectEqual(expect_pdl, g_mx_sq.launch.pdl);
+            const g_mx_wide = try moe_sel.selectGroupedMxfp8Sm120(dev, 16384, 2560, 1280, 32);
+            try std.testing.expectEqual(expect_pdl, g_mx_wide.launch.pdl);
+            for ([_]moe_sel.GluActivation{ .swiglu, .geglu_tanh }) |glu_act| {
+                const g_glu_120 = try moe_sel.selectGroupedMxfp8GluSm120(dev, glu_act, 4096, 1280, 2560, 32);
+                try std.testing.expectEqual(expect_pdl, g_glu_120.launch.pdl);
+            }
+        }
     }
 
     // SM100 plain fp8_block128_f32 fallback uses the SM89 tiled kernel compiled for sm_100 with PDL.

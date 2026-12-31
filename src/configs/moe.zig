@@ -8,6 +8,7 @@ const ops = device_spec;
 const gemm_cfg = @import("gemm.zig");
 pub const gemm_bf16_sm80 = gemm_cfg.gemm_bf16_sm80;
 pub const gemm_fp8_sm89 = gemm_cfg.gemm_fp8_sm89;
+pub const gemm_fp8_sm120 = gemm_cfg.gemm_fp8_sm120;
 pub const GroupedBf16 = struct {
     a: [*]const u16,
     gate: [*]const u16,
@@ -51,6 +52,42 @@ pub fn GroupedMxfp8(comptime gated: bool) type {
     };
 }
 pub const GroupedMxfp8Host = kernel_abi.HostArgs(GroupedMxfp8(false));
+pub const GroupedMxfp8Sm120 = struct {
+    a_map: kernel_abi.TensorMap,
+    b_map: kernel_abi.TensorMap,
+    offsets: [*]const u32,
+    out: [*]align(16) u16,
+    scale_a: [*]align(16) const u32,
+    scale_b: [*]align(16) const u32,
+    scale_b_stride: u64,
+    out_stride: u32,
+    experts: u32,
+    m: u32,
+    n: u32,
+    weight_n: u32,
+    k: u32,
+    panel: u32,
+};
+pub const GroupedMxfp8GluSm120 = struct {
+    a_map: kernel_abi.TensorMap,
+    gate_map: kernel_abi.TensorMap,
+    up_map: kernel_abi.TensorMap,
+    offsets: [*]const u32,
+    out: [*]align(16) u8,
+    scales_out: [*]align(16) u8,
+    scale_a: [*]align(16) const u32,
+    scale_gate: [*]align(16) const u32,
+    scale_up: [*]align(16) const u32,
+    scale_gate_stride: u64,
+    scale_up_stride: u64,
+    experts: u32,
+    m: u32,
+    n: u32,
+    hidden: u32,
+    k: u32,
+    limit: f32,
+    panel: u32,
+};
 pub const SelectExperts = struct {
     logits: [*]const f32,
     bias: [*]allowzero const f32,
@@ -305,8 +342,140 @@ pub const moe = struct {
         break :blk &final;
     };
 };
-pub const modules: []const ops.DeviceModule = &router.modules ++ moe.modules;
+pub const sm120 = struct {
+    const Tile = gemm_fp8_sm120.Tile;
+
+    pub const store_tiles = [_]Tile{ gemm_fp8_sm120.square, gemm_fp8_sm120.wide };
+    pub const glu_tile = gemm_fp8_sm120.wide;
+    pub const glu_activations = [_]ops.GluActivation{ .swiglu, .geglu_tanh };
+
+    const segments = ops.DeviceImport{
+        .name = "segments",
+        .path = "src/kernels/gemm/mma_sync/segments.zig",
+    };
+
+    pub const store_package = ops.DeviceImport{
+        .name = "grouped_gemm_mxfp8_sm120",
+        .path = "src/kernels/gemm/sm120/grouped_gemm_mxfp8_sm120.zig",
+        .imports = &.{ ops.hw, ops.hw_fp8, ops.async_hw, ops.mma120, gemm_cfg.quad_transpose, segments },
+    };
+
+    pub const glu_package = ops.DeviceImport{
+        .name = "grouped_gemm_mxfp8_glu_sm120",
+        .path = "src/kernels/gemm/sm120/grouped_gemm_mxfp8_glu_sm120.zig",
+        .imports = &.{ ops.hw, ops.hw_fp8, ops.async_hw, ops.mma120, gemm_cfg.quad_transpose, ops.glu, segments },
+    };
+
+    pub fn storeKernelName(comptime tile: Tile) []const u8 {
+        return std.fmt.comptimePrint("grouped_gemm_mxfp8_sm120_{d}x{d}x{d}", .{
+            tile.m,
+            tile.n,
+            tile.k,
+        });
+    }
+
+    pub fn StoreKey(comptime tile: Tile) type {
+        return struct {
+            pub const symbol = storeKernelName(tile);
+
+            pub fn Body(comptime pkg: type) type {
+                return struct {
+                    pub const run = pkg.GroupedStore(tile).kernelStore;
+                };
+            }
+        };
+    }
+
+    pub fn gluKernelName(comptime act: ops.GluActivation) []const u8 {
+        return std.fmt.comptimePrint("grouped_gemm_mxfp8_glu_{s}_quantize_sm120_{d}x{d}x{d}", .{
+            act.gateActivationName(),
+            glu_tile.m,
+            glu_tile.n,
+            glu_tile.k,
+        });
+    }
+
+    pub fn GluKey(comptime act: ops.GluActivation) type {
+        return struct {
+            pub const symbol = gluKernelName(act);
+
+            pub fn Body(comptime pkg: type) type {
+                const activation = if (act == .swiglu) .swiglu else .geglu_tanh;
+                return struct {
+                    pub const run = pkg.GroupedGlu(glu_tile, activation).kernelGlu;
+                };
+            }
+        };
+    }
+
+    fn launchMeta(comptime tile: Tile, comptime glu: bool) ops.LaunchMeta {
+        return .{
+            .threads = tile.threads(),
+            .shared_bytes = tile.sharedBytes(),
+            .tile_m = tile.m,
+            .tile_n = if (glu) tile.n / 2 else tile.n,
+            .tile_k = tile.k,
+            .stages = tile.stages,
+            .warp_m = tile.m / tile.warps_m,
+            .warp_n = tile.n / tile.warps_n,
+        };
+    }
+
+    const store_kernels: []const ops.KernelSpec = blk: {
+        var list: [store_tiles.len]ops.KernelSpec = undefined;
+        for (store_tiles, 0..) |tile, i| {
+            list[i] = .{
+                .Key = StoreKey(tile),
+                .block = .required,
+                .KernelAbi = GroupedMxfp8Sm120,
+                .launch = launchMeta(tile, false),
+            };
+        }
+        const final = list;
+        break :blk &final;
+    };
+
+    const glu_kernels: []const ops.KernelSpec = blk: {
+        var list: [glu_activations.len]ops.KernelSpec = undefined;
+        for (glu_activations, 0..) |act, i| {
+            list[i] = .{
+                .Key = GluKey(act),
+                .block = .required,
+                .KernelAbi = GroupedMxfp8GluSm120,
+                .launch = launchMeta(glu_tile, true),
+            };
+        }
+        const final = list;
+        break :blk &final;
+    };
+
+    pub const modules: []const ops.DeviceModule = &.{
+        .{
+            .name = "grouped_gemm_mxfp8_sm120",
+            .package = store_package,
+            .arch = 120,
+            .targets = &.{"sm_120f"},
+            .kernels = store_kernels,
+        },
+        .{
+            .name = "grouped_gemm_mxfp8_glu_quantize_sm120",
+            .package = glu_package,
+            .arch = 120,
+            .targets = &.{"sm_120f"},
+            .kernels = glu_kernels,
+        },
+    };
+};
+pub const modules: []const ops.DeviceModule = &router.modules ++ moe.modules ++ sm120.modules;
 
 comptime {
     std.debug.assert(kernel_abi.pointerAlign(GroupedMxfp8(true), "out") == 16);
+    std.debug.assert(kernel_abi.pointerAlign(GroupedMxfp8Sm120, "out") == 16);
+    std.debug.assert(kernel_abi.pointerAlign(GroupedMxfp8Sm120, "scale_a") == 16);
+    std.debug.assert(kernel_abi.pointerAlign(GroupedMxfp8Sm120, "scale_b") == 16);
+    std.debug.assert(kernel_abi.pointerAlign(GroupedMxfp8GluSm120, "out") == 16);
+    std.debug.assert(kernel_abi.pointerAlign(GroupedMxfp8GluSm120, "scales_out") == 16);
+    std.debug.assert(kernel_abi.pointerAlign(GroupedMxfp8GluSm120, "scale_a") == 16);
+    std.debug.assert(kernel_abi.pointerAlign(GroupedMxfp8GluSm120, "scale_gate") == 16);
+    std.debug.assert(kernel_abi.pointerAlign(GroupedMxfp8GluSm120, "scale_up") == 16);
 }
