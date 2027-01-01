@@ -1,13 +1,18 @@
+import errno
 import hashlib
 import os
 import platform
 import re
 import shutil
+import signal
+import struct
 import subprocess
 import sys
 import sysconfig
+from contextlib import ExitStack
 from email.parser import Parser
 from pathlib import Path
+from typing import BinaryIO
 
 from setuptools import Distribution, setup
 from setuptools.command.bdist_wheel import bdist_wheel
@@ -114,23 +119,84 @@ def zig_arguments() -> list[str]:
     return arguments
 
 
+def relay_zig(master: int, terminal: BinaryIO) -> None:
+    # std.Progress returns to the first row of each synchronized update.
+    start, end = b"\x1b[?2026h", b"\x1b[?2026l"
+    pending = b""
+    before_log = b"\r\n"
+    while True:
+        try:
+            chunk = os.read(master, 65536)
+        except OSError as error:
+            if error.errno == errno.EIO:  # Linux reports PTY EOF as EIO.
+                return
+            raise
+        if not chunk:
+            return
+        pending += chunk
+        while pending:
+            if pending.startswith(start):
+                frame, marker, rest = pending[len(start) :].partition(end)
+                if not marker:
+                    break
+                terminal.write(start + b"\r\n" + frame + b"\x1b[A" + end)
+                pending = rest
+                before_log = b"\r\n"
+            else:
+                stop = pending.find(start)
+                if stop < 0:
+                    stop = pending.rfind(b"\x1b")
+                    if stop < 0 or not start.startswith(pending[stop:]):
+                        stop = len(pending)
+                if not stop:
+                    break
+                terminal.write(before_log + pending[:stop])
+                pending = pending[stop:]
+                before_log = b""
+        terminal.flush()
+
+
 def run_zig(arguments: list[str]) -> None:
-    try:
-        terminal = open("/dev/tty", "w")
-    except OSError:
-        terminal = None
-    output = terminal or sys.stderr
-    try:
-        subprocess.run(
-            [os.environ.get("ZIG", "zig"), *arguments],
-            cwd=ROOT,
-            check=True,
-            stdout=output,
-            stderr=output,
-        )
-    finally:
-        if terminal:
-            terminal.close()
+    command = [os.environ.get("ZIG", "zig"), *arguments]
+    with ExitStack() as stack:
+        try:
+            terminal = stack.enter_context(open("/dev/tty", "wb"))
+            import fcntl
+            import termios
+            import tty
+
+            master, slave = os.openpty()
+            stack.callback(os.close, master)
+            output = stack.enter_context(os.fdopen(slave, "wb"))
+            try:
+                tty.setraw(slave)
+            except termios.error as error:
+                raise OSError(*error.args) from error
+
+            def resize(*_args) -> None:
+                width, height = os.get_terminal_size(terminal.fileno())
+                installer_rows = 4
+                size = struct.pack("HHHH", max(3, height - installer_rows), width, 0, 0)
+                fcntl.ioctl(master, termios.TIOCSWINSZ, size)
+
+            resize()
+            previous = signal.signal(signal.SIGWINCH, resize)
+            stack.callback(signal.signal, signal.SIGWINCH, previous)
+        except (OSError, ImportError, ValueError):
+            stack.close()
+            subprocess.run(command, cwd=ROOT, check=True, stdout=sys.stderr, stderr=sys.stderr)
+            return
+
+        with subprocess.Popen(command, cwd=ROOT, stdout=output, stderr=output) as child:
+            try:
+                output.close()
+                relay_zig(master, terminal)
+                status = child.wait()
+            except BaseException:
+                child.kill()
+                raise
+            if status:
+                raise subprocess.CalledProcessError(status, command)
 
 
 def declared_cubin_names(installed: Path) -> list[str]:
