@@ -56,9 +56,14 @@ pub fn completeTxReleaseCluster(cluster_address: u32, bytes: u32) void {
     nvptx.mbarrier.completeTxCluster(cluster_address, bytes, .cluster);
 }
 
+/// Completes the cluster initialization barrier and synchronizes all threads in the CTA.
+/// `barrier.cluster.arrive.relaxed` + `barrier.cluster.wait` orders only `mbarrier.init`
+/// via `fence.mbarrier_init.release.cluster`, not generic `.shared::cta` writes from `prepare()`;
+/// `bar.sync` establishes the CTA-scope happens-before edge for all warps (PTX ISA 9.7.15.7).
 pub fn wait() void {
     nvptx.barrierClusterWait(false, true);
     nvptx.fenceProxyAsyncSyncRestrict(.acquire);
+    nvptx.barrierSyncAligned(.work_group, null);
 }
 
 pub fn sync() void {
@@ -67,7 +72,7 @@ pub fn sync() void {
 }
 
 pub fn peerAddress(pointer: anytype) u32 {
-    return map(pointer, rankIn2Cta() ^ 1);
+    return map(pointer, rank() ^ 1);
 }
 
 pub fn setMaxRegisters(comptime direction: enum { inc, dec }, comptime registers: u32) void {

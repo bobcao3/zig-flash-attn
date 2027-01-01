@@ -46,13 +46,13 @@ pub fn WarpSpecializedKernel(comptime Params: type, comptime Roles: type) type {
                 Roles.thread_count,
                 if (initializes) .initializer else .other,
             );
-            const tmem = @hasDecl(Roles, "tmem_warps");
-            if (tmem and (Roles.tmem_warps >> @intCast(thread.warp())) & 1 != 0) {
-                const clustered = Roles.init_scope == .launch and cluster.count() > 1;
-                if (Roles.init_scope == .cluster or clustered) {
-                    const tmem_threads = comptime @as(u32, @popCount(Roles.tmem_warps)) * 32;
-                    nvptx.barrierSyncAligned(Roles.tmem_barrier, tmem_threads);
-                }
+            // `pipelineInitWait` establishes a CTA-wide `bar.sync` in both `.cta` (via `waitCta`)
+            // and `.cluster`/clustered (via `cluster.wait()`) scopes, ordering `prepare()`'s
+            // generic `.shared::cta` writes and `allocateTmem()` before role execution
+            // (PTX ISA 9.7.15.7).
+            if (@hasDecl(Roles, "tmem_warps") and
+                (Roles.tmem_warps >> @intCast(thread.warp())) & 1 != 0)
+            {
                 nvptx.tcgen05.fence(.after_thread_sync);
             }
             comptime var first_warp: u32 = 0;

@@ -87,7 +87,8 @@ pub fn fenceOperand(accumulator: anytype) void {
     var value = accumulator.*;
     asm volatile (""
         : [value] "+f" (value),
-    );
+        :
+        : .{ .memory = true });
     accumulator.* = value;
 }
 
@@ -159,7 +160,7 @@ pub fn mmaShared(
         : [d] "+f" (value),
         : [a] "l" (a_descriptor),
           [b] "l" (b_descriptor),
-    );
+        : .{ .memory = true });
     accumulator.* = value;
 }
 
@@ -176,6 +177,6 @@ pub fn mmaRegisters(
         : [d] "+f" (value),
         : [a] "r" (a_registers),
           [b] "l" (b_descriptor),
-    );
+        : .{ .memory = true });
     accumulator.* = value;
 }

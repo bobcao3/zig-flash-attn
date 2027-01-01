@@ -507,9 +507,12 @@ pub fn TileBody(comptime kind: Kind, comptime activation: Activation, comptime t
                     const tile_first_u = local_tile * all_k_tiles;
                     const first_sk: u32 = @intCast(((@as(u64, tile_first_u) + 1) * nctaid - 1) / total_sk_units);
                     const last_sk: u32 = @intCast(((@as(u64, tile_first_u + all_k_tiles)) * nctaid - 1) / total_sk_units);
-                    break :blk (first_sk == last_sk) or addStreamKPartOwner(
+                    break :blk (first_sk == last_sk) or addStreamKPart(
                         problem,
                         local_tile,
+                        tile_first_u,
+                        total_sk_units,
+                        nctaid,
                         wg,
                         first_sk,
                         last_sk,
@@ -683,15 +686,19 @@ pub fn TileBody(comptime kind: Kind, comptime activation: Activation, comptime t
             return true;
         }
 
-        /// Owner-reduces persistent Stream-K protocol (1 slot per CTA, half the partial traffic):
-        /// Non-owner CTAs (`sk_id > first_sk`) write their partial once to `partials[sk_id]` (bypassing
-        /// L1 via `.cg`), release-increment `counters[local_tile]`, and immediately exit this tile.
-        /// Owner CTA (`sk_id == first_sk`) keeps its first-k partial in registers, spins with acquire
-        /// semantics until all `parts - 1` peer CTAs have published, resets the counter, and adds
-        /// `partials[first_sk + 1 .. last_sk]` in exact k order directly into `sums`.
-        inline fn addStreamKPartOwner(
+        /// Lock-free last-arrival persistent Stream-K reduction (2 partial slots per CTA:
+        /// `2 * w` for CTA `w`'s first split tile and `2 * w + 1` for its last split tile).
+        /// Each participating CTA writes its partial to its unique slot via `.cg`, increments
+        /// `counters[local_tile]` with `.gpu, .acq_rel, .add`, and moves on immediately if it is
+        /// not the last arriver. Only the last arriver resets the counter and reduces
+        /// `partials[first_sk ..= last_sk]` in exact k order, avoiding forward-progress spin-wait
+        /// deadlocks while remaining safe across CUDA graph replays (PTX ISA 8.9.4, 8.9.5, 9.7.15.1).
+        inline fn addStreamKPart(
             problem: Problem,
             local_tile: u32,
+            tile_first_u: u32,
+            total_sk_units: u32,
+            nctaid: u32,
             sk_id: u32,
             first_sk: u32,
             last_sk: u32,
@@ -702,45 +709,41 @@ pub fn TileBody(comptime kind: Kind, comptime activation: Activation, comptime t
             const partials: [*]addrspace(.global) Sums = @ptrFromInt(problem.partials);
             const counters: [*]addrspace(.global) u32 = @ptrFromInt(problem.counters);
             const slot_stride: u64 = @as(u64, fragment_count) * threads;
-            if (sk_id != first_sk) {
-                const own_base = @as(u64, sk_id) * slot_stride + tid;
-                inline for (0..fragment_count) |f| {
-                    if (isLive(f, live)) {
-                        nvptx.cache.store(
-                            .{ .operator = .cache_global_level },
-                            &partials[own_base + f * threads],
-                            fragmentAt(sums, f).*,
-                        );
-                    }
+            const own_start: u32 = @intCast((@as(u64, sk_id) * total_sk_units) / nctaid);
+            const own_slot: u32 = 2 * sk_id + @intFromBool(own_start < tile_first_u);
+            const own_base = @as(u64, own_slot) * slot_stride + tid;
+            inline for (0..fragment_count) |f| {
+                if (isLive(f, live)) {
+                    nvptx.cache.store(
+                        .{ .operator = .cache_global_level },
+                        &partials[own_base + f * threads],
+                        fragmentAt(sums, f).*,
+                    );
                 }
-                nvptx.barrierSyncAligned(.work_group, null);
-                if (tid == 0) {
-                    _ = nvptx.atom(.gpu, .release, .add, &counters[local_tile], 1);
-                }
-                return false;
-            }
-            const needed = last_sk - first_sk;
-            if (tid == 0) {
-                while (true) {
-                    const arrived = asm volatile ("ld.acquire.gpu.global.u32 %[v], [%[p]];"
-                        : [v] "=r" (-> u32),
-                        : [p] "l" (&counters[local_tile]),
-                        : .{ .memory = true });
-                    if (arrived >= needed) break;
-                }
-                counters[local_tile] = 0;
             }
             nvptx.barrierSyncAligned(.work_group, null);
-            var w = first_sk + 1;
+            const last: *addrspace(.shared) u32 = @ptrCast(@alignCast(&shared_storage));
+            if (tid == 0) {
+                const arrived = nvptx.atom(.gpu, .acq_rel, .add, &counters[local_tile], 1);
+                const is_last = arrived == last_sk - first_sk;
+                last.* = @intFromBool(is_last);
+                if (is_last) counters[local_tile] = 0;
+            }
+            nvptx.barrierSyncAligned(.work_group, null);
+            if (last.* == 0) return false;
+            var w = first_sk;
             while (w <= last_sk) : (w += 1) {
-                const w_base = @as(u64, w) * slot_stride + tid;
+                const w_start: u32 = @intCast((@as(u64, w) * total_sk_units) / nctaid);
+                const w_slot: u32 = 2 * w + @intFromBool(w_start < tile_first_u);
+                const w_base = @as(u64, w_slot) * slot_stride + tid;
                 inline for (0..fragment_count) |f| {
                     if (isLive(f, live)) {
                         const value = nvptx.cache.load(
                             .{ .operator = .cache_global_level },
                             &partials[w_base + f * threads],
                         );
-                        fragmentAt(sums, f).* += value;
+                        const dst = fragmentAt(sums, f);
+                        dst.* = if (w == first_sk) value else dst.* + value;
                     }
                 }
             }

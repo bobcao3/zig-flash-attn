@@ -86,7 +86,13 @@ pub fn Kernel(comptime variant: Variant) type {
         const n = variant.n;
         const tile_m = variant.tileM();
         const registers = variant.registers();
-        const Ring = pipeline.Pipeline(variant.stages, .cta);
+        // Remote consumer releases cross CTAs in a multicast cluster and must use `.cluster`
+        // scope paired with `.acquire.cluster` on the producer wait (PTX ISA 8.3, 9.7.15.16.16).
+        const Ring = pipeline.Pipeline(variant.stages, if (ctas > 1) .cluster else .cta);
+        const empty_wait_order: ?nvptx.mbarrier.WaitOrder = if (ctas > 1)
+            .{ .semantics = .acquire, .scope = .cluster }
+        else
+            null;
         const a_bytes = tile_m * k_block;
         const b_rows_per_cta = n / ctas;
         const stage_bytes = variant.stageBytes();
@@ -287,7 +293,7 @@ pub fn Kernel(comptime variant: Variant) type {
                 while (block < job.end) : (block += 1) {
                     const current_columns = next_columns;
                     if (shared_scales) next_columns = columns.load(problem, @min(block + 1, job.end - 1));
-                    mbarrier.waitPhaseBounded(ring.emptyBarrier(slot), @as(u32, slot.phase) ^ 1, null, configurations.wait_limit_ns);
+                    mbarrier.waitPhaseBounded(ring.emptyBarrier(slot), @as(u32, slot.phase) ^ 1, empty_wait_order, configurations.wait_limit_ns);
                     const scale_area = if (shared_scales) tiles + variant.stages * stage_bytes + slot.index * scale_stage_bytes else 0;
                     if (shared_scales) {
                         const pair: *addrspace(.shared) [2]Scale = @ptrFromInt(scale_area + atom_bytes);

@@ -220,11 +220,20 @@ fn persistentSourceForArch(arch: u32) ?Source {
 }
 
 pub const PersistentSourceList = struct {
-    items: [2]Source = undefined,
+    items: [3]Source = undefined,
     len: usize = 0,
 
     pub fn slice(self: *const PersistentSourceList) []const Source {
         return self.items[0..self.len];
+    }
+
+    fn appendUnique(self: *PersistentSourceList, src: Source) void {
+        for (self.slice()) |existing| {
+            if (existing == src) return;
+        }
+        std.debug.assert(self.len < self.items.len);
+        self.items[self.len] = src;
+        self.len += 1;
     }
 };
 
@@ -234,19 +243,14 @@ pub fn persistentSources(dev: DeviceInfo) PersistentSourceList {
     const is_a = interSeqArch(dev) orelse return list;
 
     if (std_a != 90 or dev.isSm90a()) {
-        if (persistentSourceForArch(std_a)) |s| {
-            list.items[list.len] = s;
-            list.len += 1;
-        }
+        if (persistentSourceForArch(std_a)) |s| list.appendUnique(s);
     }
     if (is_a != 90 or dev.isSm90a()) {
-        if (persistentSourceForArch(is_a)) |s| {
-            if (list.len == 0 or list.items[0] != s) {
-                list.items[list.len] = s;
-                list.len += 1;
-            }
-        }
+        if (persistentSourceForArch(is_a)) |s| list.appendUnique(s);
     }
+    // `.flash_fwd_persistent_sm80` is compiled for all supported SM targets and provides
+    // head dimensions (e.g. hd=512) not instantiated by the arch-specific TMA persistent sources.
+    list.appendUnique(.flash_fwd_persistent_sm80);
     return list;
 }
 
@@ -1129,4 +1133,80 @@ pub fn computeInterSeqBwdWorkspace(
         .has_sched_meta = has_sched,
         .sched_meta_entries = sched_entries,
     };
+}
+
+test "persistentSources and selectInterSeqFwd prefer native hd64/128 and fall back to sm80 for hd512 on SM90/SM100" {
+    const dev75 = DeviceInfo.synthetic(75, 68);
+    try std.testing.expectEqual(@as(usize, 0), persistentSources(dev75).slice().len);
+    try std.testing.expectError(error.UnsupportedArch, selectInterSeqFwd(dev75, 512, 1));
+
+    const dev90 = DeviceInfo.synthetic(90, 132);
+    const dev100 = DeviceInfo.synthetic(100, 148);
+    try std.testing.expectEqualSlices(Source, &.{ .flash_fwd_persistent_sm90, .flash_fwd_persistent_sm80 }, persistentSources(dev90).slice());
+    try std.testing.expectEqualSlices(Source, &.{ .flash_fwd_persistent_sm100, .flash_fwd_persistent_sm80 }, persistentSources(dev100).slice());
+
+    const arch_cases = [_]struct { dev: DeviceInfo, native: Source }{
+        .{ .dev = dev90, .native = .flash_fwd_persistent_sm90 },
+        .{ .dev = dev100, .native = .flash_fwd_persistent_sm100 },
+    };
+    for (arch_cases) |ac| {
+        for ([_]u32{ 64, 128 }) |hd| {
+            for ([_]u32{ 1, 4 }) |qpk| {
+                const choice = try selectInterSeqFwd(ac.dev, hd, qpk);
+                try std.testing.expect(choice.persistent);
+                try std.testing.expectEqual(ac.native, dt.attn_modules[choice.mod_idx].source);
+                try std.testing.expectEqual(ac.native, dt.attn_modules[choice.table_mod_idx].source);
+            }
+        }
+
+        // hd=512 (MHA 1:1 and Gemma-4-style GQA 16:1) must fall back to .flash_fwd_persistent_sm80.
+        for ([_]u32{ 1, 16 }) |qpk| {
+            const choice = try selectInterSeqFwd(ac.dev, 512, qpk);
+            const entry = dt.attn_modules[choice.mod_idx];
+            const table_entry = dt.attn_modules[choice.table_mod_idx];
+            try std.testing.expect(choice.persistent);
+            try std.testing.expectEqual(Source.flash_fwd_persistent_sm80, entry.source);
+            try std.testing.expectEqual(Source.flash_fwd_persistent_sm80, table_entry.source);
+            try std.testing.expectEqual(@as(u32, 512), entry.head_dim);
+            try std.testing.expectEqual(@as(u32, 512), table_entry.head_dim);
+            try std.testing.expectEqual(qpk, choice.packing);
+            try std.testing.expectEqual(@as(u32, @intFromBool(qpk > 1)), entry.launch.pack_gqa);
+            try std.testing.expectEqual(@as(u32, 0), table_entry.launch.pack_gqa);
+
+            const ws = try computeInterSeqFwdWorkspace(
+                ac.dev,
+                entry.launch,
+                choice.persistent,
+                choice.packing,
+                4,
+                256,
+                512,
+                ac.dev.sm_count,
+                std.math.maxInt(u64),
+            );
+            try std.testing.expect(ws.total_bytes > 0);
+            try std.testing.expect(ws.o_accum_splits > 0);
+        }
+    }
+}
+
+test "negative window bounds below -1 behave identically to -1 across mask classification and forward selection" {
+    const negs = [_]i32{ -1, -2, -17, std.math.minInt(i32) };
+    for (negs) |neg| {
+        try std.testing.expectEqual(maskBit(Window.unbounded), maskBit(.{ .left = neg, .right = neg }));
+        try std.testing.expectEqual(maskBit(.{ .left = -1, .right = 0 }), maskBit(.{ .left = neg, .right = 0 }));
+        try std.testing.expectEqual(maskBit(.{ .left = -1, .right = 16 }), maskBit(.{ .left = neg, .right = 16 }));
+        try std.testing.expectEqual(maskBit(.{ .left = 16, .right = -1 }), maskBit(.{ .left = 16, .right = neg }));
+    }
+
+    const facts = ShapeFacts.init(false, 2, 512, 512, 16, 4, 128, 512, 512);
+    for ([_]u32{ 80, 90, 100, 120 }) |arch| {
+        const dev = DeviceInfo.synthetic(arch, 132);
+        const ref_dense = try selectAttnFwd(dev, facts, Window.unbounded, null, std.math.maxInt(u64));
+        const ref_causal = try selectAttnFwd(dev, facts, .{ .left = -1, .right = 0 }, null, std.math.maxInt(u64));
+        for (negs) |neg| {
+            try std.testing.expectEqual(ref_dense, try selectAttnFwd(dev, facts, .{ .left = neg, .right = neg }, null, std.math.maxInt(u64)));
+            try std.testing.expectEqual(ref_causal, try selectAttnFwd(dev, facts, .{ .left = neg, .right = 0 }, null, std.math.maxInt(u64)));
+        }
+    }
 }

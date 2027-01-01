@@ -80,11 +80,16 @@ pub fn arrive(comptime arrival: Arrival, barrier: *addrspace(.shared) Mbarrier) 
         .thread => _ = barrier.arrive(),
         .cp_async => nvptx.cp_async.mbarrierArriveNoinc(barrier),
         .warp, .warp_synced, .leader_cta, .leader_release_cluster, .peer_release_cluster => {
-            if (arrival != .warp) nvptx.barWarpSync(.all);
+            // Synchronize all 32 lanes before the elected lane arrives so every lane's prior
+            // shared-memory or TMEM accesses happen-before the arrival (PTX ISA 9.7.15.2,
+            // 9.7.15.16.16).
+            nvptx.barWarpSync(.all);
             if (elect.oneSync()) switch (arrival) {
                 .warp, .warp_synced => _ = barrier.arrive(),
-                .leader_cta => nvptx.mbarrier.arriveCluster(cluster.leaderAddress(barrier), null),
-                .leader_release_cluster => nvptx.mbarrier.arriveCluster(
+                // Cross-CTA arrivals to the leader CTA's mbarrier require cluster release scope
+                // so prior operations on CTA 1 happen-before CTA 0's cluster-acquire wait
+                // (PTX ISA 9.7.15.16.16).
+                .leader_cta, .leader_release_cluster => nvptx.mbarrier.arriveCluster(
                     cluster.leaderAddress(barrier),
                     .{ .semantics = .release, .scope = .cluster },
                 ),

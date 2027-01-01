@@ -1449,3 +1449,121 @@ test "inter_seq_attn_fwd plan enforces workspace budget, zero-query no-op, conti
     p_zero_q.lse = .{ .dl = &zlse.dl };
     try std.testing.expectEqual(@as(?inter_seq_attn_fwd.Exec, null), try inter_seq_attn_fwd.plan(ok_env, p_zero_q));
 }
+
+test "inter_seq_attn_fwd plans hd=512 MHA and GQA 16:1 on SM90 and SM100 via sm80 persistent fallback" {
+    const HostEval = host.HostLayoutEvaluator;
+    const tensor = HostEval.TensorDescriptor.init;
+    const FakeBuf = struct {
+        shape: [3]i64 = .{ 0, 0, 0 },
+        strides: [3]i64 = .{ 0, 0, 0 },
+        dl: host.DLTensor = undefined,
+
+        fn init(self: *@This(), addr: usize, et: host.layout.ElementType, dims: []const u64) void {
+            var st: i64 = 1;
+            var i = dims.len;
+            while (i > 0) {
+                i -= 1;
+                self.shape[i] = @intCast(dims[i]);
+                self.strides[i] = st;
+                st *= @max(self.shape[i], 1);
+            }
+            self.dl = .{
+                .data = @ptrFromInt(addr),
+                .device = .{ .device_type = host.layout.kDLCUDA, .device_id = 0 },
+                .ndim = @intCast(dims.len),
+                .dtype = et.toDL(),
+                .shape = &self.shape,
+                .strides = &self.strides,
+                .byte_offset = 0,
+            };
+        }
+    };
+
+    const num_seq: u64 = 4;
+    const tq: u64 = 256;
+    const tk: u64 = 256;
+    const d: u64 = 512;
+    const devices = [_]dt.DeviceInfo{
+        dt.DeviceInfo.synthetic(90, 132),
+        dt.DeviceInfo.synthetic(100, 148),
+    };
+    const head_configs = [_]struct { hq: u64, hkv: u64 }{
+        .{ .hq = 8, .hkv = 8 },
+        .{ .hq = 16, .hkv = 1 },
+    };
+
+    for (devices) |dev| {
+        const eval: HostEval = .{ .device = dev };
+        for (head_configs) |hc| {
+            const out_layouts = try host.resolveHostOutputLayouts(inter_seq_attn_fwd, dev, .{
+                .q = tensor(&.{ tq, hc.hq, d }, .bf16),
+                .k = tensor(&.{ tk, hc.hkv, d }, .bf16),
+                .v = tensor(&.{ tk, hc.hkv, d }, .bf16),
+                .cu_seqlens_q = tensor(&.{num_seq + 1}, .i32),
+                .cu_seqlens_k = tensor(&.{num_seq + 1}, .i32),
+                .visibility_bits = tensor(&.{ num_seq, 1 }, .i32),
+                .cu_visible_k = tensor(&.{num_seq + 1}, .i32),
+                .softmax_scale = 0.044194,
+                .window_left = -1,
+                .window_right = -1,
+            });
+            const exact = try out_layouts.workspace.nbytes();
+            const bound = inter_seq_attn_fwd.Workspace.boundBytes(&eval, .{
+                .num_seq = num_seq,
+                .tq = tq,
+                .tk = tk,
+                .hq = hc.hq,
+                .hkv = hc.hkv,
+                .d = d,
+            });
+            try std.testing.expect(exact > 0);
+            try std.testing.expect(exact <= bound);
+
+            var q_b: FakeBuf = .{};
+            var k_b: FakeBuf = .{};
+            var v_b: FakeBuf = .{};
+            var o_b: FakeBuf = .{};
+            var lse_b: FakeBuf = .{};
+            var cuq_b: FakeBuf = .{};
+            var cuk_b: FakeBuf = .{};
+            var vis_b: FakeBuf = .{};
+            var cvk_b: FakeBuf = .{};
+            var ws_b: FakeBuf = .{};
+            q_b.init(0x20_0000, .bf16, &.{ tq, hc.hq, d });
+            k_b.init(0x40_0000, .bf16, &.{ tk, hc.hkv, d });
+            v_b.init(0x60_0000, .bf16, &.{ tk, hc.hkv, d });
+            o_b.init(0x80_0000, .bf16, &.{ tq, hc.hq, d });
+            lse_b.init(0xa0_0000, .f32, &.{ hc.hq, tq });
+            cuq_b.init(0xc0_0000, .i32, &.{num_seq + 1});
+            cuk_b.init(0xc1_0000, .i32, &.{num_seq + 1});
+            vis_b.init(0xc2_0000, .i32, &.{ num_seq, 1 });
+            cvk_b.init(0xc3_0000, .i32, &.{num_seq + 1});
+            ws_b.init(0x100_0000, .u8, &.{exact});
+
+            const params: InterSeqAttnFwdParams = .{
+                .q = .{ .dl = &q_b.dl },
+                .k = .{ .dl = &k_b.dl },
+                .v = .{ .dl = &v_b.dl },
+                .cu_seqlens_q = .{ .dl = &cuq_b.dl },
+                .cu_seqlens_k = .{ .dl = &cuk_b.dl },
+                .visibility_bits = .{ .dl = &vis_b.dl },
+                .cu_visible_k = .{ .dl = &cvk_b.dl },
+                .window_sizes = null,
+                .softmax_scale = 0.044194,
+                .window_left = -1,
+                .window_right = -1,
+                .out = .{ .dl = &o_b.dl },
+                .lse = .{ .dl = &lse_b.dl },
+                .workspace = .{ .dl = &ws_b.dl },
+            };
+
+            const env: host.PlanEnv = .{ .dev = dev, .workspace = .{ .ptr = 0x100_0000, .bytes = exact } };
+            const exec = (try inter_seq_attn_fwd.plan(env, params)).?;
+            try std.testing.expect(exec.choice.persistent);
+            try std.testing.expectEqual(dt.Source.flash_fwd_persistent_sm80, dt.attn_modules[exec.choice.mod_idx].source);
+            try std.testing.expectEqual(@as(u32, 512), dt.attn_modules[exec.choice.mod_idx].head_dim);
+            try std.testing.expectEqual(@as(u32, @intCast(hc.hq / hc.hkv)), exec.choice.packing);
+            try std.testing.expectEqual(exact, exec.ws.total_bytes);
+        }
+    }
+}

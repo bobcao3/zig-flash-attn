@@ -10,7 +10,7 @@ import zigfa
 
 from .qwen3_vl import ZfaQwen3VLForConditionalGeneration
 from .qwen_image_21 import ZfaQwenImage21Transformer2DModel
-from .quant import Fp8Recipe, Precision, QuantConfig, load_json
+from .quant import Fp8Recipe, Precision, QuantConfig, load_json, require_mxfp8_support
 
 QWEN_IMAGE_21_DEFAULTS: dict[str, str] = {
     "base_repo": "Qwen/Qwen-Image-2.1",
@@ -56,11 +56,17 @@ def _resolve_sources(
     return dit, te
 
 
+_DEFAULT_FP8_WORKSPACE_BYTES = 512 * 1024 * 1024
+_DEFAULT_WORKSPACE_BYTES = 64 * 1024 * 1024
+
+
 def _configure_workspace(precision: Precision, fp8_recipe: Fp8Recipe, workspace_bytes: int | None, dev: torch.device) -> None:
     if workspace_bytes is not None:
         zigfa.allocate_workspace(workspace_bytes, device=dev)
-    elif precision == "fp8" and fp8_recipe == "rowwise" and zigfa.workspace_bytes(device=dev) == 0:
-        zigfa.allocate_workspace(512 * 1024 * 1024, device=dev)
+        return
+    target = _DEFAULT_FP8_WORKSPACE_BYTES if precision == "fp8" else _DEFAULT_WORKSPACE_BYTES
+    if zigfa.workspace_bytes(device=dev) < target:
+        zigfa.allocate_workspace(target, device=dev)
 
 
 def load_qwen_image_21_pipeline(
@@ -84,11 +90,14 @@ def load_qwen_image_21_pipeline(
     revision: str | None = None,
 ):
     """Build a stock diffusers `QwenImage21Pipeline` with zigfa DiT and Qwen3-VL encoder/ViT."""
+    qdev = torch.device(device)
+    if precision == "mxfp8":
+        require_mxfp8_support(qdev)
+
     from diffusers import AutoencoderKLQwenImage21, FlowMatchEulerDiscreteScheduler, QwenImage21Pipeline
     from transformers import Qwen3VLProcessor
 
     repo = base_repo or QWEN_IMAGE_21_DEFAULTS["turbo_repo" if turbo else "base_repo"]
-    qdev = torch.device(device)
     dst = torch.device("cpu") if cpu_offload else qdev
     _configure_workspace(precision, fp8_recipe, workspace_bytes, qdev)
     qcfg = QuantConfig(

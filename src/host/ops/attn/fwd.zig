@@ -41,17 +41,26 @@ pub const attn_fwd = struct {
         pub fn exactBytes(dev: host.DeviceInfo, w: anytype) !u64 {
             const wl = std.math.cast(i32, w.wl) orelse return error.InvalidShape;
             const wr = std.math.cast(i32, w.wr) orelse return error.InvalidShape;
+            const b = try dt.toU32(w.b);
+            const sq = try dt.toU32(w.sq);
+            const sk = try dt.toU32(w.sk);
+            const hq = try dt.toU32(w.hq);
+            const hkv = try dt.toU32(w.hkv);
+            const d = try dt.toU32(w.d);
+            const max_sq = try dt.toU32(w.max_sq);
+            const max_sk = try dt.toU32(w.max_sk);
+            if (b == 0 or sq == 0) return 0;
             const req: Request = .{
                 .facts = selection.ShapeFacts.init(
                     w.varlen,
-                    try dt.toU32(w.b),
-                    try dt.toU32(w.sq),
-                    try dt.toU32(w.sk),
-                    try dt.toU32(w.hq),
-                    try dt.toU32(w.hkv),
-                    try dt.toU32(w.d),
-                    try dt.toU32(w.max_sq),
-                    try dt.toU32(w.max_sk),
+                    b,
+                    sq,
+                    sk,
+                    hq,
+                    hkv,
+                    d,
+                    max_sq,
+                    max_sk,
                 ),
                 .window = .{ .left = wl, .right = wr },
                 .budget = std.math.maxInt(u64),
@@ -117,6 +126,9 @@ pub const attn_fwd = struct {
             try eval.requireExtentEq(d, eval.axis(args.v, 2));
             try eval.requirePositive(eval.axis(cu_q, 0), error.InvalidBatch);
             const b = eval.sub(eval.axis(cu_q, 0), eval.constant(1));
+            if (comptime !@TypeOf(eval.*).is_symbolic) {
+                if (b == 0 and (tq > 0 or tk > 0)) return error.InvalidBatch;
+            }
             const ws = try eval.deviceWorkspace(Workspace, .{
                 .b = b,
                 .sq = tq,
@@ -288,7 +300,13 @@ pub const attn_fwd = struct {
         const num_head_kv = try dt.toU32(try k_dl.checkedDim(if (varlen) 1 else 2));
         const head_dim = try dt.toU32(try q_dl.checkedDim(if (varlen) 2 else 3));
         if (num_head_q == 0 or num_head_kv == 0 or num_head_q % num_head_kv != 0) return error.InvalidShape;
+        if (batch == 0) {
+            if (varlen and (row_q > 0 or row_k > 0)) return error.InvalidBatch;
+            return null;
+        }
         if (row_q == 0) return null;
+        std.debug.assert(batch > 0);
+        std.debug.assert(row_q > 0);
         const qpk = num_head_q / num_head_kv;
         const wl = std.math.cast(i32, p.window_left) orelse return error.InvalidShape;
         const wr = std.math.cast(i32, p.window_right) orelse return error.InvalidShape;
@@ -538,7 +556,7 @@ pub const attn_fwd = struct {
 
         // SM100
         const o_map = try encodeAttnMap(ctx, o_dl, varlen, info.box_columns, packed_heads, info.q_box_rows / packed_heads, info.swizzle_bytes);
-        const windowed = wl != -1 or wr != -1;
+        const windowed = wl >= 0 or wr >= 0;
         const resident: u32 = if (windowed) tiles else (dev.sm_count / cluster_ctas);
         const grid_x: u32 = @min(tiles, resident) * cluster_ctas;
         try submit(ctx, mod_idx, .fwd, .{
@@ -598,4 +616,252 @@ test "forward planning accounts for 256 byte alignment and permits padded output
     try std.testing.expectEqual(256, exec.ws_budget);
     strides[3] = 2;
     try std.testing.expectError(error.InvalidStride, host.validateOutputBuffers(attn_fwd, dev, p));
+}
+
+test "attn_fwd handles batch == 0 cleanly in dense and varlen layouts and plan" {
+    const HostEval = host.HostLayoutEvaluator;
+    const tensor = HostEval.TensorDescriptor.init;
+
+    // Dense [0, 128, 8, 128] with null data pointer: layouts and plan both treat as a clean zero-workspace no-op.
+    var dense_q_sh = [_]i64{ 0, 128, 8, 128 };
+    var dense_lse_sh = [_]i64{ 0, 8, 128 };
+    const dense_q: host.DLTensor = .{
+        .data = null,
+        .device = .{ .device_type = host.layout.kDLCUDA, .device_id = 0 },
+        .ndim = 4,
+        .dtype = host.layout.ElementType.bf16.toDL(),
+        .shape = &dense_q_sh,
+        .strides = null,
+        .byte_offset = 0,
+    };
+    const dense_lse: host.DLTensor = .{
+        .data = null,
+        .device = .{ .device_type = host.layout.kDLCUDA, .device_id = 0 },
+        .ndim = 3,
+        .dtype = host.layout.ElementType.f32.toDL(),
+        .shape = &dense_lse_sh,
+        .strides = null,
+        .byte_offset = 0,
+    };
+    const dense_p: AttnFwdParams = .{
+        .q = .{ .dl = &dense_q },
+        .k = .{ .dl = &dense_q },
+        .v = .{ .dl = &dense_q },
+        .cu_seqlens_q = null,
+        .cu_seqlens_k = null,
+        .max_seqlen_q = @fromBackingInt(128),
+        .max_seqlen_k = @fromBackingInt(128),
+        .softmax_scale = 0.088388,
+        .window_left = -1,
+        .window_right = -1,
+        .out = .{ .dl = &dense_q },
+        .lse = .{ .dl = &dense_lse },
+        .workspace = null,
+    };
+    for ([_]u32{ 80, 90, 100, 120 }) |arch| {
+        const dev = host.DeviceInfo.synthetic(arch, 132);
+        const out = try host.resolveHostOutputLayouts(attn_fwd, dev, .{
+            .q = tensor(&.{ 0, 128, 8, 128 }, .bf16),
+            .k = tensor(&.{ 0, 128, 8, 128 }, .bf16),
+            .v = tensor(&.{ 0, 128, 8, 128 }, .bf16),
+            .max_seqlen_q = 128,
+            .max_seqlen_k = 128,
+            .softmax_scale = 0.088388,
+            .window_left = -1,
+            .window_right = -1,
+        });
+        try std.testing.expectEqualSlices(u64, &.{ 0, 128, 8, 128 }, out.out.dims());
+        try std.testing.expectEqualSlices(u64, &.{ 0, 8, 128 }, out.lse.dims());
+        try std.testing.expectEqual(@as(u64, 0), if (out.workspace) |w| try w.nbytes() else 0);
+        try host.validateOutputBuffers(attn_fwd, dev, dense_p);
+        try std.testing.expectEqual(@as(?attn_fwd.Exec, null), try attn_fwd.plan(.{ .dev = dev }, dense_p));
+    }
+
+    // Varlen cu_seqlens.len == 1 (batch == 0): empty tokens -> clean no-op; non-empty tokens -> error.InvalidBatch.
+    var cu1_sh = [_]i64{1};
+    var q0_sh = [_]i64{ 0, 8, 128 };
+    var lse0_sh = [_]i64{ 8, 0 };
+    var q16_sh = [_]i64{ 16, 8, 128 };
+    var lse16_sh = [_]i64{ 8, 16 };
+    const cu1_dl: host.DLTensor = .{
+        .data = @ptrFromInt(0x10000),
+        .device = .{ .device_type = host.layout.kDLCUDA, .device_id = 0 },
+        .ndim = 1,
+        .dtype = host.layout.ElementType.i32.toDL(),
+        .shape = &cu1_sh,
+        .strides = null,
+        .byte_offset = 0,
+    };
+    const q0_dl: host.DLTensor = .{
+        .data = null,
+        .device = .{ .device_type = host.layout.kDLCUDA, .device_id = 0 },
+        .ndim = 3,
+        .dtype = host.layout.ElementType.bf16.toDL(),
+        .shape = &q0_sh,
+        .strides = null,
+        .byte_offset = 0,
+    };
+    const lse0_dl: host.DLTensor = .{
+        .data = null,
+        .device = .{ .device_type = host.layout.kDLCUDA, .device_id = 0 },
+        .ndim = 2,
+        .dtype = host.layout.ElementType.f32.toDL(),
+        .shape = &lse0_sh,
+        .strides = null,
+        .byte_offset = 0,
+    };
+    const q16_dl: host.DLTensor = .{
+        .data = @ptrFromInt(0x20000),
+        .device = .{ .device_type = host.layout.kDLCUDA, .device_id = 0 },
+        .ndim = 3,
+        .dtype = host.layout.ElementType.bf16.toDL(),
+        .shape = &q16_sh,
+        .strides = null,
+        .byte_offset = 0,
+    };
+    const lse16_dl: host.DLTensor = .{
+        .data = @ptrFromInt(0x30000),
+        .device = .{ .device_type = host.layout.kDLCUDA, .device_id = 0 },
+        .ndim = 2,
+        .dtype = host.layout.ElementType.f32.toDL(),
+        .shape = &lse16_sh,
+        .strides = null,
+        .byte_offset = 0,
+    };
+    const varlen_empty_p: AttnFwdParams = .{
+        .q = .{ .dl = &q0_dl },
+        .k = .{ .dl = &q0_dl },
+        .v = .{ .dl = &q0_dl },
+        .cu_seqlens_q = .{ .dl = &cu1_dl },
+        .cu_seqlens_k = .{ .dl = &cu1_dl },
+        .max_seqlen_q = @fromBackingInt(0),
+        .max_seqlen_k = @fromBackingInt(0),
+        .softmax_scale = 0.088388,
+        .window_left = -1,
+        .window_right = -1,
+        .out = .{ .dl = &q0_dl },
+        .lse = .{ .dl = &lse0_dl },
+        .workspace = null,
+    };
+    const varlen_nonempty_q_p: AttnFwdParams = .{
+        .q = .{ .dl = &q16_dl },
+        .k = .{ .dl = &q16_dl },
+        .v = .{ .dl = &q16_dl },
+        .cu_seqlens_q = .{ .dl = &cu1_dl },
+        .cu_seqlens_k = .{ .dl = &cu1_dl },
+        .max_seqlen_q = @fromBackingInt(16),
+        .max_seqlen_k = @fromBackingInt(16),
+        .softmax_scale = 0.088388,
+        .window_left = -1,
+        .window_right = -1,
+        .out = .{ .dl = &q16_dl },
+        .lse = .{ .dl = &lse16_dl },
+        .workspace = null,
+    };
+    const varlen_nonempty_k_p: AttnFwdParams = .{
+        .q = .{ .dl = &q0_dl },
+        .k = .{ .dl = &q16_dl },
+        .v = .{ .dl = &q16_dl },
+        .cu_seqlens_q = .{ .dl = &cu1_dl },
+        .cu_seqlens_k = .{ .dl = &cu1_dl },
+        .max_seqlen_q = @fromBackingInt(0),
+        .max_seqlen_k = @fromBackingInt(16),
+        .softmax_scale = 0.088388,
+        .window_left = -1,
+        .window_right = -1,
+        .out = .{ .dl = &q0_dl },
+        .lse = .{ .dl = &lse0_dl },
+        .workspace = null,
+    };
+    const dev90 = host.DeviceInfo.synthetic(90, 132);
+    const vl_out = try host.resolveHostOutputLayouts(attn_fwd, dev90, .{
+        .q = tensor(&.{ 0, 8, 128 }, .bf16),
+        .k = tensor(&.{ 0, 8, 128 }, .bf16),
+        .v = tensor(&.{ 0, 8, 128 }, .bf16),
+        .cu_seqlens_q = tensor(&.{1}, .i32),
+        .cu_seqlens_k = tensor(&.{1}, .i32),
+        .max_seqlen_q = 0,
+        .max_seqlen_k = 0,
+        .softmax_scale = 0.088388,
+        .window_left = -1,
+        .window_right = -1,
+    });
+    try std.testing.expectEqualSlices(u64, &.{ 0, 8, 128 }, vl_out.out.dims());
+    try std.testing.expectEqualSlices(u64, &.{ 8, 0 }, vl_out.lse.dims());
+    try std.testing.expectEqual(@as(u64, 0), if (vl_out.workspace) |w| try w.nbytes() else 0);
+    try host.validateOutputBuffers(attn_fwd, dev90, varlen_empty_p);
+    try std.testing.expectEqual(@as(?attn_fwd.Exec, null), try attn_fwd.plan(.{ .dev = dev90 }, varlen_empty_p));
+
+    try std.testing.expectError(error.InvalidBatch, host.resolveHostOutputLayouts(attn_fwd, dev90, .{
+        .q = tensor(&.{ 16, 8, 128 }, .bf16),
+        .k = tensor(&.{ 16, 8, 128 }, .bf16),
+        .v = tensor(&.{ 16, 8, 128 }, .bf16),
+        .cu_seqlens_q = tensor(&.{1}, .i32),
+        .cu_seqlens_k = tensor(&.{1}, .i32),
+        .max_seqlen_q = 16,
+        .max_seqlen_k = 16,
+        .softmax_scale = 0.088388,
+        .window_left = -1,
+        .window_right = -1,
+    }));
+    try std.testing.expectError(error.InvalidBatch, host.validateOutputBuffers(attn_fwd, dev90, varlen_nonempty_q_p));
+    try std.testing.expectError(error.InvalidBatch, attn_fwd.plan(.{ .dev = dev90 }, varlen_nonempty_q_p));
+    try std.testing.expectError(error.InvalidBatch, host.validateOutputBuffers(attn_fwd, dev90, varlen_nonempty_k_p));
+    try std.testing.expectError(error.InvalidBatch, attn_fwd.plan(.{ .dev = dev90 }, varlen_nonempty_k_p));
+}
+
+test "attn_fwd plan treats negative window bounds below -1 identically to -1" {
+    var dims = [_]i64{ 2, 512, 16, 128 };
+    var kv_dims = [_]i64{ 2, 512, 4, 128 };
+    var lse_dims = [_]i64{ 2, 16, 512 };
+    const q: host.DLTensor = .{
+        .data = @ptrFromInt(0x10000),
+        .device = .{ .device_type = host.layout.kDLCUDA, .device_id = 0 },
+        .ndim = 4,
+        .dtype = host.layout.ElementType.bf16.toDL(),
+        .shape = &dims,
+        .strides = null,
+        .byte_offset = 0,
+    };
+    var kv = q;
+    kv.shape = &kv_dims;
+    var lse = q;
+    lse.ndim = 3;
+    lse.shape = &lse_dims;
+    lse.dtype = host.layout.ElementType.f32.toDL();
+
+    const base: AttnFwdParams = .{
+        .q = .{ .dl = &q },
+        .k = .{ .dl = &kv },
+        .v = .{ .dl = &kv },
+        .cu_seqlens_q = null,
+        .cu_seqlens_k = null,
+        .max_seqlen_q = @fromBackingInt(512),
+        .max_seqlen_k = @fromBackingInt(512),
+        .softmax_scale = 0.088388,
+        .window_left = -1,
+        .window_right = -1,
+        .out = .{ .dl = &q },
+        .lse = .{ .dl = &lse },
+        .workspace = null,
+    };
+    for ([_]u32{ 80, 90, 100, 120 }) |arch| {
+        const env: host.PlanEnv = .{ .dev = host.DeviceInfo.synthetic(arch, 132), .workspace = .{ .ptr = 0x100000, .bytes = 16 * 1024 * 1024 } };
+        const ref_unb = (try attn_fwd.plan(env, base)).?;
+        var p_neg = base;
+        p_neg.window_left = -2;
+        p_neg.window_right = -2;
+        const got_unb = (try attn_fwd.plan(env, p_neg)).?;
+        try std.testing.expectEqual(ref_unb.selected.mod_idx, got_unb.selected.mod_idx);
+        try std.testing.expectEqual(ref_unb.selected.ws.total_bytes, got_unb.selected.ws.total_bytes);
+
+        var p_causal_ref = base;
+        p_causal_ref.window_right = 0;
+        var p_causal_neg = p_causal_ref;
+        p_causal_neg.window_left = -2;
+        const ref_causal = (try attn_fwd.plan(env, p_causal_ref)).?;
+        const got_causal = (try attn_fwd.plan(env, p_causal_neg)).?;
+        try std.testing.expectEqual(ref_causal.selected.mod_idx, got_causal.selected.mod_idx);
+        try std.testing.expectEqual(ref_causal.selected.ws.total_bytes, got_causal.selected.ws.total_bytes);
+    }
 }

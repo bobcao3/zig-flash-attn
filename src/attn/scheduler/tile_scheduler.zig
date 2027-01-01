@@ -312,6 +312,10 @@ pub fn ClcTileFetch(comptime options: ClcOptions) type {
         }
 
         pub fn consumerRelease(_: Fetch) void {
+            // Order prior generic `ld.shared.b128` (`firstCtaid`) on every CTA (including CTA 1)
+            // before releasing `empty` to CTA 0's async multicast `try_cancel`
+            // (PTX ISA 9.7.15.4, 9.7.15.16.16).
+            nvptx.fenceProxyAsync(.shared);
             if (cluster_scope) {
                 nvptx.fenceProxyAsyncSyncRestrict(.release);
             }

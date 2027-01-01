@@ -863,3 +863,124 @@ def test_diffusers_qwen_image_21_pipeline_cpu_offload():
     assert out.images.shape == (1, 16, 64)
     assert torch.isfinite(out.images).all()
 
+
+def test_configure_workspace_policy(monkeypatch):
+    """Verify default workspace sizing for bf16/mxfp8/fp8(rowwise+block128) and explicit overrides."""
+    from zfa_diffusion.pipelines import (
+        _DEFAULT_FP8_WORKSPACE_BYTES,
+        _DEFAULT_WORKSPACE_BYTES,
+        _configure_workspace,
+    )
+
+    state = {"bytes": 0, "calls": []}
+
+    def fake_ws_bytes(*, device=None):
+        return state["bytes"]
+
+    def fake_alloc(nbytes, *, device=None):
+        state["calls"].append(nbytes)
+        state["bytes"] = nbytes
+
+    monkeypatch.setattr(zigfa, "workspace_bytes", fake_ws_bytes)
+    monkeypatch.setattr(zigfa, "allocate_workspace", fake_alloc)
+    dev = torch.device("cuda")
+
+    _configure_workspace("bf16", "rowwise", None, dev)
+    assert state["bytes"] == _DEFAULT_WORKSPACE_BYTES
+
+    # Larger existing workspace is preserved for bf16/mxfp8.
+    state["bytes"] = _DEFAULT_FP8_WORKSPACE_BYTES
+    state["calls"].clear()
+    _configure_workspace("mxfp8", "rowwise", None, dev)
+    assert state["calls"] == []
+
+    # Smaller existing workspace is grown to 64 MiB for mxfp8 and 512 MiB for both fp8 recipes.
+    state["bytes"] = 0
+    _configure_workspace("mxfp8", "rowwise", None, dev)
+    assert state["bytes"] == _DEFAULT_WORKSPACE_BYTES
+
+    _configure_workspace("fp8", "block128", None, dev)
+    assert state["bytes"] == _DEFAULT_FP8_WORKSPACE_BYTES
+
+    state["bytes"] = 0
+    _configure_workspace("fp8", "rowwise", None, dev)
+    assert state["bytes"] == _DEFAULT_FP8_WORKSPACE_BYTES
+
+    # Explicit overrides (including 0) always apply directly.
+    state["calls"].clear()
+    _configure_workspace("fp8", "rowwise", 0, dev)
+    assert state["calls"] == [0]
+    assert state["bytes"] == 0
+
+    _configure_workspace("bf16", "rowwise", 128 * 1024 * 1024, dev)
+    assert state["bytes"] == 128 * 1024 * 1024
+
+
+def test_mxfp8_arch_validation_rejects_sm90(monkeypatch):
+    """Verify MXFP8 fails fast with a clear RuntimeError on SM90 before quantizing weights."""
+    from zfa_diffusion.pipelines import load_qwen_image_21_pipeline
+    from zfa_diffusion.quant import CheckpointReader, Scheme, ZfaLinear, load_linear, quantize_weight
+
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev=None: (9, 0))
+    dev = torch.device("cuda")
+
+    with pytest.raises(RuntimeError, match="SM90"):
+        load_qwen_image_21_pipeline(precision="mxfp8", device=dev)
+
+    w = torch.randn((512, 512), dtype=torch.bfloat16)
+    with pytest.raises(RuntimeError, match="SM90"):
+        quantize_weight(w, Scheme.MXFP8, dev)
+
+    lin = ZfaLinear(512, 512)
+    reader = CheckpointReader(state_dict={"proj.weight": w})
+    with pytest.raises(RuntimeError, match="SM90"):
+        load_linear(lin, reader, "proj", QuantConfig(precision="mxfp8"), quant_device=dev)
+
+
+def test_load_linear_block128_unaligned_bf16_fallback():
+    """Verify pre-quantized FP8_BLOCK128 falls back cleanly to BF16 when N, K, or part rows are not 128-aligned."""
+    from zfa_diffusion.quant import CheckpointReader, Scheme, ZfaLinear, load_linear
+
+    torch.manual_seed(0)
+    dev = torch.device("cpu")
+    qcfg = QuantConfig(precision="fp8", fp8_recipe="block128")
+
+    def _ref_deq(w_fp8: torch.Tensor, s: torch.Tensor) -> torch.Tensor:
+        n, k = w_fp8.shape
+        sf = s.repeat_interleave(128, dim=0)[:n].repeat_interleave(128, dim=1)[:, :k]
+        return (w_fp8.float() * sf.float()).to(torch.bfloat16)
+
+    # 1. Unaligned K (N=256, K=300), unaligned N (N=300, K=256), and small K<=128 (N=256, K=64).
+    for n, k in ((256, 300), (300, 256), (256, 64)):
+        w = torch.randn((n, k), dtype=torch.float32).to(torch.float8_e4m3fn)
+        s = torch.rand(((n + 127) // 128, (k + 127) // 128), dtype=torch.float32) + 0.1
+        lin = ZfaLinear(k, n)
+        reader = CheckpointReader(state_dict={"p.weight": w, "p.weight_scale_inv": s})
+        load_linear(lin, reader, "p", qcfg, quant_device=dev)
+        assert lin.mode == Scheme.BF16
+        assert lin.weight_scale is None
+        assert torch.equal(lin.weight, _ref_deq(w, s))
+
+    # 2. Row-concatenated parts whose sum is 128-aligned (64 + 64 = 128) but individual parts are not.
+    w1 = torch.randn((64, 256), dtype=torch.float32).to(torch.float8_e4m3fn)
+    s1 = torch.rand((1, 2), dtype=torch.float32) + 0.1
+    w2 = torch.randn((64, 256), dtype=torch.float32).to(torch.float8_e4m3fn)
+    s2 = torch.rand((1, 2), dtype=torch.float32) + 0.5
+    lin_cat = ZfaLinear(256, 128)
+    reader_cat = CheckpointReader(
+        state_dict={"a.weight": w1, "a.weight_scale_inv": s1, "b.weight": w2, "b.weight_scale_inv": s2}
+    )
+    load_linear(lin_cat, reader_cat, ("a", "b"), qcfg, quant_device=dev)
+    assert lin_cat.mode == Scheme.BF16
+    assert torch.equal(lin_cat.weight, torch.cat([_ref_deq(w1, s1), _ref_deq(w2, s2)], dim=0))
+
+    # 3. Aligned (N=256, K=256) stays FP8_BLOCK128 with padded 4-col scale layout.
+    wa = torch.randn((256, 256), dtype=torch.float32).to(torch.float8_e4m3fn)
+    sa = torch.rand((2, 2), dtype=torch.float32) + 0.1
+    lin_ok = ZfaLinear(256, 256)
+    reader_ok = CheckpointReader(state_dict={"ok.weight": wa, "ok.weight_scale_inv": sa})
+    load_linear(lin_ok, reader_ok, "ok", qcfg, quant_device=dev)
+    assert lin_ok.mode == Scheme.FP8_BLOCK128
+    assert lin_ok.weight_scale.shape == (2, 4)
+
+

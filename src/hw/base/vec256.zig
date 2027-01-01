@@ -48,11 +48,25 @@ fn storeQualifier(comptime caching: nvptx.cache.StoreCaching) []const u8 {
     };
 }
 
+/// Rejects `.lu` and `.cv` cache operators that are illegal on `ld.global.nc` (PTX ISA 9.7.8.8).
+fn validateNonCoherentCaching(comptime caching: nvptx.cache.LoadCaching) void {
+    switch (caching) {
+        .operator => |operator| switch (operator) {
+            .cache_all_levels, .cache_global_level, .cache_streaming => {},
+            .last_use, .cache_volatile => @compileError(
+                "ld.global.nc does not support cache operator ." ++ @tagName(operator),
+            ),
+        },
+        .l1_eviction_priority => {},
+    }
+}
+
 inline fn loadV8(
     comptime non_coherent: bool,
     comptime caching: nvptx.cache.LoadCaching,
     ptr: [*]addrspace(.global) const Chunk,
 ) Pair {
+    if (non_coherent) comptime validateNonCoherentCaching(caching);
     const nc = if (non_coherent) ".nc" else "";
     const text = comptime "ld.global" ++ nc ++ loadQualifier(caching) ++
         ".v8.b32 {%[d0], %[d1], %[d2], %[d3], %[d4], %[d5], %[d6], %[d7]}, [%[a]];";
@@ -84,6 +98,7 @@ inline fn loadV8WithPolicy(
     ptr: [*]addrspace(.global) const Chunk,
     policy: nvptx.cache.CachePolicy,
 ) Pair {
+    if (non_coherent) comptime validateNonCoherentCaching(caching);
     const nc = if (non_coherent) ".nc" else "";
     const text = comptime "ld.global" ++ nc ++ loadQualifier(caching) ++
         ".L2::cache_hint.v8.b32 {%[d0], %[d1], %[d2], %[d3], %[d4], %[d5], %[d6], %[d7]}, [%[a]], %[policy];";
@@ -136,6 +151,7 @@ inline fn loadNonCoherentV4WithPolicy(
     ptr: *addrspace(.global) const Chunk,
     policy: nvptx.cache.CachePolicy,
 ) Chunk {
+    comptime validateNonCoherentCaching(caching);
     const text = comptime "ld.global.nc" ++ loadQualifier(caching) ++
         ".L2::cache_hint.v4.b32 {%[d0], %[d1], %[d2], %[d3]}, [%[a]], %[policy];";
     var r0: u32 = undefined;
@@ -238,6 +254,7 @@ pub inline fn loadNonCoherentWithPolicy(
     policy: nvptx.cache.CachePolicy,
     aligned32: bool,
 ) Pair {
+    comptime validateNonCoherentCaching(caching);
     if (comptime arch.has_vec256) {
         if (aligned32) return loadV8WithPolicy(true, caching, ptr, policy);
     }

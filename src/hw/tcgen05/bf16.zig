@@ -235,7 +235,14 @@ pub fn mmaKMajor(
     );
 }
 
-const both_ctas = 0b11;
+/// Multicast bitmask targeting CTA ranks 0 and 1 in a 2-CTA cluster (`cta_group::2`,
+/// PTX ISA 9.7.18.5.4). Larger clusters (`cluster_size > 2`) must compute a pair-shifted
+/// mask instead of reusing this 2-CTA constant.
+const both_ctas: u16 = 0b11;
+
+comptime {
+    std.debug.assert(both_ctas == 0b11 and @popCount(both_ctas) == 2);
+}
 
 pub const Commit = enum { cta_group_1, cta_group_2 };
 

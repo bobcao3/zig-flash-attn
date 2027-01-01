@@ -37,6 +37,20 @@ def device_supports_mxfp8(device: torch.device) -> bool:
     return (major == 8 and minor == 9) or major in (10, 12)
 
 
+def require_mxfp8_support(device: torch.device) -> None:
+    if device_supports_mxfp8(device):
+        return
+    try:
+        major, minor = torch.cuda.get_device_capability(device)
+        arch = f" (SM{major}{minor})"
+    except Exception:
+        arch = ""
+    raise RuntimeError(
+        f"MXFP8 is not supported on {device}{arch}; "
+        "MXFP8 requires SM89 (Ada) or SM100/SM120 (Blackwell), not SM90 (Hopper)."
+    )
+
+
 def _fp8_supports_fused_residual(device: torch.device) -> bool:
     dev_idx = int(device.index) if device.index is not None else 0
     return zigfa._ops.device_cc_and_sm(dev_idx)[0] != 9
@@ -265,12 +279,14 @@ def quantize_activation(x_2d: Tensor, scheme: Scheme) -> tuple[Tensor, Tensor]:
 
 def quantize_weight(weight: Tensor, scheme: Scheme, quant_device: torch.device) -> tuple[Tensor, Tensor]:
     n, k = weight.shape
-    w = weight.to(device=quant_device, dtype=torch.bfloat16).contiguous()
     if scheme == Scheme.MXFP8:
+        require_mxfp8_support(quant_device)
+        w = weight.to(device=quant_device, dtype=torch.bfloat16).contiguous()
         pad_n = math.ceil(n / 128) * 128
         if pad_n != n:
             w = F.pad(w, (0, 0, 0, pad_n - n))
         return zigfa.quantize_mxfp8(w)
+    w = weight.to(device=quant_device, dtype=torch.bfloat16).contiguous()
     if scheme == Scheme.FP8_BLOCK128:
         q, s = zigfa.quantize_fp8(w, granularity="tile128", scale_dtype=torch.float32, scale_layout="linear")
         return q, _pad_block128_scale(s, n, k)
@@ -565,7 +581,10 @@ def _read_one_linear(reader: CheckpointReader, prefix: str) -> tuple[Scheme, Ten
         return Scheme.BF16, weight, None, bias
     scale_inv = reader.get_optional(f"{prefix}.weight_scale_inv")
     if scale_inv is not None:
-        scheme = Scheme.FP8_BLOCK128 if (scale_inv.ndim == 2 and scale_inv.shape[1] > 1) else Scheme.FP8_ROWWISE
+        is_block128 = scale_inv.ndim == 2 and (
+            scale_inv.shape[1] > 1 or (scale_inv.shape[0] != weight.shape[0] and scale_inv.numel() > 1)
+        )
+        scheme = Scheme.FP8_BLOCK128 if is_block128 else Scheme.FP8_ROWWISE
         return scheme, weight, scale_inv, bias
     for suffix in ("weight_scale", "scale_weight", "_weight_scale"):
         if (sc := reader.get_optional(f"{prefix}.{suffix}")) is not None:
@@ -581,6 +600,16 @@ def _cat_rowwise_scales(parts: list[tuple[Scheme, Tensor, Tensor | None, Tensor 
     return torch.cat(rows, dim=0)
 
 
+def _dequantize_block128_part(weight: Tensor, scale: Tensor, device: torch.device) -> Tensor:
+    n, k = weight.shape
+    exp_n, exp_k = math.ceil(n / 128), math.ceil(k / 128)
+    s = scale.to(device=device, dtype=torch.float32)
+    if s.shape != (exp_n, exp_k):
+        raise ValueError(f"Expected block128 scale {(exp_n, exp_k)}, got {tuple(s.shape)}")
+    s_full = s.repeat_interleave(128, dim=0)[:n].repeat_interleave(128, dim=1)[:, :k]
+    return (weight.to(device=device, dtype=torch.float32) * s_full).to(torch.bfloat16)
+
+
 def load_linear(
     module: ZfaLinear,
     reader: CheckpointReader,
@@ -592,6 +621,8 @@ def load_linear(
     is_vit: bool = False,
 ) -> None:
     """Load a single or row-concatenated (QKV / gate+up) `ZfaLinear` from `reader`."""
+    if quant_config.precision == "mxfp8":
+        require_mxfp8_support(quant_device)
     dst = target_device or quant_device
     names = (prefixes,) if isinstance(prefixes, str) else prefixes
     parts = [_read_one_linear(reader, p) for p in names]
@@ -612,6 +643,10 @@ def load_linear(
             return
         module.set_weights(w.to(dst), scale=s.to(dst), bias=bias, mode=stored, fast_accum=quant_config.fast_accum)
     elif stored == Scheme.FP8_BLOCK128:
+        if w.shape[1] % 128 != 0 or w.shape[0] % 128 != 0 or any(p[1].shape[0] % 128 != 0 for p in parts):
+            deq = torch.cat([_dequantize_block128_part(p[1], p[2], quant_device) for p in parts], dim=0)
+            module.set_weights(deq.to(dst), bias=bias, mode=Scheme.BF16)
+            return
         s = torch.cat([p[2].to(torch.float32) for p in parts], dim=0)
         module.set_weights(w.to(dst), scale=s.to(dst), bias=bias, mode=stored, fast_accum=quant_config.fast_accum)
     else:

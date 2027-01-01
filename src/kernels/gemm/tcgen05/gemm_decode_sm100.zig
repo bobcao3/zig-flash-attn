@@ -278,10 +278,10 @@ fn drain(
                     var sum = value;
                     if (recipe == .fp8_rowwise) sum = sum * nvptx.cache.loadNonCoherent(.cache_all_levels, @as(*addrspace(.global) const f32, @ptrCast(&terms.row_scales[token]))) * column_scale;
                     if (@intFromPtr(terms.residual) != 0) {
-                        sum += bf16.toF32(nvptx.cache.load(.{ .l1_eviction_priority = .no_allocate }, @as(*addrspace(.global) const u16, @ptrCast(&terms.residual[token * sizes.residual_stride + column]))));
+                        sum += bf16.toF32(nvptx.cache.load(.{ .l1_eviction_priority = .no_allocate }, @as(*addrspace(.global) const u16, @ptrCast(&terms.residual[@as(u64, token) * sizes.residual_stride + column]))));
                     }
                     if (has_bias) sum += bias;
-                    nvptx.cache.store(.{ .operator = .cache_streaming }, &terms.y[token * sizes.y_stride + column], nvptx.bf16FromF32(sum));
+                    nvptx.cache.store(.{ .operator = .cache_streaming }, &terms.y[@as(u64, token) * sizes.y_stride + column], nvptx.bf16FromF32(sum));
                 }
             }
         }

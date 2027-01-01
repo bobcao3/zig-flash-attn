@@ -15,27 +15,27 @@ pub fn causalRowOffset(info: BlockInfo) i32 {
 
 pub fn colLimitLeft(info: BlockInfo, row: i32) i32 {
     const causal_row_offset = info.causalRowOffset();
-    if (info.window_size_left == window_size_unbounded) return 0;
+    if (info.window_size_left < 0) return 0;
     return @max(0, row + causal_row_offset - info.window_size_left);
 }
 
 pub fn colLimitRight(info: BlockInfo, row: i32) i32 {
     const causal_row_offset = info.causalRowOffset();
     const seqlen_k: i32 = @intCast(info.seqlen_k);
-    if (info.window_size_right == window_size_unbounded) return seqlen_k;
+    if (info.window_size_right < 0) return seqlen_k;
     return @min(seqlen_k, row + causal_row_offset + info.window_size_right + 1);
 }
 
 pub fn rowLimitTop(info: BlockInfo, col: i32) i32 {
     const causal_row_offset = info.causalRowOffset();
-    if (info.window_size_right == window_size_unbounded) return 0;
+    if (info.window_size_right < 0) return 0;
     return @max(0, col - causal_row_offset - info.window_size_right);
 }
 
 pub fn rowLimitBot(info: BlockInfo, col: i32) i32 {
     const causal_row_offset = info.causalRowOffset();
     const seqlen_q: i32 = @intCast(info.seqlen_q);
-    if (info.window_size_left == window_size_unbounded) return seqlen_q;
+    if (info.window_size_left < 0) return seqlen_q;
     return @min(seqlen_q, col - causal_row_offset + info.window_size_left + 1);
 }
 
@@ -112,3 +112,93 @@ pub const ColLimits = struct {
         };
     }
 };
+
+test "BlockInfo treats all negative window bounds as unbounded without masking all keys or queries" {
+    const std = @import("std");
+    const negs = [_]i32{ -1, -2, -17, std.math.minInt(i32) };
+    const shapes = [_]struct { sq: u32, sk: u32 }{
+        .{ .sq = 64, .sk = 64 },
+        .{ .sq = 32, .sk = 96 },
+        .{ .sq = 96, .sk = 32 },
+    };
+
+    for (shapes) |s| {
+        const ref_unb: BlockInfo = .{
+            .first_row = 0,
+            .row_count = 16,
+            .seqlen_q = s.sq,
+            .seqlen_k = s.sk,
+            .window_size_left = -1,
+            .window_size_right = -1,
+        };
+        const ref_causal: BlockInfo = .{
+            .first_row = 0,
+            .row_count = 16,
+            .seqlen_q = s.sq,
+            .seqlen_k = s.sk,
+            .window_size_left = -1,
+            .window_size_right = 0,
+        };
+        const ref_left: BlockInfo = .{
+            .first_row = 0,
+            .row_count = 16,
+            .seqlen_q = s.sq,
+            .seqlen_k = s.sk,
+            .window_size_left = 8,
+            .window_size_right = -1,
+        };
+        const ref_right: BlockInfo = .{
+            .first_row = 0,
+            .row_count = 16,
+            .seqlen_q = s.sq,
+            .seqlen_k = s.sk,
+            .window_size_left = -1,
+            .window_size_right = 8,
+        };
+
+        for (negs) |neg| {
+            var unb = ref_unb;
+            unb.window_size_left = neg;
+            unb.window_size_right = neg;
+            try std.testing.expectEqual(@as(i32, 0), unb.colLimitLeft(0));
+            try std.testing.expectEqual(@as(i32, @intCast(s.sk)), unb.colLimitRight(0));
+            try std.testing.expectEqual(@as(i32, 0), unb.rowLimitTop(0));
+            try std.testing.expectEqual(@as(i32, @intCast(s.sq)), unb.rowLimitBot(0));
+            try std.testing.expectEqual(ref_unb.nBlockMinMax(16), unb.nBlockMinMax(16));
+            try std.testing.expectEqual(.{ @as(u32, 0), (s.sk + 15) / 16 }, unb.nBlockMinMax(16));
+            try std.testing.expectEqual(ref_unb.mBlockMinMax(0, 16, 16), unb.mBlockMinMax(0, 16, 16));
+            try std.testing.expectEqual(ref_unb.colLimitBounds(), unb.colLimitBounds());
+            try std.testing.expectEqual(ColLimits.init(ref_unb, 0), ColLimits.init(unb, 0));
+
+            var causal = ref_causal;
+            causal.window_size_left = neg;
+            try std.testing.expectEqual(ref_causal.nBlockMinMax(16), causal.nBlockMinMax(16));
+            try std.testing.expectEqual(ref_causal.mBlockMinMax(0, 16, 16), causal.mBlockMinMax(0, 16, 16));
+            try std.testing.expectEqual(ref_causal.colLimitBounds(), causal.colLimitBounds());
+
+            var left = ref_left;
+            left.window_size_right = neg;
+            try std.testing.expectEqual(ref_left.nBlockMinMax(16), left.nBlockMinMax(16));
+            try std.testing.expectEqual(ref_left.mBlockMinMax(0, 16, 16), left.mBlockMinMax(0, 16, 16));
+
+            var right = ref_right;
+            right.window_size_left = neg;
+            try std.testing.expectEqual(ref_right.nBlockMinMax(16), right.nBlockMinMax(16));
+            try std.testing.expectEqual(ref_right.mBlockMinMax(0, 16, 16), right.mBlockMinMax(0, 16, 16));
+        }
+    }
+
+    // Two-sided non-negative window remains strictly bounded.
+    const bounded: BlockInfo = .{
+        .first_row = 16,
+        .row_count = 16,
+        .seqlen_q = 64,
+        .seqlen_k = 64,
+        .window_size_left = 4,
+        .window_size_right = 2,
+    };
+    try std.testing.expectEqual(@as(i32, 12), bounded.colLimitLeft(16));
+    try std.testing.expectEqual(@as(i32, 19), bounded.colLimitRight(16));
+    try std.testing.expectEqual(@as(i32, 14), bounded.rowLimitTop(16));
+    try std.testing.expectEqual(@as(i32, 21), bounded.rowLimitBot(16));
+}

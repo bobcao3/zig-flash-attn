@@ -512,8 +512,12 @@ pub fn Gemm(
             }, m, n, k, 1, 0);
             const row = p.tileAt(@workGroupId(0)).m_offset;
             if (comptime hw_base.arch.has_pdl) nvptx.griddepcontrol(.wait);
-            if (row >= offsets[experts]) return;
+            const live_rows = @min(offsets[experts], m);
+            if (row >= live_rows) return;
             const e = @import("segments.zig").ownerForRow(offsets, experts, row);
+            const seg_end = @min(offsets[e + 1], live_rows);
+            if (row >= seg_end) return;
+            p.m = seg_end;
             p.b = .{ up + up_stride * e, gate + gate_stride * e };
             p.scales.b = .{ su + su_stride * e, sg + sg_stride * e };
             run(p, .init(p, p.tileCount(), 0, 0), .{
