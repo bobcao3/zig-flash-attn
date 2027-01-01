@@ -58,7 +58,9 @@ pub fn GroupedGlu(comptime tile: Tile, comptime activation: Activation) type {
             tile_row: u32,
             tile_column: u32,
             expert: u32,
-            valid: u32,
+            /// Packed tile-local active row range `row_begin | (row_end << 8)` with
+            /// `0 <= row_begin < row_end <= tile_m`, or `0` for the end-of-stream sentinel.
+            row_bounds: u32,
         };
 
         var ring: Ring addrspace(.shared) = undefined;
@@ -182,7 +184,7 @@ pub fn GroupedGlu(comptime tile: Tile, comptime activation: Activation) type {
                     .tile_row = 0,
                     .tile_column = 0,
                     .expert = 0,
-                    .valid = 0,
+                    .row_bounds = 0,
                 });
                 return;
             }
@@ -226,11 +228,11 @@ pub fn GroupedGlu(comptime tile: Tile, comptime activation: Activation) type {
                         .tile_row = 0,
                         .tile_column = 0,
                         .expert = 0,
-                        .valid = 0,
+                        .row_bounds = 0,
                     });
                     return;
                 }
-                const expert = if (tile_row >= seg_start and tile_row < seg_end)
+                const first_expert = if (tile_row >= seg_start and tile_row < seg_end)
                     cached_expert
                 else blk: {
                     const e = segments.ownerForRow(offsets, experts, tile_row);
@@ -239,37 +241,49 @@ pub fn GroupedGlu(comptime tile: Tile, comptime activation: Activation) type {
                     seg_end = offsets[e + 1];
                     break :blk e;
                 };
-                publishWork(&work_phase, .{
-                    .tile_row = tile_row,
-                    .tile_column = tile_column,
-                    .expert = expert,
-                    .valid = 1,
-                });
-                const loader: Loader = .{
-                    .map_a = map_a,
-                    .map_gate = map_gate,
-                    .map_up = map_up,
-                    .base = base,
-                    .tile_row = tile_row,
-                    .tile_column = tile_column,
-                    .expert = expert,
-                };
-                var block: u32 = 0;
-                while (block + 2 <= k_blocks) : (block += 2) {
-                    loader.loadStage(0, block, ring_phase ^ 1);
-                    loader.loadStage(1, block + 1, ring_phase ^ 1);
-                    ring_phase ^= 1;
-                }
-                if (block < k_blocks) {
-                    loader.loadStage(0, block, ring_phase ^ 1);
-                    mbarrier.waitPhaseBounded(
-                        &ring.empty[1],
-                        ring_phase ^ 1,
-                        null,
-                        configurations.wait_limit_ns,
-                    );
-                    _ = ring.full[1].arrive();
-                    ring_phase ^= 1;
+                const tile_end = @min(tile_row + tile_m, live_rows);
+                var expert = first_expert;
+                while (expert < experts) : (expert += 1) {
+                    const e_start = @max(tile_row, offsets[expert]);
+                    const e_end = @min(tile_end, offsets[expert + 1]);
+                    if (e_start >= e_end) {
+                        if (offsets[expert] >= tile_end) break;
+                        continue;
+                    }
+                    const row_bounds = (e_start - tile_row) | ((e_end - tile_row) << 8);
+                    publishWork(&work_phase, .{
+                        .tile_row = tile_row,
+                        .tile_column = tile_column,
+                        .expert = expert,
+                        .row_bounds = row_bounds,
+                    });
+                    const loader: Loader = .{
+                        .map_a = map_a,
+                        .map_gate = map_gate,
+                        .map_up = map_up,
+                        .base = base,
+                        .tile_row = tile_row,
+                        .tile_column = tile_column,
+                        .expert = expert,
+                    };
+                    var block: u32 = 0;
+                    while (block + 2 <= k_blocks) : (block += 2) {
+                        loader.loadStage(0, block, ring_phase ^ 1);
+                        loader.loadStage(1, block + 1, ring_phase ^ 1);
+                        ring_phase ^= 1;
+                    }
+                    if (block < k_blocks) {
+                        loader.loadStage(0, block, ring_phase ^ 1);
+                        mbarrier.waitPhaseBounded(
+                            &ring.empty[1],
+                            ring_phase ^ 1,
+                            null,
+                            configurations.wait_limit_ns,
+                        );
+                        _ = ring.full[1].arrive();
+                        ring_phase ^= 1;
+                    }
+                    if (e_end >= tile_end) break;
                 }
                 requestCancel(&requests);
             }
@@ -556,6 +570,8 @@ pub fn GroupedGlu(comptime tile: Tile, comptime activation: Activation) type {
             p: ConsumerParams,
             row0: u32,
             column0: u32,
+            seg_start: u32,
+            seg_end: u32,
             lane: u32,
             sums: *const Accumulators,
         ) void {
@@ -565,7 +581,7 @@ pub fn GroupedGlu(comptime tile: Tile, comptime activation: Activation) type {
             const scale_base = scales +
                 fp8_swizzled.atomIndex(row0 + lane / 4, column0 / 32, p.n / 128);
             const chunks = gluRowChunks(p, quad, sums);
-            const full_row = row0 + warp_m <= p.live_rows;
+            const full_row = row0 >= seg_start and row0 + warp_m <= seg_end;
             const full_col = column0 + warp_n / 2 <= p.hidden;
             if (full_row and full_col) {
                 const row_step = @as(u64, p.n) * 8;
@@ -587,12 +603,14 @@ pub fn GroupedGlu(comptime tile: Tile, comptime activation: Activation) type {
                 }
                 return;
             }
+            const pad_tail = seg_end == p.live_rows;
             inline for (0..m_tiles * 2) |r| {
                 const row = fragmentRow(row0, r / 2, r % 2, lane);
+                const in_seg = row >= seg_start and row < seg_end;
                 var chunk = chunks[r];
                 inline for (0..4) |w| {
                     const col = column + @as(u32, w) * 2;
-                    if (row >= p.live_rows or col >= p.hidden) {
+                    if (!in_seg or col >= p.hidden) {
                         chunk[w] = 0;
                     } else if (col + 1 >= p.hidden) {
                         chunk[w] &= 0x0000_ffff;
@@ -600,18 +618,18 @@ pub fn GroupedGlu(comptime tile: Tile, comptime activation: Activation) type {
                 }
                 const amax = fp8.maxNanOverLanes(fp8.amaxOfBf16(chunk), 4);
                 const scaling: fp8_swizzled.Scaling(.e8m0) = .init(amax);
-                if (row < p.live_rows) {
+                if (in_seg) {
                     const codes = fp8_swizzled.quantizeBf16Chunk(.e8m0, chunk, scaling);
                     const codes_ptr: *addrspace(.global) fp8.Codes =
                         @ptrFromInt(p.out + @as(u64, row) * p.n + column);
                     nvptx.cache.store(.{ .operator = .cache_streaming }, codes_ptr, codes);
-                    if (quad == 0) {
-                        nvptx.cache.store(
-                            .{ .operator = .cache_streaming },
-                            &scale_base[(r % 4) * 128 + (r / 4) * 4],
-                            scaling.scale,
-                        );
-                    }
+                }
+                if (quad == 0 and (in_seg or (pad_tail and row >= p.live_rows))) {
+                    nvptx.cache.store(
+                        .{ .operator = .cache_streaming },
+                        &scale_base[(r % 4) * 128 + (r / 4) * 4],
+                        scaling.scale,
+                    );
                 }
             }
             // Reconverge lanes before the persistent loop back-edge so ptxas preserves uniform
@@ -653,10 +671,11 @@ pub fn GroupedGlu(comptime tile: Tile, comptime activation: Activation) type {
             var ring_phase: u32 = 0;
 
             const init_item = popWork(&work_phase, lane);
-            if (init_item.valid == 0) return;
+            if (init_item.row_bounds == 0) return;
 
             var row0 = init_item.tile_row + warp_row;
             var column0 = init_item.tile_column + warp_b_column;
+            var row_bounds = init_item.row_bounds;
             var scale_ptrs: ScalePtrs = .init(p, init_item.expert, row0, column0, lane);
             var scales: BlockScales = if (p.k_blocks > 0) scale_ptrs.load() else undefined;
 
@@ -705,16 +724,18 @@ pub fn GroupedGlu(comptime tile: Tile, comptime activation: Activation) type {
                 const next_column0 = next_item.tile_column + warp_b_column;
                 var next_scale_ptrs: ScalePtrs = undefined;
                 var next_scales: BlockScales = undefined;
-                if (next_item.valid != 0 and p.k_blocks > 0) {
+                if (next_item.row_bounds != 0 and p.k_blocks > 0) {
                     next_scale_ptrs = .init(p, next_item.expert, next_row0, next_column0, lane);
                     next_scales = next_scale_ptrs.load();
                 }
 
-                storeGlu(p, row0, column0, lane, &sums);
+                const tile_row = row0 - warp_row;
+                storeGlu(p, row0, column0, tile_row + (row_bounds & 0xff), tile_row + (row_bounds >> 8), lane, &sums);
 
-                if (next_item.valid == 0) break;
+                if (next_item.row_bounds == 0) break;
                 row0 = next_row0;
                 column0 = next_column0;
+                row_bounds = next_item.row_bounds;
                 scale_ptrs = next_scale_ptrs;
                 scales = next_scales;
             }

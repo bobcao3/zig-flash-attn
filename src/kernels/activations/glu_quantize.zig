@@ -65,6 +65,14 @@ inline fn activate8(
     return h;
 }
 
+inline fn isAligned32(
+    z: [*]addrspace(.global) const Words,
+    z_row_stride: u32,
+    z_hi_offset: u64,
+) bool {
+    return (@intFromPtr(z) & 31) == 0 and (z_row_stride & 15) == 0 and (z_hi_offset & 15) == 0;
+}
+
 const Glu = struct {
     z: [*]addrspace(.global) const Words,
     padded: u32,
@@ -121,7 +129,7 @@ pub fn BlockGlu(
             const chunks_per_row = scale_width / chunk_values;
             const atoms_per_row = scale_width / (block * atom_blocks);
             const i = @workGroupId(0) * threads + @workItemId(0);
-            const aligned32 = (@intFromPtr(z) & 31) == 0;
+            const aligned32 = isAligned32(z, z_row_stride, z_hi_offset);
 
             // On Ada/Ampere (sm < 90), 2-pass warp-contiguous 128-bit streaming loads give
             // 100% sector utilization instead of 50%-util 32B-strided pairs.
@@ -240,7 +248,7 @@ pub fn RowGlu(comptime activation: Activation) type {
             const row = i / chunks_per_row;
             if (row >= rows) return;
             const column = (i % chunks_per_row) * chunk_values;
-            const z_aligned32 = (@intFromPtr(z) & 31) == 0;
+            const z_aligned32 = isAligned32(z, z_row_stride, z_hi_offset);
             const h_aligned32 = (@intFromPtr(h) & 31) == 0;
             const glu: Glu = .{
                 .z = z,
@@ -293,7 +301,7 @@ pub fn RowGluQuant(
             const row = @workGroupId(0);
             const tid = @workItemId(0);
             const chunks = hidden / chunk_values;
-            const aligned32 = (@intFromPtr(z) & 31) == 0;
+            const aligned32 = isAligned32(z, z_row_stride, z_hi_offset);
             const glu: Glu = .{
                 .z = z,
                 .padded = padded,

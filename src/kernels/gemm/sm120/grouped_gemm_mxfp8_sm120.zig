@@ -53,7 +53,9 @@ pub fn GroupedStore(comptime tile: Tile) type {
             tile_row: u32,
             tile_column: u32,
             expert: u32,
-            valid: u32,
+            /// Packed tile-local active row range `row_begin | (row_end << 8)` with
+            /// `0 <= row_begin < row_end <= tile_m`, or `0` for the end-of-stream sentinel.
+            row_bounds: u32,
         };
 
         var ring: Ring addrspace(.shared) = undefined;
@@ -70,6 +72,7 @@ pub fn GroupedStore(comptime tile: Tile) type {
             std.debug.assert(tile.producer_warp);
             std.debug.assert(tile.warps_m * tile.warps_n == configurations.consumer_warps);
             std.debug.assert(@sizeOf(Ring) == tile.ringBytes());
+            std.debug.assert(@sizeOf(WorkItem) == 16);
             if (warpgroup_reg_split) {
                 const max_regs = moe_sm120.storeMaxRegisters(tile).?;
                 const total_regs = (configurations.consumer_warps * moe_sm120.store_wide_consumer_registers +
@@ -84,7 +87,8 @@ pub fn GroupedStore(comptime tile: Tile) type {
             scale_a: u64,
             scale_b: u64,
             out_stride: u32,
-            live_rows: u32,
+            seg_start: u32,
+            seg_end: u32,
             n: u32,
             weight_n: u32,
             k_blocks: u32,
@@ -157,7 +161,6 @@ pub fn GroupedStore(comptime tile: Tile) type {
             scale_b: u64,
             scale_b_stride: u64,
             out_stride: u32,
-            live_rows: u32,
             n: u32,
             weight_n: u32,
             k_blocks: u32,
@@ -254,15 +257,16 @@ pub fn GroupedStore(comptime tile: Tile) type {
                         .tile_row = 0,
                         .tile_column = 0,
                         .expert = 0,
-                        .valid = 0,
+                        .row_bounds = 0,
                     });
                     return;
                 }
                 if (cta_id < cur_cta_start or cta_id >= cur_cta_end) {
-                    const row_key = (cta_id / tiles_n) * tile_m;
+                    const m_idx = cta_id / tiles_n;
+                    const row_key = m_idx * tile_m;
                     cur_expert = segments.ownerForRow(offsets, experts, row_key);
-                    const seg_start_m = offsets[cur_expert] / tile_m;
-                    const seg_end_m = (@min(offsets[cur_expert + 1], live_rows) + tile_m - 1) / tile_m;
+                    const seg_start_m = @min(m_idx, (offsets[cur_expert] + tile_m - 1) / tile_m);
+                    const seg_end_m = @max(m_idx + 1, (@min(offsets[cur_expert + 1], live_rows) + tile_m - 1) / tile_m);
                     cur_seg_start_m = seg_start_m;
                     cur_seg_m = seg_end_m - seg_start_m;
                     cur_cta_start = seg_start_m * tiles_n;
@@ -277,48 +281,58 @@ pub fn GroupedStore(comptime tile: Tile) type {
                     raster.serpentineTile(local_id, cur_seg_m, tiles_n, panel, false);
                 const tile_row = (cur_seg_start_m + pos.m) * tile_m;
                 const tile_column = pos.n * tile_n;
-                const expert = cur_expert;
-                publishWork(&work_step, .{
-                    .tile_row = tile_row,
-                    .tile_column = tile_column,
-                    .expert = expert,
-                    .valid = 1,
-                });
-                const loader: Loader = .{
-                    .map_a = map_a,
-                    .map_b = map_b,
-                    .base = base,
-                    .tile_row = tile_row,
-                    .tile_column = tile_column,
-                    .expert = expert,
-                };
-                var block: u32 = 0;
-                while (block + 2 <= k_blocks) : (block += 2) {
-                    loader.loadStage(0, block, true, ring_phase ^ 1);
-                    loader.loadStage(1, block + 1, true, ring_phase ^ 1);
-                    ring_phase ^= 1;
-                }
-                if (block < k_blocks) {
-                    loader.loadStage(0, block, true, ring_phase ^ 1);
-                    mbarrier.waitPhaseBounded(
-                        &ring.empty[1],
-                        ring_phase ^ 1,
-                        null,
-                        configurations.wait_limit_ns,
-                    );
-                    _ = ring.full[1].arrive();
-                    ring_phase ^= 1;
+                const tile_end = @min(tile_row + tile_m, live_rows);
+                var expert = cur_expert;
+                while (expert < experts) : (expert += 1) {
+                    const seg_start = @max(tile_row, offsets[expert]);
+                    const seg_end = @min(tile_end, offsets[expert + 1]);
+                    if (seg_start >= seg_end) {
+                        if (offsets[expert] >= tile_end) break;
+                        continue;
+                    }
+                    const row_bounds = (seg_start - tile_row) | ((seg_end - tile_row) << 8);
+                    publishWork(&work_step, .{
+                        .tile_row = tile_row,
+                        .tile_column = tile_column,
+                        .expert = expert,
+                        .row_bounds = row_bounds,
+                    });
+                    const loader: Loader = .{
+                        .map_a = map_a,
+                        .map_b = map_b,
+                        .base = base,
+                        .tile_row = tile_row,
+                        .tile_column = tile_column,
+                        .expert = expert,
+                    };
+                    var block: u32 = 0;
+                    while (block + 2 <= k_blocks) : (block += 2) {
+                        loader.loadStage(0, block, true, ring_phase ^ 1);
+                        loader.loadStage(1, block + 1, true, ring_phase ^ 1);
+                        ring_phase ^= 1;
+                    }
+                    if (block < k_blocks) {
+                        loader.loadStage(0, block, true, ring_phase ^ 1);
+                        mbarrier.waitPhaseBounded(
+                            &ring.empty[1],
+                            ring_phase ^ 1,
+                            null,
+                            configurations.wait_limit_ns,
+                        );
+                        _ = ring.full[1].arrive();
+                        ring_phase ^= 1;
+                    }
+                    if (seg_end >= tile_end) break;
                 }
                 requestCancel(&requests);
             }
         }
 
-        fn produce(loader: Loader, k_blocks: u32) void {
-            var slot: Ring.Slot = .{};
+        fn produce(loader: Loader, k_blocks: u32, slot: *Ring.Slot) void {
             var block: u32 = 0;
             while (block < k_blocks) : (block += 1) {
-                loader.load(slot, block);
-                slot = slot.next();
+                loader.load(slot.*, block);
+                slot.* = slot.*.next();
             }
         }
 
@@ -748,7 +762,8 @@ pub fn GroupedStore(comptime tile: Tile) type {
             const out_chunks: [*]addrspace(.global) Chunk = @ptrFromInt(p.out);
             const stride_aligned = p.out_stride % 8 == 0;
             const fast_path = stride_aligned and
-                (row0 + warp_m <= p.live_rows) and
+                (row0 >= p.seg_start) and
+                (row0 + warp_m <= p.seg_end) and
                 (column0 + warp_n <= p.n);
             if (fast_path) {
                 const stride_chunks: u64 = p.out_stride / 8;
@@ -785,7 +800,7 @@ pub fn GroupedStore(comptime tile: Tile) type {
                         inline for (0..m_tiles) |i| {
                             inline for (0..2) |h| {
                                 const row = fragmentRow(row0, i, h, lane);
-                                if (row < p.live_rows) {
+                                if (row >= p.seg_start and row < p.seg_end) {
                                     nvptx.cache.store(
                                         .{ .operator = .cache_streaming },
                                         &out_chunks[(@as(u64, row) * p.out_stride + out_column) / 8],
@@ -807,7 +822,7 @@ pub fn GroupedStore(comptime tile: Tile) type {
                             inline for (0..m_tiles) |i| {
                                 inline for (0..2) |h| {
                                     const row = fragmentRow(row0, i, h, lane);
-                                    if (row < p.live_rows) {
+                                    if (row >= p.seg_start and row < p.seg_end) {
                                         out_u16[@as(u64, row) * p.out_stride + out_column + c] =
                                             @truncate(bits[i][h]);
                                     }
@@ -828,6 +843,7 @@ pub fn GroupedStore(comptime tile: Tile) type {
             ring_ptr: *addrspace(.shared) Ring,
             row0: u32,
             column0: u32,
+            row_bounds: u32,
             lane: u32,
             sums: *const Accumulators,
             has_next: bool,
@@ -837,8 +853,12 @@ pub fn GroupedStore(comptime tile: Tile) type {
             const quad = lane % 4;
             const out_chunks: [*]addrspace(.global) Chunk = @ptrFromInt(p.out);
             const stride_aligned = p.out_stride % 8 == 0;
+            const tile_row = row0 & ~@as(u32, tile_m - 1);
+            const seg_start = tile_row + (row_bounds & 0xff);
+            const seg_end = tile_row + (row_bounds >> 8);
             const fast_path = stride_aligned and
-                (row0 + warp_m <= p.live_rows) and
+                (row0 >= seg_start) and
+                (row0 + warp_m <= seg_end) and
                 (column0 + warp_n <= p.n);
             if (fast_path) {
                 const stride_chunks: u64 = p.out_stride / 8;
@@ -927,7 +947,7 @@ pub fn GroupedStore(comptime tile: Tile) type {
                         inline for (0..m_tiles) |i| {
                             inline for (0..2) |h| {
                                 const row = fragmentRow(row0, i, h, lane);
-                                if (row < p.live_rows) {
+                                if (row >= seg_start and row < seg_end) {
                                     nvptx.cache.store(
                                         .{ .operator = .cache_streaming },
                                         &out_chunks[(@as(u64, row) * p.out_stride + out_column) / 8],
@@ -949,7 +969,7 @@ pub fn GroupedStore(comptime tile: Tile) type {
                             inline for (0..m_tiles) |i| {
                                 inline for (0..2) |h| {
                                     const row = fragmentRow(row0, i, h, lane);
-                                    if (row < p.live_rows) {
+                                    if (row >= seg_start and row < seg_end) {
                                         out_u16[@as(u64, row) * p.out_stride + out_column + c] =
                                             @truncate(bits[i][h]);
                                     }
@@ -996,10 +1016,11 @@ pub fn GroupedStore(comptime tile: Tile) type {
             var ring_phase: u32 = 0;
 
             const init_item = popWork(&work_step, is_lane0);
-            if (init_item.valid == 0) return;
+            if (init_item.row_bounds == 0) return;
 
             var row0 = init_item.tile_row + warp_row;
             var column0 = init_item.tile_column + warp_column;
+            var row_bounds = init_item.row_bounds;
             var scale_ptrs = ScaleBase.ptrsFor(base_p, warp_row, lane, init_item.tile_row, column0, init_item.expert);
             var scales: BlockScales = if (base_p.k_blocks > 0) scale_ptrs.load() else undefined;
             var frags0: Fragments = undefined;
@@ -1058,7 +1079,7 @@ pub fn GroupedStore(comptime tile: Tile) type {
 
                 const next_item = popWork(&work_step, is_lane0);
                 const ep_lane = volatileLane();
-                const has_next = next_item.valid != 0;
+                const has_next = next_item.row_bounds != 0;
                 const next_row0 = next_item.tile_row + warp_row;
                 const next_column0 = next_item.tile_column + warp_column;
                 if (has_next and base_p.k_blocks > 0) {
@@ -1071,6 +1092,7 @@ pub fn GroupedStore(comptime tile: Tile) type {
                     ring_ptr,
                     row0,
                     column0,
+                    row_bounds,
                     ep_lane,
                     &sums,
                     has_next,
@@ -1081,6 +1103,7 @@ pub fn GroupedStore(comptime tile: Tile) type {
                 if (!has_next) break;
                 row0 = next_row0;
                 column0 = next_column0;
+                row_bounds = next_item.row_bounds;
             }
         }
 
@@ -1091,6 +1114,7 @@ pub fn GroupedStore(comptime tile: Tile) type {
             tile_column: u32,
             warp: u32,
             lane: u32,
+            slot: *Ring.Slot,
         ) void {
             @setEvalBranchQuota(100_000);
             const warp_row = warp / tile.warps_n * warp_m;
@@ -1105,7 +1129,6 @@ pub fn GroupedStore(comptime tile: Tile) type {
             var sums: Accumulators = @splat(@splat(zero));
             var scale_ptrs: ScalePtrs = .init(p, row0, column0, lane);
             var scales = scale_ptrs.load();
-            var slot: Ring.Slot = .{};
             var block: u32 = 0;
             while (block < p.k_blocks) : (block += 1) {
                 var next_scales: BlockScales = undefined;
@@ -1114,17 +1137,17 @@ pub fn GroupedStore(comptime tile: Tile) type {
                     next_scales = scale_ptrs.load();
                 }
                 mbarrier.waitPhaseBounded(
-                    ring.fullBarrier(slot),
-                    slot.phase,
+                    ring.fullBarrier(slot.*),
+                    slot.*.phase,
                     null,
                     configurations.wait_limit_ns,
                 );
                 const stage: [*]addrspace(.shared) Chunk =
-                    @ptrFromInt(base + slot.index * stage_bytes);
+                    @ptrFromInt(base + slot.*.index * stage_bytes);
                 multiply(stage, a_lane, b_lane, scales, &sums);
                 nvptx.barWarpSync(.all);
-                if (lane == 0) ring.consumerRelease(slot);
-                slot = slot.next();
+                if (lane == 0) ring.consumerRelease(slot.*);
+                slot.* = slot.*.next();
                 scales = next_scales;
             }
             storeBf16(p, row0, column0, lane, &sums);
@@ -1190,7 +1213,6 @@ pub fn GroupedStore(comptime tile: Tile) type {
                     .scale_b = @intFromPtr(args_wire.scale_b),
                     .scale_b_stride = args_wire.scale_b_stride,
                     .out_stride = args_wire.out_stride,
-                    .live_rows = live_rows,
                     .n = args_wire.n,
                     .weight_n = args_wire.weight_n,
                     .k_blocks = k_blocks,
@@ -1205,33 +1227,55 @@ pub fn GroupedStore(comptime tile: Tile) type {
             const tile_row = pos.m * tile_m;
             const tile_column = pos.n * tile_n;
             if (tile_row >= live_rows) return;
+            const tile_end = @min(tile_row + tile_m, live_rows);
+            const first_expert = segments.ownerForRow(args_wire.offsets, args_wire.experts, tile_row);
+            var slot: Ring.Slot = .{};
             if (warp >= configurations.consumer_warps) {
                 if (nvptx.electSync(.all)) {
-                    const expert = segments.ownerForRow(args_wire.offsets, args_wire.experts, tile_row);
-                    const loader: Loader = .{
-                        .map_a = args_wire.a_map,
-                        .map_b = args_wire.b_map,
-                        .base = base,
-                        .tile_row = tile_row,
-                        .tile_column = tile_column,
-                        .expert = expert,
-                    };
-                    produce(loader, k_blocks);
+                    var expert = first_expert;
+                    while (expert < args_wire.experts) : (expert += 1) {
+                        const seg_start = @max(tile_row, args_wire.offsets[expert]);
+                        const seg_end = @min(tile_end, args_wire.offsets[expert + 1]);
+                        if (seg_start >= seg_end) {
+                            if (args_wire.offsets[expert] >= tile_end) break;
+                            continue;
+                        }
+                        const loader: Loader = .{
+                            .map_a = args_wire.a_map,
+                            .map_b = args_wire.b_map,
+                            .base = base,
+                            .tile_row = tile_row,
+                            .tile_column = tile_column,
+                            .expert = expert,
+                        };
+                        produce(loader, k_blocks, &slot);
+                        if (seg_end >= tile_end) break;
+                    }
                 }
                 return;
             }
-            const expert = segments.ownerForRow(args_wire.offsets, args_wire.experts, tile_row);
-            const p: Problem = .{
-                .out = @intFromPtr(args_wire.out),
-                .scale_a = @intFromPtr(args_wire.scale_a),
-                .scale_b = @intFromPtr(args_wire.scale_b) + @as(u64, expert) * args_wire.scale_b_stride,
-                .out_stride = args_wire.out_stride,
-                .live_rows = live_rows,
-                .n = args_wire.n,
-                .weight_n = args_wire.weight_n,
-                .k_blocks = k_blocks,
-            };
-            consume(p, base, tile_row, tile_column, warp, lane);
+            var expert = first_expert;
+            while (expert < args_wire.experts) : (expert += 1) {
+                const seg_start = @max(tile_row, args_wire.offsets[expert]);
+                const seg_end = @min(tile_end, args_wire.offsets[expert + 1]);
+                if (seg_start >= seg_end) {
+                    if (args_wire.offsets[expert] >= tile_end) break;
+                    continue;
+                }
+                const p: Problem = .{
+                    .out = @intFromPtr(args_wire.out),
+                    .scale_a = @intFromPtr(args_wire.scale_a),
+                    .scale_b = @intFromPtr(args_wire.scale_b) + @as(u64, expert) * args_wire.scale_b_stride,
+                    .out_stride = args_wire.out_stride,
+                    .seg_start = seg_start,
+                    .seg_end = seg_end,
+                    .n = args_wire.n,
+                    .weight_n = args_wire.weight_n,
+                    .k_blocks = k_blocks,
+                };
+                consume(p, base, tile_row, tile_column, warp, lane, &slot);
+                if (seg_end >= tile_end) break;
+            }
         }
     };
 }

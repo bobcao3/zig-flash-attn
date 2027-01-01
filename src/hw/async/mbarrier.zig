@@ -29,7 +29,14 @@ pub fn wait(comptime order: Order, barrier: *addrspace(.shared) Mbarrier, phase:
     const parity = phaseParity(phase);
     if (comptime hw_base.arch.sm < 90) {
         comptime std.debug.assert(order == .cta);
-        while (!barrier.testWaitPhase(parity)) {}
+        // Dispatch literal parity 0/1 so ptxas lowers `mbarrier.test_wait.parity` directly with
+        // an immediate LOP3 mask instead of a runtime `IMAD` register, which ptxas can schedule
+        // after the `EIATTR_INSTR_REG_MAP`-tagged `LDS` on sm_80/sm_89.
+        if (parity == 0) {
+            while (!barrier.testWaitPhase(0)) {}
+        } else {
+            while (!barrier.testWaitPhase(1)) {}
+        }
         return;
     }
     switch (order) {

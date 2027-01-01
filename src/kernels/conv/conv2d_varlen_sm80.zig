@@ -57,6 +57,24 @@ inline fn layoutRows(comptime layout: ConvLayout, rows: u32, r: u32) u32 {
     };
 }
 
+inline fn gridValidForLayouts(
+    comptime a_layout: ConvLayout,
+    comptime out_layout: ConvLayout,
+    h: u32,
+    w: u32,
+    a_r: u32,
+    out_r: u32,
+) bool {
+    if (h == 0 or w == 0) return false;
+    if (comptime a_layout == .space_to_depth) {
+        if (a_r == 0 or (h % a_r) != 0 or (w % a_r) != 0) return false;
+    }
+    if (comptime out_layout == .space_to_depth) {
+        if (out_r == 0 or (h % out_r) != 0 or (w % out_r) != 0) return false;
+    }
+    return true;
+}
+
 inline fn warpScanInclusiveU32(val: u32, lane: u32) u32 {
     const up_clamp = comptime nvptx.ShuffleClamp.fromWidth(.up, 32);
     var v = val;
@@ -91,6 +109,9 @@ inline fn resolveTileMeta(
     tid: u32,
 ) TileMeta {
     if (uniform_h > 0 and uniform_w > 0) {
+        if (!gridValidForLayouts(a_layout, out_layout, uniform_h, uniform_w, a_r, out_r)) {
+            return .{ .pixel_start = 0, .h = 0, .w = 0, .row0 = 0, .a0 = 0, .out0 = 0, .valid = 0 };
+        }
         const img_pixels = uniform_h * uniform_w;
         const tiles_per_img = (img_pixels + 127) / 128;
         if (tile_m_idx >= num_images * tiles_per_img) {
@@ -185,6 +206,7 @@ inline fn resolveTileMeta(
             const exc_t = prev_t + inc_t - t_cnt;
             const end_t = prev_t + inc_t;
             if (img < num_images and tile_m_idx >= exc_t and tile_m_idx < end_t) {
+                const ok = gridValidForLayouts(a_layout, out_layout, h, w, a_r, out_r);
                 scan_smem.meta = .{
                     .pixel_start = (tile_m_idx - exc_t) * 128,
                     .h = h,
@@ -192,7 +214,7 @@ inline fn resolveTileMeta(
                     .row0 = prev_r + inc_r - r_pix,
                     .a0 = prev_a + inc_a - a_cnt,
                     .out0 = prev_o + inc_o - o_cnt,
-                    .valid = 1,
+                    .valid = if (ok) 1 else 0,
                 };
             }
             nvptx.barrierSyncAligned(.work_group, null);
@@ -1082,6 +1104,14 @@ pub fn Conv3x3(
                     var cur_src_bytes: GlobalU8 = @ptrCast(a_ptr);
                     var cur_src_byte_stride: u32 = c_a_seen * 2;
                     var cur_col_byte_sub: u32 = 0;
+                    if (comptime a_layout != .depth_to_space) {
+                        if (a_c_blocks == 0) {
+                            cur_src_bytes = skip_bytes;
+                            cur_src_byte_stride = c_b * 2;
+                            cur_col_byte_sub = 0;
+                            inline for (0..a_passes) |p| coords[p].switchToSkip();
+                        }
+                    }
 
                     if (comptime batched_2tap) {
                         // 2-tap batched 6-stage pipeline (`128x128x16` at 96 KiB, `128x96x16` at 78 KiB):

@@ -158,7 +158,7 @@ pub fn PixelShuffle(
             if (cta_first >= total_items) return;
 
             const tid: u32 = @workItemId(0);
-            const run_items: u32 = (r * c_fine) / elems_per_item;
+            const run_items: u32 = @intCast((@as(u64, r) * @as(u64, c_fine)) / elems_per_item);
             const div_run = FastDiv.init(run_items);
             const div_r = FastDiv.init(r);
             const use_u32_div = total_items <= std.math.maxInt(u32);

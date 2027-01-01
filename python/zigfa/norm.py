@@ -95,6 +95,7 @@ def rms_norm_residual(
     eps: float = 1e-6,
     out: Tensor | None = None,
 ) -> Tensor:
+    _inference(x, residual, weight, out)
     eff_a = (1.0 if weight is None else 0.0) if a is None else float(a)
     out, _ = allocate_rms_norm_residual_outputs(x, residual, weight=weight, fp8_scaling=0, out=out)
     torch.ops.zfa.zfa_rms_norm_residual.default(x, residual, weight, None, eff_a, float(eps), 0, out, None)
@@ -142,6 +143,7 @@ def rms_norm_residual_quantize_fp8(
     out: Tensor | None = None,
     scale_out: Tensor | None = None,
 ) -> tuple[Tensor, Tensor]:
+    _inference(x, residual, weight, static_scale, out, scale_out)
     eff_a = (1.0 if weight is None else 0.0) if a is None else float(a)
     fp8_code = _fp8_code(granularity, scale_dtype)
     _check_scale(x, fp8_code, static_scale, scale_out)

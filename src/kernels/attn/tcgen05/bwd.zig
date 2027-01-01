@@ -838,7 +838,7 @@ pub fn FlashAttnBwdSm100(
                             mbarrier.arrive(.warp_synced, &kv_empty);
                         }
                     } else {
-                        mbarrier.wait(.cta, &partial_empty, 0);
+                        mbarrier.wait(.cluster, &partial_empty, 0);
                     }
                 }
             }

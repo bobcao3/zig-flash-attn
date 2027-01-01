@@ -330,7 +330,7 @@ pub fn SharedStorage(
                             empty_stage.inval();
                             k_stage.init(threads);
                             v_stage.init(threads);
-                            empty_stage.init(warps);
+                            empty_stage.init(threads);
                         }
                         mbarrier.pipelineInitFence();
                     }
@@ -471,7 +471,7 @@ pub fn SharedStorage(
                     inline for (&k_full, &v_full, &empty) |*k_stage, *v_stage, *empty_stage| {
                         k_stage.init(threads);
                         v_stage.init(threads);
-                        empty_stage.init(warps);
+                        empty_stage.init(threads);
                     }
                     mbarrier.pipelineInitFence();
                 }
@@ -636,7 +636,7 @@ pub fn SharedStorage(
                     return;
                 }
                 const state: mbarrier.PipelineState(stages) = .{ .count = index };
-                state.consumerRelease(.warp, &empty);
+                state.consumerRelease(.thread, &empty);
             }
 
             /// With one stage, the values of a tile load while the warps multiply its keys, and

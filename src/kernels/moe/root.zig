@@ -160,14 +160,17 @@ pub fn dispatchTokensMxfp8(args_wire: anytype) void {
     }
 
     const atom_row = cta - capacity;
-    const used_atoms = used / 128;
+    const used_rows = @min(used, capacity);
+    if (used_rows == 0) return;
+    const used_atoms = (used_rows - 1) / 128 + 1;
     if (atom_row >= used_atoms) return;
 
     const S = struct {
         var slots_smem: [128]i32 addrspace(.shared) = undefined;
     };
     if (tid < 128) {
-        S.slots_smem[tid] = padded_order[@as(u64, atom_row) * 128 + tid];
+        const row: u64 = @as(u64, atom_row) * 128 + tid;
+        S.slots_smem[tid] = if (row < used_rows) padded_order[row] else -1;
     }
     nvptx.barrierSyncAligned(.work_group, null);
     if (comptime arch.has_pdl) nvptx.griddepcontrol(.launch_dependents);
@@ -178,13 +181,21 @@ pub fn dispatchTokensMxfp8(args_wire: anytype) void {
 
     var tok_base: [4]u64 = undefined;
     var tok_valid: [4]bool = undefined;
+    var pad_word: [4]u32 = undefined;
     inline for (0..4) |g| {
+        const row: u64 = @as(u64, atom_row) * 128 + r_in + @as(u32, g) * 32;
         const s = S.slots_smem[r_in + @as(u32, g) * 32];
-        if (s < 0) {
+        if (row >= used_rows) {
             tok_valid[g] = false;
             tok_base[g] = 0;
+            pad_word[g] = 0;
+        } else if (s < 0) {
+            tok_valid[g] = false;
+            tok_base[g] = 0;
+            pad_word[g] = 0x7f7f_7f7f;
         } else {
             tok_valid[g] = true;
+            pad_word[g] = 0;
             const tok: u32 = @as(u32, @intCast(s)) / top_k;
             tok_base[g] = @as(u64, tok / 128) * atoms_per_row * 128 +
                 @as(u64, tok % 32) * 4 +
@@ -201,7 +212,7 @@ pub fn dispatchTokensMxfp8(args_wire: anytype) void {
             out_word[g] = if (tok_valid[g])
                 nvptx.cache.load(.{ .operator = .cache_all_levels }, &x_scale[tok_base[g] + col_word_off])
             else
-                0x7f7f_7f7f;
+                pad_word[g];
         }
         const dst_chunk_idx = (dst_atom_row_base + atom_col) * 32 + r_in;
         nvptx.cache.store(.{ .operator = .cache_streaming }, &out_scale[dst_chunk_idx], out_word);

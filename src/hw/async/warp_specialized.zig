@@ -31,9 +31,11 @@ pub fn WarpSpecializedKernel(comptime Params: type, comptime Roles: type) type {
         pub fn run(params: Params, args: Roles.Args) void {
             if (@hasDecl(Roles, "prepare")) Roles.prepare(params, args);
             Roles.initialize();
-            if (@hasDecl(Roles, "tmem_warps") and thread.warp() == Roles.tmem_allocator_warp) {
-                Roles.allocateTmem();
-                nvptx.tcgen05.fence(.before_thread_sync);
+            if (comptime @hasDecl(Roles, "tmem_warps") and Roles.init_scope == .cta) {
+                if (thread.warp() == Roles.tmem_allocator_warp) {
+                    Roles.allocateTmem();
+                    nvptx.tcgen05.fence(.before_thread_sync);
+                }
             }
             mbarrier.pipelineInitArrive(Roles.init_scope);
             const initializes = thread.warp() == Roles.initializer_warp;
@@ -48,8 +50,18 @@ pub fn WarpSpecializedKernel(comptime Params: type, comptime Roles: type) type {
             );
             // `pipelineInitWait` establishes a CTA-wide `bar.sync` in both `.cta` (via `waitCta`)
             // and `.cluster`/clustered (via `cluster.wait()`) scopes, ordering `prepare()`'s
-            // generic `.shared::cta` writes and `allocateTmem()` before role execution
-            // (PTX ISA 9.7.15.7).
+            // generic `.shared::cta` writes before role execution (PTX ISA 9.7.15.7). For
+            // clustered `cta_group::2` kernels, run `allocateTmem()` only after the cluster init
+            // barrier so both CTAs' compiler-reserved `__nv_reservedSMEM_tcgen05_partition`
+            // mbarriers are initialized before `tcgen05.alloc.cta_group::2` accesses peer DSMEM
+            // (PTX ISA 9.7.16.10.2), then synchronize the CTA before `after_thread_sync`.
+            if (comptime @hasDecl(Roles, "tmem_warps") and Roles.init_scope != .cta) {
+                if (thread.warp() == Roles.tmem_allocator_warp) {
+                    Roles.allocateTmem();
+                    nvptx.tcgen05.fence(.before_thread_sync);
+                }
+                nvptx.barrierSyncAligned(.work_group, null);
+            }
             if (@hasDecl(Roles, "tmem_warps") and
                 (Roles.tmem_warps >> @intCast(thread.warp())) & 1 != 0)
             {

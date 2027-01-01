@@ -92,10 +92,17 @@ pub const selection = struct {
         panel: u32,
     };
 
+    // Static `.shared` CLC state bytes excluding the ring barriers and the 1024-byte CUDA driver
+    // reserve (`cuobjdump --dump-resource-usage`: `store_wide` uses 1152 - 1024 = 128 B = ring 32 B
+    // + 96 B; `glu_tile` uses 1120 - 1024 = 96 B = ring 32 B + 64 B; `square` uses 1072 - 1024 = 48 B
+    // = ring 48 B).
+    const sm120_store_wide_clc_static_bytes: u32 = 96;
+    const sm120_glu_clc_static_bytes: u32 = 64;
+
     pub fn canUseSm120Tma(dev: dt.DeviceInfo, check: Sm120TmaCheck) bool {
         if (dev.smGen() != .sm120 or !dev.has_tma) return false;
-        const wide_tile = configs.moe.gemm_fp8_sm120.wide;
-        if (wide_tile.sharedBytes() + wide_tile.ringBytes() > dev.max_shared_mem_optin) return false;
+        const sq_tile = configs.moe.gemm_fp8_sm120.square;
+        if (sq_tile.sharedBytes() + sq_tile.ringBytes() > dev.max_shared_mem_optin) return false;
         if (check.m == 0 or check.n == 0 or check.weight_n == 0 or check.k == 0 or check.experts == 0) return false;
         if (check.m > std.math.maxInt(i32) or check.n > std.math.maxInt(i32) or
             check.weight_n > std.math.maxInt(i32) or check.k > std.math.maxInt(i32) or
@@ -170,13 +177,16 @@ pub const selection = struct {
             (wide_tiles_n * 256 * 4 <= sq_tiles_n * 128 * 5);
         const wide_tile = configs.moe.sm120.store_wide;
         const sq_tile = configs.moe.gemm_fp8_sm120.square;
-        const ring_bytes = if (use_wide) wide_tile.ringBytes() else sq_tile.ringBytes();
+        const static_smem = if (use_wide)
+            wide_tile.ringBytes() + sm120_store_wide_clc_static_bytes
+        else
+            sq_tile.ringBytes();
         const kern = if (use_wide)
             dt.slot(configs.moe.sm120.StoreKey(wide_tile))
         else
             dt.slot(configs.moe.sm120.StoreKey(sq_tile));
         const l = dt.metadata(kern).launch;
-        if (l.shared_bytes + ring_bytes > dev.max_shared_mem_optin) return error.InsufficientSharedMemory;
+        if (l.shared_bytes + static_smem > dev.max_shared_mem_optin) return error.InsufficientSharedMemory;
         const tiles_n = dt.ceilDiv(columns, l.tile_n);
         const gx = try dt.toGridDim(tiles_m * tiles_n);
         const panel = groupedStorePanel(
@@ -212,7 +222,7 @@ pub const selection = struct {
             .geglu_tanh => dt.slot(configs.moe.sm120.GluKey(.geglu_tanh)),
         };
         const l = dt.metadata(kern).launch;
-        if (l.shared_bytes + glu_tile.ringBytes() > dev.max_shared_mem_optin) return error.InsufficientSharedMemory;
+        if (l.shared_bytes + glu_tile.ringBytes() + sm120_glu_clc_static_bytes > dev.max_shared_mem_optin) return error.InsufficientSharedMemory;
         const tiles_m = dt.ceilDiv(rows, 128);
         const tiles_n = dt.ceilDiv(columns, l.tile_n);
         const gx = try dt.toGridDim(tiles_m * tiles_n);
@@ -1234,6 +1244,16 @@ test "expert contracts and dynamic comparison extents" {
         .padded_offsets = tensor(&.{33}, .i32),
         .top_k = 8,
     }));
+    const partial_mx_layouts = try host.resolveHostOutputLayouts(moe.dispatch_tokens_mxfp8, dev, .{
+        .x = tensor(&.{ 31, 256 }, .fp8_e4m3),
+        .x_scale = tensor(&.{ 1, 2, 32, 16 }, .e8m0),
+        .padded_order = tensor(&.{150}, .i32),
+        .padded_offsets = tensor(&.{4}, .i32),
+        .top_k = 2,
+    });
+    try std.testing.expectEqualSlices(u64, &.{ 2, 2, 32, 16 }, partial_mx_layouts.scales_out.dims());
+    const partial_mx_plan = try sel.select(dev, .dispatch_tokens_mxfp8, .swiglu, 150, 256, 3);
+    try std.testing.expectEqual(@as(u32, 150 + 2), partial_mx_plan.launch.grid[0]);
 }
 
 test "router dynamic expert bounds, workspace and PDL" {
@@ -1516,6 +1536,13 @@ test "sm120 grouped_gemm_mxfp8 and grouped_gemm_mxfp8_glu_quantize dispatch, rin
     sq_exact.max_shared_mem_optin = 99_376;
     try std.testing.expect((try grouped_gemm_mxfp8.plan(.{ .dev = sq_exact }, store_params)).? == .sm120);
 
+    var wide_below = dev120;
+    wide_below.max_shared_mem_optin = 99_455;
+    try std.testing.expectError(error.InsufficientSharedMemory, selection.selectGroupedMxfp8Sm120(wide_below, 20512, 2560, 1280, 32));
+    var wide_exact = dev120;
+    wide_exact.max_shared_mem_optin = 99_456;
+    try std.testing.expectEqual(@as(u32, 256), (try selection.selectGroupedMxfp8Sm120(wide_exact, 20512, 2560, 1280, 32)).tile_n);
+
     var low_smem = dev120;
     low_smem.max_shared_mem_optin = 80 * 1024;
     try std.testing.expectError(error.InsufficientSharedMemory, grouped_gemm_mxfp8.plan(.{ .dev = low_smem }, store_params));
@@ -1603,10 +1630,10 @@ test "sm120 grouped_gemm_mxfp8 and grouped_gemm_mxfp8_glu_quantize dispatch, rin
         try std.testing.expectEqual(@as(u32, 17), glu_t8196.panel);
 
         var glu_below = dev120;
-        glu_below.max_shared_mem_optin = 99_359;
+        glu_below.max_shared_mem_optin = 99_423;
         try std.testing.expect((try grouped_gemm_mxfp8_glu_quantize.plan(.{ .dev = glu_below }, glu_params)).? == .sm89);
         var glu_exact = dev120;
-        glu_exact.max_shared_mem_optin = 99_360;
+        glu_exact.max_shared_mem_optin = 99_424;
         try std.testing.expect((try grouped_gemm_mxfp8_glu_quantize.plan(.{ .dev = glu_exact }, glu_params)).? == .sm120);
     }
 }

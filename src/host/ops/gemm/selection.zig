@@ -442,6 +442,7 @@ fn selectGemmSm80Core(
     allow_n_tail: bool,
     max_workspace_bytes: u64,
 ) !GemmSm80Plan {
+    if (kind == .store_f32 and activation != .none) return error.UnsupportedOptions;
     const has_pdl = if (dev.smGen()) |g| g.resources().has_pdl else false;
     if (m <= 32) {
         const kern = sm80FewRowsKernel(kind, activation, m);
@@ -536,16 +537,17 @@ fn selectGemmSm80Core(
             }
         }
 
-        // Persistent 1-wave-per-SM hybrid DP + owner-reduces Stream-K:
+        // Persistent 1-wave-per-SM hybrid DP + lock-free last-arrival Stream-K (2 slots per CTA):
         if (tiles > sms and tiles % sms != 0 and @as(u64, tiles) * k_steps >= 4 * @as(u64, sms)) {
             const full_waves = tiles / sms;
             const dp_tiles: u32 = if (full_waves >= 2) (full_waves - 1) * sms else 0;
             const sk_tiles = tiles - dp_tiles;
-            const sk_partials: u64 = @as(u64, sms) * t.tile_m * t.tile_n * 4;
+            const sk_units: u64 = @as(u64, sk_tiles) * k_steps;
+            const sk_partials: u64 = 2 * @as(u64, sms) * t.tile_m * t.tile_n * 4;
             const sk_ws: u64 = dt.alignUp(sk_partials, 16) + @as(u64, sk_tiles) * 4;
-            if (sk_ws <= max_workspace_bytes) {
+            if (sk_units <= std.math.maxInt(u32) and sk_ws <= max_workspace_bytes) {
                 const dp_waves = dp_tiles / sms;
-                const sk_k_per_sm = dt.ceilDiv(@as(u64, sk_tiles) * k_steps, sms);
+                const sk_k_per_sm = dt.ceilDiv(sk_units, sms);
                 const eff_k: f64 = @floatFromInt((@as(u64, dp_waves) * k_steps + sk_k_per_sm) * t.tile_k);
                 const sk_overhead_macs: f64 = if (sk_partials > dev.l2_cache_bytes) 1800.0 else 1200.0;
                 const cost = tile_area * eff_k * reuse_factor + tile_area * sk_overhead_macs;
@@ -623,7 +625,7 @@ fn selectGemmSm80Core(
         total_ws = counters_offset + @as(u64, tiles) * 4;
     } else if (best_sk_ctas > 0) {
         const sk_tiles = tiles - best_dp_tiles;
-        partials_bytes = @as(u64, best_sk_ctas) * best_tile.tile_m * best_tile.tile_n * 4;
+        partials_bytes = 2 * @as(u64, best_sk_ctas) * best_tile.tile_m * best_tile.tile_n * 4;
         counters_offset = dt.alignUp(partials_bytes, 16);
         total_ws = counters_offset + @as(u64, sk_tiles) * 4;
         grid_x = best_sk_ctas;
@@ -938,11 +940,12 @@ pub fn selectGemmFp8GluSm89(
     half: u32,
     k: u32,
     max_workspace_bytes: u64,
-) error{ UnsupportedOnArch, GridDimOverflow }!GemmFp8Sm89Plan {
+) error{ UnsupportedOnArch, UnsupportedShape, GridDimOverflow }!GemmFp8Sm89Plan {
     const gen = dev.smGen() orelse return error.UnsupportedOnArch;
     if (!gen.resources().has_fp8) return error.UnsupportedOnArch;
     if (half > std.math.maxInt(u32) / 2) return error.GridDimOverflow;
     const scaling = recipeToSm89Scaling(recipe);
+    if (scaling.isBlock128() and k % 128 != 0) return error.UnsupportedShape;
     const accum = resolveSm89Accumulation(dev, scaling, fast_accum);
     const kern = sm89GluKernel(dev, recipe, act, accum, m, 2 * half, k);
     return sm89Projection(dev, .{ .glu = kern }, scaling, .glu, accum != .promoted, allow_stream_k, m, 2 * half, k, max_workspace_bytes);
@@ -1017,12 +1020,13 @@ pub fn selectGemmFp8Sm89(
     n: u32,
     k: u32,
     max_workspace_bytes: u64,
-) error{ UnsupportedOnArch, UnsupportedScaling, GridDimOverflow }!GemmFp8Sm89Plan {
+) error{ UnsupportedOnArch, UnsupportedScaling, UnsupportedShape, GridDimOverflow }!GemmFp8Sm89Plan {
     const gen = dev.smGen() orelse return error.UnsupportedOnArch;
     const has_pdl = gen.resources().has_pdl;
     if (!gen.resources().has_fp8) return error.UnsupportedOnArch;
     if (kind == .gated and scaling == .mxfp8) return error.UnsupportedScaling;
     if (kind == .glu) return error.UnsupportedScaling;
+    if (scaling.isBlock128() and k % 128 != 0) return error.UnsupportedShape;
     const sms = @max(@as(u32, 1), dev.sm_count);
     const effective_scaling: GemmFp8Scaling = if (scaling == .tensorwise) .rowwise else scaling;
     const is_gated = (kind == .gated);
@@ -1567,6 +1571,7 @@ pub fn selectGemmFp8(
     const has_pdl = gen.resources().has_pdl;
     if (!gen.resources().has_fp8) return error.UnsupportedOnArch;
     if (has_low_rank and recipe != .mxfp8) return error.UnsupportedOnArch;
+    if ((recipe == .fp8_block128_e8m0 or recipe == .fp8_block128_f32) and k % 128 != 0) return error.UnsupportedShape;
     if (n > padded_n) return error.UnsupportedShape;
     if (@as(u64, padded_n / 128) * (k / 128) > std.math.maxInt(u32)) return error.UnsupportedShape;
     const epilogue: ReduceEpilogue = if (has_residual) .residual else if (has_bias) .bias else .store;
@@ -2039,6 +2044,7 @@ pub fn selectGemmGluQuantizeEx(
     const gen = dev.smGen() orelse return error.UnsupportedOnArch;
     if (!gen.resources().has_fp8) return error.UnsupportedOnArch;
     if (half > std.math.maxInt(u32) / 2) return error.InvalidShape;
+    if ((recipe == .fp8_block128_e8m0 or recipe == .fp8_block128_f32) and k % 128 != 0) return error.UnsupportedShape;
     if (hidden == 0) return error.InvalidHidden;
     if (two_view and has_z_out) return error.UnsupportedOptions;
     // Fused stores own a complete 128-column block. For a logical tail,

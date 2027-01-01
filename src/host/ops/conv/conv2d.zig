@@ -247,9 +247,108 @@ pub const RawExec = struct {
     c_in: u32,
 };
 
+const max_kernel_pixels: u64 = std.math.maxInt(i32);
+const max_kernel_c_in: u64 = std.math.maxInt(u32) / 18;
+const max_kernel_c_out: u64 = std.math.maxInt(u32) - 256;
+
+const ValidatedGeometry = struct {
+    a_r2: u64,
+    out_r2: u64,
+    a_rows: u64,
+    out_rows: u64,
+};
+
+fn validateConv2dGeometry(
+    kernel: u64,
+    a_layout: ConvLayout,
+    a_r: u64,
+    out_layout: ConvLayout,
+    out_r: u64,
+    num_images: u64,
+    pixels: u64,
+    uniform_h: i64,
+    uniform_w: i64,
+) !ValidatedGeometry {
+    if (kernel != 3) return error.UnsupportedKernelSize;
+    if (a_r == 0 or out_r == 0) return error.InvalidBlockSize;
+    if (a_layout == .rows and a_r != 1) return error.InvalidBlockSize;
+    if (out_layout == .rows and out_r != 1) return error.InvalidBlockSize;
+    if (num_images == 0) return error.InvalidShape;
+    if (num_images > std.math.maxInt(u32)) return error.ShapeOverflow;
+    if (uniform_h < 0 or uniform_w < 0) return error.InvalidShape;
+    if ((uniform_h == 0) != (uniform_w == 0)) return error.InvalidShape;
+    if (uniform_h > std.math.maxInt(u32) or uniform_w > std.math.maxInt(u32)) return error.ShapeOverflow;
+
+    // `conv2d_varlen_sm80` stores per-tile `row0`, `a0`, `out0` in `u32` and computes
+    // signed `skip_center + dy * w + dx` in `i32`.
+    if (pixels > max_kernel_pixels) return error.ShapeOverflow;
+
+    const a_r2 = std.math.mul(u64, a_r, a_r) catch return error.ShapeOverflow;
+    const out_r2 = std.math.mul(u64, out_r, out_r) catch return error.ShapeOverflow;
+    if (a_r2 > std.math.maxInt(u32) or out_r2 > std.math.maxInt(u32)) return error.ShapeOverflow;
+
+    const a_rows = switch (a_layout) {
+        .rows => pixels,
+        .space_to_depth => blk: {
+            if (pixels % a_r2 != 0) return error.InvalidShape;
+            break :blk pixels / a_r2;
+        },
+        .depth_to_space => std.math.mul(u64, pixels, a_r2) catch return error.ShapeOverflow,
+    };
+    const out_rows = switch (out_layout) {
+        .rows => pixels,
+        .space_to_depth => blk: {
+            if (pixels % out_r2 != 0) return error.InvalidShape;
+            break :blk pixels / out_r2;
+        },
+        .depth_to_space => std.math.mul(u64, pixels, out_r2) catch return error.ShapeOverflow,
+    };
+    if (a_rows > std.math.maxInt(u32) or out_rows > std.math.maxInt(u32)) return error.ShapeOverflow;
+
+    if (uniform_h > 0) {
+        const uh: u64 = @intCast(uniform_h);
+        const uw: u64 = @intCast(uniform_w);
+        const img_pixels = std.math.mul(u64, uh, uw) catch return error.ShapeOverflow;
+        const expected_pixels = std.math.mul(u64, num_images, img_pixels) catch return error.ShapeOverflow;
+        if (expected_pixels != pixels) return error.InvalidShape;
+        if (a_layout == .space_to_depth and (uh % a_r != 0 or uw % a_r != 0)) {
+            return error.InvalidShape;
+        }
+        if (out_layout == .space_to_depth and (uh % out_r != 0 or uw % out_r != 0)) {
+            return error.InvalidShape;
+        }
+    }
+
+    return .{
+        .a_r2 = a_r2,
+        .out_r2 = out_r2,
+        .a_rows = a_rows,
+        .out_rows = out_rows,
+    };
+}
+
 pub fn planConv2dRaw(dev: dt.DeviceInfo, args: RawLaunchArgs) !?RawExec {
+    const geom = try validateConv2dGeometry(
+        args.kernel,
+        args.a_layout,
+        args.a_block_size,
+        args.out_layout,
+        args.out_block_size,
+        args.num_images,
+        args.pixels,
+        args.uniform_h,
+        args.uniform_w,
+    );
+    if (args.c_a_seen == 0) return error.InvalidShape;
+    const c_in_u64 = std.math.add(u64, args.c_a_seen, args.c_b) catch return error.ShapeOverflow;
+    if (c_in_u64 > max_kernel_c_in) return error.ShapeOverflow;
+    if (args.c_out > max_kernel_c_out) return error.ShapeOverflow;
+    if (args.a_layout == .depth_to_space and (args.c_a_seen % geom.a_r2) != 0) return error.InvalidShape;
+    if (args.out_layout == .depth_to_space and (args.c_out % geom.out_r2) != 0) return error.InvalidShape;
     if (args.pixels == 0 or args.tile_count == 0 or args.c_out == 0) return null;
-    const c_in = try std.math.add(u32, args.c_a_seen, args.c_b);
+    if (args.a == 0 or args.weight == 0 or args.out == 0 or args.image_sizes == 0) return error.NullPointer;
+    if (args.c_b > 0 and args.skip == 0) return error.NullPointer;
+    const c_in: u32 = @intCast(c_in_u64);
     const choice = try selectConv2d(
         dev,
         args.kernel,
@@ -346,32 +445,30 @@ pub const conv2d_varlen = struct {
         };
 
         if (comptime !@TypeOf(eval.*).is_symbolic) {
-            if (args.kernel != 3) return error.UnsupportedKernelSize;
-            if (args.a_layout == .rows and args.a_block_size != 1) return error.InvalidBlockSize;
-            if (args.out_layout == .rows and args.out_block_size != 1) return error.InvalidBlockSize;
-            if (args.uniform_h < 0 or args.uniform_w < 0) return error.InvalidShape;
-            if ((args.uniform_h == 0) != (args.uniform_w == 0)) return error.InvalidShape;
-
-            const a_r2 = std.math.mul(u64, args.a_block_size, args.a_block_size) catch return error.ShapeOverflow;
-            const expected_a_rows = switch (args.a_layout) {
-                .rows => args.pixels,
-                .space_to_depth => blk: {
-                    if (args.pixels % a_r2 != 0) return error.InvalidShape;
-                    break :blk args.pixels / a_r2;
-                },
-                .depth_to_space => std.math.mul(u64, args.pixels, a_r2) catch return error.ShapeOverflow,
-            };
-            try eval.requireExtentEq(eval.axis(args.a, 0), expected_a_rows);
+            const num_images = eval.axis(args.image_sizes, 0);
+            const geom = try validateConv2dGeometry(
+                args.kernel,
+                args.a_layout,
+                args.a_block_size,
+                args.out_layout,
+                args.out_block_size,
+                num_images,
+                args.pixels,
+                args.uniform_h,
+                args.uniform_w,
+            );
+            try eval.requireExtentEq(eval.axis(args.a, 0), geom.a_rows);
 
             const a_cols = eval.axis(args.a, 1);
             const c_a_seen = switch (args.a_layout) {
                 .rows => a_cols,
                 .space_to_depth => blk: {
-                    if (a_cols % a_r2 != 0) return error.InvalidShape;
-                    break :blk a_cols / a_r2;
+                    if (a_cols % geom.a_r2 != 0) return error.InvalidShape;
+                    break :blk a_cols / geom.a_r2;
                 },
-                .depth_to_space => std.math.mul(u64, a_cols, a_r2) catch return error.ShapeOverflow,
+                .depth_to_space => std.math.mul(u64, a_cols, geom.a_r2) catch return error.ShapeOverflow,
             };
+            if (c_a_seen == 0) return error.InvalidShape;
 
             var c_b: u64 = 0;
             if (args.skip) |sk| {
@@ -383,9 +480,8 @@ pub const conv2d_varlen = struct {
             }
             const c_in = std.math.add(u64, c_a_seen, c_b) catch return error.ShapeOverflow;
             try eval.requireExtentEq(eval.axis(args.weight, 1), c_in);
-            _ = try eval.requireU32(c_in);
-            _ = try eval.requireU32(c_out);
-            _ = try eval.requireU32(eval.axis(args.image_sizes, 0));
+            if (c_in > max_kernel_c_in) return error.ShapeOverflow;
+            if (c_out > max_kernel_c_out) return error.ShapeOverflow;
             _ = try eval.requireU32(args.tile_count);
         }
 
@@ -437,18 +533,43 @@ pub const conv2d_varlen = struct {
         if (p.skip) |sk| try requireContiguousAligned(sk.dl, kernel_abi.pointerAlign(configs.conv.Conv2dVarlen, "skip"));
         if (p.pre_act) |pa| try requireContiguousAligned(pa.dl, kernel_abi.pointerAlign(configs.conv.Conv2dVarlen, "pre_act"));
 
-        const a_r: u32 = try dt.toU32(@intCast(@backingInt(p.a_block_size)));
-        const out_r: u32 = try dt.toU32(@intCast(@backingInt(p.out_block_size)));
-        const a_r2 = @as(u64, a_r) * a_r;
+        const kernel_i = @backingInt(p.kernel);
+        const a_r_i = @backingInt(p.a_block_size);
+        const out_r_i = @backingInt(p.out_block_size);
+        const pixels_i = @backingInt(p.pixels);
+        const tile_count_i = @backingInt(p.tile_count);
+        if (kernel_i != 3) return error.UnsupportedKernelSize;
+        if (a_r_i <= 0 or out_r_i <= 0) return error.InvalidBlockSize;
+        if (pixels_i < 0 or tile_count_i < 0 or p.uniform_h < 0 or p.uniform_w < 0) return error.InvalidShape;
+        if (a_r_i > std.math.maxInt(u32) or out_r_i > std.math.maxInt(u32) or
+            p.uniform_h > std.math.maxInt(u32) or p.uniform_w > std.math.maxInt(u32))
+        {
+            return error.ShapeOverflow;
+        }
+
+        const a_r: u32 = @intCast(a_r_i);
+        const out_r: u32 = @intCast(out_r_i);
+        const a_r2 = std.math.mul(u64, a_r, a_r) catch return error.ShapeOverflow;
         const a_cols = p.a.dl.dim(1);
-        const c_a_seen: u32 = try dt.toU32(switch (p.a_layout) {
+        const c_a_seen_u64: u64 = switch (p.a_layout) {
             .rows => a_cols,
-            .space_to_depth => a_cols / a_r2,
-            .depth_to_space => a_cols * a_r2,
-        });
-        const c_b: u32 = if (p.skip) |sk| try dt.toU32(sk.dl.dim(1)) else 0;
-        const c_out: u32 = try dt.toU32(p.weight.dl.dim(0));
-        const num_images: u32 = try dt.toU32(p.image_sizes.dl.dim(0));
+            .space_to_depth => blk: {
+                if (a_cols % a_r2 != 0) return error.InvalidShape;
+                break :blk a_cols / a_r2;
+            },
+            .depth_to_space => std.math.mul(u64, a_cols, a_r2) catch return error.ShapeOverflow,
+        };
+        if (c_a_seen_u64 > std.math.maxInt(u32)) return error.ShapeOverflow;
+        const c_a_seen: u32 = @intCast(c_a_seen_u64);
+        const c_b_u64: u64 = if (p.skip) |sk| sk.dl.dim(1) else 0;
+        if (c_b_u64 > std.math.maxInt(u32)) return error.ShapeOverflow;
+        const c_b: u32 = @intCast(c_b_u64);
+        const c_out_u64 = p.weight.dl.dim(0);
+        if (c_out_u64 > std.math.maxInt(u32)) return error.ShapeOverflow;
+        const c_out: u32 = @intCast(c_out_u64);
+        const num_images_u64 = p.image_sizes.dl.dim(0);
+        if (num_images_u64 > std.math.maxInt(u32)) return error.ShapeOverflow;
+        const num_images: u32 = @intCast(num_images_u64);
 
         return planConv2dRaw(env.dev, .{
             .a = p.a.dl.addr(),
@@ -458,9 +579,9 @@ pub const conv2d_varlen = struct {
             .pre_act = if (p.pre_act) |pa| pa.dl.addr() else 0,
             .image_sizes = p.image_sizes.dl.addr(),
             .num_images = num_images,
-            .pixels = @intCast(@backingInt(p.pixels)),
-            .tile_count = @intCast(@backingInt(p.tile_count)),
-            .kernel = try dt.toU32(@intCast(@backingInt(p.kernel))),
+            .pixels = @intCast(pixels_i),
+            .tile_count = @intCast(tile_count_i),
+            .kernel = try dt.toU32(@intCast(kernel_i)),
             .a_layout = p.a_layout,
             .a_block_size = a_r,
             .out_layout = p.out_layout,
@@ -469,8 +590,8 @@ pub const conv2d_varlen = struct {
             .c_a_seen = c_a_seen,
             .c_b = c_b,
             .c_out = c_out,
-            .uniform_h = try dt.toU32(@intCast(p.uniform_h)),
-            .uniform_w = try dt.toU32(@intCast(p.uniform_w)),
+            .uniform_h = @intCast(p.uniform_h),
+            .uniform_w = @intCast(p.uniform_w),
         });
     }
 
@@ -572,4 +693,355 @@ test "conv2d_varlen layouts, zero workspace, kernel=3 guard, and arch guard" {
         .uniform_w = 0,
     }));
     try std.testing.expectError(error.UnsupportedArch, selectConv2d(dt.DeviceInfo.synthetic(75, 68), 3, .rows, .rows, .none, false, false, 512, 5, 64, 64));
+}
+
+test "conv2d_varlen boundary validation: c_a_seen=0, s2d divisibility, integer bounds, and uniform grid parity" {
+    const tensor = host.HostLayoutEvaluator.TensorDescriptor.init;
+    const dev89 = dt.DeviceInfo.synthetic(89, 142);
+    const env: host.PlanEnv = .{ .dev = dev89 };
+
+    const makeDL = struct {
+        fn init(addr: u64, et: host.ElementType, sh: []i64) host.DLTensor {
+            return .{
+                .data = if (addr == 0) null else @ptrFromInt(addr),
+                .device = .{ .device_type = host.layout.kDLCUDA, .device_id = 0 },
+                .ndim = @intCast(sh.len),
+                .dtype = switch (et) {
+                    .bf16 => .{ .code = host.layout.kDLBfloat, .bits = 16, .lanes = 1 },
+                    .i32 => .{ .code = host.layout.kDLInt, .bits = 32, .lanes = 1 },
+                    else => unreachable,
+                },
+                .shape = sh.ptr,
+                .strides = null,
+                .byte_offset = 0,
+            };
+        }
+    }.init;
+
+    // CONV-01: reject c_a_seen == 0 with c_b > 0 (and NULL `a`) in layouts, plan, and planConv2dRaw.
+    try std.testing.expectError(error.InvalidShape, host.resolveHostOutputLayouts(conv2d_varlen, dev89, .{
+        .a = tensor(&.{ 128, 0 }, .bf16),
+        .weight = tensor(&.{ 64, 16, 3, 3 }, .bf16),
+        .skip = tensor(&.{ 128, 16 }, .bf16),
+        .image_sizes = tensor(&.{ 1, 2 }, .i32),
+        .kernel = 3,
+        .a_layout = .rows,
+        .a_block_size = 1,
+        .out_layout = .rows,
+        .out_block_size = 1,
+        .activation = .none,
+        .pixels = 128,
+        .tile_count = 1,
+        .uniform_h = 8,
+        .uniform_w = 16,
+    }));
+    {
+        var a_sh = [_]i64{ 128, 0 };
+        var w_sh = [_]i64{ 64, 16, 3, 3 };
+        var s_sh = [_]i64{ 128, 16 };
+        var sz_sh = [_]i64{ 1, 2 };
+        var o_sh = [_]i64{ 128, 64 };
+        var a_dl = makeDL(0, .bf16, &a_sh);
+        var w_dl = makeDL(0x1000, .bf16, &w_sh);
+        var s_dl = makeDL(0x2000, .bf16, &s_sh);
+        var sz_dl = makeDL(0x3000, .i32, &sz_sh);
+        var o_dl = makeDL(0x4000, .bf16, &o_sh);
+        try std.testing.expectError(error.InvalidShape, conv2d_varlen.plan(env, .{
+            .a = .{ .dl = &a_dl },
+            .weight = .{ .dl = &w_dl },
+            .skip = .{ .dl = &s_dl },
+            .image_sizes = .{ .dl = &sz_dl },
+            .kernel = @fromBackingInt(3),
+            .a_layout = .rows,
+            .a_block_size = @fromBackingInt(1),
+            .out_layout = .rows,
+            .out_block_size = @fromBackingInt(1),
+            .activation = .none,
+            .pixels = @fromBackingInt(128),
+            .tile_count = @fromBackingInt(1),
+            .uniform_h = 8,
+            .uniform_w = 16,
+            .out = .{ .dl = &o_dl },
+            .pre_act = null,
+        }));
+    }
+    try std.testing.expectError(error.InvalidShape, planConv2dRaw(dev89, .{
+        .a = 0,
+        .weight = 0x1000,
+        .skip = 0x2000,
+        .out = 0x4000,
+        .image_sizes = 0x3000,
+        .num_images = 1,
+        .pixels = 128,
+        .tile_count = 1,
+        .kernel = 3,
+        .a_layout = .rows,
+        .a_block_size = 1,
+        .out_layout = .rows,
+        .out_block_size = 1,
+        .c_a_seen = 0,
+        .c_b = 16,
+        .c_out = 64,
+        .uniform_h = 8,
+        .uniform_w = 16,
+    }));
+    try std.testing.expectError(error.NullPointer, planConv2dRaw(dev89, .{
+        .a = 0x1000,
+        .weight = 0x2000,
+        .skip = 0,
+        .out = 0x4000,
+        .image_sizes = 0x3000,
+        .num_images = 1,
+        .pixels = 128,
+        .tile_count = 1,
+        .kernel = 3,
+        .a_layout = .rows,
+        .a_block_size = 1,
+        .out_layout = .rows,
+        .out_block_size = 1,
+        .c_a_seen = 16,
+        .c_b = 16,
+        .c_out = 64,
+        .uniform_h = 8,
+        .uniform_w = 16,
+    }));
+    try std.testing.expect((try planConv2dRaw(dev89, .{
+        .a = 0x1000,
+        .weight = 0x2000,
+        .skip = 0x5000,
+        .out = 0x4000,
+        .image_sizes = 0x3000,
+        .num_images = 1,
+        .pixels = 128,
+        .tile_count = 1,
+        .kernel = 3,
+        .a_layout = .rows,
+        .a_block_size = 1,
+        .out_layout = .rows,
+        .out_block_size = 1,
+        .c_a_seen = 16,
+        .c_b = 16,
+        .c_out = 64,
+        .uniform_h = 8,
+        .uniform_w = 16,
+    })) != null);
+
+    // CONV-02: space_to_depth requires uniform_h % r == 0 AND uniform_w % r == 0 (not just pixels % r^2 == 0).
+    for ([_][2]i64{ .{ 3, 4 }, .{ 4, 3 } }) |hw| {
+        try std.testing.expectError(error.InvalidShape, host.resolveHostOutputLayouts(conv2d_varlen, dev89, .{
+            .a = tensor(&.{ 3, 64 }, .bf16),
+            .weight = tensor(&.{ 16, 16, 3, 3 }, .bf16),
+            .image_sizes = tensor(&.{ 1, 2 }, .i32),
+            .kernel = 3,
+            .a_layout = .space_to_depth,
+            .a_block_size = 2,
+            .out_layout = .rows,
+            .out_block_size = 1,
+            .activation = .none,
+            .pixels = 12,
+            .tile_count = 1,
+            .uniform_h = hw[0],
+            .uniform_w = hw[1],
+        }));
+        try std.testing.expectError(error.InvalidShape, host.resolveHostOutputLayouts(conv2d_varlen, dev89, .{
+            .a = tensor(&.{ 12, 16 }, .bf16),
+            .weight = tensor(&.{ 16, 16, 3, 3 }, .bf16),
+            .image_sizes = tensor(&.{ 1, 2 }, .i32),
+            .kernel = 3,
+            .a_layout = .rows,
+            .a_block_size = 1,
+            .out_layout = .space_to_depth,
+            .out_block_size = 2,
+            .activation = .none,
+            .pixels = 12,
+            .tile_count = 1,
+            .uniform_h = hw[0],
+            .uniform_w = hw[1],
+        }));
+        try std.testing.expectError(error.InvalidShape, planConv2dRaw(dev89, .{
+            .a = 0x1000,
+            .weight = 0x2000,
+            .out = 0x4000,
+            .image_sizes = 0x3000,
+            .num_images = 1,
+            .pixels = 12,
+            .tile_count = 1,
+            .kernel = 3,
+            .a_layout = .rows,
+            .a_block_size = 1,
+            .out_layout = .space_to_depth,
+            .out_block_size = 2,
+            .c_a_seen = 16,
+            .c_out = 16,
+            .uniform_h = @intCast(hw[0]),
+            .uniform_w = @intCast(hw[1]),
+        }));
+    }
+    _ = try host.resolveHostOutputLayouts(conv2d_varlen, dev89, .{
+        .a = tensor(&.{ 4, 64 }, .bf16),
+        .weight = tensor(&.{ 16, 16, 3, 3 }, .bf16),
+        .image_sizes = tensor(&.{ 1, 2 }, .i32),
+        .kernel = 3,
+        .a_layout = .space_to_depth,
+        .a_block_size = 2,
+        .out_layout = .space_to_depth,
+        .out_block_size = 2,
+        .activation = .none,
+        .pixels = 16,
+        .tile_count = 1,
+        .uniform_h = 4,
+        .uniform_w = 4,
+    });
+
+    // CONV-03: enforce kernel u32/i32 integer bounds on pixels, depth_to_space rows, and c_in.
+    const over_i32_pixels: u64 = @as(u64, std.math.maxInt(i32)) + 1;
+    try std.testing.expectError(error.ShapeOverflow, host.resolveHostOutputLayouts(conv2d_varlen, dev89, .{
+        .a = tensor(&.{ over_i32_pixels, 16 }, .bf16),
+        .weight = tensor(&.{ 16, 16, 3, 3 }, .bf16),
+        .image_sizes = tensor(&.{ 1, 2 }, .i32),
+        .kernel = 3,
+        .a_layout = .rows,
+        .a_block_size = 1,
+        .out_layout = .rows,
+        .out_block_size = 1,
+        .activation = .none,
+        .pixels = over_i32_pixels,
+        .tile_count = 16_777_216,
+        .uniform_h = 0,
+        .uniform_w = 0,
+    }));
+    try std.testing.expectError(error.ShapeOverflow, planConv2dRaw(dev89, .{
+        .a = 0x1000,
+        .weight = 0x2000,
+        .out = 0x4000,
+        .image_sizes = 0x3000,
+        .num_images = 1,
+        .pixels = over_i32_pixels,
+        .tile_count = 16_777_216,
+        .kernel = 3,
+        .a_layout = .rows,
+        .a_block_size = 1,
+        .out_layout = .rows,
+        .out_block_size = 1,
+        .c_a_seen = 16,
+        .c_out = 16,
+    }));
+    // pixels <= maxInt(i32) but pixels * r^2 > maxInt(u32) for depth_to_space out and a.
+    const d2s_overflow_px: u64 = 1 << 28;
+    try std.testing.expectError(error.ShapeOverflow, host.resolveHostOutputLayouts(conv2d_varlen, dev89, .{
+        .a = tensor(&.{ d2s_overflow_px, 16 }, .bf16),
+        .weight = tensor(&.{ 64, 16, 3, 3 }, .bf16),
+        .image_sizes = tensor(&.{ 1, 2 }, .i32),
+        .kernel = 3,
+        .a_layout = .rows,
+        .a_block_size = 1,
+        .out_layout = .depth_to_space,
+        .out_block_size = 8,
+        .activation = .none,
+        .pixels = d2s_overflow_px,
+        .tile_count = 1 << 21,
+        .uniform_h = 0,
+        .uniform_w = 0,
+    }));
+    try std.testing.expectError(error.ShapeOverflow, planConv2dRaw(dev89, .{
+        .a = 0x1000,
+        .weight = 0x2000,
+        .out = 0x4000,
+        .image_sizes = 0x3000,
+        .num_images = 1,
+        .pixels = d2s_overflow_px,
+        .tile_count = 1 << 21,
+        .kernel = 3,
+        .a_layout = .depth_to_space,
+        .a_block_size = 8,
+        .out_layout = .rows,
+        .out_block_size = 1,
+        .c_a_seen = 64,
+        .c_out = 16,
+    }));
+    try std.testing.expectError(error.ShapeOverflow, planConv2dRaw(dev89, .{
+        .a = 0x1000,
+        .weight = 0x2000,
+        .out = 0x4000,
+        .image_sizes = 0x3000,
+        .num_images = 1,
+        .pixels = 128,
+        .tile_count = 1,
+        .kernel = 3,
+        .a_layout = .rows,
+        .a_block_size = 1,
+        .out_layout = .rows,
+        .out_block_size = 1,
+        .c_a_seen = @intCast(max_kernel_c_in + 1),
+        .c_out = 16,
+    }));
+    const d2s_valid_px: u64 = 1 << 25;
+    _ = try host.resolveHostOutputLayouts(conv2d_varlen, dev89, .{
+        .a = tensor(&.{ d2s_valid_px, 16 }, .bf16),
+        .weight = tensor(&.{ 64, 16, 3, 3 }, .bf16),
+        .image_sizes = tensor(&.{ 1, 2 }, .i32),
+        .kernel = 3,
+        .a_layout = .rows,
+        .a_block_size = 1,
+        .out_layout = .depth_to_space,
+        .out_block_size = 8,
+        .activation = .none,
+        .pixels = d2s_valid_px,
+        .tile_count = 1 << 18,
+        .uniform_h = 0,
+        .uniform_w = 0,
+    });
+
+    // CONV-04: uniform grid requires num_images * uniform_h * uniform_w == pixels (checked mul).
+    try std.testing.expectError(error.InvalidShape, host.resolveHostOutputLayouts(conv2d_varlen, dev89, .{
+        .a = tensor(&.{ 256, 16 }, .bf16),
+        .weight = tensor(&.{ 16, 16, 3, 3 }, .bf16),
+        .image_sizes = tensor(&.{ 2, 2 }, .i32),
+        .kernel = 3,
+        .a_layout = .rows,
+        .a_block_size = 1,
+        .out_layout = .rows,
+        .out_block_size = 1,
+        .activation = .none,
+        .pixels = 256,
+        .tile_count = 2,
+        .uniform_h = 16,
+        .uniform_w = 16,
+    }));
+    try std.testing.expectError(error.InvalidShape, planConv2dRaw(dev89, .{
+        .a = 0x1000,
+        .weight = 0x2000,
+        .out = 0x4000,
+        .image_sizes = 0x3000,
+        .num_images = 1,
+        .pixels = 512,
+        .tile_count = 4,
+        .kernel = 3,
+        .a_layout = .rows,
+        .a_block_size = 1,
+        .out_layout = .rows,
+        .out_block_size = 1,
+        .c_a_seen = 16,
+        .c_out = 16,
+        .uniform_h = 16,
+        .uniform_w = 16,
+    }));
+    try std.testing.expectError(error.ShapeOverflow, planConv2dRaw(dev89, .{
+        .a = 0x1000,
+        .weight = 0x2000,
+        .out = 0x4000,
+        .image_sizes = 0x3000,
+        .num_images = 1 << 20,
+        .pixels = 128,
+        .tile_count = 1,
+        .kernel = 3,
+        .a_layout = .rows,
+        .a_block_size = 1,
+        .out_layout = .rows,
+        .out_block_size = 1,
+        .c_a_seen = 16,
+        .c_out = 16,
+        .uniform_h = 1 << 24,
+        .uniform_w = 1 << 24,
+    }));
 }

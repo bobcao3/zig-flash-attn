@@ -344,8 +344,8 @@ pub fn FlashAttnBwdSm100Dq(comptime tiling: configurations.Sm100BwdTiling) type 
         }
 
         fn mmaDq(tmem: u32, index: u32) void {
-            mbarrier.wait(.cta, &ds_ready, index);
-            mbarrier.wait(.cta, &kt_full, index);
+            mbarrier.wait(.cluster, &ds_ready, index);
+            mbarrier.wait(.cluster, &kt_full, index);
             nvptx.tcgen05.fence(.after_thread_sync);
             tcgen05.mmaTsSteps2Sm(
                 &comptime operandOffsets(),
@@ -374,7 +374,7 @@ pub fn FlashAttnBwdSm100Dq(comptime tiling: configurations.Sm100BwdTiling) type 
             var index: u32 = 0;
             while (index < count) : (index += 1) {
                 mbarrier.wait(.cta, &k_full, index);
-                if (index > 0) mbarrier.wait(.cta, &s_empty, index - 1);
+                if (index > 0) mbarrier.wait(.cluster, &s_empty, index - 1);
                 nvptx.tcgen05.fence(.after_thread_sync);
                 mmaScores(tmem, s_column, &tiles.q, &tiles.k);
                 tcgen05.commit(.cta_group_2, &s_full);

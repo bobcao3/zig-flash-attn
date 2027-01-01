@@ -188,6 +188,11 @@ pub const gemm_bf16 = struct {
             if (bu.dl.ndim != 2) return error.InvalidRank;
             if (bu.dl.device.device_id != dev_id) return error.DeviceMismatch;
         }
+        if (p.b_up == null and p.bias_up != null) return error.UnsupportedOptions;
+        if (p.out.dl.isF32()) {
+            if (p.b_up != null) return error.InvalidDtype;
+            if (p.activation != .none or p.residual != null) return error.UnsupportedOptions;
+        }
         const dev = env.dev;
         const m = try checkedProdLeadingDims(p.a.dl);
         const k = try checkedLastDim(p.a.dl);
@@ -195,6 +200,8 @@ pub const gemm_bf16 = struct {
         if (m == 0 or n == 0 or k == 0) return null;
 
         const kind: selection.GemmKind = if (p.b_up != null) .gated else if (p.out.dl.isF32()) .store_f32 else .store_bf16;
+        const out_stride_align: u32 = if (kind == .store_f32) 4 else 8;
+        if (k % 8 != 0 or n % out_stride_align != 0) return error.InvalidShape;
         if (p.a.dl.data == null or p.b.dl.data == null or p.out.dl.data == null) return error.NullPointer;
         if (!dt.isAligned(try p.a.dl.checkedAddr(), 16) or !dt.isAligned(try p.b.dl.checkedAddr(), 16) or !dt.isAligned(try p.out.dl.checkedAddr(), 16)) {
             return error.AlignmentRequired;
@@ -202,16 +209,15 @@ pub const gemm_bf16 = struct {
         const a_stride = try checkedFlattenedRowStride(p.a.dl);
         const b_stride = try checkedFlattenedRowStride(p.b.dl);
         const out_stride = try checkedFlattenedRowStride(p.out.dl);
-        if (m > 1 and a_stride % 8 != 0) return error.InvalidStride;
-        if (n > 1 and b_stride % 8 != 0) return error.InvalidStride;
+        if (a_stride % 8 != 0) return error.InvalidStride;
+        if (b_stride % 8 != 0) return error.InvalidStride;
         if (p.b_up) |bu| {
             if (bu.dl.data == null) return error.NullPointer;
             if (!dt.isAligned(try bu.dl.checkedAddr(), 16)) return error.AlignmentRequired;
             const bu_stride = try checkedFlattenedRowStride(bu.dl);
-            if (n > 1 and (bu_stride % 8 != 0 or bu_stride != b_stride)) return error.InvalidStride;
+            if (bu_stride % 8 != 0 or bu_stride != b_stride) return error.InvalidStride;
         }
-        const out_stride_align: u32 = if (kind == .store_f32) 4 else 8;
-        if (m > 1 and out_stride % out_stride_align != 0) return error.InvalidStride;
+        if (out_stride % out_stride_align != 0) return error.InvalidStride;
         const bias_align: u64 = switch (kind) {
             .store_bf16 => configs.kernel_abi.pointerAlign(configs.gemm.Sm80Bf16, "bias"),
             .store_f32 => configs.kernel_abi.pointerAlign(configs.gemm.Sm80F32, "bias"),
@@ -220,7 +226,7 @@ pub const gemm_bf16 = struct {
         try validateOptionalBiasResidual(dev_id, p.bias, p.bias_up, p.residual, m, n, false, bias_align);
         const res_stride: u32 = if (p.residual) |r| blk: {
             const rs = try checkedFlattenedRowStride(r.dl);
-            if (m > 1 and (rs < n or rs % 8 != 0)) return error.InvalidStride;
+            if (rs < n or (m > 1 and rs % 8 != 0)) return error.InvalidStride;
             break :blk rs;
         } else 0;
 

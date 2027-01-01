@@ -691,6 +691,9 @@ fn resolveBroadcast(
     const t_nd: usize = @intCast(t_dl.ndim);
 
     if (t_dl.dim(t_nd - 1) != width) return error.ShapeMismatch;
+    if (t_dl.strides) |strides| {
+        if (strides[t_nd - 1] < 0) return error.InvalidStride;
+    }
     if (width > 1 and t_dl.stride(t_nd - 1) != 1) return error.InvalidStride;
     if (t_dl.addr() % 16 != 0) return error.AlignmentRequired;
 
@@ -732,15 +735,27 @@ fn resolveBroadcast(
                 }
             }
             if (ok) {
-                var i: usize = p - 1;
-                while (i >= 1) : (i -= 1) {
-                    if (t_dl.dim(i - 1) > 1 and t_dl.stride(i - 1) != t_dl.stride(i) * t_dl.dim(i)) {
-                        return error.InvalidStride;
-                    }
+                if (t_dl.strides) |strides| {
+                    if (strides[p - 1] < 0) return error.InvalidStride;
                 }
                 const row_stride64 = t_dl.stride(p - 1);
                 if (row_stride64 > std.math.maxInt(u32)) return error.InvalidStride;
                 if ((row_stride64 * elem_bytes) % 16 != 0) return error.AlignmentRequired;
+                var expected_stride: u64 = row_stride64;
+                var i: usize = p;
+                while (i > 0) {
+                    i -= 1;
+                    const d = t_dl.dim(i);
+                    if (d > 1) {
+                        if (t_dl.strides) |strides| {
+                            if (strides[i] < 0) return error.InvalidStride;
+                        }
+                        if (t_dl.stride(i) != expected_stride) {
+                            return error.InvalidStride;
+                        }
+                        expected_stride = std.math.mul(u64, expected_stride, d) catch return error.InvalidStride;
+                    }
+                }
                 var num_groups: u64 = 1;
                 for (0..p) |j| num_groups *= t_dl.dim(j);
                 if (num_groups == 0 or x_rows % num_groups != 0) return error.ShapeMismatch;
@@ -1149,4 +1164,105 @@ test "packed normalization validation and arch guards" {
         const qk = try selection.selectQkRmsNormRope(fp8_dev, 128, 1024, 4096);
         try std.testing.expectEqual(arch >= 90, qk.launch.pdl);
     }
+}
+
+test "rms_norm broadcast stride validation across interior size-1 dimensions" {
+    const mk = struct {
+        fn dl(addr: u64, et: host.ElementType, sh: []i64, st: ?[]i64) host.DLTensor {
+            return .{
+                .data = @ptrFromInt(addr),
+                .device = .{ .device_type = host.layout.kDLCUDA, .device_id = 0 },
+                .ndim = @intCast(sh.len),
+                .dtype = et.toDL(),
+                .shape = sh.ptr,
+                .strides = if (st) |s| s.ptr else null,
+                .byte_offset = 0,
+            };
+        }
+    }.dl;
+
+    const env: host.PlanEnv = .{ .dev = DeviceInfo.synthetic(89, 128) };
+    var x_sh = [_]i64{ 2, 1, 3, 4, 128 };
+    const x_dl = mk(0x10000, .bf16, &x_sh, null);
+    const out_dl = mk(0x20000, .bf16, &x_sh, null);
+
+    const planWith = struct {
+        fn call(e: host.PlanEnv, x: *const host.DLTensor, out: *const host.DLTensor, w: *const host.DLTensor) !?NormExec {
+            return rms_norm.plan(e, .{
+                .x = .{ .dl = x },
+                .weight = .{ .dl = w },
+                .fp8_scale_in = null,
+                .a = 1.0,
+                .eps = 1e-6,
+                .fp8_scaling = .none,
+                .out = .{ .dl = out },
+                .scales_out = null,
+            });
+        }
+    }.call;
+
+    // Invalid Case 3: interior size-1 dim breaks naive adjacent-axis stride check.
+    var bad_sh = [_]i64{ 2, 1, 3, 128 };
+    var as_strided_zero_st = [_]i64{ 0, 0, 128, 1 };
+    const bad_zero_dl = mk(0x30000, .bf16, &bad_sh, &as_strided_zero_st);
+    try std.testing.expectError(error.InvalidStride, planWith(env, &x_dl, &out_dl, &bad_zero_dl));
+
+    // Invalid Case 3: strided slice `full[:, ::8, :, :]` from (2, 8, 3, 128).
+    var sliced_st = [_]i64{ 3072, 3072, 128, 1 };
+    const bad_slice_dl = mk(0x30000, .bf16, &bad_sh, &sliced_st);
+    try std.testing.expectError(error.InvalidStride, planWith(env, &x_dl, &out_dl, &bad_slice_dl));
+
+    // Invalid Case 3: mixed zero inner stride with non-zero outer stride.
+    var mixed_zero_st = [_]i64{ 384, 0, 0, 1 };
+    const bad_mixed_dl = mk(0x30000, .bf16, &bad_sh, &mixed_zero_st);
+    try std.testing.expectError(error.InvalidStride, planWith(env, &x_dl, &out_dl, &bad_mixed_dl));
+
+    // Invalid Case 3: trailing size-1 dim plus interior size-1 dim with broken outer stride.
+    var bad_trail_sh = [_]i64{ 2, 1, 3, 1, 128 };
+    var bad_trail_st = [_]i64{ 3072, 3072, 128, 128, 1 };
+    const bad_trail_dl = mk(0x30000, .bf16, &bad_trail_sh, &bad_trail_st);
+    try std.testing.expectError(error.InvalidStride, planWith(env, &x_dl, &out_dl, &bad_trail_dl));
+
+    // Invalid Case 3: consecutive interior size-1 dims.
+    var x6_sh = [_]i64{ 2, 1, 1, 3, 4, 128 };
+    const x6_dl = mk(0x10000, .bf16, &x6_sh, null);
+    const out6_dl = mk(0x20000, .bf16, &x6_sh, null);
+    var bad5_sh = [_]i64{ 2, 1, 1, 3, 128 };
+    var bad5_st = [_]i64{ 0, 0, 0, 128, 1 };
+    const bad5_dl = mk(0x30000, .bf16, &bad5_sh, &bad5_st);
+    try std.testing.expectError(error.InvalidStride, planWith(env, &x6_dl, &out6_dl, &bad5_dl));
+
+    // Valid Case 1: 1D weight [D].
+    var w1d_sh = [_]i64{128};
+    const w1d_dl = mk(0x30000, .bf16, &w1d_sh, null);
+    const exec_1d = (try planWith(env, &x_dl, &out_dl, &w1d_dl)).?.dense;
+    try std.testing.expectEqual(@as(u32, 0), exec_1d.args.w_stride);
+    try std.testing.expectEqual(@as(u32, 1), exec_1d.args.w_group_rows);
+
+    // Valid Case 2: contiguous full-rank [..., D].
+    const w_full_dl = mk(0x30000, .bf16, &x_sh, null);
+    const exec_full = (try planWith(env, &x_dl, &out_dl, &w_full_dl)).?.dense;
+    try std.testing.expectEqual(@as(u32, 128), exec_full.args.w_stride);
+    try std.testing.expectEqual(@as(u32, 1), exec_full.args.w_group_rows);
+
+    // Valid Case 3: prefix broadcast across interior size-1 dim (arbitrary stride on size-1 axis).
+    var ok_contig_st = [_]i64{ 384, 0, 128, 1 };
+    const ok_contig_dl = mk(0x30000, .bf16, &bad_sh, &ok_contig_st);
+    const exec_contig = (try planWith(env, &x_dl, &out_dl, &ok_contig_dl)).?.dense;
+    try std.testing.expectEqual(@as(u32, 128), exec_contig.args.w_stride);
+    try std.testing.expectEqual(@as(u32, 4), exec_contig.args.w_group_rows);
+
+    // Valid Case 3: aligned padded inner row stride preserved across interior size-1 dim.
+    var ok_padded_st = [_]i64{ 768, 999, 256, 1 };
+    const ok_padded_dl = mk(0x30000, .bf16, &bad_sh, &ok_padded_st);
+    const exec_padded = (try planWith(env, &x_dl, &out_dl, &ok_padded_dl)).?.dense;
+    try std.testing.expectEqual(@as(u32, 256), exec_padded.args.w_stride);
+    try std.testing.expectEqual(@as(u32, 4), exec_padded.args.w_group_rows);
+
+    // Valid Case 3: true broadcast (stride == 0 across all prefix dims).
+    var ok_bcast_st = [_]i64{ 0, 0, 0, 1 };
+    const ok_bcast_dl = mk(0x30000, .bf16, &bad_sh, &ok_bcast_st);
+    const exec_bcast = (try planWith(env, &x_dl, &out_dl, &ok_bcast_dl)).?.dense;
+    try std.testing.expectEqual(@as(u32, 0), exec_bcast.args.w_stride);
+    try std.testing.expectEqual(@as(u32, 4), exec_bcast.args.w_group_rows);
 }

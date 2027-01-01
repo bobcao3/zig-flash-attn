@@ -201,6 +201,7 @@ pub const gemm_mxfp8_qk_rms_norm_rope = struct {
         const n_total = try dt.toU32(std.math.mul(u64, 3, dim) catch return error.InvalidShape);
         if ((try p.b.dl.checkedDim(0)) != n_total) return error.ShapeMismatch;
         if (m == 0 or dim == 0 or k == 0) return null;
+        if (k % 16 != 0) return error.InvalidShape;
         if (p.a.dl.data == null or p.b.dl.data == null or p.q_out.dl.data == null or p.kv_out.dl.data == null or
             p.qk_scales.dl.data == null or p.rope.dl.data == null)
         {
@@ -208,8 +209,8 @@ pub const gemm_mxfp8_qk_rms_norm_rope = struct {
         }
         const a_stride = try checkedFlattenedRowStride(p.a.dl);
         const b_stride = try checkedFlattenedRowStride(p.b.dl);
-        if ((m > 1 or a_stride != k) and a_stride % 16 != 0) return error.InvalidStride;
-        if ((n_total > 1 or b_stride != k) and b_stride % 16 != 0) return error.InvalidStride;
+        if (a_stride % 16 != 0) return error.InvalidStride;
+        if (b_stride % 16 != 0) return error.InvalidStride;
         if (!dt.isAligned(try p.a.dl.checkedAddr(), 16) or !dt.isAligned(try p.b.dl.checkedAddr(), 16)) return error.AlignmentRequired;
         if (p.z_out) |zo| if (zo.dl.data == null) return error.NullPointer;
         if (p.head_dim <= 0) return error.UnsupportedHeadDim;

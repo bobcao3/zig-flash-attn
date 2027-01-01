@@ -270,6 +270,8 @@ pub fn Gemm(
             b_stride: u32,
             scales: Scales,
             m: u32,
+            m_start: if (epilogue_spec.grouped) u32 else void = if (epilogue_spec.grouped) 0 else {},
+            pad_tail_scales: if (epilogue_spec.grouped and kind == .glu) bool else void = if (epilogue_spec.grouped and kind == .glu) false else {},
             columns: u32,
             k: u32,
             raster: Raster,
@@ -510,24 +512,39 @@ pub fn Gemm(
                 .a_atoms = true,
                 .a_vectors = undefined,
             }, m, n, k, 1, 0);
-            const row = p.tileAt(@workGroupId(0)).m_offset;
+            const tile_row = p.tileAt(@workGroupId(0)).m_offset;
             if (comptime hw_base.arch.has_pdl) nvptx.griddepcontrol(.wait);
             const live_rows = @min(offsets[experts], m);
-            if (row >= live_rows) return;
-            const e = @import("segments.zig").ownerForRow(offsets, experts, row);
-            const seg_end = @min(offsets[e + 1], live_rows);
-            if (row >= seg_end) return;
-            p.m = seg_end;
-            p.b = .{ up + up_stride * e, gate + gate_stride * e };
-            p.scales.b = .{ su + su_stride * e, sg + sg_stride * e };
-            run(p, .init(p, p.tileCount(), 0, 0), .{
-                .out = if (comptime kind == .store) out else undefined,
-                .out_stride = out_stride,
-                .bias = @splat(0),
-                .residual = 0,
-                .residual_stride = 0,
-                .glu = .{ .z_up = 0, .z_gate = 0, .z_stride = 0, .codes = @intFromPtr(out), .code_stride = out_stride, .scales = scales, .scale_spans = out_stride / 128, .hidden = hidden, .limit = limit },
-            }, false);
+            if (tile_row >= live_rows) {
+                if (comptime hw_base.arch.has_pdl) nvptx.griddepcontrol(.launch_dependents);
+                return;
+            }
+            const tile_end = @min(tile_row + tile_m, live_rows);
+            var e = @import("segments.zig").ownerForRow(offsets, experts, tile_row);
+            while (e < experts) : (e += 1) {
+                const seg_start = @max(tile_row, offsets[e]);
+                const seg_end = @min(tile_end, offsets[e + 1]);
+                if (seg_start >= seg_end) {
+                    if (offsets[e] >= tile_end) break;
+                    continue;
+                }
+                p.m_start = seg_start;
+                p.m = seg_end;
+                if (comptime kind == .glu) p.pad_tail_scales = seg_end == live_rows;
+                p.b = .{ up + up_stride * e, gate + gate_stride * e };
+                p.scales.b = .{ su + su_stride * e, sg + sg_stride * e };
+                run(p, .init(p, p.tileCount(), 0, 0), .{
+                    .out = if (comptime kind == .store) out else undefined,
+                    .out_stride = out_stride,
+                    .bias = @splat(0),
+                    .residual = 0,
+                    .residual_stride = 0,
+                    .glu = .{ .z_up = 0, .z_gate = 0, .z_stride = 0, .codes = @intFromPtr(out), .code_stride = out_stride, .scales = scales, .scale_spans = out_stride / 128, .hidden = hidden, .limit = limit },
+                }, false);
+                if (seg_end >= tile_end) break;
+                nvptx.barrierSyncAligned(.work_group, null);
+            }
+            if (comptime hw_base.arch.has_pdl) nvptx.griddepcontrol(.launch_dependents);
         }
 
         pub fn storeKernel(args_wire: anytype) void {
@@ -904,7 +921,7 @@ pub fn Gemm(
                     const whole = cursor.whole(schedule) or
                         warp.addParts(problem, schedule, cursor, epilogue_tile, &sums);
                     if (step + 1 == steps) {
-                        if (comptime hw_base.arch.has_pdl) nvptx.griddepcontrol(.launch_dependents);
+                        if (comptime !epilogue_spec.grouped and hw_base.arch.has_pdl) nvptx.griddepcontrol(.launch_dependents);
                     }
                     if (whole) {
                         if (comptime with_low_rank) warp.addLowRank(problem, output.low_rank, epilogue_tile, &sums);
@@ -2171,6 +2188,13 @@ pub fn Gemm(
             return result;
         }
 
+        inline fn rowInSegment(problem: Problem, row: u32) bool {
+            return if (comptime epilogue_spec.grouped)
+                row >= problem.m_start and row < problem.m
+            else
+                row < problem.m;
+        }
+
         /// Each quad holds one 32-column MXFP8 block after the transpose.
         /// Block128 combines four quads from neighboring warps, exchanging
         /// all rows' maxima in one round through shared memory.
@@ -2224,7 +2248,8 @@ pub fn Gemm(
                     if (variant.scaling == .rowwise) continue;
                     var chunk = gluChunk(activation, up, gate, glu.limit);
                     if (atom_scales) {
-                        if (row >= problem.m or column >= glu.hidden) chunk = @splat(0) else if (column + 8 > glu.hidden) {
+                        const in_seg = rowInSegment(problem, row);
+                        if (!in_seg or column >= glu.hidden) chunk = @splat(0) else if (column + 8 > glu.hidden) {
                             var words: @Vector(8, u16) = @bitCast(chunk);
                             inline for (0..8) |j| if (column + j >= glu.hidden) {
                                 words[j] = 0;
@@ -2233,12 +2258,14 @@ pub fn Gemm(
                         }
                         const amax = fp8.maxNanOverLanes(fp8.amaxOfBf16(chunk), 4);
                         const scaling: fp8_swizzled.Scaling(.e8m0) = .init(amax);
-                        if (row < problem.m) {
+                        if (in_seg) {
                             const codes_ptr: *addrspace(.global) fp8.Codes =
                                 @ptrFromInt(glu.codes + @as(u64, row) * glu.code_stride + column);
                             nvptx.cache.store(.{ .operator = .cache_streaming }, codes_ptr, fp8_swizzled.quantizeBf16Chunk(.e8m0, chunk, scaling));
                         }
-                        if (quad == 0) {
+                        const write_scale = in_seg or
+                            (if (comptime epilogue_spec.grouped) (problem.pad_tail_scales and row >= problem.m) else true);
+                        if (quad == 0 and write_scale) {
                             const scales: [*]addrspace(.global) u8 = @ptrFromInt(glu.scales);
                             nvptx.cache.store(
                                 .{ .operator = .cache_streaming },
@@ -2372,7 +2399,7 @@ pub fn Gemm(
                             var chunk = quad_transpose.transposeQuad(words, quad);
                             const fragment = @as(u32, group_index) * 4 + quad;
                             const column = first_column + fragment * 8;
-                            if (fragment < half_fragments and row < problem.m and
+                            if (fragment < half_fragments and rowInSegment(problem, row) and
                                 column < problem.columns)
                             {
                                 if (kind == .store) chunk = epilogue.activateChunk(activation, chunk);

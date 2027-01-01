@@ -438,8 +438,8 @@ pub fn FlashAttnBwdSm100Dkdv(comptime tiling: configurations.Sm100BwdTiling) typ
         }
 
         fn mmaDk(tmem: u32, index: u32, last: bool) void {
-            mbarrier.wait(.cta, &ds_ready, index);
-            mbarrier.wait(.cta, &qt_full, index);
+            mbarrier.wait(.cluster, &ds_ready, index);
+            mbarrier.wait(.cluster, &qt_full, index);
             nvptx.tcgen05.fence(.after_thread_sync);
             mmaGradient(tmem, dk_column, &tiles.ds, &tiles.qt, index > 0);
             tcgen05.commit(.cta_group_2, &qt_empty);
@@ -457,7 +457,7 @@ pub fn FlashAttnBwdSm100Dkdv(comptime tiling: configurations.Sm100BwdTiling) typ
             var index: u32 = 0;
             while (index < steps) : (index += 1) {
                 mbarrier.wait(.cta, &q_full, index);
-                if (index > 0) mbarrier.wait(.cta, &s_empty, index - 1);
+                if (index > 0) mbarrier.wait(.cluster, &s_empty, index - 1);
                 nvptx.tcgen05.fence(.after_thread_sync);
                 mmaTransposedScores(tmem, s_column, &tiles.k, &tiles.q);
                 tcgen05.commit(.cta_group_2, &s_full);
@@ -465,13 +465,13 @@ pub fn FlashAttnBwdSm100Dkdv(comptime tiling: configurations.Sm100BwdTiling) typ
                 if (index > 0) mmaDk(tmem, index - 1, false);
                 if (index == 0) mbarrier.wait(.cta, &v_full, 0);
                 mbarrier.wait(.cta, &do_full, index);
-                if (index > 0) mbarrier.wait(.cta, &dp_empty, index - 1);
+                if (index > 0) mbarrier.wait(.cluster, &dp_empty, index - 1);
                 nvptx.tcgen05.fence(.after_thread_sync);
                 mmaTransposedScores(tmem, dp_column, &tiles.v, &tiles.do);
                 tcgen05.commit(.cta_group_2, &dp_full);
                 tcgen05.commit(.cta_group_2, &do_empty);
-                mbarrier.wait(.cta, &p_ready, index);
-                mbarrier.wait(.cta, &do_t_full, index);
+                mbarrier.wait(.cluster, &p_ready, index);
+                mbarrier.wait(.cluster, &do_t_full, index);
                 nvptx.tcgen05.fence(.after_thread_sync);
                 mmaGradient(tmem, dv_column, &tiles.p, &tiles.do_t, index > 0);
                 tcgen05.commit(.cta_group_2, &do_t_empty);

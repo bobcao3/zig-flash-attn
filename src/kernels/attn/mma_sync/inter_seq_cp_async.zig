@@ -98,7 +98,7 @@ pub fn Kernel(comptime head_dim: u32, comptime packs: bool) type {
                     .init(params, packs, TileScheduler.cta_block_m, true);
                 if (thread.lane() == 0) tile_scheduler = scheduler;
             }
-            KvPipeline.initBarriers(threads, persistent.cta_warps);
+            KvPipeline.initBarriers(threads, threads);
             trace.end(.setup);
             const cta: CtaWorker = .{ .index = 0 };
             cta.processTiles(params, &trace);
@@ -476,11 +476,14 @@ fn TileWorker(comptime head_dim: u32, comptime worker_warps: u32, comptime packs
             query_tile: *addrspace(.shared) QueryTile,
             trace: *Trace,
         ) void {
-            load.copyTile(worker, params, &pipeline.write);
+            // Issue only the first K/V tile (stage W) before `worker.sync()`. The previous tile's
+            // `storeOutput` may still be staging in stage `(W + 1) % 3` across other warps, so the
+            // second prefetch must wait until after `worker.sync()`.
             load.copyTile(worker, params, &pipeline.write);
             cp_async.commitGroup();
             cp_async.waitGroup(1);
             worker.sync();
+            load.copyTile(worker, params, &pipeline.write);
             const query = loadQuery(query_tile, 0);
             worker.sync();
             trace.end(.load_q);
@@ -567,7 +570,7 @@ fn TileWorker(comptime head_dim: u32, comptime worker_warps: u32, comptime packs
                 }
                 trace.end(.pv_mma);
                 trace.end(.output);
-                if (lane == 0) _ = KvPipeline.empty[stage].arrive();
+                _ = KvPipeline.empty[stage].arrive();
                 pipeline.read.advance();
                 cursor.advance(params);
             }
@@ -720,7 +723,6 @@ fn TileWorker(comptime head_dim: u32, comptime worker_warps: u32, comptime packs
                 const query = loadQuery(query_tile, worker.warp() * 16);
                 worker.sync();
                 trace.end(.load_q);
-                const leader = thread.lane() == 0;
                 while (cursor.valid()) {
                     load.copyTile(worker, params, &pipeline.write);
                     const stage = pipeline.read.index;
@@ -765,7 +767,7 @@ fn TileWorker(comptime head_dim: u32, comptime worker_warps: u32, comptime packs
                         mbarrier.wait(.cta, &KvPipeline.v_full[stage], phase);
                         trace.end(.wait_v);
                     }
-                    if (leader) _ = KvPipeline.empty[stage].arrive();
+                    _ = KvPipeline.empty[stage].arrive();
                     pipeline.read.advance();
                     cursor.advance(params);
                 }

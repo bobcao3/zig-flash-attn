@@ -203,16 +203,13 @@ pub const gemm_mxfp8 = struct {
         const padded_n = if (p.transpose_a) try checkedLastDim(p.b.dl) else try checkedProdLeadingDims(p.b.dl);
         const n = try checkedLastDim(p.out.dl);
         if (m == 0 or n == 0 or k == 0) return null;
+        if (k % 16 != 0 or n % 8 != 0) return error.InvalidShape;
         if (p.a.dl.data == null or p.b.dl.data == null or p.out.dl.data == null) return error.NullPointer;
         const a_stride = try checkedFlattenedRowStride(p.a.dl);
         const b_stride = try checkedFlattenedRowStride(p.b.dl);
         const out_row_stride = try checkedFlattenedRowStride(p.out.dl);
-        const a_rows = if (p.transpose_a) k else m;
-        const a_cols = if (p.transpose_a) m else k;
-        const b_rows = if (p.transpose_a) k else padded_n;
-        const b_cols = if (p.transpose_a) padded_n else k;
-        if ((a_rows > 1 or a_stride != a_cols) and a_stride % 16 != 0) return error.InvalidStride;
-        if ((b_rows > 1 or b_stride != b_cols) and b_stride % 16 != 0) return error.InvalidStride;
+        if (a_stride % 16 != 0) return error.InvalidStride;
+        if (b_stride % 16 != 0) return error.InvalidStride;
         if (!dt.isAligned(try p.a.dl.checkedAddr(), 16) or
             !dt.isAligned(try p.b.dl.checkedAddr(), 16) or
             !dt.isAligned(try p.out.dl.checkedAddr(), 16))
@@ -258,7 +255,8 @@ pub const gemm_mxfp8 = struct {
             const rank = try checkedLastDim(low.dl);
             if (rank == 0) return error.InvalidShape;
             if ((try dt.toU32(try up.dl.checkedDim(0))) != n or (try checkedLastDim(up.dl)) != rank) return error.ShapeMismatch;
-            if (is_sm100_lr and rank % configs.gemm.gemm_fp8_sm100.rank_step != 0) return error.InvalidShape;
+            comptime std.debug.assert(configs.gemm.gemm_fp8_sm100.rank_step == 16);
+            if (rank % configs.gemm.gemm_fp8_sm100.rank_step != 0) return error.InvalidShape;
         }
         const ws = try requireWorkspaceSlice(ws_slice, choice.total_workspace_bytes);
         const res_stride: u32 = if (p.residual) |r| try checkedFlattenedRowStride(r.dl) else 0;
@@ -266,9 +264,10 @@ pub const gemm_mxfp8 = struct {
         if (choice.sm89_plan != null) {
             _ = try checkedScaleRowsCols(p.a_scale, k, false, false);
             _ = try checkedScaleRowsCols(p.b_scale, k, false, false);
-            if (m > 1 and (out_row_stride < n or out_row_stride % 8 != 0)) return error.InvalidStride;
+            if (out_row_stride < n or out_row_stride % 8 != 0) return error.InvalidStride;
             if (p.residual) |r| {
-                if (m > 1 and (res_stride < n or (!r.dl.isF32() and res_stride % 8 != 0))) return error.InvalidStride;
+                const res_align: u32 = if (r.dl.isF32()) 2 else 8;
+                if (res_stride < n or (m > 1 and res_stride % res_align != 0)) return error.InvalidStride;
             }
         } else {
             try selection.validateStrides(choice, n, out_row_stride, res_stride);

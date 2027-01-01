@@ -263,6 +263,7 @@ pub fn Kernel(comptime head_dim: u32, comptime packs: bool, comptime scheduling:
         };
 
         fn releasePair(pair_index: u32) void {
+            nvptx.barWarpSync(.all);
             if (thread.lane() == 0) _ = empty[pair_index].arrive();
         }
 
@@ -688,6 +689,7 @@ pub fn Kernel(comptime head_dim: u32, comptime packs: bool, comptime scheduling:
             inline for (1..block_n / 16) |k_step| {
                 accumulateKStepRange(output, prev_probs[k_step], v_tile, lanes.v, k_step, 0, pairs_per_k);
             }
+            nvptx.barWarpSync(.all);
             if (is_lane0) _ = empty[prev_v_idx].arrive();
             const offset = @select(f32, raise_max, scaled_max, previous_scaled_max);
             const row_max = @select(f32, raise_max, max, softmax.row_max);
@@ -800,6 +802,7 @@ pub fn Kernel(comptime head_dim: u32, comptime packs: bool, comptime scheduling:
             prev_probs[2] = next_probs2;
 
             accumulateKStepRange(output, prev_probs[3], v_tile, lanes.v, 3, 0, pairs_per_k);
+            nvptx.barWarpSync(.all);
             if (is_lane0) _ = empty[prev_v_idx].arrive();
             const next_k_tile = slot(pf_pair * 2);
             k_b0.* = nvptx.ldmatrix(.x4, false, lanes.k.chunk(next_k_tile, 0, 0));
@@ -1264,6 +1267,7 @@ pub fn Kernel(comptime head_dim: u32, comptime packs: bool, comptime scheduling:
                 );
             }
             trace.end(.pv_mma);
+            nvptx.barWarpSync(.all);
             if (is_lane0) _ = empty[prev_v.index].arrive();
             trace.end(.output);
         }

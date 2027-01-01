@@ -146,6 +146,9 @@ fn GluProjection(comptime views: bool) type {
             try eval.requireExtentLe(hidden, half, error.HiddenExceedsPadded);
             try eval.requireDivisible(half, 16, error.InvalidPaddedAlignment);
             try eval.requireDivisible(hidden, 16, error.InvalidHiddenAlignment);
+            if (args.format == .fp8_block128_e8m0 or args.format == .fp8_block128_f32) {
+                try eval.requireDivisible(k, 128, error.InvalidShape);
+            }
 
             const dev = eval.deviceOf(args.a);
             const has_z = args.z_out.presence == .requested;
@@ -247,6 +250,9 @@ fn GluProjection(comptime views: bool) type {
             }
             if (p.a.dl.ndim != 2 or p.w1.dl.ndim != 2 or p.h_out.dl.ndim != 2) return error.InvalidRank;
             if (views and p.w_up.dl.ndim != 2) return error.InvalidRank;
+            if (p.activation == .geglu_tanh and !(std.math.isPositiveInf(p.clamp_limit) or std.math.isNan(p.clamp_limit))) {
+                return error.GegluForbidsClamp;
+            }
             const dev = env.dev;
             const m = try dt.toU32(try host.layout.checkedLeadingAxisProductDL(p.a.dl));
             const k = try dt.toU32(try host.layout.checkedLastAxisDL(p.a.dl));
@@ -275,15 +281,17 @@ fn GluProjection(comptime views: bool) type {
             if (@backingInt(p.hidden) <= 0) return error.InvalidHidden;
             const hidden = try dt.toU32(@intCast(@backingInt(p.hidden)));
             if (m == 0 or half == 0 or k == 0) return null;
+            if (k % 16 != 0) return error.InvalidShape;
             if (p.a.dl.data == null or p.w1.dl.data == null or p.h_out.dl.data == null or p.h_scale_out.dl.data == null) return error.NullPointer;
             const a_stride = try checkedFlattenedRowStride(p.a.dl);
             const b_stride = try checkedFlattenedRowStride(p.w1.dl);
-            if ((m > 1 or a_stride != k) and a_stride % 16 != 0) return error.InvalidStride;
-            if ((w1_rows > 1 or b_stride != k) and b_stride % 16 != 0) return error.InvalidStride;
+            if (a_stride % 16 != 0) return error.InvalidStride;
+            if (b_stride % 16 != 0) return error.InvalidStride;
             if (!dt.isAligned(try p.a.dl.checkedAddr(), 16) or !dt.isAligned(try p.w1.dl.checkedAddr(), 16)) return error.AlignmentRequired;
             if (views) {
                 if (p.w_up.dl.data == null) return error.NullPointer;
                 if (!dt.isAligned(try p.w_up.dl.checkedAddr(), 16)) return error.AlignmentRequired;
+                if ((try checkedFlattenedRowStride(p.w_up.dl)) % 16 != 0) return error.InvalidStride;
             }
             if (p.format == .fp8_rowwise and !p.h_scale_out.dl.isContiguous()) return error.ExpectedContiguous;
 
@@ -709,6 +717,7 @@ fn validateGluScale(dev_id: i32, s: host.Tensor, format: selection.Fp8Format, ro
         const cols = dt.ceilDiv(k, 128);
         if (!isScale4DAtom(s) or dl.dim(0) != dt.ceilDiv(rows, 128) or dl.dim(1) != cols) return error.InvalidScaleShape;
     } else if (input) {
+        if (k % 128 != 0) return error.InvalidShape;
         if (isScale4DAtom(s)) {
             if (!dl.isContiguous()) return error.InvalidStride;
             if (dl.dim(0) != dt.ceilDiv(rows, 128) or dl.dim(1) != dt.ceilDiv(k, 512)) return error.InvalidScaleShape;
@@ -716,6 +725,7 @@ fn validateGluScale(dev_id: i32, s: host.Tensor, format: selection.Fp8Format, ro
             return error.InvalidScaleShape;
         }
     } else {
+        if (k % 128 != 0) return error.InvalidShape;
         if (!dl.isContiguous()) return error.InvalidStride;
         const k_swz = 4 * dt.ceilDiv(k, 512);
         const k_lin = dt.ceilDiv(k, 128);

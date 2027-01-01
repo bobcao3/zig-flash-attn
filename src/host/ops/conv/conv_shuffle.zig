@@ -47,6 +47,7 @@ pub fn selectPixelShuffle(
 ) !ShufflePlan {
     const gen = dev.smGen() orelse return error.UnsupportedArch;
     const res = gen.resources();
+    if (r == 0) return error.InvalidBlockSize;
 
     const vec8_a_align = comptime kernel_abi.pointerAlign(PixelShuffleAbiVec8, "a");
     const vec8_out_align = comptime kernel_abi.pointerAlign(PixelShuffleAbiVec8, "out");
@@ -87,6 +88,9 @@ pub fn selectPixelShuffle(
     }
 
     const elems_per_item: u64 = if (vec_mode == .vec8) 8 else 1;
+    const run_items: u64 = run / elems_per_item;
+    if (run_items == 0) return error.InvalidShape;
+    if (run_items > std.math.maxInt(u32)) return error.ShapeOverflow;
     const total_items: u64 = total_elems / elems_per_item;
     const items_per_cta: u64 = @as(u64, threads) * @as(u64, items_per_thread);
     const gx = try dt.toGridDim(dt.ceilDiv(total_items, items_per_cta));
@@ -139,7 +143,9 @@ fn validateCommonInputs(eval: anytype, args: anytype) !void {
     try eval.requireExtentEq(eval.axis(args.image_sizes, 1), eval.constant(2));
     try eval.requirePositive(args.block_size, error.InvalidBlockSize);
     if (comptime !@TypeOf(eval.*).is_symbolic) {
+        if (args.block_size > std.math.maxInt(u32)) return error.InvalidBlockSize;
         if (args.uniform_width < 0) return error.InvalidShape;
+        if (args.uniform_width > std.math.maxInt(u32)) return error.ShapeOverflow;
     }
 }
 
@@ -162,7 +168,8 @@ fn planShuffle(comptime dir: Direction, env: host.PlanEnv, p: ShuffleParams) !?h
 
     const block_size = @backingInt(p.block_size);
     if (block_size <= 0 or block_size > std.math.maxInt(u32)) return error.InvalidBlockSize;
-    if (p.uniform_width < 0 or p.uniform_width > std.math.maxInt(u32)) return error.InvalidShape;
+    if (p.uniform_width < 0) return error.InvalidShape;
+    if (p.uniform_width > std.math.maxInt(u32)) return error.ShapeOverflow;
 
     const r: u32 = @intCast(block_size);
     const r2: u64 = std.math.mul(u64, r, r) catch return error.ShapeOverflow;
@@ -173,6 +180,13 @@ fn planShuffle(comptime dir: Direction, env: host.PlanEnv, p: ShuffleParams) !?h
     const out_rows = out_dl.dim(0);
     const out_cols = out_dl.dim(1);
 
+    const m_coarse: u64 = switch (dir) {
+        .to_fine => a_rows,
+        .to_coarse => blk: {
+            if (a_rows % r2 != 0) return error.InvalidShape;
+            break :blk a_rows / r2;
+        },
+    };
     const m_fine: u64 = switch (dir) {
         .to_fine => std.math.mul(u64, a_rows, r2) catch return error.ShapeOverflow,
         .to_coarse => a_rows,
@@ -185,14 +199,13 @@ fn planShuffle(comptime dir: Direction, env: host.PlanEnv, p: ShuffleParams) !?h
             break :blk cf;
         },
         .to_coarse => blk: {
-            if (a_rows % r2 != 0) return error.InvalidShape;
-            const mc = a_rows / r2;
             const cc = std.math.mul(u64, a_cols, r2) catch return error.ShapeOverflow;
-            if (out_rows != mc or out_cols != cc) return error.ShapeMismatch;
+            if (out_rows != m_coarse or out_cols != cc) return error.ShapeMismatch;
             break :blk a_cols;
         },
     };
 
+    if (uniform_width > 0 and m_coarse % uniform_width != 0) return error.InvalidShape;
     if (m_fine > std.math.maxInt(u32) or c_fine_u64 > std.math.maxInt(u32)) return error.ShapeOverflow;
     const total_elems = std.math.mul(u64, a_rows, a_cols) catch return error.ShapeOverflow;
     if (total_elems == 0) return null;
@@ -248,8 +261,19 @@ pub const pixel_shuffle_varlen = struct {
     ) !host.LayoutResults(@TypeOf(eval.*), Params) {
         try validateCommonInputs(eval, args);
         const r2 = eval.mul(args.block_size, args.block_size);
-        const m_fine = eval.mul(eval.axis(args.a, 0), r2);
+        const m_coarse = eval.axis(args.a, 0);
+        const m_fine = eval.mul(m_coarse, r2);
         const c_fine = try eval.requireDivisibleBy(eval.axis(args.a, 1), r2, error.InvalidShape);
+        if (comptime !@TypeOf(eval.*).is_symbolic) {
+            if (args.uniform_width > 0) {
+                const uw: u64 = @intCast(args.uniform_width);
+                if (m_coarse % uw != 0) return error.InvalidShape;
+            }
+            if (m_fine > std.math.maxInt(u32) or c_fine > std.math.maxInt(u32)) return error.ShapeOverflow;
+            const run_elems = std.math.mul(u64, args.block_size, c_fine) catch return error.ShapeOverflow;
+            const min_run_items = if (run_elems % 8 == 0) run_elems / 8 else run_elems;
+            if (min_run_items > std.math.maxInt(u32)) return error.ShapeOverflow;
+        }
         return .{
             .out = eval.buffer(&.{ m_fine, c_fine }, eval.elementLit(.bf16), eval.deviceOf(args.a), .contiguous),
         };
@@ -285,8 +309,20 @@ pub const pixel_unshuffle_varlen = struct {
     ) !host.LayoutResults(@TypeOf(eval.*), Params) {
         try validateCommonInputs(eval, args);
         const r2 = eval.mul(args.block_size, args.block_size);
-        const m_coarse = try eval.requireDivisibleBy(eval.axis(args.a, 0), r2, error.InvalidShape);
-        const c_coarse = eval.mul(eval.axis(args.a, 1), r2);
+        const m_fine = eval.axis(args.a, 0);
+        const m_coarse = try eval.requireDivisibleBy(m_fine, r2, error.InvalidShape);
+        const c_fine = eval.axis(args.a, 1);
+        const c_coarse = eval.mul(c_fine, r2);
+        if (comptime !@TypeOf(eval.*).is_symbolic) {
+            if (args.uniform_width > 0) {
+                const uw: u64 = @intCast(args.uniform_width);
+                if (m_coarse % uw != 0) return error.InvalidShape;
+            }
+            if (m_fine > std.math.maxInt(u32) or c_fine > std.math.maxInt(u32)) return error.ShapeOverflow;
+            const run_elems = std.math.mul(u64, args.block_size, c_fine) catch return error.ShapeOverflow;
+            const min_run_items = if (run_elems % 8 == 0) run_elems / 8 else run_elems;
+            if (min_run_items > std.math.maxInt(u32)) return error.ShapeOverflow;
+        }
         return .{
             .out = eval.buffer(&.{ m_coarse, c_coarse }, eval.elementLit(.bf16), eval.deviceOf(args.a), .contiguous),
         };
@@ -377,4 +413,105 @@ test "pixel_shuffle_varlen and pixel_unshuffle_varlen layouts, validation, and k
             try std.testing.expect(seen_ids[i] != seen_ids[j]);
         }
     }
+}
+
+test "pixel_shuffle_varlen and pixel_unshuffle_varlen uniform divisibility and u32 bounds" {
+    const tensor = host.HostLayoutEvaluator.TensorDescriptor.init;
+    const dev89 = dt.DeviceInfo.synthetic(89, 142);
+    const env: host.PlanEnv = .{ .dev = dev89 };
+
+    const makeDL = struct {
+        fn init(addr: u64, et: host.ElementType, sh: []i64) host.DLTensor {
+            return .{
+                .data = @ptrFromInt(addr),
+                .device = .{ .device_type = host.layout.kDLCUDA, .device_id = 0 },
+                .ndim = @intCast(sh.len),
+                .dtype = switch (et) {
+                    .bf16 => .{ .code = host.layout.kDLBfloat, .bits = 16, .lanes = 1 },
+                    .i32 => .{ .code = host.layout.kDLInt, .bits = 32, .lanes = 1 },
+                    else => unreachable,
+                },
+                .shape = sh.ptr,
+                .strides = null,
+                .byte_offset = 0,
+            };
+        }
+    }.init;
+
+    // CONV-04: uniform_width > 0 requires m_coarse % uniform_width == 0 for both shuffle and unshuffle.
+    try std.testing.expectError(error.InvalidShape, host.resolveHostOutputLayouts(pixel_shuffle_varlen, dev89, .{
+        .a = tensor(&.{ 10, 12 }, .bf16),
+        .image_sizes = tensor(&.{ 1, 2 }, .i32),
+        .block_size = 2,
+        .uniform_width = 4,
+    }));
+    try std.testing.expectError(error.InvalidShape, host.resolveHostOutputLayouts(pixel_unshuffle_varlen, dev89, .{
+        .a = tensor(&.{ 40, 3 }, .bf16),
+        .image_sizes = tensor(&.{ 1, 2 }, .i32),
+        .block_size = 2,
+        .uniform_width = 4,
+    }));
+    {
+        var shuf_a_sh = [_]i64{ 10, 12 };
+        var shuf_o_sh = [_]i64{ 40, 3 };
+        var sz_sh = [_]i64{ 1, 2 };
+        var a_dl = makeDL(0x1000, .bf16, &shuf_a_sh);
+        var o_dl = makeDL(0x2000, .bf16, &shuf_o_sh);
+        var sz_dl = makeDL(0x3000, .i32, &sz_sh);
+        try std.testing.expectError(error.InvalidShape, pixel_shuffle_varlen.plan(env, .{
+            .a = .{ .dl = &a_dl },
+            .image_sizes = .{ .dl = &sz_dl },
+            .block_size = @fromBackingInt(2),
+            .uniform_width = 4,
+            .out = .{ .dl = &o_dl },
+        }));
+        try std.testing.expectError(error.InvalidShape, pixel_unshuffle_varlen.plan(env, .{
+            .a = .{ .dl = &o_dl },
+            .image_sizes = .{ .dl = &sz_dl },
+            .block_size = @fromBackingInt(2),
+            .uniform_width = 4,
+            .out = .{ .dl = &a_dl },
+        }));
+        // Varlen (uniform_width == 0) accepts the same non-multiple-of-4 m_coarse = 10.
+        try std.testing.expect((try pixel_shuffle_varlen.plan(env, .{
+            .a = .{ .dl = &a_dl },
+            .image_sizes = .{ .dl = &sz_dl },
+            .block_size = @fromBackingInt(2),
+            .uniform_width = 0,
+            .out = .{ .dl = &o_dl },
+        })) != null);
+        try std.testing.expect((try pixel_unshuffle_varlen.plan(env, .{
+            .a = .{ .dl = &o_dl },
+            .image_sizes = .{ .dl = &sz_dl },
+            .block_size = @fromBackingInt(2),
+            .uniform_width = 0,
+            .out = .{ .dl = &a_dl },
+        })) != null);
+    }
+
+    // CONV-05: (r * c_fine) widened to u64 in vec8, and run_items validated <= maxInt(u32).
+    const c_fine_1g: u32 = 1 << 30;
+    const total_8x1g: u64 = 64 * @as(u64, c_fine_1g);
+    // r=8, c_fine=2^30 -> r*c_fine = 2^33 > maxInt(u32), but vec8 run_items = 2^30 <= maxInt(u32).
+    const vec8_plan = try selectPixelShuffle(dev89, .to_fine, 8, c_fine_1g, 0, total_8x1g, 0x1000, 0x2000);
+    try std.testing.expectEqual(VectorMode.vec8, vec8_plan.vec_mode);
+    // Unaligned pointers force scalar mode where run_items = r*c_fine = 2^33 > maxInt(u32) -> ShapeOverflow.
+    try std.testing.expectError(error.ShapeOverflow, selectPixelShuffle(dev89, .to_fine, 8, c_fine_1g, 0, total_8x1g, 0x1002, 0x2002));
+    // r=32, c_fine=2^30 -> even vec8 run_items = 2^32 > maxInt(u32) -> ShapeOverflow.
+    try std.testing.expectError(error.ShapeOverflow, selectPixelShuffle(dev89, .to_fine, 32, c_fine_1g, 0, 1024 * @as(u64, c_fine_1g), 0x1000, 0x2000));
+    try std.testing.expectError(error.InvalidBlockSize, selectPixelShuffle(dev89, .to_fine, 0, 16, 0, 1024, 0x1000, 0x2000));
+
+    // Layout checks also reject run_items / m_fine / uniform_width u32 overflows.
+    try std.testing.expectError(error.ShapeOverflow, host.resolveHostOutputLayouts(pixel_unshuffle_varlen, dev89, .{
+        .a = tensor(&.{ 1024, c_fine_1g }, .bf16),
+        .image_sizes = tensor(&.{ 1, 2 }, .i32),
+        .block_size = 32,
+        .uniform_width = 0,
+    }));
+    try std.testing.expectError(error.ShapeOverflow, host.resolveHostOutputLayouts(pixel_shuffle_varlen, dev89, .{
+        .a = tensor(&.{ 16, 12 }, .bf16),
+        .image_sizes = tensor(&.{ 1, 2 }, .i32),
+        .block_size = 2,
+        .uniform_width = @as(i64, std.math.maxInt(u32)) + 1,
+    }));
 }

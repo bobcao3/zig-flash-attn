@@ -499,6 +499,8 @@ pub const glu_quantize = struct {
         const n = try dt.toU32(hidden);
         const z_row_stride = try dt.toU32(row_stride_elems);
         const z_hi_offset = hi_offset_elems;
+        std.debug.assert(row_stride_elems % 8 == 0);
+        std.debug.assert(hi_offset_elems % 8 == 0);
         const gate: u32 = @intFromBool(gate_first);
         const limit = clampLimitF32(clamp_limit);
 

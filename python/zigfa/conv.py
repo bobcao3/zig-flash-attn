@@ -132,6 +132,26 @@ def _layout_pixels(pixels: int, layout: int, r: int) -> int:
     return pixels
 
 
+def _validate_layout_grids(grids: PackedGrids, layout: int, r: int, name: str) -> int:
+    rows = _layout_pixels(grids.pixels, layout, r)
+    if layout == LAYOUT_SPACE_TO_DEPTH:
+        if grids.image_sizes_cpu:
+            for h_raw, w_raw in grids.image_sizes_cpu:
+                h, w = int(h_raw), int(w_raw)
+                if h % r != 0 or w % r != 0:
+                    raise ValueError(
+                        f"{name} space_to_depth requires every image (h, w) to be divisible by "
+                        f"block_size ({r}), got ({h}, {w})"
+                    )
+        elif grids.uniform_h > 0 and grids.uniform_w > 0:
+            if grids.uniform_h % r != 0 or grids.uniform_w % r != 0:
+                raise ValueError(
+                    f"{name} space_to_depth requires uniform (h, w) to be divisible by "
+                    f"block_size ({r}), got ({grids.uniform_h}, {grids.uniform_w})"
+                )
+    return rows
+
+
 def _run_pixel_shuffle(a: Tensor, image_sizes: Tensor, r: int, uniform_w: int) -> Tensor:
     a = a.contiguous()
     image_sizes = image_sizes.contiguous()
@@ -376,7 +396,8 @@ def conv2d_varlen(
         raise ValueError(f"unsupported activation: {activation!r} (expected 'none' or 'silu')")
 
     if not torch.compiler.is_compiling():
-        expected_a_rows = _layout_pixels(grids.pixels, a_lay, a_r)
+        expected_a_rows = _validate_layout_grids(grids, a_lay, a_r, "a_layout")
+        _validate_layout_grids(grids, out_lay, out_r, "out_layout")
         if a.shape[0] != expected_a_rows:
             raise ValueError(f"a row count mismatch: expected {expected_a_rows}, got {a.shape[0]}")
         if skip is not None and skip.shape[0] != grids.pixels:

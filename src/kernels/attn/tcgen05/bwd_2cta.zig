@@ -465,7 +465,7 @@ pub fn FlashAttnBwdSm100TwoCta(
             const steps = work.remainingIterations(params);
             var index: u32 = 0;
             while (index < steps) : (index += 1) {
-                mbarrier.wait(.cta, &exchange_full, index);
+                mbarrier.wait(.cluster, &exchange_full, index);
                 mbarrier.arrive(.leader_cta, &exchange_ready);
             }
         }
@@ -539,8 +539,8 @@ pub fn FlashAttnBwdSm100TwoCta(
         }
 
         fn mmaDv(tmem: u32, index: u32) void {
-            mbarrier.wait(.cta, &p_ready, index);
-            mbarrier.wait(.cta, &do_t_full, index);
+            mbarrier.wait(.cluster, &p_ready, index);
+            mbarrier.wait(.cluster, &do_t_full, index);
             nvptx.tcgen05.fence(.after_thread_sync);
             mmaGradient(tmem, dv_column, s_column, comptime groupOffsets(
                 query_rows - queries_per_compute_group / 2,
@@ -549,8 +549,8 @@ pub fn FlashAttnBwdSm100TwoCta(
         }
 
         fn mmaDk(tmem: u32, index: u32) void {
-            mbarrier.wait(.cta, &ds_ready, index);
-            mbarrier.wait(.cta, &qt_full, index);
+            mbarrier.wait(.cluster, &ds_ready, index);
+            mbarrier.wait(.cluster, &qt_full, index);
             nvptx.tcgen05.fence(.after_thread_sync);
             mmaGradient(
                 tmem,
@@ -564,7 +564,7 @@ pub fn FlashAttnBwdSm100TwoCta(
         }
 
         fn mmaDq(tmem: u32, index: u32) void {
-            mbarrier.wait(.cta, &exchange_ready, index);
+            mbarrier.wait(.cluster, &exchange_ready, index);
             nvptx.tcgen05.fence(.after_thread_sync);
             tcgen05.mmaSsSteps2Sm(
                 &comptime tcgen05.rowOffsets(cluster_keys / 16, ds_row_bytes),
@@ -608,12 +608,12 @@ pub fn FlashAttnBwdSm100TwoCta(
             tcgen05.commit(.cta_group_2, &dp_full);
             tcgen05.commit(.cta_group_2, &do_empty);
             mmaDv(tmem, 0);
-            mbarrier.wait(.cta, &kt_full, 0);
+            mbarrier.wait(.cluster, &kt_full, 0);
             var index: u32 = 0;
             while (index + 1 < steps) : (index += 1) {
                 const next = index + 1;
                 mbarrier.wait(.cta, &q_full, next);
-                if (index > 0) mbarrier.wait(.cta, &dq_empty, index - 1);
+                if (index > 0) mbarrier.wait(.cluster, &dq_empty, index - 1);
                 nvptx.tcgen05.fence(.after_thread_sync);
                 mmaTransposedScores(tmem, s_column, &tiles.k, &tiles.q);
                 tcgen05.commit(.cta_group_2, &s_full);
@@ -624,15 +624,15 @@ pub fn FlashAttnBwdSm100TwoCta(
                 mmaTransposedScores(tmem, dp_column, &tiles.v, &tiles.do);
                 tcgen05.commit(.cta_group_2, &dp_full);
                 tcgen05.commit(.cta_group_2, &do_empty);
-                mbarrier.wait(.cta, &s_read, next);
+                mbarrier.wait(.cluster, &s_read, next);
                 mmaDq(tmem, index);
                 mmaDv(tmem, next);
             }
             tcgen05.commit(.cta_group_2, &dv_full);
             mmaDk(tmem, steps - 1);
             tcgen05.commit(.cta_group_2, &dk_full);
-            mbarrier.wait(.cta, &s_read, steps - 1);
-            if (steps > 1) mbarrier.wait(.cta, &dq_empty, steps - 2);
+            mbarrier.wait(.cluster, &s_read, steps - 1);
+            if (steps > 1) mbarrier.wait(.cluster, &dq_empty, steps - 2);
             mmaDq(tmem, steps - 1);
         }
 
@@ -695,7 +695,11 @@ pub fn FlashAttnBwdSm100TwoCta(
                 const first =
                     (cluster.rankIn2Cta() * key_rows + (thread.warp() % 4) * 32) * ds_row_chunks;
                 const barrier = cluster.peerAddress(&exchange_full);
-                nvptx.mbarrier.arriveExpectTxCluster(barrier, bytes, null);
+                nvptx.mbarrier.arriveExpectTxCluster(
+                    barrier,
+                    bytes,
+                    .{ .semantics = .release, .scope = .cluster },
+                );
                 tma.copyPeer(cluster.peerAddress(&tiles.ds[first]), &tiles.exchange[
                     (thread.warp() % 4) * 32 * ds_row_chunks
                 ], bytes, barrier);

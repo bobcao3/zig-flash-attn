@@ -80,6 +80,7 @@ pub fn validateScaleShapes(
             }
         },
         .block128_f32, .block128_e8m0 => {
+            if (k % 128 != 0) return error.InvalidShape;
             const k_blocks = dt.ceilDiv(k, 128);
             const n_blocks = dt.ceilDiv(padded_n, 128);
             const m_atoms = dt.ceilDiv(m, 128);
@@ -251,7 +252,11 @@ pub fn requiredBiasAlign(choice: selection.GemmFp8Plan) u64 {
             kernel_abi.pointerAlign(configs.gemm.Reduce, "bias")
         else
             kernel_abi.pointerAlign(configs.gemm.Sm120Decode(.mxfp8), "bias"),
-        .sm120_store, .sm120_split, .sm120_low_rank => kernel_abi.pointerAlign(configs.gemm.Sm120Store(.mxfp8), "bias"),
+        .sm120_split => @max(
+            kernel_abi.pointerAlign(configs.gemm.Sm120Split(.mxfp8), "bias"),
+            kernel_abi.pointerAlign(configs.gemm.Reduce, "bias"),
+        ),
+        .sm120_store, .sm120_low_rank => kernel_abi.pointerAlign(configs.gemm.Sm120Store(.mxfp8), "bias"),
     };
 }
 
@@ -424,7 +429,7 @@ pub const ScaleStrides = struct { rows: u32, blocks: u32 };
 pub fn checkedScaleRowsCols(t: host.Tensor, k: u32, is_block: bool, is_atom_a: bool) !ScaleStrides {
     if ((try t.dl.checkedNumel()) == 1) return .{ .rows = 0, .blocks = 0 };
     if (is_atom_a) return .{ .rows = 16, .blocks = dt.ceilDiv(k, 512) };
-    if (t.dl.ndim == 4) {
+    if (t.dl.ndim == 4 and (try t.dl.checkedDim(2)) == 32 and (try t.dl.checkedDim(3)) == 16) {
         const d0 = try dt.toU32(try t.dl.checkedDim(0));
         const d1_4 = try dt.toU32(try host.layout.checkedMulU64(try t.dl.checkedDim(1), 4));
         return .{ .rows = d0, .blocks = d1_4 };
@@ -649,7 +654,12 @@ pub fn launchSm89(choice: selection.GemmFp8Sm89Plan, p: Product, epilogue: ?Gemm
 }
 
 pub fn fp8Map(ctx: host.Context, addr: u64, rows: u32, cols: u32, row_stride: u32, tile_rows: u32) !kernel_abi.TensorMap {
-    return ctx.encodeTma2D(host.tma.DATA_TYPE_UINT8, addr, rows, cols, row_stride, tile_rows, 128, host.tma.SWIZZLE_128B);
+    const stride_bytes: u64 = if (rows <= 1)
+        dt.alignUp(@max(@as(u64, row_stride), cols), 16)
+    else
+        row_stride;
+    std.debug.assert(stride_bytes % 16 == 0);
+    return ctx.encodeTma2D(host.tma.DATA_TYPE_UINT8, addr, rows, cols, stride_bytes, tile_rows, 128, host.tma.SWIZZLE_128B);
 }
 
 pub fn scaleMap(ctx: host.Context, scale: host.Tensor) !kernel_abi.TensorMap {
@@ -1778,5 +1788,674 @@ test "SM120 fused QKV and GLU wave-tail dispatch selects square_proj tail bands 
         try std.testing.expectEqual(rope_w, exec.width);
         try std.testing.expectEqual(@as(u32, 1), exec.choice.tail_bands);
         try std.testing.expectEqual(@as(u64, 7 * 32 * 512), sm120TailScaleAOffset(.mxfp8, &sa_dl, 7 * 128));
+    }
+}
+
+test "gemm_bf16.plan enforces alignment without m==1 bypass and rejects unsupported f32/bias_up options" {
+    const dev80 = DeviceInfo.synthetic(80, 108);
+    const env80: host.PlanEnv = .{ .dev = dev80, .workspace = .{ .ptr = 0x1000000, .bytes = 64 * 1024 * 1024 } };
+    const tl = host.layout;
+    const bf16_dt: tl.DLDataType = .{ .code = tl.kDLBfloat, .bits = 16, .lanes = 1 };
+    const f32_dt: tl.DLDataType = .{ .code = tl.kDLFloat, .bits = 32, .lanes = 1 };
+    const mk = struct {
+        fn dl(addr: usize, dtype: tl.DLDataType, shape: []i64, strides: ?[]i64) host.DLTensor {
+            return .{
+                .data = @ptrFromInt(addr),
+                .device = .{ .device_type = tl.kDLCUDA, .device_id = 0 },
+                .ndim = @intCast(shape.len),
+                .dtype = dtype,
+                .shape = shape.ptr,
+                .strides = if (strides) |s| s.ptr else null,
+                .byte_offset = 0,
+            };
+        }
+    }.dl;
+
+    // m == 1 contiguous [1, 16] x [8, 16] BF16 succeeds; [1, 4] BF16 and k == 12 reject instead of writing OOB.
+    var a_1x16_sh = [_]i64{ 1, 16 };
+    var a_1x12_sh = [_]i64{ 1, 12 };
+    var b_8x16_sh = [_]i64{ 8, 16 };
+    var b_8x12_sh = [_]i64{ 8, 12 };
+    var b_4x16_sh = [_]i64{ 4, 16 };
+    var b_2x16_sh = [_]i64{ 2, 16 };
+    var out_1x8_sh = [_]i64{ 1, 8 };
+    var out_1x4_sh = [_]i64{ 1, 4 };
+    var out_1x2_sh = [_]i64{ 1, 2 };
+    const a_1x16 = mk(0x10000, bf16_dt, &a_1x16_sh, null);
+    const a_1x12 = mk(0x10000, bf16_dt, &a_1x12_sh, null);
+    const b_8x16 = mk(0x20000, bf16_dt, &b_8x16_sh, null);
+    const b_8x12 = mk(0x20000, bf16_dt, &b_8x12_sh, null);
+    const b_4x16 = mk(0x20000, bf16_dt, &b_4x16_sh, null);
+    const b_2x16 = mk(0x20000, bf16_dt, &b_2x16_sh, null);
+    const out_1x8_bf = mk(0x30000, bf16_dt, &out_1x8_sh, null);
+    const out_1x4_bf = mk(0x30000, bf16_dt, &out_1x4_sh, null);
+    const out_1x4_f32 = mk(0x30000, f32_dt, &out_1x4_sh, null);
+    const out_1x2_f32 = mk(0x30000, f32_dt, &out_1x2_sh, null);
+
+    try std.testing.expect((try gemm_bf16.plan(env80, .{
+        .a = .{ .dl = &a_1x16 },
+        .b = .{ .dl = &b_8x16 },
+        .b_up = null,
+        .bias = null,
+        .bias_up = null,
+        .residual = null,
+        .activation = .none,
+        .out = .{ .dl = &out_1x8_bf },
+        .workspace = null,
+    })) != null);
+    try std.testing.expectError(error.InvalidShape, gemm_bf16.plan(env80, .{
+        .a = .{ .dl = &a_1x16 },
+        .b = .{ .dl = &b_4x16 },
+        .b_up = null,
+        .bias = null,
+        .bias_up = null,
+        .residual = null,
+        .activation = .none,
+        .out = .{ .dl = &out_1x4_bf },
+        .workspace = null,
+    }));
+    try std.testing.expectError(error.InvalidShape, gemm_bf16.plan(env80, .{
+        .a = .{ .dl = &a_1x12 },
+        .b = .{ .dl = &b_8x12 },
+        .b_up = null,
+        .bias = null,
+        .bias_up = null,
+        .residual = null,
+        .activation = .none,
+        .out = .{ .dl = &out_1x8_bf },
+        .workspace = null,
+    }));
+    try std.testing.expect((try gemm_bf16.plan(env80, .{
+        .a = .{ .dl = &a_1x16 },
+        .b = .{ .dl = &b_4x16 },
+        .b_up = null,
+        .bias = null,
+        .bias_up = null,
+        .residual = null,
+        .activation = .none,
+        .out = .{ .dl = &out_1x4_f32 },
+        .workspace = null,
+    })) != null);
+    try std.testing.expectError(error.InvalidShape, gemm_bf16.plan(env80, .{
+        .a = .{ .dl = &a_1x16 },
+        .b = .{ .dl = &b_2x16 },
+        .b_up = null,
+        .bias = null,
+        .bias_up = null,
+        .residual = null,
+        .activation = .none,
+        .out = .{ .dl = &out_1x2_f32 },
+        .workspace = null,
+    }));
+
+    // GEMM-09: f32 output rejects non-none activation and residual; orphan bias_up without b_up rejects.
+    var bias_sh = [_]i64{8};
+    const bias_dl = mk(0x40000, bf16_dt, &bias_sh, null);
+    const out_1x8_f32 = mk(0x30000, f32_dt, &out_1x8_sh, null);
+    try std.testing.expect((try gemm_bf16.plan(env80, .{
+        .a = .{ .dl = &a_1x16 },
+        .b = .{ .dl = &b_8x16 },
+        .b_up = null,
+        .bias = .{ .dl = &bias_dl },
+        .bias_up = null,
+        .residual = null,
+        .activation = .none,
+        .out = .{ .dl = &out_1x8_f32 },
+        .workspace = null,
+    })) != null);
+    try std.testing.expectError(error.UnsupportedOptions, gemm_bf16.plan(env80, .{
+        .a = .{ .dl = &a_1x16 },
+        .b = .{ .dl = &b_8x16 },
+        .b_up = null,
+        .bias = null,
+        .bias_up = null,
+        .residual = null,
+        .activation = .silu,
+        .out = .{ .dl = &out_1x8_f32 },
+        .workspace = null,
+    }));
+    try std.testing.expectError(error.UnsupportedOptions, gemm_bf16.plan(env80, .{
+        .a = .{ .dl = &a_1x16 },
+        .b = .{ .dl = &b_8x16 },
+        .b_up = null,
+        .bias = null,
+        .bias_up = null,
+        .residual = .{ .dl = &out_1x8_bf },
+        .activation = .none,
+        .out = .{ .dl = &out_1x8_f32 },
+        .workspace = null,
+    }));
+    try std.testing.expectError(error.UnsupportedOptions, gemm_bf16.plan(env80, .{
+        .a = .{ .dl = &a_1x16 },
+        .b = .{ .dl = &b_8x16 },
+        .b_up = null,
+        .bias = null,
+        .bias_up = .{ .dl = &bias_dl },
+        .residual = null,
+        .activation = .none,
+        .out = .{ .dl = &out_1x8_bf },
+        .workspace = null,
+    }));
+    try std.testing.expectError(error.UnsupportedOptions, selection.selectGemmSm80(dev80, .store_f32, .gelu_tanh, 128, 256, 256, unlimited_ws));
+}
+
+test "FP8, MXFP8, and GLU validation enforces block128 k%128, 4D rowwise scales, alignments, residuals, low-rank, SM120 split bias, and geglu clamp" {
+    const dev89 = DeviceInfo.synthetic(89, 142);
+    const dev90 = DeviceInfo.synthetic(90, 132);
+    const dev100 = DeviceInfo.synthetic(100, 148);
+    const dev120 = DeviceInfo.synthetic(120, 170);
+    const env89: host.PlanEnv = .{ .dev = dev89, .workspace = .{ .ptr = 0x10000000, .bytes = 256 * 1024 * 1024 } };
+    const env90: host.PlanEnv = .{ .dev = dev90, .workspace = .{ .ptr = 0x10000000, .bytes = 256 * 1024 * 1024 } };
+    const env100: host.PlanEnv = .{ .dev = dev100, .workspace = .{ .ptr = 0x10000000, .bytes = 256 * 1024 * 1024 } };
+    const env120: host.PlanEnv = .{ .dev = dev120, .workspace = .{ .ptr = 0x10000000, .bytes = 256 * 1024 * 1024 } };
+    const tl = host.layout;
+    const fp8_dt: tl.DLDataType = .{ .code = tl.kDLFloat8_e4m3fn, .bits = 8, .lanes = 1 };
+    const e8m0_dt: tl.DLDataType = .{ .code = tl.kDLUInt, .bits = 8, .lanes = 1 };
+    const bf16_dt: tl.DLDataType = .{ .code = tl.kDLBfloat, .bits = 16, .lanes = 1 };
+    const f32_dt: tl.DLDataType = .{ .code = tl.kDLFloat, .bits = 32, .lanes = 1 };
+    const mk = struct {
+        fn dl(addr: usize, dtype: tl.DLDataType, shape: []i64, strides: ?[]i64) host.DLTensor {
+            return .{
+                .data = @ptrFromInt(addr),
+                .device = .{ .device_type = tl.kDLCUDA, .device_id = 0 },
+                .ndim = @intCast(shape.len),
+                .dtype = dtype,
+                .shape = shape.ptr,
+                .strides = if (strides) |s| s.ptr else null,
+                .byte_offset = 0,
+            };
+        }
+    }.dl;
+
+    // GEMM-02: checkedScaleRowsCols routes only 4D [*, *, 32, 16] scale atoms to the atom branch;
+    // 4D rowwise [B, H, W, 1] scales get rows=1, blocks=0.
+    var rw4d_sh = [_]i64{ 2, 4, 16, 1 };
+    var atom4d_sh = [_]i64{ 2, 4, 32, 16 };
+    const rw4d_dl = mk(0x10000, f32_dt, &rw4d_sh, null);
+    const atom4d_dl = mk(0x20000, e8m0_dt, &atom4d_sh, null);
+    const rw4d_st = try checkedScaleRowsCols(.{ .dl = &rw4d_dl }, 512, false, false);
+    try std.testing.expectEqual(@as(u32, 1), rw4d_st.rows);
+    try std.testing.expectEqual(@as(u32, 0), rw4d_st.blocks);
+    const atom4d_st = try checkedScaleRowsCols(.{ .dl = &atom4d_dl }, 512, false, false);
+    try std.testing.expectEqual(@as(u32, 2), atom4d_st.rows);
+    try std.testing.expectEqual(@as(u32, 16), atom4d_st.blocks);
+
+    // GEMM-01: block128 requires k % 128 == 0 on gemm_fp8, gemm_glu_quantize, and selectors; rowwise allows k = 192.
+    var a_128x192_sh = [_]i64{ 128, 192 };
+    var b_256x192_sh = [_]i64{ 256, 192 };
+    var out_128x256_sh = [_]i64{ 128, 256 };
+    var sa_b128_192_sh = [_]i64{ 1, 1, 32, 16 };
+    var sb_b128_192_sh = [_]i64{ 2, 4 };
+    var sa_rw_128_sh = [_]i64{ 128, 1 };
+    var sb_rw_256_sh = [_]i64{ 256, 1 };
+    const a_128x192 = mk(0x10000, fp8_dt, &a_128x192_sh, null);
+    const b_256x192 = mk(0x20000, fp8_dt, &b_256x192_sh, null);
+    const out_128x256 = mk(0x30000, bf16_dt, &out_128x256_sh, null);
+    const sa_b128_e8 = mk(0x40000, e8m0_dt, &sa_b128_192_sh, null);
+    const sb_b128_e8 = mk(0x50000, e8m0_dt, &sb_b128_192_sh, null);
+    const sa_rw_128 = mk(0x60000, f32_dt, &sa_rw_128_sh, null);
+    const sb_rw_256 = mk(0x70000, f32_dt, &sb_rw_256_sh, null);
+
+    try std.testing.expectError(error.InvalidShape, gemm_fp8.plan(env89, .{
+        .a = .{ .dl = &a_128x192 },
+        .b = .{ .dl = &b_256x192 },
+        .b_up = null,
+        .a_scale = .{ .dl = &sa_b128_e8 },
+        .b_scale = .{ .dl = &sb_b128_e8 },
+        .up_scale = null,
+        .bias = null,
+        .bias_up = null,
+        .residual = null,
+        .activation = .none,
+        .fast_accum = false,
+        .out = .{ .dl = &out_128x256 },
+        .workspace = null,
+    }));
+    try std.testing.expect((try gemm_fp8.plan(env89, .{
+        .a = .{ .dl = &a_128x192 },
+        .b = .{ .dl = &b_256x192 },
+        .b_up = null,
+        .a_scale = .{ .dl = &sa_rw_128 },
+        .b_scale = .{ .dl = &sb_rw_256 },
+        .up_scale = null,
+        .bias = null,
+        .bias_up = null,
+        .residual = null,
+        .activation = .none,
+        .fast_accum = false,
+        .out = .{ .dl = &out_128x256 },
+        .workspace = null,
+    })) != null);
+    try std.testing.expectError(error.UnsupportedShape, selection.selectGemmFp8(dev89, .fp8_block128_e8m0, 128, 256, 256, 192, false, false, false, false, false, unlimited_ws));
+    try std.testing.expectError(error.UnsupportedShape, selection.selectGemmFp8Sm89(dev89, .block128_f32, .store, .none, false, true, 128, 256, 192, unlimited_ws));
+    try std.testing.expectError(error.UnsupportedShape, selection.selectGemmGluQuantize(dev89, .fp8_block128_e8m0, .swiglu, 128, 128, 128, 192, false, false, unlimited_ws));
+
+    // GEMM-03 & GEMM-11: FP8/MXFP8 enforce k%16, n%8, and 16B input strides without m==1 or TN bypass.
+    var a_1x64_sh = [_]i64{ 1, 64 };
+    var a_1x8_sh = [_]i64{ 1, 8 };
+    var b_8x64_sh = [_]i64{ 8, 64 };
+    var b_4x64_sh = [_]i64{ 4, 64 };
+    var b_8x8_sh = [_]i64{ 8, 8 };
+    var out_1x8_sh = [_]i64{ 1, 8 };
+    var out_1x4_sh = [_]i64{ 1, 4 };
+    var sc_1_sh = [_]i64{ 1, 1 };
+    var sc_8_sh = [_]i64{ 8, 1 };
+    var sc_4_sh = [_]i64{ 4, 1 };
+    const a_1x64 = mk(0x10000, fp8_dt, &a_1x64_sh, null);
+    const a_1x8 = mk(0x10000, fp8_dt, &a_1x8_sh, null);
+    const b_8x64 = mk(0x20000, fp8_dt, &b_8x64_sh, null);
+    const b_4x64 = mk(0x20000, fp8_dt, &b_4x64_sh, null);
+    const b_8x8 = mk(0x20000, fp8_dt, &b_8x8_sh, null);
+    const out_1x8 = mk(0x30000, bf16_dt, &out_1x8_sh, null);
+    const out_1x4 = mk(0x30000, bf16_dt, &out_1x4_sh, null);
+    const sc_1 = mk(0x40000, f32_dt, &sc_1_sh, null);
+    const sc_8 = mk(0x50000, f32_dt, &sc_8_sh, null);
+    const sc_4 = mk(0x50000, f32_dt, &sc_4_sh, null);
+
+    try std.testing.expect((try gemm_fp8.plan(env89, .{
+        .a = .{ .dl = &a_1x64 },
+        .b = .{ .dl = &b_8x64 },
+        .b_up = null,
+        .a_scale = .{ .dl = &sc_1 },
+        .b_scale = .{ .dl = &sc_8 },
+        .up_scale = null,
+        .bias = null,
+        .bias_up = null,
+        .residual = null,
+        .activation = .none,
+        .fast_accum = false,
+        .out = .{ .dl = &out_1x8 },
+        .workspace = null,
+    })) != null);
+    try std.testing.expectError(error.InvalidShape, gemm_fp8.plan(env89, .{
+        .a = .{ .dl = &a_1x64 },
+        .b = .{ .dl = &b_4x64 },
+        .b_up = null,
+        .a_scale = .{ .dl = &sc_1 },
+        .b_scale = .{ .dl = &sc_4 },
+        .up_scale = null,
+        .bias = null,
+        .bias_up = null,
+        .residual = null,
+        .activation = .none,
+        .fast_accum = false,
+        .out = .{ .dl = &out_1x4 },
+        .workspace = null,
+    }));
+    try std.testing.expectError(error.InvalidShape, gemm_fp8.plan(env89, .{
+        .a = .{ .dl = &a_1x8 },
+        .b = .{ .dl = &b_8x8 },
+        .b_up = null,
+        .a_scale = .{ .dl = &sc_1 },
+        .b_scale = .{ .dl = &sc_8 },
+        .up_scale = null,
+        .bias = null,
+        .bias_up = null,
+        .residual = null,
+        .activation = .none,
+        .fast_accum = false,
+        .out = .{ .dl = &out_1x8 },
+        .workspace = null,
+    }));
+
+    // GEMM-04: SM89 MXFP8 FP32 residual requires residual_stride % 2 == 0 when m > 1 (both gemm_mxfp8 and gemm_fp8).
+    var mx_a_sh = [_]i64{ 4, 128 };
+    var mx_b_sh = [_]i64{ 128, 128 };
+    var mx_out_sh = [_]i64{ 4, 128 };
+    var mx_sc_sh = [_]i64{ 1, 1, 32, 16 };
+    var res_odd_st = [_]i64{ 129, 1 };
+    var res_even_st = [_]i64{ 130, 1 };
+    const mx_a = mk(0x10000, fp8_dt, &mx_a_sh, null);
+    const mx_b = mk(0x20000, fp8_dt, &mx_b_sh, null);
+    const mx_out = mk(0x30000, bf16_dt, &mx_out_sh, null);
+    const mx_sc = mk(0x40000, e8m0_dt, &mx_sc_sh, null);
+    const res_f32_odd = mk(0x50000, f32_dt, &mx_out_sh, &res_odd_st);
+    const res_f32_even = mk(0x50000, f32_dt, &mx_out_sh, &res_even_st);
+    const res_bf16_even = mk(0x50000, bf16_dt, &mx_out_sh, &res_even_st);
+    try std.testing.expect((try gemm_mxfp8.plan(env89, .{
+        .a = .{ .dl = &mx_a },
+        .b = .{ .dl = &mx_b },
+        .a_scale = .{ .dl = &mx_sc },
+        .b_scale = .{ .dl = &mx_sc },
+        .bias = null,
+        .residual = .{ .dl = &res_f32_even },
+        .low = null,
+        .up = null,
+        .transpose_a = false,
+        .fast_accum = false,
+        .out = .{ .dl = &mx_out },
+        .workspace = null,
+    })) != null);
+    try std.testing.expectError(error.InvalidStride, gemm_mxfp8.plan(env89, .{
+        .a = .{ .dl = &mx_a },
+        .b = .{ .dl = &mx_b },
+        .a_scale = .{ .dl = &mx_sc },
+        .b_scale = .{ .dl = &mx_sc },
+        .bias = null,
+        .residual = .{ .dl = &res_f32_odd },
+        .low = null,
+        .up = null,
+        .transpose_a = false,
+        .fast_accum = false,
+        .out = .{ .dl = &mx_out },
+        .workspace = null,
+    }));
+    try std.testing.expectError(error.InvalidStride, gemm_fp8.plan(env89, .{
+        .a = .{ .dl = &mx_a },
+        .b = .{ .dl = &mx_b },
+        .b_up = null,
+        .a_scale = .{ .dl = &mx_sc },
+        .b_scale = .{ .dl = &mx_sc },
+        .up_scale = null,
+        .bias = null,
+        .bias_up = null,
+        .residual = .{ .dl = &res_f32_odd },
+        .activation = .none,
+        .fast_accum = false,
+        .out = .{ .dl = &mx_out },
+        .workspace = null,
+    }));
+    try std.testing.expectError(error.InvalidStride, gemm_mxfp8.plan(env89, .{
+        .a = .{ .dl = &mx_a },
+        .b = .{ .dl = &mx_b },
+        .a_scale = .{ .dl = &mx_sc },
+        .b_scale = .{ .dl = &mx_sc },
+        .bias = null,
+        .residual = .{ .dl = &res_bf16_even },
+        .low = null,
+        .up = null,
+        .transpose_a = false,
+        .fast_accum = false,
+        .out = .{ .dl = &mx_out },
+        .workspace = null,
+    }));
+
+    // GEMM-11: SM100 MXFP8 TN rejects k % 16 != 0 and unaligned a_stride < 16B in plan().
+    var tn_a_ok_sh = [_]i64{ 128, 128 };
+    var tn_a_bad_k_sh = [_]i64{ 1, 128 };
+    var tn_a_bad_st_sh = [_]i64{ 128, 8 };
+    var tn_b_bad_k_sh = [_]i64{ 1, 128 };
+    var tn_out_8_sh = [_]i64{ 8, 128 };
+    const tn_a_ok = mk(0x10000, fp8_dt, &tn_a_ok_sh, null);
+    const tn_a_bad_k = mk(0x10000, fp8_dt, &tn_a_bad_k_sh, null);
+    const tn_b_bad_k = mk(0x20000, fp8_dt, &tn_b_bad_k_sh, null);
+    const tn_a_bad_st = mk(0x10000, fp8_dt, &tn_a_bad_st_sh, null);
+    const tn_out_ok = mk(0x30000, bf16_dt, &tn_a_ok_sh, null);
+    const tn_out_8 = mk(0x30000, bf16_dt, &tn_out_8_sh, null);
+    try std.testing.expect((try gemm_mxfp8.plan(env100, .{
+        .a = .{ .dl = &tn_a_ok },
+        .b = .{ .dl = &tn_a_ok },
+        .a_scale = .{ .dl = &mx_sc },
+        .b_scale = .{ .dl = &mx_sc },
+        .bias = null,
+        .residual = null,
+        .low = null,
+        .up = null,
+        .transpose_a = true,
+        .fast_accum = false,
+        .out = .{ .dl = &tn_out_ok },
+        .workspace = null,
+    })) != null);
+    try std.testing.expectError(error.InvalidShape, gemm_mxfp8.plan(env100, .{
+        .a = .{ .dl = &tn_a_bad_k },
+        .b = .{ .dl = &tn_b_bad_k },
+        .a_scale = .{ .dl = &mx_sc },
+        .b_scale = .{ .dl = &mx_sc },
+        .bias = null,
+        .residual = null,
+        .low = null,
+        .up = null,
+        .transpose_a = true,
+        .fast_accum = false,
+        .out = .{ .dl = &tn_out_ok },
+        .workspace = null,
+    }));
+    try std.testing.expectError(error.InvalidStride, gemm_mxfp8.plan(env100, .{
+        .a = .{ .dl = &tn_a_bad_st },
+        .b = .{ .dl = &tn_a_ok },
+        .a_scale = .{ .dl = &mx_sc },
+        .b_scale = .{ .dl = &mx_sc },
+        .bias = null,
+        .residual = null,
+        .low = null,
+        .up = null,
+        .transpose_a = true,
+        .fast_accum = false,
+        .out = .{ .dl = &tn_out_8 },
+        .workspace = null,
+    }));
+
+    // GEMM-05: Low-rank rank % 16 == 0 enforced across SM89, SM100, and SM120.
+    var lr_a_sh = [_]i64{ 256, 256 };
+    var lr_b_sh = [_]i64{ 256, 256 };
+    var lr_sc_sh = [_]i64{ 2, 2, 32, 16 };
+    var lr_ok_sh = [_]i64{ 256, 16 };
+    var lr_bad_sh = [_]i64{ 256, 8 };
+    const lr_a = mk(0x10000, fp8_dt, &lr_a_sh, null);
+    const lr_b = mk(0x20000, fp8_dt, &lr_b_sh, null);
+    const lr_out = mk(0x30000, bf16_dt, &lr_a_sh, null);
+    const lr_sc = mk(0x40000, e8m0_dt, &lr_sc_sh, null);
+    const lr_ok = mk(0x50000, bf16_dt, &lr_ok_sh, null);
+    const lr_bad = mk(0x60000, bf16_dt, &lr_bad_sh, null);
+    for ([_]host.PlanEnv{ env89, env100, env120 }) |env| {
+        try std.testing.expect((try gemm_mxfp8.plan(env, .{
+            .a = .{ .dl = &lr_a },
+            .b = .{ .dl = &lr_b },
+            .a_scale = .{ .dl = &lr_sc },
+            .b_scale = .{ .dl = &lr_sc },
+            .bias = null,
+            .residual = null,
+            .low = .{ .dl = &lr_ok },
+            .up = .{ .dl = &lr_ok },
+            .transpose_a = false,
+            .fast_accum = false,
+            .out = .{ .dl = &lr_out },
+            .workspace = null,
+        })) != null);
+        try std.testing.expectError(error.InvalidShape, gemm_mxfp8.plan(env, .{
+            .a = .{ .dl = &lr_a },
+            .b = .{ .dl = &lr_b },
+            .a_scale = .{ .dl = &lr_sc },
+            .b_scale = .{ .dl = &lr_sc },
+            .bias = null,
+            .residual = null,
+            .low = .{ .dl = &lr_bad },
+            .up = .{ .dl = &lr_bad },
+            .transpose_a = false,
+            .fast_accum = false,
+            .out = .{ .dl = &lr_out },
+            .workspace = null,
+        }));
+    }
+
+    // GEMM-06: SM120 .sm120_split requires 8-byte bias alignment (from Reduce), rejecting 4-byte aligned bias.
+    const split120_plan = try selection.selectGemmFp8(dev120, .mxfp8, 128 * 11, 4096, 4096, 4096, true, false, false, false, false, unlimited_ws);
+    try std.testing.expectEqual(selection.ArchPath.sm120_split, split120_plan.path);
+    try std.testing.expectEqual(@as(u64, 8), requiredBiasAlign(split120_plan));
+    var s120_a_sh = [_]i64{ 128 * 11, 4096 };
+    var s120_b_sh = [_]i64{ 4096, 4096 };
+    var s120_out_sh = [_]i64{ 128 * 11, 4096 };
+    var s120_sa_sh = [_]i64{ 11, 32, 32, 16 };
+    var s120_sb_sh = [_]i64{ 32, 32, 32, 16 };
+    var s120_bias_sh = [_]i64{4096};
+    const s120_a = mk(0x100000, fp8_dt, &s120_a_sh, null);
+    const s120_b = mk(0x1000000, fp8_dt, &s120_b_sh, null);
+    const s120_out = mk(0x3000000, bf16_dt, &s120_out_sh, null);
+    const s120_sa = mk(0x5000000, e8m0_dt, &s120_sa_sh, null);
+    const s120_sb = mk(0x6000000, e8m0_dt, &s120_sb_sh, null);
+    const s120_bias_4b = mk(0x7000004, bf16_dt, &s120_bias_sh, null);
+    const s120_bias_8b = mk(0x7000008, bf16_dt, &s120_bias_sh, null);
+    try std.testing.expectError(error.AlignmentRequired, gemm_mxfp8.plan(env120, .{
+        .a = .{ .dl = &s120_a },
+        .b = .{ .dl = &s120_b },
+        .a_scale = .{ .dl = &s120_sa },
+        .b_scale = .{ .dl = &s120_sb },
+        .bias = .{ .dl = &s120_bias_4b },
+        .residual = null,
+        .low = null,
+        .up = null,
+        .transpose_a = false,
+        .fast_accum = false,
+        .out = .{ .dl = &s120_out },
+        .workspace = null,
+    }));
+    try std.testing.expect((try gemm_mxfp8.plan(env120, .{
+        .a = .{ .dl = &s120_a },
+        .b = .{ .dl = &s120_b },
+        .a_scale = .{ .dl = &s120_sa },
+        .b_scale = .{ .dl = &s120_sb },
+        .bias = .{ .dl = &s120_bias_8b },
+        .residual = null,
+        .low = null,
+        .up = null,
+        .transpose_a = false,
+        .fast_accum = false,
+        .out = .{ .dl = &s120_out },
+        .workspace = null,
+    })) != null);
+
+    // GEMM-12: gemm_glu_quantize rejects finite clamp_limit for geglu_tanh on BOTH fused and composed paths.
+    var glu_a_sh = [_]i64{ 256, 512 };
+    var glu_w1_sh = [_]i64{ 1024, 512 };
+    var glu_h_sh = [_]i64{ 256, 512 };
+    var glu_sa_mx_sh = [_]i64{ 2, 4, 32, 16 };
+    var glu_sw_mx_sh = [_]i64{ 8, 4, 32, 16 };
+    var glu_hs_mx_sh = [_]i64{ 2, 4, 32, 16 };
+    var glu_sa_b128_sh = [_]i64{ 2, 1, 32, 16 };
+    var glu_sw_b128_sh = [_]i64{ 8, 4 };
+    var glu_hs_b128_sh = [_]i64{ 2, 1, 32, 16 };
+    const glu_a = mk(0x10000, fp8_dt, &glu_a_sh, null);
+    const glu_w1 = mk(0x20000, fp8_dt, &glu_w1_sh, null);
+    const glu_h = mk(0x30000, fp8_dt, &glu_h_sh, null);
+    const glu_sa_mx = mk(0x40000, e8m0_dt, &glu_sa_mx_sh, null);
+    const glu_sw_mx = mk(0x50000, e8m0_dt, &glu_sw_mx_sh, null);
+    const glu_hs_mx = mk(0x60000, e8m0_dt, &glu_hs_mx_sh, null);
+    const glu_sa_b128 = mk(0x70000, e8m0_dt, &glu_sa_b128_sh, null);
+    const glu_sw_b128 = mk(0x80000, e8m0_dt, &glu_sw_b128_sh, null);
+    const glu_hs_b128 = mk(0x90000, e8m0_dt, &glu_hs_b128_sh, null);
+
+    const glu_envs = [_]struct { env: host.PlanEnv, fmt: selection.Fp8Format }{
+        .{ .env = env89, .fmt = .mxfp8 },
+        .{ .env = env90, .fmt = .fp8_block128_e8m0 },
+        .{ .env = env100, .fmt = .mxfp8 },
+        .{ .env = env120, .fmt = .mxfp8 },
+    };
+    for (glu_envs) |cfg| {
+        const is_mx = cfg.fmt == .mxfp8;
+        const base_p: GemmGluQuantizeParams = .{
+            .a = .{ .dl = &glu_a },
+            .w1 = .{ .dl = &glu_w1 },
+            .a_scale = .{ .dl = if (is_mx) &glu_sa_mx else &glu_sa_b128 },
+            .w1_scale = .{ .dl = if (is_mx) &glu_sw_mx else &glu_sw_b128 },
+            .format = cfg.fmt,
+            .activation = .geglu_tanh,
+            .gate_first = true,
+            .clamp_limit = std.math.inf(f64),
+            .hidden = @fromBackingInt(512),
+            .fast_accum = false,
+            .h_out = .{ .dl = &glu_h },
+            .h_scale_out = .{ .dl = if (is_mx) &glu_hs_mx else &glu_hs_b128 },
+            .z_out = null,
+            .workspace = null,
+        };
+        const fused_exec = (try gemm_glu_quantize.plan(cfg.env, base_p)).?;
+        try std.testing.expect(fused_exec.choice.fused);
+        for ([_]f64{ 7.0, 0.0, -std.math.inf(f64) }) |bad_clamp| {
+            var bad_p = base_p;
+            bad_p.clamp_limit = bad_clamp;
+            try std.testing.expectError(error.GegluForbidsClamp, gemm_glu_quantize.plan(cfg.env, bad_p));
+        }
+    }
+    // Composed path (hidden < half) and block128 k % 128 != 0 on gemm_glu_quantize.plan:
+    try std.testing.expectError(error.GegluForbidsClamp, gemm_glu_quantize.plan(env89, .{
+        .a = .{ .dl = &glu_a },
+        .w1 = .{ .dl = &glu_w1 },
+        .a_scale = .{ .dl = &glu_sa_mx },
+        .w1_scale = .{ .dl = &glu_sw_mx },
+        .format = .mxfp8,
+        .activation = .geglu_tanh,
+        .gate_first = true,
+        .clamp_limit = 7.0,
+        .hidden = @fromBackingInt(384),
+        .fast_accum = false,
+        .h_out = .{ .dl = &glu_h },
+        .h_scale_out = .{ .dl = &glu_hs_mx },
+        .z_out = null,
+        .workspace = null,
+    }));
+    var glu_w1_192_sh = [_]i64{ 512, 192 };
+    const glu_w1_192 = mk(0x20000, fp8_dt, &glu_w1_192_sh, null);
+    var glu_h_128_sh = [_]i64{ 128, 256 };
+    const glu_h_128 = mk(0x30000, fp8_dt, &glu_h_128_sh, null);
+    var glu_sw_b128_192_sh = [_]i64{ 4, 4 };
+    const glu_sw_b128_192 = mk(0x50000, e8m0_dt, &glu_sw_b128_192_sh, null);
+    try std.testing.expectError(error.InvalidShape, gemm_glu_quantize.plan(env89, .{
+        .a = .{ .dl = &a_128x192 },
+        .w1 = .{ .dl = &glu_w1_192 },
+        .a_scale = .{ .dl = &sa_b128_e8 },
+        .w1_scale = .{ .dl = &glu_sw_b128_192 },
+        .format = .fp8_block128_e8m0,
+        .activation = .swiglu,
+        .gate_first = true,
+        .clamp_limit = std.math.inf(f64),
+        .hidden = @fromBackingInt(256),
+        .fast_accum = false,
+        .h_out = .{ .dl = &glu_h_128 },
+        .h_scale_out = .{ .dl = &sa_b128_e8 },
+        .z_out = null,
+        .workspace = null,
+    }));
+}
+
+test "gemm_bf16 Stream-K lock-free 2-slot indexing is collision-free and matches allocated partials" {
+    const dev80 = DeviceInfo.synthetic(80, 108);
+    // Find shapes that select Stream-K and verify workspace holds 2 partial slots per CTA.
+    var saw_sk = false;
+    for ([_]selection.GemmKind{ .store_bf16, .store_f32, .gated }) |kind| {
+        for ([_]u32{ 1124, 2048, 4196 }) |m| {
+            for ([_]u32{ 1024, 3072, 6144 }) |n| {
+                const p = try selection.selectGemmSm80(dev80, kind, .none, m, n, 4096, unlimited_ws);
+                if (p.splits == 1 and p.dp_tiles < p.tiles_m * p.tiles_n) {
+                    saw_sk = true;
+                    const expected_partials: u64 = 2 * @as(u64, p.launch.grid[0]) * p.tile_m * p.tile_n * 4;
+                    try std.testing.expectEqual(expected_partials, p.partials_bytes);
+                    try std.testing.expect(p.counters_offset >= p.partials_bytes);
+                    try std.testing.expectEqual(
+                        p.counters_offset + @as(u64, p.tiles_m * p.tiles_n - p.dp_tiles) * 4,
+                        p.total_workspace_bytes,
+                    );
+                }
+            }
+        }
+    }
+    try std.testing.expect(saw_sk);
+
+    // Exhaustively check that the 2-slot formula `2 * w + (u_start(w) < tile_first_u)` never
+    // collides across any split tiles for the entire launch.
+    const alloc = std.testing.allocator;
+    for ([_]u32{ 3, 7, 16, 29 }) |nctaid| {
+        const used = try alloc.alloc(bool, 2 * nctaid);
+        defer alloc.free(used);
+        for ([_]u32{ nctaid + 1, nctaid + 3, 2 * nctaid - 1, 2 * nctaid + 5 }) |sk_tiles| {
+            for ([_]u32{ 2, 3, 5, 11 }) |k_tiles| {
+                @memset(used, false);
+                const total_units: u64 = @as(u64, sk_tiles) * k_tiles;
+                for (0..sk_tiles) |lt_usize| {
+                    const lt: u32 = @intCast(lt_usize);
+                    const tile_first_u: u64 = @as(u64, lt) * k_tiles;
+                    const first_sk: u32 = @intCast(((tile_first_u + 1) * nctaid - 1) / total_units);
+                    const last_sk: u32 = @intCast(((tile_first_u + k_tiles) * nctaid - 1) / total_units);
+                    if (first_sk == last_sk) continue;
+                    var w = first_sk;
+                    while (w <= last_sk) : (w += 1) {
+                        const w_start: u64 = (@as(u64, w) * total_units) / nctaid;
+                        const slot: usize = 2 * w + @intFromBool(w_start < tile_first_u);
+                        try std.testing.expect(slot < 2 * nctaid);
+                        try std.testing.expect(!used[slot]);
+                        used[slot] = true;
+                    }
+                }
+            }
+        }
     }
 }

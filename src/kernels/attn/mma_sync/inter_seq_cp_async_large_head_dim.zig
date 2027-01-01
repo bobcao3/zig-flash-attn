@@ -69,7 +69,7 @@ pub fn Kernel(comptime head_dim: u32, comptime packs: bool) type {
                 const scheduler: TileScheduler = .init(params, packs, block_m, false);
                 if (thread.lane() == 0) tile_scheduler = scheduler;
             }
-            KvPipeline.initBarriers(cta_threads, cta_warps);
+            KvPipeline.initBarriers(cta_threads, cta_threads);
             trace.end(.setup);
             processTiles(params, &trace);
             nvptx.barrierSyncAligned(.work_group, null);
@@ -375,7 +375,7 @@ pub fn Kernel(comptime head_dim: u32, comptime packs: bool) type {
                     mbarrier.wait(.cta, &KvPipeline.v_full[stage], phase);
                     trace.end(.wait_v);
                 }
-                if (lane == 0) _ = KvPipeline.empty[stage].arrive();
+                _ = KvPipeline.empty[stage].arrive();
                 pipeline.read.advance();
                 cursor.advance(params);
             }

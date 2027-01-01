@@ -77,11 +77,12 @@ pub fn InterSequenceFwdSm100(comptime tiling: configurations.Sm100FwdTiling, com
     const two_cta = tiling.use_2cta_instrs;
     const cluster_ctas = tiling.clusterCtas();
     const release_arrival: mbarrier.Arrival = if (two_cta) .leader_cta else .thread;
+    const release_order: mbarrier.Order = if (two_cta) .cluster else .cta;
     const commit_group: tcgen05.Commit = if (two_cta) .cta_group_2 else .cta_group_1;
     const PersistentScheduler = tile_scheduler.PersistentScheduler(tiling.scheduling_mode, .{
         .axis = null,
         .ctas = cluster_ctas,
-        .release_scope = .cta,
+        .release_scope = .cluster,
         .producer_consumes = two_cta,
     });
     const slot_rows = block_n / cluster_ctas;
@@ -614,7 +615,11 @@ pub fn InterSequenceFwdSm100(comptime tiling: configurations.Sm100FwdTiling, com
                 const buffer = (first + index) % score_buffers;
                 const value_slot = kv_index.* % kv_stage;
                 mbarrier.wait(.cta, &kv_full[value_slot], kv_index.* / kv_stage);
-                mbarrier.wait(.cta, &p_full_o_rescaled[buffer], (first + index) / score_buffers);
+                mbarrier.wait(
+                    release_order,
+                    &p_full_o_rescaled[buffer],
+                    (first + index) / score_buffers,
+                );
                 nvptx.tcgen05.fence(.after_thread_sync);
                 mmaValues(tmem, 0, buffer, value_slot, index > 0, 0);
                 tcgen05.commit(commit_group, &o_full[0]);
