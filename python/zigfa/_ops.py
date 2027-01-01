@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextvars import ContextVar
 import ctypes
 import functools
 import os
@@ -79,9 +80,62 @@ if (_rc := _DLL.zig_register_all_ops(str(_LIBTORCH_PATH).encode())) != 0:
     raise RuntimeError(f"zig_register_all_ops failed with code {_rc}")
 
 # 3. Register direct C-shim prototypes once for cpp_wrapper=True and AOTInductor.
-_SHIMS = torch._inductor.config.aot_inductor.custom_ops_to_c_shims
-for _full_name, _, _cshim_decl in _ENTRIES:
-    _SHIMS[getattr(torch.ops.zfa, _full_name).default] = [_cshim_decl]
+_CSHIM_CONFIG_KEY = "aot_inductor.custom_ops_to_c_shims"
+_CSHIM_LOCK = threading.Lock()
+_C_SHIMS: dict[object, list[str]] = {
+    getattr(torch.ops.zfa, _full_name).default: [_cshim_decl]
+    for _full_name, _, _cshim_decl in _ENTRIES
+}
+
+
+def _invalidate_inductor_config_caches(cfg: object, key: str) -> None:
+    hash_dirty_var = getattr(cfg, "_hash_dirty_var", None)
+    if isinstance(hash_dirty_var, ContextVar):
+        hash_dirty_var.set(True)
+    else:
+        bypass_keys = getattr(cfg, "_bypass_keys", ())
+        if "_is_dirty" in bypass_keys:
+            setattr(cfg, "_is_dirty", True)
+        if "_hash_digest" in bypass_keys:
+            setattr(cfg, "_hash_digest", None)
+    mark_dirty = getattr(cfg, "_mark_get_dict_dirty", None)
+    if callable(mark_dirty):
+        mark_dirty(key)
+
+
+def register_c_shims(shims: dict[object, list[str]] | None = None) -> None:
+    """Register AOTInductor C-shim prototypes on Inductor's default config for all threads.
+
+    PyTorch's `ConfigModule` stores `user_override` in a per-context `ContextVar` and
+    materializes a copy of `entry.default` on first read. Updating `entry.default` makes
+    the shims visible in every thread and fresh `contextvars.Context` without forcing a
+    context-local override; if the current context already materialized `user_override`,
+    it is updated in place as well.
+    """
+    entries = _C_SHIMS if shims is None else shims
+    cfg = torch._inductor.config
+    config_map = getattr(cfg, "_config", None)
+    entry = config_map.get(_CSHIM_CONFIG_KEY) if isinstance(config_map, dict) else None
+    if entry is not None and isinstance(getattr(entry, "default", None), dict):
+        with _CSHIM_LOCK:
+            default = entry.default
+            if isinstance(default, dict):
+                entry.default = {**default, **{op: list(decls) for op, decls in entries.items()}}
+            override_slot = getattr(entry, "user_override", None)
+            override = override_slot.get() if isinstance(override_slot, ContextVar) else override_slot
+            if isinstance(override, dict):
+                for op, decls in entries.items():
+                    override[op] = list(decls)
+        _invalidate_inductor_config_caches(cfg, _CSHIM_CONFIG_KEY)
+        return
+
+    target = cfg.aot_inductor.custom_ops_to_c_shims
+    for op, decls in entries.items():
+        target[op] = list(decls)
+    _invalidate_inductor_config_caches(cfg, _CSHIM_CONFIG_KEY)
+
+
+register_c_shims(_C_SHIMS)
 
 # Matches `ElementType` in `src/host/runtime/layout.zig`.
 _DTYPE_TO_ELEMENT_ID: dict[torch.dtype, int] = {

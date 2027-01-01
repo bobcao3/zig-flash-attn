@@ -59,6 +59,7 @@ At runtime, all calls converge on the same launcher:
 - Prefix every op name with `<ns>_` (`BindOp` enforces this). `CppWrapperCpu.get_c_shim_func_name` strips the namespace and emits `aoti_torch_cuda_<op_name>`. The prefix prevents collisions with ATen's `aoti_torch_cuda_*` symbols.
 - Use only concrete scalar types (`i64`, `f64`, and `bool`). Never use polymorphic `Scalar`, which forces proxy fallback in C-shim codegen.
 - Register all schemas, fake implementations, CUDA implementations, and `custom_ops_to_c_shims` entries through the generic `zig_ops_manifest()` bootstrap loop in `_ops.py`.
+- Register C-shims on `torch._inductor.config._config["aot_inductor.custom_ops_to_c_shims"].default` (via `register_c_shims()` in `_ops.py`) instead of mutating `torch._inductor.config.aot_inductor.custom_ops_to_c_shims` directly. PyTorch's `ConfigModule` backs `user_override` with a per-context `ContextVar` and copies `entry.default` into only the reading thread on first attribute access, which leaves every other thread and fresh `contextvars.Context` with an empty shim table. Updating `entry.default` atomically, updating any already-materialized `user_override` in the current context, and invalidating Inductor's config hash and dict caches keeps C-shims visible across all threads and contexts (import `zigfa` before worker threads access `custom_ops_to_c_shims`, or call `zigfa._ops.register_c_shims()` idempotently in a pre-materialized context).
 
 ## C ABI type and ownership mapping
 
@@ -155,10 +156,14 @@ _RC = _DLL.zig_register_all_ops(str(_LIBTORCH_PATH).encode())
 if _RC != 0:
     raise RuntimeError(f"zig_register_all_ops failed with code {_RC}")
 
-# 3. Register direct C-shim prototypes once for cpp_wrapper=True and AOTInductor.
-_SHIMS = torch._inductor.config.aot_inductor.custom_ops_to_c_shims
-for _full_name, _, _cshim_decl in _ENTRIES:
-    _SHIMS[getattr(torch.ops.zfa, _full_name).default] = [_cshim_decl]
+# 3. Register direct C-shim prototypes on Inductor's default config for all threads
+#    and ContextVar contexts (and update any already-materialized override in the
+#    current context, then invalidate Inductor's config hash/dict caches).
+_C_SHIMS = {
+    getattr(torch.ops.zfa, _full_name).default: [_cshim_decl]
+    for _full_name, _, _cshim_decl in _ENTRIES
+}
+register_c_shims(_C_SHIMS)
 ```
 
 ### Python public wrappers
