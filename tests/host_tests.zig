@@ -679,15 +679,89 @@ test "cuda.workspace explicit cuBLAS-style registry: default 0 B, per-device & p
         .strides = null,
         .byte_offset = 0,
     };
+    try ws.setWithCounters(DeviceInfo.synthetic(89, 128), null, null, 0x100000, 32 * 1024 * 1024, 32 * 1024 * 1024 + 4096);
     const resolved_explicit = try ws.resolve(0, null, .{ .dl = &dl });
     try std.testing.expectEqual(@as(u64, 0x300000), resolved_explicit.ptr);
     try std.testing.expectEqual(@as(u64, 8192), resolved_explicit.bytes);
+    try std.testing.expectEqual(null, resolved_explicit.reservedCounters(1));
     const resolved_host = try ws.resolve(0, null, null);
+    try std.testing.expectEqual(@as(?u64, 0x2100000), resolved_host.reservedCounters(1));
     try std.testing.expectEqual(@as(u64, 32 * 1024 * 1024), resolved_host.bytes);
 
     // Setting device default to 0 bytes clears it cleanly.
     try ws.set(0, 0, 0);
     try std.testing.expectEqual(@as(u64, 0), ws.get(0, null).bytes);
+}
+
+test "only the stream that initialized workspace counters can use them" {
+    const ws = host.runtime.workspace;
+    const dev = DeviceInfo.synthetic(89, 128);
+    const a: ?*anyopaque = @ptrFromInt(0x1000);
+    const b: ?*anyopaque = @ptrFromInt(0x2000);
+    const per_thread: ?*anyopaque = @ptrFromInt(2);
+    const eq = std.testing.expectEqual;
+    ws.resetDevice(0);
+    defer ws.resetDevice(0);
+
+    try ws.setWithCounters(dev, null, a, 0x10000, 17, 4128);
+    try eq(@as(?u64, 0x10020), ws.get(0, a).reservedCounters(1));
+    try eq(null, ws.get(0, null).reservedCounters(1));
+    try eq(null, ws.get(0, b).reservedCounters(1));
+    try eq(@as(u64, 17), ws.get(0, b).bytes);
+
+    try ws.setWithCounters(dev, a, a, 0x20000, 16, 4112);
+    try eq(@as(?u64, 0x20010), ws.get(0, a).reservedCounters(1));
+    try ws.setForStream(0, a, 0x30000, 16);
+    try eq(null, ws.get(0, a).reservedCounters(1));
+    try ws.clearForStream(0, a);
+    try eq(@as(?u64, 0x10020), ws.get(0, a).reservedCounters(1));
+
+    try ws.setWithCounters(dev, per_thread, per_thread, 0x30000, 16, 4112);
+    try eq(null, ws.get(0, per_thread).reservedCounters(1));
+    try ws.setWithCounters(DeviceInfo.synthetic(90, 128), null, a, 0x10000, 16, 4112);
+    try eq(null, ws.get(0, a).reservedCounters(1));
+}
+
+test "failed counter registration preserves the previous workspace" {
+    const ws = host.runtime.workspace;
+    const dev = DeviceInfo.synthetic(89, 128);
+    const a: ?*anyopaque = @ptrFromInt(0x1000);
+    const b: ?*anyopaque = @ptrFromInt(0x2000);
+    const fails = std.testing.expectError;
+    ws.resetDevice(0);
+    defer ws.resetDevice(0);
+
+    try ws.setWithCounters(dev, a, a, 0x10000, 17, 4128);
+    try fails(error.WorkspaceTooSmall, ws.setWithCounters(dev, a, a, 0x20000, 17, 4127));
+    try fails(error.WorkspaceRequired, ws.setWithCounters(dev, a, a, 0x20000, 0, 4096));
+    try fails(error.AlignmentRequired, ws.setWithCounters(dev, a, a, 0x20001, 16, 4112));
+    try fails(error.AddressOverflow, ws.setWithCounters(dev, a, a, std.math.maxInt(u64) - 31, 16, 4112));
+    try fails(error.InvalidStream, ws.setWithCounters(dev, a, b, 0x20000, 16, 4112));
+    try std.testing.expectEqual(@as(u64, 17), ws.get(0, a).bytes);
+    try std.testing.expectEqual(@as(?u64, 0x10020), ws.get(0, a).reservedCounters(1));
+}
+
+test "counter requests validate the full temporary range before using the reserved array" {
+    const ws = host.runtime.workspace;
+    const context = host.runtime.context;
+    const dev = DeviceInfo.synthetic(89, 128);
+    const fails = std.testing.expectError;
+    ws.resetDevice(0);
+    defer ws.resetDevice(0);
+    var state: context.State = .{ .env = .{ .dev = dev }, .stream = null };
+    const ctx: context.Context = @ptrCast(&state);
+    try std.testing.expectEqual(@as(u64, 0), try ctx.counters(.memset, 0, 0));
+    try fails(error.WorkspaceRequired, ctx.counters(.memset, 1, 0));
+    try fails(error.WorkspaceRequired, ctx.counters(.reuse_sm89_mxfp8, 1, 0));
+
+    try ws.setWithCounters(dev, null, null, 0x10000, 8192, 12288);
+    state.env.workspace = try ws.resolve(0, null, null);
+    try fails(error.WorkspaceTooSmall, ctx.counters(.memset, 1, 0xfffc));
+    try fails(error.WorkspaceTooSmall, ctx.counters(.reuse_sm89_mxfp8, 1024, 0x11004));
+    try fails(error.AlignmentRequired, ctx.counters(.reuse_sm89_mxfp8, 1, 0x10001));
+    try std.testing.expectEqual(@as(u64, 0x12000), try ctx.counters(.reuse_sm89_mxfp8, 1024, 0x11000));
+    try std.testing.expectEqual(@as(u64, 0x12000), try ctx.counters(.reuse_sm89_mxfp8, 1, 0x11ffc));
+    try std.testing.expectEqual(null, ctx.workspace().reservedCounters(1025));
 }
 
 test "strict workspace-budget enforcement across SM80/SM89/SM90/SM100/SM120 GEMM, GLU, QKV, and Attn" {

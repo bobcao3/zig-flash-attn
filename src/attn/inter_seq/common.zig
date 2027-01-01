@@ -66,26 +66,9 @@ pub const names = names: {
 };
 pub const Trace = profile.Recorder(Zone, .{});
 
-pub const TileCountSemaphore = bitpack struct(u64) {
-    fetched_tiles: u32,
-    finished_ctas: u32,
-
-    fn add(semaphore: *addrspace(.global) u64, increment: TileCountSemaphore) TileCountSemaphore {
-        const previous = nvptx.atom(.gpu, .monotonic, .add, semaphore, @backingInt(increment));
-        return @fromBackingInt(previous);
-    }
-
+pub const TileCountSemaphore = struct {
     pub fn finishCta(params: Params) void {
-        const m128 = &BlockTable.at(params.block_table_m128).tile_count_semaphore;
-        const m64 = &BlockTable.at(params.block_table_m64).tile_count_semaphore;
-        nvptx.fence(.seq_cst, .gpu);
-        const finished = add(m128, .{ .fetched_tiles = 0, .finished_ctas = 1 }).finished_ctas;
-        if (finished + 1 < nvptx.nctaid(0)) return;
-        nvptx.fence(.seq_cst, .gpu);
-        m128.* = 0;
-        m64.* = 0;
-        BlockTable.at(params.block_table_m192).tile_count_semaphore = 0;
-        BlockTable.at(params.block_table_m256).tile_count_semaphore = 0;
+        hw_base.counter.TileCountSemaphore.finish(BlockTable, params);
     }
 };
 
@@ -102,8 +85,7 @@ pub const NextWork = struct {
         if (!next.leader) return;
         const table = if (queue == .cta) scheduler.cta_table else params.block_table_m64;
         const semaphore = &BlockTable.at(table).tile_count_semaphore;
-        const increment: TileCountSemaphore = .{ .fetched_tiles = 1, .finished_ctas = 0 };
-        const fetched = TileCountSemaphore.add(semaphore, increment).fetched_tiles;
+        const fetched = hw_base.counter.TileCountSemaphore.fetch(semaphore);
         next.tile_idx.* = @min(fetched, scheduler.tileCount(queue));
     }
 };
@@ -668,7 +650,7 @@ pub fn combineSplits(
     if (id == 0) {
         const split_counters: [*]addrspace(.global) u32 = @ptrFromInt(params.o_accum +
             @as(u64, params.o_accum_splits) * @sizeOf(OAccum));
-        arrived_splits.* = nvptx.atom(.gpu, .monotonic, .add, &split_counters[work.split_block], 1);
+        hw_base.counter.recordSplit(&split_counters[work.split_block], arrived_splits);
     }
     nvptx.barrierSyncAligned(.work_group, null);
     if (arrived_splits.* + 1 < work.num_splits) return false;

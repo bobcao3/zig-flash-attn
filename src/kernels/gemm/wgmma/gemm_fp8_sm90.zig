@@ -499,7 +499,7 @@ pub fn Kernel(comptime variant: Variant) type {
             var last = false;
             if (thread == 0) {
                 nvptx.fence(.acq_rel, .gpu);
-                last = nvptx.atom(.gpu, .acq_rel, .add, &counters[group], 1) == problem.splits - 1;
+                last = hw_base.counter.lastGroup(&counters[group], problem.splits);
             }
             if (nvptx.barrierRedPopcAligned(barrier, 128, last) == 0) return false;
             accumulator.* = @splat(0);

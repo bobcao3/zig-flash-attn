@@ -676,9 +676,7 @@ pub fn TileBody(comptime kind: Kind, comptime activation: Activation, comptime t
             nvptx.barrierSyncAligned(.work_group, null);
             const last: *addrspace(.shared) u32 = @ptrCast(@alignCast(&shared_storage));
             if (tid == 0) {
-                const arrived = nvptx.atom(.gpu, .acq_rel, .add, &counters[tile_index], 1);
-                last.* = @intFromBool(arrived == problem.splits - 1);
-                if (arrived == problem.splits - 1) counters[tile_index] = 0;
+                hw_base.counter.finishArrival(&counters[tile_index], 1, problem.splits, last);
             }
             nvptx.barrierSyncAligned(.work_group, null);
             if (last.* == 0) return false;
@@ -724,10 +722,7 @@ pub fn TileBody(comptime kind: Kind, comptime activation: Activation, comptime t
             nvptx.barrierSyncAligned(.work_group, null);
             const last: *addrspace(.shared) u32 = @ptrCast(@alignCast(&shared_storage));
             if (tid == 0) {
-                const arrived = nvptx.atom(.gpu, .acq_rel, .add, &counters[local_tile], 1);
-                const is_last = arrived == last_sk - first_sk;
-                last.* = @intFromBool(is_last);
-                if (is_last) counters[local_tile] = 0;
+                hw_base.counter.finishArrival(&counters[local_tile], first_sk, last_sk, last);
             }
             nvptx.barrierSyncAligned(.work_group, null);
             if (last.* == 0) return false;

@@ -379,7 +379,7 @@ pub fn DynamicPersistentTileFetch(comptime stages: u32) type {
             if (elect.oneSync()) {
                 const slot = (fetch.count + 1) % stages;
                 const counter: *addrspace(.global) u32 = @ptrFromInt(fetch.tile_count_semaphore);
-                const tile_idx = nvptx.nctaid(0) + nvptx.atom(.gpu, .monotonic, .add, counter, 1);
+                const tile_idx = hw_base.counter.nextTile(counter);
                 if (fetch.count >= stages) {
                     mbarrier.wait(.cta, &empty[slot], fetch.count / stages - 1);
                 }

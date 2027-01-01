@@ -556,8 +556,7 @@ pub fn Kernel(comptime head_dim: u32, comptime packs: bool) type {
             if (id == 0) {
                 const split_counters: [*]addrspace(.global) u32 = @ptrFromInt(params.o_accum +
                     @as(u64, params.o_accum_splits) * @sizeOf(OAccum));
-                arrived_splits =
-                    nvptx.atom(.gpu, .monotonic, .add, &split_counters[work.split_block], 1);
+                hw_base.counter.recordSplit(&split_counters[work.split_block], &arrived_splits);
             }
             nvptx.barrierSyncAligned(consumer_barrier, consumer_threads);
             if (arrived_splits + 1 < work.num_splits) return false;

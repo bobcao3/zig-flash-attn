@@ -15,10 +15,21 @@ const tl = @import("layout");
 
 pub const max_stream_slots = 32;
 pub const required_alignment: u64 = 16;
+const counter_capacity = 1024;
+const per_thread_stream: driver.CUstream = @ptrFromInt(2); // CU_STREAM_PER_THREAD
 
 pub const Slice = struct {
     ptr: u64 = 0,
     bytes: u64 = 0,
+    // Outside [ptr, ptr + bytes). Zero unless this launch can reuse the array.
+    reserved_counters_addr: u64 = 0,
+
+    pub inline fn reservedCounters(self: Slice, count: u32) ?u64 {
+        if (count == 0 or count > counter_capacity or self.reserved_counters_addr == 0) return null;
+        std.debug.assert(self.reserved_counters_addr >= self.ptr + self.bytes);
+        std.debug.assert(self.reserved_counters_addr % required_alignment == 0);
+        return self.reserved_counters_addr;
+    }
 };
 
 const StreamBinding = struct {
@@ -30,6 +41,7 @@ const StreamBinding = struct {
 const DeviceWorkspace = struct {
     lock: std.atomic.Value(u32) = .init(0),
     default: Slice = .{},
+    counter_stream: driver.CUstream = null,
     stream_count: u32 = 0,
     streams: [max_stream_slots]StreamBinding = @splat(.{}),
 
@@ -92,25 +104,47 @@ pub fn get(device_id: i32, stream: driver.CUstream) Slice {
             if (entry.active and entry.stream == stream) return entry.slice;
         }
     }
-    return slot.default;
+    var slice = slot.default;
+    if (stream != slot.counter_stream) slice.reserved_counters_addr = 0;
+    return slice;
 }
 
 /// Sets the per-device default workspace (`bytes == 0` clears to 0 bytes).
 pub fn set(device_id: i32, ptr: u64, bytes: u64) !void {
-    const slot = try validateDevice(device_id);
-    const slice = try validateSlice(ptr, bytes);
-    slot.acquire();
-    defer slot.release();
-    slot.default = slice;
+    return setForStream(device_id, null, ptr, bytes);
 }
 
 /// Sets a per-stream workspace override (`stream == null` updates the device default).
 pub fn setForStream(device_id: i32, stream: driver.CUstream, ptr: u64, bytes: u64) !void {
-    if (stream == null) return set(device_id, ptr, bytes);
     const slot = try validateDevice(device_id);
-    const slice = try validateSlice(ptr, bytes);
+    return register(slot, stream, null, try validateSlice(ptr, bytes));
+}
+
+/// The caller owns a single allocation and must zero its counter array on
+/// counter_stream before first use. Keep both alive through graph replay.
+pub fn setWithCounters(dev: tl.DeviceInfo, stream: driver.CUstream, counter_stream: driver.CUstream, ptr: u64, bytes: u64, allocation_bytes: u64) !void {
+    const slot = try validateDevice(dev.device_id);
+    if (bytes == 0) return error.WorkspaceRequired;
+    if (stream != null and stream != counter_stream) return error.InvalidStream;
+    var slice = try validateSlice(ptr, bytes);
+    const padding = (required_alignment - bytes % required_alignment) % required_alignment;
+    const offset = std.math.add(u64, bytes, padding) catch return error.AddressOverflow;
+    const required = std.math.add(u64, offset, counter_capacity * @sizeOf(u32)) catch return error.AddressOverflow;
+    if (allocation_bytes < required) return error.WorkspaceTooSmall;
+    _ = try validateSlice(ptr, allocation_bytes);
+    // The per-thread default handle identifies different streams on different threads.
+    if (dev.sm_arch == 89 and counter_stream != per_thread_stream) slice.reserved_counters_addr = ptr + offset;
+    return register(slot, stream, counter_stream, slice);
+}
+
+fn register(slot: *DeviceWorkspace, stream: driver.CUstream, counter_stream: driver.CUstream, slice: Slice) !void {
     slot.acquire();
     defer slot.release();
+    if (stream == null) {
+        slot.default = slice;
+        slot.counter_stream = counter_stream;
+        return;
+    }
 
     var free_idx: ?usize = null;
     for (&slot.streams, 0..) |*entry, i| {
@@ -158,6 +192,7 @@ pub fn resetDevice(device_id: i32) void {
     slot.acquire();
     defer slot.release();
     slot.default = .{};
+    slot.counter_stream = null;
     slot.stream_count = 0;
     slot.streams = @splat(.{});
 }

@@ -2513,6 +2513,11 @@ def _run_single_op_bindings(
 
                 if case_id in compile_ids and not is_cpu_case:
                     try:
+                        if sm_arch == 89 and (
+                            op_name in ("gemm_mxfp8", "gemm_mxfp8_qk_rms_norm_rope")
+                            or (op_name == "gemm_glu_quantize" and int(inputs["format"]) == 0)
+                        ):
+                            _check_workspace_counters(zigfa, op_name, inputs, out_specs, eager_outputs)
                         if family in ("moe", "norm"):
                             stream = torch.cuda.Stream()
                             stream.wait_stream(torch.cuda.current_stream())
@@ -2894,6 +2899,42 @@ def _check_pixel_shuffle_autograd(zigfa: Any) -> None:
         expected_g_f = zigfa.pixel_shuffle_varlen(g_c, grids, r_val)
         if not torch.equal(g_f.view(torch.uint16), expected_g_f.view(torch.uint16)):
             raise AssertionError(f"autograd round-trip mismatch in pixel_unshuffle_varlen ({sizes_list}, r={r_val}, cf={cf_val})")
+
+
+def _check_workspace_counters(
+    zigfa: Any,
+    op_name: str,
+    inputs: dict[str, Any],
+    out_specs: dict[str, Any],
+    expected: tuple[Tensor, ...],
+) -> None:
+    def check(outputs):
+        for value, ref in zip(outputs, expected, strict=True):
+            torch.testing.assert_close(value.view(torch.uint8), ref.view(torch.uint8), atol=0, rtol=0)
+
+    nbytes = zigfa.workspace_bytes()
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    graph = torch.cuda.CUDAGraph()
+    try:
+        with torch.cuda.stream(stream):
+            if zigfa.allocate_workspace(nbytes, stream=stream, reuse_counters=True) is not None:
+                raise AssertionError("counter storage must stay private")
+            if zigfa.workspace_bytes(stream=stream) != nbytes:
+                raise AssertionError("counter storage changed the temporary storage budget")
+            check(_invoke_public_op(zigfa, op_name, inputs, out_specs))
+            with torch.cuda.graph(graph, stream=stream):
+                outputs = _invoke_public_op(zigfa, op_name, inputs, out_specs)
+            # A missing write must not pass by preserving a previous replay's result.
+            for pattern in (0x55, 0xAA):
+                for value in outputs:
+                    value.view(torch.uint8).fill_(pattern)
+                graph.replay()
+                check(outputs)
+    finally:
+        stream.synchronize()
+        graph.reset()
+        zigfa.set_workspace(None, stream=stream)
 
 
 def _check_conv2d_replayable_cuda_graph(zigfa: Any) -> None:

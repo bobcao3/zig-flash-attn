@@ -59,6 +59,18 @@ Use `host.Dim` for scalar extents. Closed `enum(i64)` fields generate allocator 
 
 An explicit workspace tensor takes precedence over the per-stream binding, which takes precedence over the device default. The default budget is zero. [workspace.zig](../src/host/runtime/workspace.zig) manages caller-owned slices. The runtime allocates no device memory on the launch path. Metadata prepared by an earlier op is passed back as a read-only tensor.
 
+### Counters shared by thread blocks
+
+Use [counter.zig](../src/hw/base/counter.zig) for counter updates and flags shared by blocks. Keep the block barriers and fences that publish partial results at the call site. In host code, call `ctx.counters(.memset, count, planned_addr)` for workspace counters. A zero count returns address zero. Otherwise the complete array must fit at its planned address in temporary storage, even when a launch can skip the clear.
+
+Only SM89 MXFP8 Stream-K launches can request `.reuse_sm89_mxfp8`. The last block contributing to each split tile already resets its counter. The device atomic orders access to the partial sums. A zero counter does not signal that the kernel has finished reading them.
+
+`zig_set_workspace_with_counters(device_id, stream, counter_stream, ptr, bytes, allocation_bytes)` registers one allocation. The first `bytes` remain available for temporary storage. The next 16-byte boundary begins an array of 1,024 unsigned 32-bit counters. The caller must provide the true allocation size, zero this array on `counter_stream` before first use, and keep it inaccessible through other tensors and workspaces. A null `stream` sets the device default. A stream override must match `counter_stream`.
+
+Each eligible launch starts at the same counter address. CUDA stream order prevents overlap. There is no ring buffer or host release call. Explicit tensors, nested calls, other streams, the per-thread default stream handle, and requests larger than the array use a full clear in temporary storage. Serialize all uses of a shared workspace, including graph replays. Use separate allocations for concurrent work.
+
+### Workspace size
+
 A workspace policy provides `exactBytes` for a device query and `boundBytes` for symbolic allocation and numerical CPU checks. Allocation can succeed with no workspace on an architecture lacking a native kernel. Concrete planning rejects an unsupported launch. A caller can supply a smaller budget when another valid schedule fits. Forward attention aligns the base to 256 bytes and subtracts the lost prefix before selection. Backward attention can use a lower-scratch schedule.
 
 ## Driver state

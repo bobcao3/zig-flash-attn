@@ -37,6 +37,18 @@ export fn zig_set_workspace(device_id: i32, ptr: u64, bytes: u64) callconv(.c) c
     return 0;
 }
 
+export fn zig_set_workspace_with_counters(device_id: i32, stream: ?*anyopaque, counter_stream: ?*anyopaque, ptr: u64, bytes: u64, allocation_bytes: u64) callconv(.c) c_int {
+    const dev = device.getInfo(device_id) catch |err| {
+        bind.setLastError(@errorName(err).ptr);
+        return -1;
+    };
+    workspace.setWithCounters(dev, stream, counter_stream, ptr, bytes, allocation_bytes) catch |err| {
+        bind.setLastError(@errorName(err).ptr);
+        return -1;
+    };
+    return 0;
+}
+
 export fn zig_set_stream_workspace(device_id: i32, stream: ?*anyopaque, ptr: u64, bytes: u64) callconv(.c) c_int {
     workspace.setForStream(device_id, stream, ptr, bytes) catch |err| {
         bind.setLastError(@errorName(err).ptr);

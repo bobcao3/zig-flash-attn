@@ -407,7 +407,7 @@ pub fn FlashAttnBwdPostprocessConvertDq(comptime options: flash_bwd_preprocess.O
                     const flat_row = (key_row_offset + key_head_offset) / head_dim;
                     if (has_dk_states) {
                         const state: *addrspace(.global) u32 = @ptrCast(&key_states[flat_row * row_chunks + column]);
-                        if (nvptx.atomCas(.gpu, .monotonic, state, 0, 1) == 0) {
+                        if (hw_base.counter.Flag.claim(state) == .unclaimed) {
                             addAccumulatorRow(
                                 head_dim,
                                 fragment_order,
@@ -418,10 +418,10 @@ pub fn FlashAttnBwdPostprocessConvertDq(comptime options: flash_bwd_preprocess.O
                                 column,
                                 sum,
                             );
-                            _ = nvptx.atom(.gpu, .release, .exch, state, 2);
+                            hw_base.counter.Flag.publish(state);
                             continue;
                         }
-                        while (nvptx.atom(.gpu, .acquire, .@"or", state, 0) != 2) {}
+                        hw_base.counter.Flag.wait(state);
                         addAccumulatorRow(
                             head_dim,
                             fragment_order,

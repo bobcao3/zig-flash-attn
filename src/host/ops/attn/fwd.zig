@@ -399,17 +399,17 @@ pub const attn_fwd = struct {
             dt.ceilDiv(row_q * packed_heads, cbm);
         const grid_z: u32 = if (varlen) 1 else batch;
         const sched_meta_ptr: u64 = if (ws_layout.has_sched_meta) ws_base + ws_layout.sched_meta_off else 0;
-        const sem_ptr: u64 = if (ws_layout.has_semaphore) ws_base + ws_layout.semaphore_off else 0;
-
-        if (ws_layout.has_semaphore) {
-            try ctx.memsetD32(sem_ptr, 0, 1);
-        }
+        const sem_ptr = if (ws_layout.has_semaphore)
+            try ctx.counters(.memset, 1, ws_base + ws_layout.semaphore_off)
+        else
+            0;
         if (ws_layout.has_sched_meta) {
             try launchPrepareVarlen(mod_idx, .fwd_prepare, sched_meta_ptr, cu_q, cu_k, batch, num_m_blocks, ctx);
         }
-        if (ws_layout.has_split_kv) {
-            try ctx.memsetD32(ws_base + ws_layout.split_kv_off, 0, ws_layout.split_plan.tiles);
-        }
+        const split_counters_addr = if (ws_layout.has_split_kv)
+            try ctx.counters(.memset, ws_layout.split_plan.tiles, ws_base + ws_layout.split_kv_off)
+        else
+            0;
 
         const o_addr = o_dl.addr();
         const lse_addr = lse_dl.addr();
@@ -427,7 +427,6 @@ pub const attn_fwd = struct {
                 ws_base + ws_layout.split_kv_off + @as(u64, ws_layout.split_plan.counter_words) * 4
             else
                 0;
-            const split_counters_addr: u64 = if (ws_layout.has_split_kv) ws_base + ws_layout.split_kv_off else 0;
 
             try submit(ctx, mod_idx, .fwd, .{
                 .grid = .{ num_m_blocks * splits, num_head_packed, grid_z },

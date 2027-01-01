@@ -33,6 +33,10 @@ _DLL.zig_set_cubin_dir.argtypes = [ctypes.c_char_p]
 _DLL.zig_set_cubin_dir.restype = ctypes.c_int
 _DLL.zig_set_workspace.argtypes = [ctypes.c_int32, ctypes.c_uint64, ctypes.c_uint64]
 _DLL.zig_set_workspace.restype = ctypes.c_int
+_DLL.zig_set_workspace_with_counters.argtypes = [
+    ctypes.c_int32, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64,
+]
+_DLL.zig_set_workspace_with_counters.restype = ctypes.c_int
 _DLL.zig_set_stream_workspace.argtypes = [ctypes.c_int32, ctypes.c_void_p, ctypes.c_uint64, ctypes.c_uint64]
 _DLL.zig_set_stream_workspace.restype = ctypes.c_int
 _DLL.zig_clear_stream_workspace.argtypes = [ctypes.c_int32, ctypes.c_void_p]
@@ -277,16 +281,61 @@ def set_workspace(
                 _STREAM_WORKSPACES.pop((buf_dev_id, stream_id), None)
 
 
+def _allocate_with_counters(nbytes: int, dev: torch.device, stream: torch.cuda.Stream | None) -> None:
+    owner = stream if stream is not None else torch.cuda.current_stream(dev)
+    if owner.device != dev:
+        raise ValueError(f"workspace stream is on {owner.device}, expected {dev}")
+    stream_id = _stream_handle(stream)
+    owner_id = _stream_handle(owner)
+    # CU_STREAM_PER_THREAD (2) can denote different streams on different threads.
+    with torch.cuda.stream(owner):
+        if torch.cuda.is_current_stream_capturing():
+            raise RuntimeError("allocate the workspace before CUDA graph capture")
+        if owner_id == 2 or torch.cuda.get_device_capability(dev) != (8, 9):
+            allocate_workspace(nbytes, device=dev, stream=stream)
+            return
+        offset = (nbytes + 15) & ~15
+        buf = torch.empty(offset + 4096, dtype=torch.uint8, device=dev)
+        buf[offset:].zero_()
+
+    # A tensor slice exposes the whole allocation through its storage. Keep it
+    # internal and retain the old tensor until native registration succeeds.
+    dev_id = int(dev.index)
+    entries, key = (_STREAM_WORKSPACES, (dev_id, stream_id)) if stream_id else (_DEVICE_WORKSPACES, dev_id)
+    with _WORKSPACE_LOCK:
+        old = entries.get(key)
+        entries[key] = buf
+        try:
+            rc = _DLL.zig_set_workspace_with_counters(
+                dev_id, stream_id, owner_id, buf.data_ptr(), nbytes, buf.numel(),
+            )
+            if rc != 0:
+                raise RuntimeError(_last_error_str("zig_set_workspace_with_counters failed"))
+        except Exception:
+            if old is None:
+                del entries[key]
+            else:
+                entries[key] = old
+            raise
+
+
 def allocate_workspace(
     nbytes: int,
     *,
     device: int | str | torch.device | None = None,
     stream: torch.cuda.Stream | None = None,
+    reuse_counters: bool = False,
 ) -> torch.Tensor | None:
     """Allocate and bind an explicit CUDA uint8 workspace buffer of `nbytes` bytes.
 
     `nbytes == 0` binds a 0-byte workspace and releases any previously held buffer.
     Returns the bound buffer (or `None` when `nbytes == 0`).
+
+    With `reuse_counters=True`, returns `None` and keeps the allocation private.
+    On SM89, reserve 4 KiB after the aligned temporary storage for Stream-K
+    counters. Only the specified stream (or the stream current at allocation)
+    can reuse them. Allocate before capture. Serialize all uses and keep the
+    stream and workspace unchanged until work finishes and graphs are destroyed.
     """
     nbytes = int(nbytes)
     if nbytes < 0:
@@ -298,6 +347,9 @@ def allocate_workspace(
         else:
             empty = torch.empty((0,), dtype=torch.uint8, device=dev)
             set_workspace(empty, device=dev, stream=stream)
+        return None
+    if reuse_counters:
+        _allocate_with_counters(nbytes, dev, stream)
         return None
     buf = torch.empty((nbytes,), dtype=torch.uint8, device=dev)
     set_workspace(buf, device=dev, stream=stream)

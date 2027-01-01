@@ -442,32 +442,6 @@ fn TableBuilder(comptime tables: usize) type {
             return .load(sequences, first + thread.id(), false);
         }
 
-        fn clearSplitCounters(
-            split_counters: [*]allowzero addrspace(.global) u32,
-            split_counter_count: u32,
-            lane_id: u32,
-            stride: u32,
-        ) void {
-            if (split_counter_count == 0) return;
-            const addr = @intFromPtr(split_counters);
-            if ((addr & 15) == 0) {
-                const vec_count = split_counter_count / 4;
-                const vecs: [*]addrspace(.global) @Vector(4, u32) = @ptrFromInt(addr);
-                const zero: @Vector(4, u32) = @splat(0);
-                var i = lane_id;
-                while (i < vec_count) : (i += stride) {
-                    nvptx.cache.store(.{ .operator = .write_back }, &vecs[i], zero);
-                }
-                const tail = vec_count * 4 + lane_id;
-                if (tail < split_counter_count) split_counters[tail] = 0;
-            } else {
-                var counter = lane_id;
-                while (counter < split_counter_count) : (counter += stride) {
-                    split_counters[counter] = 0;
-                }
-            }
-        }
-
         fn buildWarpLocal(
             shared: *addrspace(.shared) Shared,
             sequences: Sequences,
@@ -553,7 +527,7 @@ fn TableBuilder(comptime tables: usize) type {
                     record.store(&targets[lane]);
                 }
             } else {
-                clearSplitCounters(
+                hw_base.counter.clearSplitCounters(
                     split_counters,
                     split_counter_count,
                     thread.id() - 2 * nvptx.warp_size,
@@ -583,9 +557,7 @@ fn TableBuilder(comptime tables: usize) type {
             var first: u32 = 0;
             while (first < sequences.count) : (first += threads) {
                 const sequence = sequenceAt(sequences, own, first);
-                if (sequence.class < order_classes) {
-                    _ = nvptx.atom(.cta, .monotonic, .add, &shared.class_ends[sequence.class], 1);
-                }
+                hw_base.counter.countClass(shared, sequence.class);
             }
             nvptx.barrierSyncAligned(.work_group, null);
             const first_class = thread.id() * classes_per_thread;
@@ -851,7 +823,7 @@ pub fn TableKernel(comptime block_rows: []const u32, comptime summarize: bool) t
                 );
                 return;
             }
-            Builder.clearSplitCounters(split_counters, split_counter_count, thread.id(), table_threads);
+            hw_base.counter.clearSplitCounters(split_counters, split_counter_count, thread.id(), table_threads);
             const own: Builder.SortedSequence = .load(sequences, thread.id(), summarize);
             const order = Workspace.order(workspace_addr, capacity);
             Builder.countClasses(&shared, sequences, own);

@@ -14,6 +14,12 @@ Build one pure-Zig shared library (`libzigfa.so`) with `zig build`, linking only
 - Load `libzigfa.so` from Python with `ctypes.CDLL(path, mode=ctypes.RTLD_GLOBAL)` so TorchInductor (`cpp_wrapper=True`) and AOTInductor (`.pt2`) resolve exported `aoti_torch_cuda_*` symbols with no extra linker flags.
 - Depend on no Python runtime package other than `torch`. Define the Apache TVM FFI C ABI structs (`DLTensor` and `TVMFFIAny`) directly in Zig so Python never needs `apache-tvm-ffi`.
 
+## Stream-K counter storage
+
+On SM89, `zigfa.allocate_workspace(nbytes, stream=s, reuse_counters=True)` reserves 4 KiB for MXFP8 Stream-K counters after the requested temporary storage and up to 15 bytes of padding. `workspace_bytes(stream=s)` still reports `nbytes`. This option returns `None` to keep the underlying storage private. The ordinary allocator continues to return its tensor for a nonzero allocation. Unsupported devices keep the ordinary counter clears.
+
+Allocate before CUDA graph capture. Omitting `stream` binds the device default and allows only the current stream to reuse its counters. Keep the allocation and stream alive until all launches finish and all captured graphs are destroyed. See [workspace and scheduling](host-architecture.md#workspace-and-scheduling) for the native contract.
+
 ## Single source of truth with `BindOp`
 
 Add the op to [the catalog](../src/configs/catalog.zig) and declare its struct in `src/host/ops/`. The generated family index supplies the struct to [root.zig](../src/host/root.zig). The first 34 entries have standalone test cases. The two-view GEMM binding follows them in ABI order and shares the public GLU test coverage.

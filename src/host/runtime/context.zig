@@ -47,6 +47,26 @@ pub const Context = *const opaque {
         const func = try registry.getFunction(ctx.device().device_id, @backingInt(k), smem);
         return driver.occupancyMaxActiveBlocks(func, threads, smem);
     }
+    const CounterInit = enum { reuse_sm89_mxfp8, memset };
+
+    /// Only one launch at a time may use the reserved array. Always validate
+    /// the planned range, even when this launch can omit the memset.
+    pub inline fn counters(ctx: Context, comptime init: CounterInit, count: u32, planned_addr: u64) !u64 {
+        if (count == 0) return 0;
+        const ws = ctx.workspace();
+        if (ws.ptr == 0 or ws.bytes == 0) return error.WorkspaceRequired;
+        const size = @as(u64, count) * @sizeOf(u32);
+        if (size > ws.bytes or planned_addr < ws.ptr or planned_addr - ws.ptr > ws.bytes - size)
+            return error.WorkspaceTooSmall;
+        if (planned_addr % @alignOf(u32) != 0) return error.AlignmentRequired;
+        std.debug.assert(ws.ptr != 0);
+        std.debug.assert(ws.bytes >= size);
+        if (comptime init == .reuse_sm89_mxfp8) {
+            if (ws.reservedCounters(count)) |addr| return addr;
+        }
+        try ctx.memsetD32(planned_addr, 0, count);
+        return planned_addr;
+    }
     pub fn memsetD32(ctx: Context, addr: u64, value: u32, n: usize) !void {
         driver.memsetD32Async(addr, value, n, ctx.state().stream) catch |err| switch (err) {
             error.CudaInvalidContext => {

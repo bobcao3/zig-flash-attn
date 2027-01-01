@@ -459,8 +459,11 @@ pub const Sm89Workspace = struct {
     pub fn prepare(choice: selection.GemmFp8Sm89Plan, addr: u64, ctx: host.Context) !Sm89Workspace {
         const count = choice.tiles_m * choice.tiles_n - choice.data_parallel_tiles;
         if (count == 0) return .{};
-        const counters = addr + choice.counters_offset;
-        try ctx.memsetD32(counters, 0, count);
+        const planned_addr = addr + choice.counters_offset;
+        const counters = if (choice.scaling == .mxfp8)
+            try ctx.counters(.reuse_sm89_mxfp8, count, planned_addr)
+        else
+            try ctx.counters(.memset, count, planned_addr);
         return .{ .partials = addr, .counters = counters };
     }
 };
@@ -787,10 +790,9 @@ pub fn launchProduct(choice: selection.GemmFp8Plan, p: Product, ws: u64, ctx: ho
             const a_map = try fp8Map(ctx, a, m, k, a_stride, choice.tile_m);
             const b_map = try fp8Map(ctx, b, padded_n, k, b_stride, choice.tile_n / 2);
             const tiles_n = dt.ceilDiv(padded_n, choice.tile_n);
-            const counters = ws + choice.counters_offset;
             const pairs_m = dt.ceilDiv(m, 2 * choice.tile_m);
             const groups = (pairs_m * tiles_n - choice.whole) * 2 * (choice.tile_m / 64);
-            try ctx.memsetD32(counters, 0, groups);
+            const counters = try ctx.counters(.memset, groups, ws + choice.counters_offset);
             return ctx.launch(kern, choice.launch, .{
                 .a_map = a_map,
                 .b_map = b_map,

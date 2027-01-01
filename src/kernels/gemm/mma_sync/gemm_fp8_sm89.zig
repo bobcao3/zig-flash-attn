@@ -1992,9 +1992,7 @@ pub fn Gemm(
                 nvptx.barrierSyncAligned(.work_group, null);
                 if (tid == 0) {
                     const counter = &schedule.counters[cursor.tile - schedule.data_parallel_tiles];
-                    const arrived = nvptx.atom(.gpu, .acq_rel, .add, counter, 1);
-                    last_part = arrived == last - first;
-                    if (last_part) counter.* = 0;
+                    hw_base.counter.finishArrival(counter, first, last, &last_part);
                 }
                 nvptx.barrierSyncAligned(.work_group, null);
                 if (!last_part) return false;

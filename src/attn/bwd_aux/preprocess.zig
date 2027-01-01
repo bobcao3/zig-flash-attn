@@ -157,7 +157,7 @@ pub fn FlashAttnBwdPreprocess(comptime options: Options) type {
                 nvptx.griddepcontrol(.wait);
                 nvptx.griddepcontrol(.launch_dependents);
             }
-            clearGridChunks(dk_states, dk_state_chunks);
+            hw_base.counter.clearGridChunks(dk_states, dk_state_chunks, auxiliary_threads);
             const cu_seqlens_q_addr = @intFromPtr(cu_seqlens_q);
             const tile = rowTile(
                 preprocess_rows,
@@ -265,24 +265,6 @@ pub fn FlashAttnBwdPreprocess(comptime options: Options) type {
             }
         }
     };
-}
-
-fn clearGridChunks(zeros: [*]allowzero addrspace(.global) Chunk, chunks: u32) void {
-    if (chunks == 0) return;
-    const total_chunks: u64 = chunks;
-    const n0: u64 = nvptx.nctaid(0);
-    const n1: u64 = nvptx.nctaid(1);
-    const n2: u64 = nvptx.nctaid(2);
-    const blocks: u64 = n0 * n1 * n2;
-    const block: u64 = @as(u64, @workGroupId(0)) +
-        n0 * (@as(u64, @workGroupId(1)) + n1 * @as(u64, @workGroupId(2)));
-    const stride: u64 = blocks * auxiliary_threads;
-    var index: u64 = block * auxiliary_threads + thread.id();
-    while (index < total_chunks) {
-        zeros[index] = @splat(0);
-        if (total_chunks - index <= stride) break;
-        index += stride;
-    }
 }
 
 pub fn flashAttnBwdClear(args_wire: anytype) void {

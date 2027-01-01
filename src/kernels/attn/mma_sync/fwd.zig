@@ -1064,11 +1064,11 @@ pub fn FlashAttnFwdSm80(
             const counter = &counters[work.split.tile_idx];
             if (params.num_splits == 2) {
                 if (thread.id() == 0) {
-                    split_arrivals = nvptx.atomCas(.gpu, .monotonic, counter, 0, 1);
+                    split_arrivals = @backingInt(hw_base.counter.Flag.claim(counter));
                 }
                 nvptx.barrierSyncAligned(.work_group, null);
                 const slot0 = &partials[first_partial + warp];
-                if (split_arrivals == 0) {
+                if (split_arrivals == @backingInt(hw_base.counter.Flag.unclaimed)) {
                     if (has_rows) {
                         const caching: nvptx.cache.StoreCaching = .{ .operator = .cache_global_level };
                         inline for (output.*, softmax.*, 0..) |rows, rows_softmax, row_tile| {
@@ -1086,12 +1086,12 @@ pub fn FlashAttnFwdSm80(
                     nvptx.fence(.seq_cst, .gpu);
                     nvptx.barrierSyncAligned(.work_group, null);
                     if (thread.id() == 0) {
-                        _ = nvptx.atom(.gpu, .release, .exch, counter, 2);
+                        hw_base.counter.Flag.publish(counter);
                     }
                     return false;
                 }
                 if (thread.id() == 0) {
-                    while (nvptx.atom(.gpu, .acquire, .@"or", counter, 0) != 2) {}
+                    hw_base.counter.Flag.wait(counter);
                 }
                 nvptx.barrierSyncAligned(.work_group, null);
                 nvptx.fence(.seq_cst, .gpu);
@@ -1129,7 +1129,7 @@ pub fn FlashAttnFwdSm80(
             nvptx.fence(.seq_cst, .gpu);
             nvptx.barrierSyncAligned(.work_group, null);
             if (thread.id() == 0) {
-                split_arrivals = nvptx.atom(.gpu, .monotonic, .add, counter, 1);
+                hw_base.counter.recordSplit(counter, &split_arrivals);
             }
             nvptx.barrierSyncAligned(.work_group, null);
             if (split_arrivals + 1 < params.num_splits) return false;

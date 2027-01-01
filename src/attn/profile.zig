@@ -36,12 +36,7 @@ pub const tick_bits = 24;
 pub const header_offset = 64;
 pub const layout_version = 1;
 
-pub const Control = extern struct {
-    next_chunk: u32,
-    capacity: u32,
-    dropped: u32,
-    format: u32,
-};
+pub const Control = hw_base.counter.ProfileCounters;
 
 pub const Origin = bitpack struct(u32) {
     sm: u8,
@@ -153,7 +148,7 @@ pub fn Recorder(comptime ZoneEnum: type, comptime options: Options) type {
             const control: *addrspace(.global) Control = @ptrFromInt(address);
             const lane = thread.lane();
             var first: u32 = 0;
-            if (lane == 0) first = nvptx.atom(.gpu, .monotonic, .add, &control.next_chunk, 2);
+            control.reserve(lane, &first, 2);
             first = nvptx.shflSync(.idx, u32, first, 0, comptime .fromWidth(.idx, 32), .all);
             var self: Self = .{
                 .control = control,
@@ -226,17 +221,13 @@ pub fn Recorder(comptime ZoneEnum: type, comptime options: Options) type {
                     .shift = options.shift,
                 },
             };
-            if (self.chunk == self.capacity) {
-                _ = nvptx.atom(.gpu, .monotonic, .add, &control.dropped, self.count);
-            }
+            control.recordDropped(self.chunk, self.capacity, self.count);
         }
 
         inline fn claim(self: *Self) void {
             const control = self.control orelse return;
             const claimed = nvptx.shflSync(.idx, u32, self.next, 0, comptime .fromWidth(.idx, 32), .all);
-            if (self.lane == 0) {
-                self.next = nvptx.atom(.gpu, .monotonic, .add, &control.next_chunk, 1);
-            }
+            control.reserve(self.lane, &self.next, 1);
             self.use(claimed);
             self.count = 0;
         }

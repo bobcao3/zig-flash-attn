@@ -336,7 +336,9 @@ pub fn execute(comptime Op: type, p: Op.Params, stream: CUstream) !void {
     try invoke(Op, p, &state);
 }
 pub fn invokeOnContext(comptime Op: type, p: Op.Params, parent: *const context.State) !void {
-    const ws = try resolveOpWorkspace(Op, p, parent.env.dev, parent.stream, parent.env.workspace);
+    var ws = try resolveOpWorkspace(Op, p, parent.env.dev, parent.stream, parent.env.workspace);
+    // The parent may still need its counters when the child runs.
+    ws.reserved_counters_addr = 0;
     const state = context.State{ .env = .{ .dev = parent.env.dev, .workspace = ws }, .stream = parent.stream };
     try invoke(Op, p, &state);
 }

@@ -255,10 +255,8 @@ pub const gemm_bf16 = struct {
         const n = exec.n;
         const k = exec.k;
         const tiles = exec.tiles;
-        const counters = offset(ws, choice.counters_offset);
-        if (ws != 0) {
-            try ctx.memsetD32(counters, 0, if (choice.splits > 1) tiles else tiles - choice.dp_tiles);
-        }
+        const count = if (choice.splits > 1) tiles else tiles - choice.dp_tiles;
+        const counters = try ctx.counters(.memset, count, offset(ws, choice.counters_offset));
 
         const a = p.a.dl.addr();
         const b = p.b.dl.addr();

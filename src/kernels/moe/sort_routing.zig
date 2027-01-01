@@ -178,7 +178,7 @@ pub fn Sort(comptime stage: cfg.Stage) type {
             if (comptime stage == .count_tiles) {
                 const e = if (index < pairs) localExpert(ids[index], start, experts) else invalid;
                 nv.barrierSyncAligned(.work_group, null);
-                if (e < experts) nv.red(.cta, .monotonic, .add, &hist[e], 1);
+                hw.counter.countExpert(&hist, e, experts);
                 nv.barrierSyncAligned(.work_group, null);
                 if (comptime hw.arch.has_pdl) nv.griddepcontrol(.launch_dependents);
                 var col = tid;
@@ -205,8 +205,7 @@ pub fn Sort(comptime stage: cfg.Stage) type {
                 if (e < experts and rank[j] == 0) {
                     const n = @popCount(peers);
                     const shift: u5 = @truncate((tid >> 5) * 8);
-                    nv.red(.cta, .monotonic, .add, &warp_counts[(j * 2 + (tid >> 7)) * experts + e], @as(u32, n) << shift);
-                    if (comptime small) nv.red(.cta, .monotonic, .add, &hist[e], n);
+                    hw.counter.countWarp(&warp_counts[(j * 2 + (tid >> 7)) * experts + e], &hist, e, n, shift, small);
                 }
             }
             if (comptime !small) {
@@ -248,7 +247,7 @@ pub fn Sort(comptime stage: cfg.Stage) type {
                     const rpeers = nv.matchAnySync(u32, rkey, .all);
                     const lower = (@as(u32, 1) << @truncate(lane)) - 1;
                     if (rkey != invalid and @popCount(rpeers & lower) == 0) {
-                        nv.red(.gpu, .monotonic, .add, &row_counts.?[row * experts + e], @popCount(rpeers));
+                        hw.counter.countRow(&row_counts.?[row * experts + e], rpeers);
                     }
                 }
             }
